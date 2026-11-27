@@ -166,3 +166,32 @@ func TestLegacyDefaultMigration(t *testing.T) {
 		t.Fatalf("custom v0 values overwritten: font=%v scale=%v", v3.FontSize, v3.UITextScale)
 	}
 }
+
+func TestAutoUpdateSettingsRoundTrip(t *testing.T) {
+	if !Default().AutoCheckUpdates {
+		t.Fatal("Default().AutoCheckUpdates = false, want true")
+	}
+	dir := t.TempDir()
+	s := &Store{subs: map[int]func(Values){}}
+	if err := s.Init(dir); err != nil {
+		t.Fatal(err)
+	}
+	if !s.Values().AutoCheckUpdates {
+		t.Fatal("fresh Init AutoCheckUpdates = false, want true")
+	}
+	s.Set(func(v *Values) {
+		v.AutoCheckUpdates = false
+		v.SkippedUpdateVersion = "0.1.6"
+	})
+	s2 := &Store{subs: map[int]func(Values){}}
+	if err := s2.Init(dir); err != nil {
+		t.Fatal(err)
+	}
+	got := s2.Values()
+	if got.AutoCheckUpdates {
+		t.Fatal("AutoCheckUpdates = true after disabling, want false")
+	}
+	if got.SkippedUpdateVersion != "0.1.6" {
+		t.Fatalf("SkippedUpdateVersion = %q, want %q", got.SkippedUpdateVersion, "0.1.6")
+	}
+}

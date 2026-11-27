@@ -233,7 +233,7 @@ func newAt(cols, rows int, sh, dir string, bare bool) (*Session, error) {
 	// Terminal path rather than falling back to the conhost parent.
 	env = append(env,
 		"TERM_PROGRAM=Gotta",
-		"TERM_PROGRAM_VERSION="+config.Version,
+		"TERM_PROGRAM_VERSION="+config.CurrentVersion(),
 		"WT_SESSION="+sessionGUID(),
 	)
 	if bare {

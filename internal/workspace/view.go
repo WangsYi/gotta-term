@@ -22,6 +22,7 @@ import (
 	"gotta/internal/sshconfig"
 	"gotta/internal/termview"
 	"gotta/internal/theme"
+	"gotta/internal/updater"
 )
 
 // TabBarHeight matches Windows Terminal's WinUI 3 TabView title bar height in DIPs.
@@ -111,6 +112,10 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 		settings.Current().Subscribe(func(settings.Values) { w.changed() })
 		mygo.Theme.OnUpdated(func() { w.changed() })
 	}
+	if !w.updateSubbed {
+		w.updateSubbed = true
+		updater.Default().Subscribe(func(updater.Snapshot) { w.changed() })
+	}
 	w.shortcuts(c)
 	if w.paletteOpen {
 		w.paletteKeys(c)
@@ -160,6 +165,7 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 		w.hcNoBinDialog(c)
 		w.hcDeployDialog(c)
 		w.textDialog(c)
+		w.updateDialog(c)
 	})
 	// A live pane drag tracks the pointer from the root — the source
 	// leaf's own handlers die when a tab switch unmounts it mid-drag,
@@ -519,6 +525,9 @@ func (w *Workspace) tabBar(c *ui.Context, th *theme.Theme) {
 		// What the tabs must leave alone: the + and the app menu, and the
 		// room the native window buttons take — the engine measures it.
 		reserved := 76 + c.TitleBar().Right
+		if w.updateBadgeShown(updater.Default().Snapshot()) {
+			reserved += 86
+		}
 		if w.switcherShown() {
 			// The space chip and the + beside it take their width out of
 			// what the strip has for tabs.
@@ -613,6 +622,7 @@ func (w *Workspace) tabBar(c *ui.Context, th *theme.Theme) {
 		})
 		ui.Row(c).Height(capH).AlignSelf(ui.Start).Shrink(0).AlignItems(ui.Center).Children(func() {
 			ui.Box(c).Width(6).Shrink(0)
+			w.updateBadge(c, th)
 			w.menuButton(c, th)
 			ui.Box(c).Width(6).Shrink(0)
 			// TitleBarHidden's native min/max/close buttons sit over the
@@ -1115,6 +1125,18 @@ func (w *Workspace) appMenu(m *ui.Menu) {
 	if m.Item(i18n.T("menu.settings")).Chosen() {
 		w.OpenSettingsPage(settingPages[0])
 	}
+	snap := updater.Default().Snapshot()
+	updLabel := i18n.T("gotta.update.check")
+	if snap.Status == updater.StatusAvailable && snap.Release != nil {
+		updLabel = i18n.T("gotta.update.available_menu", snap.Release.Version)
+	}
+	if m.Item(updLabel).Chosen() {
+		if w.updateBadgeShown(snap) {
+			w.OpenUpdateDialog()
+		} else {
+			w.CheckForUpdates()
+		}
+	}
 	m.Separator()
 	if m.Item(i18n.T("workspace.binding.close_window")).Chosen() {
 		w.RequestCloseWindow()
@@ -1329,6 +1351,8 @@ func (w *Workspace) Run(action string) {
 		w.OpenPalette()
 	case "settings:open":
 		w.OpenSettingsPage("Appearance")
+	case "app:check-updates":
+		w.CheckForUpdates()
 	case "explorer:toggle":
 		w.ToggleExplorer()
 	case "git:toggle":

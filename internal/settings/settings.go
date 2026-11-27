@@ -62,8 +62,10 @@ type Values struct {
 	WindowBlur          float32 `key:"appearance.window.override_blur"`
 	SchemaVersion       int     `key:"general.settings_version"`
 	RestoreSession      bool    `key:"general.restore_session"`
-	ConfirmQuit         bool    `key:"general.show_warning_before_quitting"`
-	ConfirmCloseSession bool    `key:"general.should_confirm_close_session"`
+	ConfirmQuit          bool    `key:"general.show_warning_before_quitting"`
+	ConfirmCloseSession  bool    `key:"general.should_confirm_close_session"`
+	AutoCheckUpdates     bool    `key:"general.auto_check_updates"`
+	SkippedUpdateVersion string  `key:"general.skipped_update_version"`
 	CopyOnSelect        bool    `key:"terminal.copy_on_select"`
 	AudibleBell         bool    `key:"terminal.use_audible_bell"`
 	// Editor settings (Warp's code.editor.*; app/src/settings/code.rs).
@@ -113,6 +115,7 @@ func Default() Values {
 		RestoreSession:        true,
 		ConfirmQuit:           false,
 		ConfirmCloseSession:   true,
+		AutoCheckUpdates:      true,
 		EditorShowHiddenFiles: true, EditorShowFileSizes: true,
 		EditorFontName: "", EditorFontSize: fonts.DefaultEditorSize, EditorLineHeight: fonts.DefaultEditorLineHeight,
 		EditorTabSize: 4, EditorSoftWrap: false, EditorLineNumbers: true,
@@ -352,6 +355,8 @@ func applyParsed(v *Values, m map[string]string) {
 	b("general.restore_session", &v.RestoreSession)
 	b("general.show_warning_before_quitting", &v.ConfirmQuit)
 	b("general.should_confirm_close_session", &v.ConfirmCloseSession)
+	b("general.auto_check_updates", &v.AutoCheckUpdates)
+	s("general.skipped_update_version", &v.SkippedUpdateVersion)
 	b("terminal.copy_on_select", &v.CopyOnSelect)
 	b("terminal.use_audible_bell", &v.AudibleBell)
 	b("code.editor.show_hidden_files", &v.EditorShowHiddenFiles)
@@ -447,6 +452,10 @@ func (s *Store) marshal() string {
 	w("", "restore_session", strconv.FormatBool(v.RestoreSession))
 	w("", "show_warning_before_quitting", strconv.FormatBool(v.ConfirmQuit))
 	w("", "should_confirm_close_session", strconv.FormatBool(v.ConfirmCloseSession))
+	w("", "auto_check_updates", strconv.FormatBool(v.AutoCheckUpdates))
+	if v.SkippedUpdateVersion != "" {
+		w("", "skipped_update_version", q(v.SkippedUpdateVersion))
+	}
 	b.WriteString("\n[terminal]\n")
 	w("", "copy_on_select", strconv.FormatBool(v.CopyOnSelect))
 	w("", "use_audible_bell", strconv.FormatBool(v.AudibleBell))

@@ -13,6 +13,7 @@ import (
 	"gotta/internal/keymap"
 	"gotta/internal/settings"
 	"gotta/internal/theme"
+	"gotta/internal/updater"
 )
 
 // settingPages is the left-nav order (Warp's logged-out Settings nav;
@@ -35,6 +36,7 @@ var settingToggles = []settingToggle{
 	{"Restore session on startup", "features general restore session startup", func(v *settings.Values) bool { return v.RestoreSession }, func(v *settings.Values, b bool) { v.RestoreSession = b }},
 	{"Warn before quitting", "features general show warning before quitting quit", func(v *settings.Values) bool { return v.ConfirmQuit }, func(v *settings.Values, b bool) { v.ConfirmQuit = b }},
 	{"Confirm close running session", "features session confirm close running command", func(v *settings.Values) bool { return v.ConfirmCloseSession }, func(v *settings.Values, b bool) { v.ConfirmCloseSession = b }},
+	{"Automatically check for updates", "features general about auto check updates 自动检查更新", func(v *settings.Values) bool { return v.AutoCheckUpdates }, func(v *settings.Values, b bool) { v.AutoCheckUpdates = b }},
 	{"Copy on select", "terminal copy on select", func(v *settings.Values) bool { return v.CopyOnSelect }, func(v *settings.Values, b bool) { v.CopyOnSelect = b }},
 	{"Audible bell", "terminal use audible bell", func(v *settings.Values) bool { return v.AudibleBell }, func(v *settings.Values, b bool) { v.AudibleBell = b }},
 	{"Explorer hidden files", "editor project explorer hidden files", func(v *settings.Values) bool { return v.EditorShowHiddenFiles }, func(v *settings.Values, b bool) { v.EditorShowHiddenFiles = b }},
@@ -591,9 +593,10 @@ func (s *SettingsPane) windowSection(c *ui.Context) {
 
 func (s *SettingsPane) featuresWidgets(v settings.Values) []widget {
 	return []widget{
-		{terms: "features general session startup restore warn quit", header: i18n.T("settings.features.category.general"), render: func(c *ui.Context) {
+		{terms: "features general session startup restore warn quit update 自动检查更新", header: i18n.T("settings.features.category.general"), render: func(c *ui.Context) {
 			s.toggleRow(c, i18n.T("settings.features.session.restore"), &v, func(vv *settings.Values, b bool) { vv.RestoreSession = b }, v.RestoreSession)
 			s.toggleRow(c, i18n.T("settings.features.quit_warning"), &v, func(vv *settings.Values, b bool) { vv.ConfirmQuit = b }, v.ConfirmQuit)
+			s.toggleRow(c, i18n.T("gotta.update.auto_check"), &v, func(vv *settings.Values, b bool) { vv.AutoCheckUpdates = b }, v.AutoCheckUpdates)
 		}},
 		{terms: "features session confirm close running command", header: i18n.T("settings.features.category.session"), render: func(c *ui.Context) {
 			s.toggleRow(c, i18n.T("gotta.features.confirm_close_running"), &v, func(vv *settings.Values, b bool) { vv.ConfirmCloseSession = b }, v.ConfirmCloseSession)
@@ -806,12 +809,34 @@ func keyName(k ui.Key) string {
 
 func (s *SettingsPane) aboutWidget(v settings.Values) widget {
 	return widget{
-		terms:  "about version credits licenses gotta",
+		terms:  "about version credits licenses gotta updates 检查更新 自动更新",
 		header: "",
 		render: func(c *ui.Context) {
 			t := c.Theme()
 			ui.Text(c, "Gotta").FontSize(fonts.Scale(fonts.SizeDisplay)).Bold().Padding(0, 0, 4, 0)
-			ui.Text(c, "Version "+config.Version).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(t.TextMuted).Padding(0, 0, 12, 0)
+			ui.Text(c, "Version "+config.CurrentVersion()).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(t.TextMuted).Padding(0, 0, 12, 0)
+
+			ui.Text(c, i18n.T("gotta.update.section")).FontSize(fonts.Scale(fonts.SizeSubtitle)).Bold().Padding(2, 0, 4, 0)
+			s.toggleRow(c, i18n.T("gotta.update.auto_check"), &v, func(vv *settings.Values, b bool) { vv.AutoCheckUpdates = b }, v.AutoCheckUpdates)
+			snap := updater.Default().Snapshot()
+			inProgressOrAvail := s.W != nil && s.W.updateBadgeShown(snap)
+			ui.Row(c).Gap(10).Padding(4, 0, 12, 0).AlignItems(ui.Center).Children(func() {
+				btnLabel := i18n.T("gotta.update.check")
+				if inProgressOrAvail {
+					btnLabel = i18n.T("gotta.update.view_update")
+				}
+				if ui.Button(c, btnLabel).Clicked() && s.W != nil {
+					if inProgressOrAvail {
+						s.W.OpenUpdateDialog()
+					} else {
+						s.W.CheckForUpdates()
+					}
+				}
+				if msg := aboutUpdateStatus(snap); msg != "" {
+					ui.Text(c, msg).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(t.TextMuted)
+				}
+			})
+
 			for _, line := range []string{
 				"A Windows terminal emulator built on Go and MyGo's native UI (MIT license).",
 				"",
@@ -829,4 +854,35 @@ func (s *SettingsPane) aboutWidget(v settings.Values) widget {
 			}
 		},
 	}
+}
+
+func aboutUpdateStatus(snap updater.Snapshot) string {
+	switch snap.Status {
+	case updater.StatusChecking:
+		return i18n.T("gotta.update.checking")
+	case updater.StatusAvailable:
+		if snap.Release != nil {
+			return i18n.T("gotta.update.available_title", snap.Release.Version)
+		}
+	case updater.StatusDownloading:
+		if snap.Release != nil {
+			return i18n.T("gotta.update.downloading", snap.Release.Asset.Name)
+		}
+	case updater.StatusVerifying:
+		return i18n.T("gotta.update.verifying")
+	case updater.StatusApplying:
+		return i18n.T("gotta.update.applying")
+	case updater.StatusUpToDate:
+		cur := snap.CurrentVersion
+		if cur == "" {
+			cur = config.CurrentVersion()
+		}
+		return i18n.T("gotta.update.up_to_date", cur)
+	case updater.StatusError:
+		return i18n.T("gotta.update.failed")
+	}
+	if !snap.LastCheck.IsZero() {
+		return i18n.T("gotta.update.last_checked", snap.LastCheck.Local().Format("2006-01-02 15:04:05"))
+	}
+	return ""
 }

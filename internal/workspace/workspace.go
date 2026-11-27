@@ -141,9 +141,11 @@ type Workspace struct {
 	closed []TabState
 	svc    ui.Services
 
-	invalidate  func()
-	setSubbed   bool
-	paletteOpen bool
+	invalidate      func()
+	setSubbed       bool
+	updateSubbed    bool
+	updateModalOpen bool
+	paletteOpen     bool
 	pal         paletteState
 	// Win is the window holding this workspace; the window-buttons theme
 	// and the close confirmation need it.

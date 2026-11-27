@@ -37,6 +37,8 @@ Windows 10/11，底层通过随应用附带的 Windows Terminal ConPTY（`conpty
   双向同步空间、标签页、分屏与 Agent 状态。
 - **文件与图片粘贴**：支持将剪贴板文件或图片落地到对应会话文件系统（`%TEMP%\gotta`、
   WSL `/tmp` 或 SSH `/tmp`）并自动转为引用路径粘贴。
+- **内置自动更新**：自动检查 GitHub Releases，基于 `SHA256SUMS.txt` 进行完整性校验，
+  支持 NSIS 完整/独立安装包静默就地升级以及便携版 `gotta.exe` 自动替换重启。
 
 ## 环境要求
 
@@ -100,7 +102,7 @@ divider_color = "#ff8800"   # 十六进制颜色，留空使用主题默认颜�
 divider_width = 4           # 1–8 DIP（默认 1）
 ```
 
-除非显式设置，否则开发调试环境变量（如 `GOTTA_RAW`、`GOTTA_DEBUG` 等）默认均处于关闭状态。
+除非显式设置，否则开发调试环境变量（如 `GOTTA_RAW`、`GOTTA_DEBUG` 等）默认均处于关闭状态。可通过 `settings.toml` 中的 `[general] auto_check_updates = true/false` 或命令面板/设置页面开关启动自动更新检查（调试时设置 `GOTTA_NO_AUTO_UPDATE=1` 可临时禁用后台检查）。
 
 ## 默认快捷键
 

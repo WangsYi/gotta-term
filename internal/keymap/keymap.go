@@ -96,6 +96,7 @@ var Defaults = []Binding{
 	{Action: "session:reopen", Desc: "Reopen closed session", Win: "Ctrl+Alt+T", I18N: "workspace.new_session.reopen_closed_session", Group: GroupTabs},
 	{Action: "file:open-palette", Desc: "Toggle Files Palette", Win: "Ctrl+Shift+O", I18N: "workspace.binding.toggle_files_palette", Group: GroupGeneral},
 	{Action: "editor:goto-line", Desc: "Go to line", Win: "Ctrl+G", I18N: "gotta.editor.goto_line", Group: GroupEditor},
+	{Action: "app:check-updates", Desc: "Check for updates", Win: "", I18N: "gotta.update.check", Group: GroupGeneral},
 }
 
 // Label is the binding's description in the active language.

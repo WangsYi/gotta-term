@@ -48,6 +48,10 @@ bundled `conpty.dll` and `OpenConsole.exe` from Windows Terminal.
 - **Pasted files and images.** Clipboard files and images are materialized in
   the session's own filesystem (`%TEMP%\gotta`, WSL `/tmp`, or SSH `/tmp`) and
   pasted as shell-quoted paths.
+- **Built-in auto-updater.** Checks GitHub Releases, verifies artifacts against
+  `SHA256SUMS.txt`, and supports silent in-place NSIS installer upgrades (for
+  both `-with-hc` and standalone editions) as well as portable `gotta.exe`
+  self-replacement and restart.
 
 ## Requirements
 
@@ -117,7 +121,9 @@ divider_width = 4           # 1–8 DIPs (default: 1)
 ```
 
 Development environment variables (`GOTTA_RAW`, `GOTTA_DEBUG`, etc.) remain off
-unless explicitly set.
+unless explicitly set. Automatic background update checks can be toggled in
+Settings or via `[general] auto_check_updates` in `settings.toml` (set
+`GOTTA_NO_AUTO_UPDATE=1` to disable background checks for local runs).
 
 ## Default Keys
 

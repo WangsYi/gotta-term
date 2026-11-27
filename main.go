@@ -1,11 +1,15 @@
 package main
 
 import (
+	_ "embed"
+	"encoding/json"
 	"log"
 	"os"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/egoist/mygo"
 	_ "github.com/egoist/mygo/locales/zh-Hans" // MyGo's own menus/dialogs in Chinese
@@ -20,9 +24,28 @@ import (
 	"gotta/internal/settings"
 	"gotta/internal/termview"
 	"gotta/internal/theme"
+	"gotta/internal/updater"
 	"gotta/internal/vfs"
 	"gotta/internal/workspace"
 )
+
+//go:embed mygo.json
+var embeddedMygoJSON []byte
+
+var updatingExit atomic.Bool
+
+func initRuntimeVersion() {
+	if v := strings.TrimSpace(mygo.App.Version()); v != "" {
+		config.SetRuntimeVersion(v)
+		return
+	}
+	var meta struct {
+		Version string `json:"version"`
+	}
+	if json.Unmarshal(embeddedMygoJSON, &meta) == nil && strings.TrimSpace(meta.Version) != "" {
+		config.SetRuntimeVersion(meta.Version)
+	}
+}
 
 // terminalPane is the pane factory: a plain-terminal session with its
 // shell ("" = default) started in dir — bare, matching the SSH panes.
@@ -80,6 +103,9 @@ func openWindow(w *workspace.Workspace, sx, sy int32) {
 	w.Win = win
 	wins = append(wins, w)
 	win.OnClose(func(e *mygo.CloseEvent) {
+		if updatingExit.Load() {
+			return
+		}
 		if w.AskQuit() {
 			e.PreventDefault()
 			w.RequestCloseWindow()
@@ -194,6 +220,8 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--herdr-info" {
 		os.Exit(herdr.RunInfoCLI(os.Args[2:]))
 	}
+	initRuntimeVersion()
+	go updater.CleanupLeftovers()
 	fonts.Register()
 	fonts.Warm()         // list the system's fonts off the UI thread for the picker
 	theme.WarmPreviews() // build the settings theme cards' thumbnails early
@@ -203,12 +231,39 @@ func main() {
 		watchForCrashes(dir)
 		logToFile(dir)
 	}
+	upd := updater.Default()
+	upd.SetSkippedHooks(
+		func() string { return settings.Current().Values().SkippedUpdateVersion },
+		func(ver string) {
+			settings.Current().Set(func(v *settings.Values) { v.SkippedUpdateVersion = ver })
+		},
+	)
+	upd.SetOnBeforeRestart(func(portableRelaunch bool) {
+		updatingExit.Store(true)
+		mygo.RunOnMain(func() {
+			_ = workspace.SaveWindows(closedTabs, wins)
+		})
+		if portableRelaunch {
+			mygo.App.Relaunch()
+			return
+		}
+		mygo.App.Quit()
+	})
+	var autoCheck atomic.Bool
+	autoCheck.Store(settings.Current().Values().AutoCheckUpdates)
 	fonts.SetTextScale(settings.Current().Values().UITextScale)
 	mygo.App.SetLanguages("en", "zh-Hans") // so SetLocale can pick zh-Hans
 	i18n.Set(settings.Current().Values().Language)
 	settings.Current().Subscribe(func(v settings.Values) {
 		i18n.Set(v.Language)
 		fonts.SetTextScale(v.UITextScale)
+		if autoCheck.Swap(v.AutoCheckUpdates) != v.AutoCheckUpdates && os.Getenv("GOTTA_NO_AUTO_UPDATE") == "" {
+			if v.AutoCheckUpdates {
+				upd.StartBackground(8*time.Second, 12*time.Hour)
+			} else {
+				upd.StopBackground()
+			}
+		}
 	})
 	ws, err := workspace.New(terminalPane, "")
 	if err != nil {
@@ -223,6 +278,9 @@ func main() {
 	mygo.App.WhenReady(func() {
 		newWindow(ws)
 		runScenes(ws)
+		if autoCheck.Load() && os.Getenv("GOTTA_NO_AUTO_UPDATE") == "" {
+			upd.StartBackground(8*time.Second, 12*time.Hour)
+		}
 	})
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
