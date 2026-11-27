@@ -171,6 +171,8 @@ jobs:
           ### 特性与说明
           - 基于 Go、MyGo 原生 UI 与内置 Windows Terminal ConPTY（\`conpty.dll\` / \`OpenConsole.exe\`）及 \`libghostty-vt\` 构建的 Windows 10/11 原生终端。
           - 兼顾结构化命令块与全屏 TUI / 备用屏体验，内置 22 种编码 Agent 检测规则及 OSC 7501 状态协议。
+          - **内置 \`herdr-core\`（\`hc\`）管理**：支持自动探测、直接调用系统环境变量 \`PATH\`、原生文件对话框浏览选择本地可执行文件，以及一键在线下载、SHA-256 校验与不停机安全更新。
+          - **内置自动更新**：自动检查 GitHub Releases，基于 \`SHA256SUMS.txt\` 校验并支持 NSIS 安装包静默升级与便携版 \`gotta.exe\` 自动替换重启。
           - 窗格顶部中央悬停才显示的无遮挡控制条、可自定义分屏分割线（\`[appearance.panes]\`），以及联动本地 / WSL / 复用 SSH·SSHFS 的文件浏览器（\`Alt+1\`）、代码编辑器与 Git 面板（\`Alt+2\`）。
           - 安装完成页默认**不勾选**创建桌面快捷方式，升级时自动保留已有 \`hc.exe\`。
 
@@ -185,6 +187,8 @@ jobs:
           ### Highlights (English)
           - Native Windows 10/11 ConPTY terminal built in Go on MyGo (\`libghostty-vt\`, bundled \`conpty.dll\` & \`OpenConsole.exe\`).
           - Structured command blocks alongside full-screen TUI & alt-screen compatibility, plus 22 coding-agent rules and OSC 7501 detection.
+          - **Built-in \`herdr-core\` (\`hc\`) management**: auto-discovery, dedicated system \`PATH\` mode, native local path picker, and one-click SHA-256 verified online download/update without stopping active sessions.
+          - **Built-in auto-updater**: checks GitHub Releases against \`SHA256SUMS.txt\` with silent NSIS installer upgrades and atomic portable \`gotta.exe\` replacement.
           - Unobtrusive hover-only pane controls, customizable split dividers (\`[appearance.panes]\`), Explorer (\`Alt+1\`), Code Editor, and Git panel (\`Alt+2\`) over Local, WSL, and multiplexed SSH/SSHFS.
           - Installer keeps desktop shortcut **unchecked by default** while preserving existing \`hc.exe\` on upgrade.
 

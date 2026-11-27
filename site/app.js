@@ -191,7 +191,7 @@ function inferRepoSlug() {
 
 function wireRepoLinks(meta) {
   const repo = (meta && meta.repo) || inferRepoSlug();
-  const ver = (meta && meta.version) || "0.1.5";
+  const ver = (meta && meta.version) || "0.1.6";
   const repoUrl = (meta && meta.repoUrl) || (repo ? `https://github.com/${repo}` : "");
   const dlBase = repoUrl ? `${repoUrl}/releases/latest/download` : "";
 

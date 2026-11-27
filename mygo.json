@@ -1,7 +1,7 @@
 {
   "name": "gotta",
   "identifier": "org.gotta-term.gotta",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "out": "build/dev",
   "icon": "assets/icon.png",
   "resources": ["LICENSE", "README.md", "THIRD-PARTY-NOTICES.md"],
