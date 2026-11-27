@@ -88,6 +88,11 @@ type Values struct {
 	MuxHerdr  bool `key:"mux.herdr"`
 	MuxTmux   bool `key:"mux.tmux"`
 	MuxZellij bool `key:"mux.zellij"`
+	// HerdrCoreMode picks how Gotta locates `hc` ("auto", "system", "managed",
+	// or "custom"), and HerdrCorePath holds the user-selected executable when
+	// HerdrCoreMode is "custom".
+	HerdrCoreMode string `key:"herdr.core_mode"`
+	HerdrCorePath string `key:"herdr.core_path"`
 	// KeyOverrides maps a keymap action id to a user chord.
 	KeyOverrides map[string]string `key:"keys.overrides"`
 	// PaletteRecents are command-palette recent action ids (Warp's
@@ -120,6 +125,7 @@ func Default() Values {
 		EditorFontName: "", EditorFontSize: fonts.DefaultEditorSize, EditorLineHeight: fonts.DefaultEditorLineHeight,
 		EditorTabSize: 4, EditorSoftWrap: false, EditorLineNumbers: true,
 		MuxHerdr: true, MuxTmux: true, MuxZellij: true,
+		HerdrCoreMode: "auto",
 		KeyOverrides: map[string]string{},
 	}
 }
@@ -305,8 +311,29 @@ func parseTOML(data []byte) (map[string]string, error) {
 }
 
 func tomlStr(v string) string {
-	v = strings.Trim(v, `"`)
-	return strings.ReplaceAll(v, `\"`, `"`)
+	v = strings.TrimSpace(v)
+	if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+		v = v[1 : len(v)-1]
+	} else {
+		v = strings.Trim(v, `"`)
+	}
+	if !strings.ContainsRune(v, '\\') {
+		return v
+	}
+	var b strings.Builder
+	b.Grow(len(v))
+	for i := 0; i < len(v); i++ {
+		if v[i] == '\\' && i+1 < len(v) {
+			switch v[i+1] {
+			case '\\', '"':
+				b.WriteByte(v[i+1])
+				i++
+				continue
+			}
+		}
+		b.WriteByte(v[i])
+	}
+	return b.String()
 }
 
 func applyParsed(v *Values, m map[string]string) {
@@ -372,6 +399,8 @@ func applyParsed(v *Values, m map[string]string) {
 	b("mux.herdr", &v.MuxHerdr)
 	b("mux.tmux", &v.MuxTmux)
 	b("mux.zellij", &v.MuxZellij)
+	s("herdr.core_mode", &v.HerdrCoreMode)
+	s("herdr.core_path", &v.HerdrCorePath)
 	// [keys] section: "tab:new" = "Ctrl+..." overrides.
 	for k, x := range m {
 		if strings.HasPrefix(k, "keys.") {
@@ -416,7 +445,11 @@ func (s *Store) marshal() string {
 	w := func(sec, key, val string) {
 		fmt.Fprintf(&b, "%s = %s\n", key, val)
 	}
-	q := func(x string) string { return `"` + strings.ReplaceAll(x, `"`, `\"`) + `"` }
+	q := func(x string) string {
+		x = strings.ReplaceAll(x, `\`, `\\`)
+		x = strings.ReplaceAll(x, `"`, `\"`)
+		return `"` + x + `"`
+	}
 	b.WriteString("[appearance.themes]\n")
 	w("", "theme", q(v.Theme))
 	w("", "system_theme", strconv.FormatBool(v.SyncWithOS))
@@ -478,6 +511,15 @@ func (s *Store) marshal() string {
 	w("", "herdr", strconv.FormatBool(v.MuxHerdr))
 	w("", "tmux", strconv.FormatBool(v.MuxTmux))
 	w("", "zellij", strconv.FormatBool(v.MuxZellij))
+	b.WriteString("\n[herdr]\n")
+	coreMode := v.HerdrCoreMode
+	if coreMode == "" {
+		coreMode = "auto"
+	}
+	w("", "core_mode", q(coreMode))
+	if v.HerdrCorePath != "" {
+		w("", "core_path", q(v.HerdrCorePath))
+	}
 	if len(v.KeyOverrides) > 0 {
 		b.WriteString("\n[keys]\n")
 		for k, c := range v.KeyOverrides {

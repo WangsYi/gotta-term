@@ -6,6 +6,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"gotta/internal/hc"
 	"gotta/internal/keymap"
 	"gotta/internal/session"
 	"gotta/internal/settings"
@@ -21,6 +22,9 @@ func testStore(t *testing.T) *settings.Store {
 	t.Setenv("GOTTA_HC_CONNS", filepath.Join(t.TempDir(), "herdr-connections.json"))
 	t.Setenv("GOTTA_HC_PREF", filepath.Join(t.TempDir(), "herdr-hc.json"))
 	t.Setenv("GOTTA_HC_NAMES", filepath.Join(t.TempDir(), "herdr-pane-names.json"))
+	t.Setenv("GOTTA_HC_DIR", filepath.Join(t.TempDir(), "herdr-core"))
+	prevHCCfg := hc.CurrentConfig()
+	hc.SetConfig(hc.Config{Mode: hc.ModeAuto})
 	s := &settings.Store{}
 	old := settings.Current()
 	settings.SetCurrent(s)
@@ -30,6 +34,7 @@ func testStore(t *testing.T) *settings.Store {
 	t.Cleanup(func() {
 		close(s.Stop())
 		settings.SetCurrent(old)
+		hc.SetConfig(prevHCCfg)
 	})
 	return s
 }

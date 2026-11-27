@@ -44,7 +44,9 @@ bundled `conpty.dll` and `OpenConsole.exe` from Windows Terminal.
   tabs run native `ssh.exe` and share multiplexed SSH / SSHFS connections for
   the explorer, editor, and git panel.
 - **herdr (`hc`, optional).** Connects to a local or remote `herdr-core` (over
-  WSL or SSH) to mirror its `herdr-app` spaces, tabs, and panes bidirectionally.
+  WSL or SSH) to mirror its `herdr-app` spaces, tabs, and panes bidirectionally,
+  with built-in `herdr-core` management (auto discovery, system `PATH`, local
+  path picker, and one-click download/update with SHA-256 verification).
 - **Pasted files and images.** Clipboard files and images are materialized in
   the session's own filesystem (`%TEMP%\gotta`, WSL `/tmp`, or SSH `/tmp`) and
   pasted as shell-quoted paths.
@@ -111,6 +113,14 @@ User configuration is stored under `%APPDATA%\gotta`:
 | `workspace.json` | Saved windows, tabs, splits, spaces, and sources. |
 | `herdr-connections.json` | Saved `hc` connections. |
 | `herdr-pane-names.json` | Custom names for `herdr` panes. |
+
+Local `herdr-core` (`hc`) resolution can also be configured under `[herdr]` (or via **Settings → Features**):
+
+```toml
+[herdr]
+core_mode = "auto"          # "auto" | "system" | "managed" | "custom"
+core_path = ""              # local hc binary path when core_mode = "custom"
+```
 
 Pane dividers can be customized under `[appearance.panes]`:
 

@@ -80,7 +80,10 @@ func hcAttachProc(opts hc.Options, addr string) (bin string, args []string) {
 		// a pipe — and then exits, which reads as a stream that died.
 		return "ssh", []string{"ssh", "-tt", opts.Via, "sh -c '" + hc.FarHCLine(attach) + "'"}
 	}
-	bin = hc.DefaultBin()
+	bin = opts.Bin
+	if bin == "" {
+		bin = hc.DefaultBin()
+	}
 	return bin, []string{bin, "attach", addr, "--history", "200"}
 }
 
@@ -95,7 +98,10 @@ func hcReadProc(opts hc.Options, addr string) (bin string, args []string) {
 	case opts.Via != "":
 		return "ssh", []string{"ssh", opts.Via, "sh -c '" + hc.FarHCLine(read) + "'"}
 	}
-	bin = hc.DefaultBin()
+	bin = opts.Bin
+	if bin == "" {
+		bin = hc.DefaultBin()
+	}
 	return bin, []string{bin, "read", addr}
 }
 

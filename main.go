@@ -222,6 +222,7 @@ func main() {
 	}
 	initRuntimeVersion()
 	go updater.CleanupLeftovers()
+	go hc.CleanupManagedLeftovers()
 	fonts.Register()
 	fonts.Warm()         // list the system's fonts off the UI thread for the picker
 	theme.WarmPreviews() // build the settings theme cards' thumbnails early
@@ -231,6 +232,14 @@ func main() {
 		watchForCrashes(dir)
 		logToFile(dir)
 	}
+	applyHCSettings := func(v settings.Values) {
+		hc.SetConfig(hc.Config{Mode: v.HerdrCoreMode, CustomPath: v.HerdrCorePath})
+	}
+	applyHCSettings(settings.Current().Values())
+	hc.DefaultManager().SetOnInstalled(func(string, string) {
+		settings.Current().Set(func(v *settings.Values) { v.HerdrCoreMode = hc.ModeManaged })
+		applyHCSettings(settings.Current().Values())
+	})
 	upd := updater.Default()
 	upd.SetSkippedHooks(
 		func() string { return settings.Current().Values().SkippedUpdateVersion },
@@ -257,6 +266,7 @@ func main() {
 	settings.Current().Subscribe(func(v settings.Values) {
 		i18n.Set(v.Language)
 		fonts.SetTextScale(v.UITextScale)
+		hc.SetConfig(hc.Config{Mode: v.HerdrCoreMode, CustomPath: v.HerdrCorePath})
 		if autoCheck.Swap(v.AutoCheckUpdates) != v.AutoCheckUpdates && os.Getenv("GOTTA_NO_AUTO_UPDATE") == "" {
 			if v.AutoCheckUpdates {
 				upd.StartBackground(8*time.Second, 12*time.Hour)

@@ -9,29 +9,47 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"runtime"
 	"strings"
 	"sync"
 	"time"
 )
 
-// DefaultBin is where hc's installer puts the binary when PATH does
-// not have it: %LOCALAPPDATA%\Programs\herdr-core on Windows,
-// ~/.local/bin elsewhere.
+// DefaultBin returns the local hc binary selected by CurrentConfig, falling
+// back through PATH, herdr-core's default install dir, Gotta-managed core, and
+// the app-bundled core before "hc.exe"/"hc".
 func DefaultBin() string {
-	if p := lookPath(); p != "" {
-		return p
+	cfg := CurrentConfig()
+	switch NormalizeMode(cfg.Mode) {
+	case ModeCustom:
+		if p := cleanBinaryPath(cfg.CustomPath); p != "" {
+			return p
+		}
+	case ModeSystem:
+		if p := lookPath(); p != "" {
+			return p
+		}
+	case ModeManaged:
+		if p := ManagedBin(); p != "" {
+			return p
+		}
+		if p := BundledBin(); p != "" {
+			return p
+		}
+	default:
+		if p := lookPath(); p != "" {
+			return p
+		}
+		if p := installDirBin(); p != "" {
+			return p
+		}
+		if p := ManagedBin(); p != "" {
+			return p
+		}
+		if p := BundledBin(); p != "" {
+			return p
+		}
 	}
-	if p := installDirBin(); p != "" {
-		return p
-	}
-	if p := BundledBin(); p != "" {
-		return p
-	}
-	if runtime.GOOS == "windows" {
-		return "hc.exe"
-	}
-	return "hc"
+	return binName()
 }
 
 // Options describe how to reach a core.

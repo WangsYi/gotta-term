@@ -34,7 +34,8 @@ Windows 10/11，底层通过随应用附带的 Windows Terminal ConPTY（`conpty
 - **WSL 与 SSH**：原生保留 WSL `//wsl.localhost/<distro>` 语义；SSH 会话调用系统
   `ssh.exe`，并复用 SSH / SSHFS 连接驱动远程文件浏览器与 Git 面板。
 - **可选 `herdr`（`hc`）联动**：可连接本机、WSL 或远程 SSH 上的 `herdr-core`，
-  双向同步空间、标签页、分屏与 Agent 状态。
+  双向同步空间、标签页、分屏与 Agent 状态；支持在设置页或 `herdr` 菜单中管理
+  `herdr-core`（支持自动检测、系统环境变量 `PATH`、本地路径浏览选择，以及一键在线下载、SHA-256 校验与不停机安全更新）。
 - **文件与图片粘贴**：支持将剪贴板文件或图片落地到对应会话文件系统（`%TEMP%\gotta`、
   WSL `/tmp` 或 SSH `/tmp`）并自动转为引用路径粘贴。
 - **内置自动更新**：自动检查 GitHub Releases，基于 `SHA256SUMS.txt` 进行完整性校验，
@@ -93,6 +94,14 @@ sh scripts/build-release.sh
 | `workspace.json` | 窗口、标签页、分屏树、空间与连接源持久化状态。 |
 | `herdr-connections.json` | 已保存的 `hc` 连接配置。 |
 | `herdr-pane-names.json` | 自定义 `herdr` 窗格名称。 |
+
+在 `[herdr]` 中可配置本地 `herdr-core`（`hc`）解析策略（亦可在 `Ctrl+, → 功能` 中直接浏览选择或下载更新）：
+
+```toml
+[herdr]
+core_mode = "auto"          # "auto" | "system" | "managed" | "custom"
+core_path = ""              # core_mode = "custom" 时指定本地 hc 可执行文件路径
+```
 
 可在 `[appearance.panes]` 中自定义分屏分割线：
 

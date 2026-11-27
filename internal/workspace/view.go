@@ -109,13 +109,17 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 	w.workMu.Unlock()
 	if !w.setSubbed {
 		w.setSubbed = true
-		settings.Current().Subscribe(func(settings.Values) { w.changed() })
+		settings.Current().Subscribe(func(settings.Values) {
+			syncHCConfig()
+			w.changed()
+		})
 		mygo.Theme.OnUpdated(func() { w.changed() })
 	}
 	if !w.updateSubbed {
 		w.updateSubbed = true
 		updater.Default().Subscribe(func(updater.Snapshot) { w.changed() })
 	}
+	w.ensureHCCoreSubscribed()
 	w.shortcuts(c)
 	if w.paletteOpen {
 		w.paletteKeys(c)
@@ -166,6 +170,7 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 		w.hcDeployDialog(c)
 		w.textDialog(c)
 		w.updateDialog(c)
+		w.hcCoreDialog(c)
 	})
 	// A live pane drag tracks the pointer from the root — the source
 	// leaf's own handlers die when a tab switch unmounts it mid-drag,
@@ -1028,6 +1033,9 @@ func (w *Workspace) newSessionMenu(m *ui.Menu) {
 			w.connAsk = &hcConnAsk{open: true, manage: true}
 			w.changed()
 		}
+		if sm.Item(i18n.T("gotta.hc.core_manage")).Chosen() {
+			w.OpenHCCoreManager()
+		}
 	})
 	m.Separator()
 	for _, sh := range shell.Available() {
@@ -1353,6 +1361,8 @@ func (w *Workspace) Run(action string) {
 		w.OpenSettingsPage("Appearance")
 	case "app:check-updates":
 		w.CheckForUpdates()
+	case "hc:manage-core":
+		w.OpenHCCoreManager()
 	case "explorer:toggle":
 		w.ToggleExplorer()
 	case "git:toggle":

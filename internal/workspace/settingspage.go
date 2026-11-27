@@ -610,6 +610,11 @@ func (s *SettingsPane) featuresWidgets(v settings.Values) []widget {
 			s.toggleRow(c, i18n.T("gotta.features.mux_tmux"), &v, func(vv *settings.Values, b bool) { vv.MuxTmux = b }, v.MuxTmux)
 			s.toggleRow(c, i18n.T("gotta.features.mux_zellij"), &v, func(vv *settings.Values, b bool) { vv.MuxZellij = b }, v.MuxZellij)
 		}},
+		{terms: "features herdr core hc path binary env system managed download update 核心 路径 环境变量 下载 更新", header: i18n.T("gotta.hc.core_title"), render: func(c *ui.Context) {
+			if s.W != nil {
+				s.W.hcCoreSection(c, "settings")
+			}
+		}},
 	}
 }
 

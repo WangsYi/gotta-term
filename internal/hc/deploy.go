@@ -12,10 +12,13 @@ import (
 	"time"
 )
 
-// BundledLinux returns the bundled linux hc for a machine of arch
+// BundledLinux returns the managed or bundled linux hc for a machine of arch
 // ("amd64" or "arm64"; anything else is read as amd64, the release this
 // app shipped with first), "" when this install carries none.
 func BundledLinux(arch string) string {
+	if p := ManagedLinux(arch); p != "" {
+		return p
+	}
 	name := "x86_64"
 	if arch == "arm64" {
 		name = "aarch64"

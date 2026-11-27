@@ -145,6 +145,10 @@ type Workspace struct {
 	setSubbed       bool
 	updateSubbed    bool
 	updateModalOpen bool
+	hcCoreSubMgr    *hc.CoreManager
+	hcCoreUnsub     func()
+	hcCoreModalOpen bool
+	hcCoreUI        hcCoreUIState
 	paletteOpen     bool
 	pal         paletteState
 	// Win is the window holding this workspace; the window-buttons theme

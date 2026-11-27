@@ -195,3 +195,42 @@ func TestAutoUpdateSettingsRoundTrip(t *testing.T) {
 		t.Fatalf("SkippedUpdateVersion = %q, want %q", got.SkippedUpdateVersion, "0.1.6")
 	}
 }
+
+func TestHerdrCoreSettingsRoundTrip(t *testing.T) {
+	if Default().HerdrCoreMode != "auto" {
+		t.Fatalf("Default().HerdrCoreMode = %q, want %q", Default().HerdrCoreMode, "auto")
+	}
+	for _, tc := range []struct {
+		mode string
+		path string
+	}{
+		{"custom", `C:\Program Files\herdr-core\hc.exe`},
+		{"custom", `\\wsl.localhost\Ubuntu\usr\local\bin\hc`},
+		{"system", ""},
+		{"managed", ""},
+	} {
+		dir := t.TempDir()
+		s := &Store{subs: map[int]func(Values){}}
+		if err := s.Init(dir); err != nil {
+			t.Fatal(err)
+		}
+		if s.Values().HerdrCoreMode != "auto" {
+			t.Fatalf("fresh Init HerdrCoreMode = %q, want %q", s.Values().HerdrCoreMode, "auto")
+		}
+		s.Set(func(v *Values) {
+			v.HerdrCoreMode = tc.mode
+			v.HerdrCorePath = tc.path
+		})
+		s2 := &Store{subs: map[int]func(Values){}}
+		if err := s2.Init(dir); err != nil {
+			t.Fatal(err)
+		}
+		got := s2.Values()
+		if got.HerdrCoreMode != tc.mode {
+			t.Fatalf("HerdrCoreMode = %q, want %q", got.HerdrCoreMode, tc.mode)
+		}
+		if got.HerdrCorePath != tc.path {
+			t.Fatalf("HerdrCorePath = %q, want %q", got.HerdrCorePath, tc.path)
+		}
+	}
+}

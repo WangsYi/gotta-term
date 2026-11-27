@@ -61,6 +61,7 @@ func (w *Workspace) hcResolveThen(opts hc.Options, ready func(bin string)) {
 		go w.post(func() { ready("") })
 		return
 	}
+	cfg := syncHCConfig()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -87,6 +88,12 @@ func (w *Workspace) hcResolveThen(opts hc.Options, ready func(bin string)) {
 					},
 				}
 				w.changed()
+				return
+			}
+			// Explicit mode selection (system / managed / custom) answers
+			// which hc to use without prompting the legacy version dialog.
+			if opts.Bin == "" && hc.NormalizeMode(cfg.Mode) != hc.ModeAuto {
+				ready(r.Bin)
 				return
 			}
 			bin, ask := hcChoose(r, bundled, bundledVer)
@@ -125,7 +132,7 @@ func (w *Workspace) hcNoBinDialog(c *ui.Context) {
 	}
 	u := c.Theme()
 	ui.Modal(c, &a.open, func() {
-		ui.Column(c).Width(460).Gap(10).Children(func() {
+		ui.Column(c).Width(520).Gap(10).Children(func() {
 			ui.Text(c, i18n.T("gotta.hc.no_bin_title")).Bold()
 			ui.Text(c, i18n.T("gotta.hc.no_bin_body")).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(u.TextMuted)
 			ui.Column(c).FillWidth().Gap(4).Padding(10).Radius(6).
@@ -139,15 +146,29 @@ func (w *Workspace) hcNoBinDialog(c *ui.Context) {
 				ui.Text(c, a.bad).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(ui.Hex("#e05561")).
 					SingleLine().Ellipsis("…")
 			}
-			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
-				if ui.Button(c, i18n.T("common.cancel")).Clicked() {
+			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+				if ui.Button(c.Key("nobin-manage"), i18n.T("gotta.hc.core_open_manager")).Clicked() {
+					retry := a.retry
+					a.open = false
+					w.noBinAsk = nil
+					w.hcCoreUI.retryAfterInstall = retry
+					w.OpenHCCoreManager()
+				}
+				ui.Spacer(c)
+				if ui.Button(c.Key("nobin-cancel"), i18n.T("common.cancel")).Clicked() {
 					a.open = false
 				}
-				if ui.PrimaryButton(c, i18n.T("gotta.hc.no_bin_retry")).Clicked() {
+				if ui.Button(c.Key("nobin-retry"), i18n.T("gotta.hc.no_bin_retry")).Clicked() {
 					a.open = false
 					if a.retry != nil {
 						a.retry()
 					}
+				}
+				if ui.PrimaryButton(c.Key("nobin-dl"), i18n.T("gotta.hc.core_download")).Clicked() {
+					retry := a.retry
+					a.open = false
+					w.noBinAsk = nil
+					w.OpenHCCoreManagerAndDownload(retry)
 				}
 			})
 		})
@@ -265,8 +286,18 @@ func (w *Workspace) hcConnDialog(c *ui.Context) {
 			ui.TextInput(c, &a.session).FillWidth().
 				Placeholder(i18n.T("gotta.hc.conn_session_hint"))
 			ui.Text(c, i18n.T("gotta.hc.conn_bin")).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted)
-			ui.TextInput(c, &a.bin).FillWidth().
-				Placeholder(i18n.T("gotta.hc.conn_bin_hint"))
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.TextInput(c, &a.bin).Grow(1).
+					Placeholder(i18n.T("gotta.hc.conn_bin_hint"))
+				if ui.Button(c.Key("conn-bin-browse"), i18n.T("gotta.hc.browse")).Clicked() {
+					w.pickHCFileAsync(a.bin, func(picked string) {
+						if w.connAsk == a {
+							a.bin = picked
+							a.noted = false
+						}
+					})
+				}
+			})
 			if a.note != "" {
 				ui.Text(c, a.note).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted.Alpha(0.85)).
 					SingleLine().Ellipsis("…")
@@ -298,6 +329,7 @@ func (w *Workspace) hcConnNote(a *hcConnAsk) {
 		a.note = i18n.T("gotta.hc.note_remote")
 		return
 	}
+	cfg := syncHCConfig()
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancel()
@@ -311,11 +343,24 @@ func (w *Workspace) hcConnNote(a *hcConnAsk) {
 			if w.connAsk != a {
 				return // the dialog went away while reading versions
 			}
+			ver := ""
+			if err == nil {
+				ver = r.Version
+				if ver == "" {
+					ver = r.Bin
+				}
+			}
 			switch {
 			case err != nil:
 				a.note = i18n.T("gotta.hc.note_missing")
+			case r.Source == hc.SourceCustom:
+				a.note = i18n.T("gotta.hc.note_custom", ver)
+			case r.Source == hc.SourceManaged:
+				a.note = i18n.T("gotta.hc.note_managed", ver)
 			case r.Source == hc.SourceBundled:
-				a.note = i18n.T("gotta.hc.note_bundled", r.Version)
+				a.note = i18n.T("gotta.hc.note_bundled", ver)
+			case a.bin == "" && hc.NormalizeMode(cfg.Mode) != hc.ModeAuto:
+				a.note = i18n.T("gotta.hc.note_ok", ver)
 			case hc.SameVersion(r.Version, bundledVer):
 				a.note = i18n.T("gotta.hc.note_ok", r.Version)
 			default:
