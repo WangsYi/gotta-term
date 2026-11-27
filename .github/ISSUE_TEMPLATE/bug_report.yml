@@ -1,0 +1,53 @@
+name: Bug Report / 问题反馈
+description: Report a reproducible crash, UI glitch, or ConPTY / SSH / WSL issue in gotta-term.
+title: "[Bug]: "
+labels:
+  - bug
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please share environment details so the issue can be diagnosed accurately. (`gotta-term` is personally maintained; bug reports are appreciated, while external PRs are not accepted.)
+  - type: dropdown
+    id: edition
+    attributes:
+      label: Installer / Edition (版本形式)
+      options:
+        - gotta-setup-*-with-hc.exe
+        - gotta-setup-*.exe (standalone)
+        - gotta.exe (portable)
+        - Built from source
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Gotta Version (版本号)
+      placeholder: "e.g. 0.1.5"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Windows Version & Architecture (系统版本)
+      placeholder: "e.g. Windows 11 24H2 x64"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to Reproduce (复现步骤)
+      description: Commands, shell (pwsh / bash / zsh / WSL / SSH), or UI actions that trigger the issue.
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: Expected vs Actual Behavior (预期与实际表现)
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or Screenshots (日志或截图)
+      description: Optional output or screenshots.

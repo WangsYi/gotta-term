@@ -1,0 +1,487 @@
+// Package settings is the app's settings model: a typed struct persisted
+// to <config dir>/settings.toml — the same file name and TOML format Warp
+// uses (app/src/settings/mod.rs user_preferences_toml_file_path), with
+// Warp's toml_path key names where our settings map onto Warp's.
+// The file is user-editable; external edits are picked up by polling the
+// mtime and applied live through Change subscribers.
+package settings
+
+import (
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"gotta/internal/fonts"
+)
+
+// CurrentSchemaVersion identifies the settings defaults generation so
+// legacy untouched defaults (e.g. FontSize=13, UITextScale=1.12) migrate
+// once to Windows Terminal–aligned defaults without overwriting explicit
+// user customizations later.
+const CurrentSchemaVersion = 1
+
+// Values mirrors the TOML file. Each field's Path is the Warp toml_path
+// of the setting it replicates.
+type Values struct {
+	// appearance.themes.theme — theme name (builtin or custom YAML name).
+	Theme string `key:"appearance.themes.theme"`
+	// SyncWithOS picks SelectedLightTheme/SelectedDarkTheme by the system
+	// appearance (Warp's system_theme setting).
+	SyncWithOS         bool    `key:"appearance.themes.system_theme"`
+	SelectedLightTheme string  `key:"appearance.themes.selected_system_themes.light"`
+	SelectedDarkTheme  string  `key:"appearance.themes.selected_system_themes.dark"`
+	FontName           string  `key:"appearance.text.font_name"`
+	FontSize           float32 `key:"appearance.text.font_size"`
+	LineHeight         float32 `key:"appearance.text.line_height_ratio"`
+	// UIFontName is an optional user-selected UI font family; empty uses
+	// fonts.DefaultUIFamily.
+	UIFontName string `key:"appearance.ui_font_name"`
+	// UITextScale enlarges the UI's own text — labels, menus, dialogs,
+	// the sidebar — by one factor. Terminal glyphs keep FontSize.
+	UITextScale float32 `key:"appearance.ui_text_scale"`
+	// UIZoom scales the whole window's content like a browser zoom:
+	// text, icons, spacing and terminal glyphs together. 1 is native.
+	UIZoom float32 `key:"appearance.ui_zoom"`
+	// Language: "system", "en" or "zh-CN" (Warp's appearance.language).
+	Language         string `key:"appearance.language"`
+	DimInactivePanes bool   `key:"appearance.panes.should_dim_inactive_panes"`
+	// PaneDividerColor paints a split's divider line; "" keeps the
+	// theme's border color. PaneDividerWidth is its thickness in DIPs
+	// (1 by default, clamped to 1–8 when drawn).
+	PaneDividerColor string  `key:"appearance.panes.divider_color"`
+	PaneDividerWidth float32 `key:"appearance.panes.divider_width"`
+	CursorBlink      bool    `key:"appearance.cursor.cursor_blink"`
+	// WindowOpacity is appearance.window.override_opacity (0-100);
+	// WindowBlur > 0 requests the acrylic window material.
+	WindowOpacity       float32 `key:"appearance.window.override_opacity"`
+	WindowBlur          float32 `key:"appearance.window.override_blur"`
+	SchemaVersion       int     `key:"general.settings_version"`
+	RestoreSession      bool    `key:"general.restore_session"`
+	ConfirmQuit         bool    `key:"general.show_warning_before_quitting"`
+	ConfirmCloseSession bool    `key:"general.should_confirm_close_session"`
+	CopyOnSelect        bool    `key:"terminal.copy_on_select"`
+	AudibleBell         bool    `key:"terminal.use_audible_bell"`
+	// Editor settings (Warp's code.editor.*; app/src/settings/code.rs).
+	EditorShowHiddenFiles bool    `key:"code.editor.show_hidden_files"`
+	EditorShowFileSizes   bool    `key:"code.editor.show_file_sizes"`
+	EditorFontName        string  `key:"code.editor.font_name"`
+	EditorFontSize        float32 `key:"code.editor.font_size"`
+	EditorLineHeight      float32 `key:"code.editor.line_height_ratio"`
+	EditorTabSize         int     `key:"code.editor.tab_size"`
+	EditorSoftWrap        bool    `key:"code.editor.soft_wrap"`
+	EditorLineNumbers     bool    `key:"code.editor.line_numbers"`
+	// ExplorerAutoSync makes the project explorer follow the focused
+	// pane; off (default) the tree stays where the user put it.
+	ExplorerAutoSync bool `key:"explorer.auto_sync"`
+	// GitFollowPinned pins the git panel to its current repo instead
+	// of following the focused pane; off (default) means auto-follow.
+	GitFollowPinned bool `key:"git.follow_pinned"`
+	// Mux* gate the outline's multiplexer probes and jump integration —
+	// each off kind is skipped entirely (no exec, no rows).
+	MuxHerdr  bool `key:"mux.herdr"`
+	MuxTmux   bool `key:"mux.tmux"`
+	MuxZellij bool `key:"mux.zellij"`
+	// KeyOverrides maps a keymap action id to a user chord.
+	KeyOverrides map[string]string `key:"keys.overrides"`
+	// PaletteRecents are command-palette recent action ids (Warp's
+	// selected_items store), private but kept in the file for simplicity.
+	PaletteRecents []string `key:"palette.recents"`
+}
+
+// Default returns the settings a fresh file gets.
+func Default() Values {
+	return Values{
+		SchemaVersion:         CurrentSchemaVersion,
+		Theme:                 "Dark",
+		SelectedLightTheme:    "Light",
+		SelectedDarkTheme:     "Dark",
+		FontName:              "",
+		FontSize:              fonts.DefaultTerminalSize,
+		LineHeight:            fonts.DefaultTerminalLineHeight,
+		UIFontName:            "",
+		UITextScale:           fonts.DefaultUITextScale,
+		UIZoom:                fonts.DefaultUIZoom,
+		DimInactivePanes:      true,
+		PaneDividerWidth:      1,
+		CursorBlink:           true,
+		WindowOpacity:         100,
+		RestoreSession:        true,
+		ConfirmQuit:           false,
+		ConfirmCloseSession:   true,
+		EditorShowHiddenFiles: true, EditorShowFileSizes: true,
+		EditorFontName: "", EditorFontSize: fonts.DefaultEditorSize, EditorLineHeight: fonts.DefaultEditorLineHeight,
+		EditorTabSize: 4, EditorSoftWrap: false, EditorLineNumbers: true,
+		MuxHerdr: true, MuxTmux: true, MuxZellij: true,
+		KeyOverrides: map[string]string{},
+	}
+}
+
+// Store holds the live values plus subscribers. Use Current() for the
+// process-wide store.
+type Store struct {
+	mu      sync.Mutex
+	v       Values
+	file    string
+	mtime   time.Time
+	subs    map[int]func(Values)
+	nextSub int
+	stop    chan struct{}
+}
+
+var current = &Store{subs: map[int]func(Values){}}
+
+// Current is the process-wide settings store.
+func Current() *Store { return current }
+
+// SetCurrent swaps the process-wide store (tests, or embedding).
+func SetCurrent(s *Store) { current = s }
+
+// Init loads (creating defaults if missing/corrupt) and starts watching.
+// configDir is the app's config dir; the file is settings.toml inside it.
+func (s *Store) Init(configDir string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.subs == nil {
+		s.subs = map[int]func(Values){}
+	}
+	s.file = filepath.Join(configDir, "settings.toml")
+	s.v = Default()
+	if data, err := os.ReadFile(s.file); err == nil {
+		if parsed, perr := parseTOML(data); perr == nil {
+			applyParsed(&s.v, parsed)
+			if migrateLegacyDefaults(&s.v, parsed) {
+				_ = os.WriteFile(s.file, []byte(s.marshal()), 0o644)
+			}
+		}
+	} else if os.IsNotExist(err) {
+		_ = os.WriteFile(s.file, []byte(s.marshal()), 0o644)
+	}
+	if fi, err := os.Stat(s.file); err == nil {
+		s.mtime = fi.ModTime()
+	}
+	if s.stop == nil {
+		s.stop = make(chan struct{})
+		go s.watch()
+	}
+	return nil
+}
+
+// Values returns a copy of the live settings.
+func (s *Store) Values() Values {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v := s.v
+	v.KeyOverrides = map[string]string{}
+	for k, val := range s.v.KeyOverrides {
+		v.KeyOverrides[k] = val
+	}
+	return v
+}
+
+// Set mutates one field through fn, saves and notifies subscribers.
+func (s *Store) Set(fn func(*Values)) {
+	s.mu.Lock()
+	fn(&s.v)
+	data := s.marshal()
+	_ = os.WriteFile(s.file, []byte(data), 0o644)
+	if fi, err := os.Stat(s.file); err == nil {
+		s.mtime = fi.ModTime()
+	}
+	v := s.v
+	s.mu.Unlock()
+	s.notify(v)
+}
+
+// Stop ends the file watcher (tests; the process store never stops).
+func (s *Store) Stop() chan struct{} {
+	if s.stop == nil {
+		s.stop = make(chan struct{})
+	}
+	return s.stop
+}
+
+// Subscribe registers fn for future changes (not the initial values);
+// the returned func unsubscribes.
+func (s *Store) Subscribe(fn func(Values)) func() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.nextSub++
+	id := s.nextSub
+	s.subs[id] = fn
+	return func() {
+		s.mu.Lock()
+		delete(s.subs, id)
+		s.mu.Unlock()
+	}
+}
+
+func (s *Store) notify(v Values) {
+	s.mu.Lock()
+	fns := make([]func(Values), 0, len(s.subs))
+	for _, f := range s.subs {
+		fns = append(fns, f)
+	}
+	s.mu.Unlock()
+	for _, f := range fns {
+		f(v)
+	}
+}
+
+// watch polls the mtime; external edits reload and notify.
+func (s *Store) watch() {
+	t := time.NewTicker(time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.stop:
+			return
+		case <-t.C:
+		}
+		s.mu.Lock()
+		fi, err := os.Stat(s.file)
+		if err != nil || !fi.ModTime().After(s.mtime) {
+			s.mu.Unlock()
+			continue
+		}
+		s.mtime = fi.ModTime()
+		data, err := os.ReadFile(s.file)
+		if err != nil {
+			s.mu.Unlock()
+			continue
+		}
+		parsed, perr := parseTOML(data)
+		if perr == nil {
+			applyParsed(&s.v, parsed)
+		}
+		v := s.v
+		s.mu.Unlock()
+		if perr == nil {
+			s.notify(v)
+		}
+	}
+}
+
+// --- TOML subset ------------------------------------------------------------
+
+// parseTOML parses our flat `[section] key = value` subset of TOML.
+// Returns a map of dotted-path → raw string value.
+func parseTOML(data []byte) (map[string]string, error) {
+	out := map[string]string{}
+	var section string
+	for ln, raw := range strings.Split(string(data), "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") {
+			if !strings.HasSuffix(line, "]") {
+				return nil, fmt.Errorf("line %d: bad section", ln+1)
+			}
+			section = strings.Trim(line, "[]")
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			return nil, fmt.Errorf("line %d: bad assignment", ln+1)
+		}
+		key := strings.TrimSpace(k)
+		if len(key) >= 2 && key[0] == '"' && key[len(key)-1] == '"' {
+			key = key[1 : len(key)-1]
+		}
+		if section != "" {
+			key = section + "." + key
+		}
+		out[key] = strings.TrimSpace(v)
+	}
+	return out, nil
+}
+
+func tomlStr(v string) string {
+	v = strings.Trim(v, `"`)
+	return strings.ReplaceAll(v, `\"`, `"`)
+}
+
+func applyParsed(v *Values, m map[string]string) {
+	b := func(k string, dst *bool) {
+		if s, ok := m[k]; ok {
+			*dst = s == "true"
+		}
+	}
+	s := func(k string, dst *string) {
+		if x, ok := m[k]; ok {
+			*dst = tomlStr(x)
+		}
+	}
+	n := func(k string, dst *int) {
+		if x, ok := m[k]; ok {
+			if i, err := strconv.Atoi(strings.TrimSpace(x)); err == nil {
+				*dst = i
+			}
+		}
+	}
+	f := func(k string, dst *float32) {
+		if x, ok := m[k]; ok {
+			if n, err := strconv.ParseFloat(x, 32); err == nil {
+				*dst = float32(n)
+			}
+		}
+	}
+	s("appearance.themes.theme", &v.Theme)
+	b("appearance.themes.system_theme", &v.SyncWithOS)
+	s("appearance.themes.selected_system_themes.light", &v.SelectedLightTheme)
+	s("appearance.themes.selected_system_themes.dark", &v.SelectedDarkTheme)
+	s("appearance.text.font_name", &v.FontName)
+	f("appearance.text.font_size", &v.FontSize)
+	f("appearance.text.line_height_ratio", &v.LineHeight)
+	s("appearance.ui_font_name", &v.UIFontName)
+	f("appearance.ui_text_scale", &v.UITextScale)
+	f("appearance.ui_zoom", &v.UIZoom)
+	b("appearance.panes.should_dim_inactive_panes", &v.DimInactivePanes)
+	s("appearance.panes.divider_color", &v.PaneDividerColor)
+	f("appearance.panes.divider_width", &v.PaneDividerWidth)
+	b("appearance.cursor.cursor_blink", &v.CursorBlink)
+	s("appearance.language", &v.Language)
+	f("appearance.window.override_opacity", &v.WindowOpacity)
+	f("appearance.window.override_blur", &v.WindowBlur)
+	n("general.settings_version", &v.SchemaVersion)
+	b("general.restore_session", &v.RestoreSession)
+	b("general.show_warning_before_quitting", &v.ConfirmQuit)
+	b("general.should_confirm_close_session", &v.ConfirmCloseSession)
+	b("terminal.copy_on_select", &v.CopyOnSelect)
+	b("terminal.use_audible_bell", &v.AudibleBell)
+	b("code.editor.show_hidden_files", &v.EditorShowHiddenFiles)
+	b("code.editor.show_file_sizes", &v.EditorShowFileSizes)
+	s("code.editor.font_name", &v.EditorFontName)
+	f("code.editor.font_size", &v.EditorFontSize)
+	f("code.editor.line_height_ratio", &v.EditorLineHeight)
+	n("code.editor.tab_size", &v.EditorTabSize)
+	b("code.editor.soft_wrap", &v.EditorSoftWrap)
+	b("code.editor.line_numbers", &v.EditorLineNumbers)
+	b("explorer.auto_sync", &v.ExplorerAutoSync)
+	b("git.follow_pinned", &v.GitFollowPinned)
+	b("mux.herdr", &v.MuxHerdr)
+	b("mux.tmux", &v.MuxTmux)
+	b("mux.zellij", &v.MuxZellij)
+	// [keys] section: "tab:new" = "Ctrl+..." overrides.
+	for k, x := range m {
+		if strings.HasPrefix(k, "keys.") {
+			if v.KeyOverrides == nil {
+				v.KeyOverrides = map[string]string{}
+			}
+			v.KeyOverrides[strings.TrimPrefix(k, "keys.")] = tomlStr(x)
+		}
+	}
+	if x, ok := m["palette.recents"]; ok {
+		v.PaletteRecents = nil
+		for _, it := range strings.Split(strings.Trim(x, "[]"), ",") {
+			if t := tomlStr(it); t != "" {
+				v.PaletteRecents = append(v.PaletteRecents, t)
+			}
+		}
+	}
+}
+
+// migrateLegacyDefaults upgrades a v0 settings.toml (written before
+// general.settings_version existed) once so untouched legacy defaults
+// adopt the Windows Terminal scale/font sizes, while custom values stay
+// intact. Future explicit choices (even 13) keep settings_version = 1.
+func migrateLegacyDefaults(v *Values, parsed map[string]string) bool {
+	if _, hasVer := parsed["general.settings_version"]; hasVer {
+		return false
+	}
+	if parsed["appearance.text.font_size"] != "" && math.Abs(float64(v.FontSize-13)) < 1e-4 {
+		v.FontSize = fonts.DefaultTerminalSize
+	}
+	if parsed["appearance.ui_text_scale"] != "" && math.Abs(float64(v.UITextScale-1.12)) < 1e-4 {
+		v.UITextScale = fonts.DefaultUITextScale
+	}
+	v.SchemaVersion = CurrentSchemaVersion
+	return true
+}
+
+// marshal writes settings.toml preserving Warp's section layout.
+func (s *Store) marshal() string {
+	v := s.v
+	var b strings.Builder
+	w := func(sec, key, val string) {
+		fmt.Fprintf(&b, "%s = %s\n", key, val)
+	}
+	q := func(x string) string { return `"` + strings.ReplaceAll(x, `"`, `\"`) + `"` }
+	b.WriteString("[appearance.themes]\n")
+	w("", "theme", q(v.Theme))
+	w("", "system_theme", strconv.FormatBool(v.SyncWithOS))
+	b.WriteString("\n[appearance.themes.selected_system_themes]\n")
+	w("", "light", q(v.SelectedLightTheme))
+	w("", "dark", q(v.SelectedDarkTheme))
+	b.WriteString("\n[appearance.text]\n")
+	if v.FontName != "" {
+		w("", "font_name", q(v.FontName))
+	}
+	w("", "font_size", strconv.FormatFloat(float64(v.FontSize), 'g', -1, 32))
+	w("", "line_height_ratio", strconv.FormatFloat(float64(v.LineHeight), 'g', -1, 32))
+	b.WriteString("\n[appearance.panes]\n")
+	w("", "should_dim_inactive_panes", strconv.FormatBool(v.DimInactivePanes))
+	if v.PaneDividerColor != "" {
+		w("", "divider_color", q(v.PaneDividerColor))
+	}
+	w("", "divider_width", strconv.FormatFloat(float64(v.PaneDividerWidth), 'g', -1, 32))
+	b.WriteString("\n[appearance.cursor]\n")
+	w("", "cursor_blink", strconv.FormatBool(v.CursorBlink))
+	b.WriteString("\n[appearance]\n")
+	w("", "language", q(v.Language))
+	if v.UIFontName != "" {
+		w("", "ui_font_name", q(v.UIFontName))
+	}
+	w("", "ui_text_scale", strconv.FormatFloat(float64(v.UITextScale), 'g', -1, 32))
+	w("", "ui_zoom", strconv.FormatFloat(float64(v.UIZoom), 'g', -1, 32))
+	b.WriteString("\n[appearance.window]\n")
+	w("", "override_opacity", strconv.FormatFloat(float64(v.WindowOpacity), 'g', -1, 32))
+	w("", "override_blur", strconv.FormatFloat(float64(v.WindowBlur), 'g', -1, 32))
+	b.WriteString("\n[general]\n")
+	w("", "settings_version", strconv.Itoa(v.SchemaVersion))
+	w("", "restore_session", strconv.FormatBool(v.RestoreSession))
+	w("", "show_warning_before_quitting", strconv.FormatBool(v.ConfirmQuit))
+	w("", "should_confirm_close_session", strconv.FormatBool(v.ConfirmCloseSession))
+	b.WriteString("\n[terminal]\n")
+	w("", "copy_on_select", strconv.FormatBool(v.CopyOnSelect))
+	w("", "use_audible_bell", strconv.FormatBool(v.AudibleBell))
+	b.WriteString("\n[code.editor]\n")
+	w("", "show_hidden_files", strconv.FormatBool(v.EditorShowHiddenFiles))
+	w("", "show_file_sizes", strconv.FormatBool(v.EditorShowFileSizes))
+	if v.EditorFontName != "" {
+		w("", "font_name", q(v.EditorFontName))
+	}
+	w("", "font_size", strconv.FormatFloat(float64(v.EditorFontSize), 'g', -1, 32))
+	w("", "line_height_ratio", strconv.FormatFloat(float64(v.EditorLineHeight), 'g', -1, 32))
+	w("", "tab_size", strconv.Itoa(v.EditorTabSize))
+	w("", "soft_wrap", strconv.FormatBool(v.EditorSoftWrap))
+	w("", "line_numbers", strconv.FormatBool(v.EditorLineNumbers))
+	b.WriteString("\n[explorer]\n")
+	w("", "auto_sync", strconv.FormatBool(v.ExplorerAutoSync))
+	b.WriteString("\n[git]\n")
+	w("", "follow_pinned", strconv.FormatBool(v.GitFollowPinned))
+	b.WriteString("\n[mux]\n")
+	w("", "herdr", strconv.FormatBool(v.MuxHerdr))
+	w("", "tmux", strconv.FormatBool(v.MuxTmux))
+	w("", "zellij", strconv.FormatBool(v.MuxZellij))
+	if len(v.KeyOverrides) > 0 {
+		b.WriteString("\n[keys]\n")
+		for k, c := range v.KeyOverrides {
+			fmt.Fprintf(&b, "%s = %s\n", k, q(c))
+		}
+	}
+	if len(v.PaletteRecents) > 0 {
+		b.WriteString("\n[palette]\n")
+		qs := make([]string, len(v.PaletteRecents))
+		for i, r := range v.PaletteRecents {
+			qs[i] = q(r)
+		}
+		w("", "recents", "["+strings.Join(qs, ", ")+"]")
+	}
+	return b.String()
+}

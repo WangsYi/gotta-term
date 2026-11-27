@@ -1,0 +1,24 @@
+{
+  "source": "gotta",
+  "comment": [
+    "Our own additions to what herdr publishes, merged over the upstream",
+    "bundle at load (see the Local rules section of agentrules.go). A file",
+    "here only ever adds: an alias, or a rule. Nothing upstream is taken",
+    "away, and no state is invented that the program does not show."
+  ],
+  "agents": [
+    {
+      "id": "pi",
+      "aliases": ["π"],
+      "rules": [],
+      "comment": [
+        "pi.toml upstream knows the name pi and nothing else, and a pi that",
+        "is idle at its prompt shows neither: it draws inline, so no alt",
+        "screen, and its steady window title is the Greek letter. That",
+        "title is pi's own word for itself, so the alias says who the pane",
+        "belongs to; no rule here, because no rule should say more than",
+        "pi's own two rules do."
+      ]
+    }
+  ]
+}

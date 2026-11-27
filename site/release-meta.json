@@ -1,0 +1,28 @@
+{
+  "name": "gotta-term",
+  "app": "Gotta",
+  "version": "0.1.5",
+  "tag": "v0.1.5",
+  "repo": "WangsYi/gotta-term",
+  "repoUrl": "https://github.com/WangsYi/gotta-term",
+  "releasesUrl": "https://github.com/WangsYi/gotta-term/releases",
+  "latestReleaseApi": "https://api.github.com/repos/WangsYi/gotta-term/releases/latest",
+  "assets": {
+    "withHc": {
+      "filename": "gotta-setup-0.1.5-amd64-with-hc.exe",
+      "url": "https://github.com/WangsYi/gotta-term/releases/latest/download/gotta-setup-0.1.5-amd64-with-hc.exe"
+    },
+    "standalone": {
+      "filename": "gotta-setup-0.1.5-amd64.exe",
+      "url": "https://github.com/WangsYi/gotta-term/releases/latest/download/gotta-setup-0.1.5-amd64.exe"
+    },
+    "portable": {
+      "filename": "gotta.exe",
+      "url": "https://github.com/WangsYi/gotta-term/releases/latest/download/gotta.exe"
+    },
+    "checksums": {
+      "filename": "SHA256SUMS.txt",
+      "url": "https://github.com/WangsYi/gotta-term/releases/latest/download/SHA256SUMS.txt"
+    }
+  }
+}

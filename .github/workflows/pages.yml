@@ -1,0 +1,128 @@
+name: Deploy GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+      - master
+    paths:
+      - "site/**"
+      - "assets/icon.svg"
+      - "assets/icon.png"
+      - "mygo.json"
+      - ".github/workflows/pages.yml"
+  release:
+    types:
+      - published
+  workflow_run:
+    workflows:
+      - Release
+    types:
+      - completed
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    name: Build Pages Site
+    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Pages
+        uses: actions/configure-pages@v5
+
+      - name: Assemble _site artifact
+        env:
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          rm -rf _site
+          mkdir -p _site/assets
+          cp -r site/. _site/
+          cp assets/icon.svg _site/assets/icon.svg
+          cp assets/icon.png _site/assets/icon.png
+          latest_json="$RUNNER_TEMP/latest-release.json"
+          if ! gh api "repos/${GITHUB_REPOSITORY}/releases/latest" > "$latest_json" 2>/dev/null; then
+            rm -f "$latest_json"
+          fi
+          python3 - "$latest_json" <<'EOF'
+          import json, os, sys
+
+          with open("mygo.json", "r", encoding="utf-8") as f:
+              ver = json.load(f)["version"]
+
+          tag = f"v{ver}"
+          rel = None
+          latest_path = sys.argv[1]
+          if os.path.isfile(latest_path):
+              try:
+                  with open(latest_path, "r", encoding="utf-8") as f:
+                      rel = json.load(f)
+                  if rel.get("tag_name"):
+                      tag = rel["tag_name"]
+                      ver = tag.lstrip("v")
+              except Exception:
+                  rel = None
+
+          repo = os.environ.get("GITHUB_REPOSITORY", "").strip()
+          repo_url = f"https://github.com/{repo}" if repo else ""
+          dl_base = f"{repo_url}/releases/latest/download" if repo_url else ""
+
+          def asset_entry(default_name, match_fn):
+              if rel and rel.get("assets"):
+                  for a in rel["assets"]:
+                      if match_fn(a.get("name", "")):
+                          return {"filename": a["name"], "url": a.get("browser_download_url", "")}
+              return {
+                  "filename": default_name,
+                  "url": f"{dl_base}/{default_name}" if dl_base else "",
+              }
+
+          meta = {
+              "name": "gotta-term",
+              "app": "Gotta",
+              "version": ver,
+              "tag": tag,
+              "repo": repo,
+              "repoUrl": repo_url,
+              "releasesUrl": (rel.get("html_url") if rel else "") or (f"{repo_url}/releases" if repo_url else ""),
+              "latestReleaseApi": f"https://api.github.com/repos/{repo}/releases/latest" if repo else "",
+              "assets": {
+                  "withHc": asset_entry(f"gotta-setup-{ver}-amd64-with-hc.exe", lambda n: n.endswith("-with-hc.exe")),
+                  "standalone": asset_entry(f"gotta-setup-{ver}-amd64.exe", lambda n: "-setup-" in n and n.endswith(".exe") and not n.endswith("-with-hc.exe")),
+                  "portable": asset_entry("gotta.exe", lambda n: n == "gotta.exe"),
+                  "checksums": asset_entry("SHA256SUMS.txt", lambda n: n == "SHA256SUMS.txt"),
+              },
+          }
+          with open("_site/release-meta.json", "w", encoding="utf-8") as f:
+              json.dump(meta, f, indent=2)
+              f.write("\n")
+          EOF
+
+      - name: Upload Pages artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

@@ -1,0 +1,225 @@
+package workspace
+
+import (
+	"testing"
+	"time"
+
+	"github.com/egoist/mygo/ui"
+
+	"gotta/internal/session"
+	"gotta/internal/termview"
+	"gotta/internal/theme"
+)
+
+func newWSView(t *testing.T) (*Workspace, *ui.Tester) {
+	factory, _ := fakeFactory()
+	w := &Workspace{NewPane: factory, Active: -1}
+	if err := w.AddTab("d:\\one"); err != nil {
+		t.Fatal(err)
+	}
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
+	return w, tt
+}
+
+func waitFor(t *testing.T, tt *ui.Tester, cond func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if cond() {
+			return
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	tt.Frame()
+	if !cond() {
+		t.Fatalf("timed out waiting for %s", what)
+	}
+}
+
+func TestTabBarView(t *testing.T) {
+	w, tt := newWSView(t)
+	waitFor(t, tt, func() bool { return tt.HasText("one") }, "tab title")
+	w.Run("tab:new")
+	waitFor(t, tt, func() bool { return len(w.Tabs) == 2 }, "second tab")
+	// Rename and color take effect in the bar.
+	tb := w.ActiveTab()
+	tb.Rename = "builds"
+	tb.Color = "green"
+	tt.Frame()
+	if !tt.HasText("builds") {
+		t.Fatalf("renamed tab missing: %v", tt.Texts())
+	}
+	w.Run("tab:rename")
+	if !tb.editing {
+		t.Fatal("rename edit not started")
+	}
+}
+
+func TestSplitViewAndFocus(t *testing.T) {
+	w, tt := newWSView(t)
+	waitFor(t, tt, func() bool { return tt.HasText("d:\\one") }, "pane")
+	w.Run("pane:split-right")
+	waitFor(t, tt, func() bool { return w.ActiveTab().LeafCount() == 2 }, "split")
+	w.Run("pane:split-down")
+	waitFor(t, tt, func() bool { return w.ActiveTab().LeafCount() == 3 }, "split down")
+	tt.Frame()
+	// Focus navigation by keyboard action.
+	w.Run("pane:focus-left")
+	if w.ActiveTab().Focused != w.ActiveTab().Leaves()[0] {
+		t.Fatal("focus-left")
+	}
+	w.Run("pane:focus-right")
+	leaves := w.ActiveTab().Leaves()
+	if w.ActiveTab().Focused != leaves[1] && w.ActiveTab().Focused != leaves[2] {
+		t.Fatal("focus-right")
+	}
+	w.Run("pane:maximize")
+	if !w.ActiveTab().Maxed {
+		t.Fatal("maximize")
+	}
+	w.Run("pane:maximize")
+	if w.ActiveTab().Maxed {
+		t.Fatal("unmaximize")
+	}
+	// Click focuses: pointer down on the unfocused leaf's bounds.
+	tb := w.ActiveTab()
+	target := tb.Leaves()[0]
+	tb.FocusPane(w, tb.Leaves()[1])
+	tt.Frame()
+	r := tb.bounds[target]
+	tt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
+	tt.Frame()
+	if tb.Focused != target {
+		t.Fatal("click did not focus pane")
+	}
+}
+
+func TestExitClosesInView(t *testing.T) {
+	w, tt := newWSView(t)
+	waitFor(t, tt, func() bool { return tt.HasText("d:\\one") }, "pane")
+	tab := w.ActiveTab()
+	_ = tab.Split(w, DirH, true)
+	right := tab.Focused.Leaf.(*fakePane)
+	right.exit()
+	w.drainWork()
+	waitFor(t, tt, func() bool { return tab.LeafCount() == 1 }, "pane close")
+	if len(w.Tabs) != 1 {
+		t.Fatal("tab should remain")
+	}
+	gone := false
+	w.OnLastTabClosed = func() { gone = true }
+	tab.Leaves()[0].Leaf.(*fakePane).exit()
+	w.drainWork()
+	tt.Frame()
+	if !gone {
+		t.Fatal("window close not fired")
+	}
+}
+
+// A split inherits the focused pane's shell and working directory: the
+// second factory call must get the session's shellID, not the default.
+func TestSplitInheritsShell(t *testing.T) {
+	t.Setenv("GOTTA_SHELL", "powershell")
+	var gotSh, gotDir string
+	calls := 0
+	w := &Workspace{Active: -1}
+	w.NewPane = func(sh, dir string) (PaneContent, error) {
+		calls++
+		if calls == 2 {
+			gotSh, gotDir = sh, dir
+		}
+		sess, err := session.NewAt(120, 32, sh, dir)
+		if err != nil {
+			return nil, err
+		}
+		return termview.NewOn(sess, theme.Dark)
+	}
+	if err := w.AddTabShell("powershell", ""); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		for _, tb := range w.Tabs {
+			for _, l := range tb.Leaves() {
+				l.Leaf.Close()
+			}
+		}
+	}()
+	tb := w.ActiveTab()
+	p := tb.Leaves()[0].Leaf.(*termview.Pane)
+	deadline := time.Now().Add(20 * time.Second)
+	for p.Sess.CWD() == "" && time.Now().Before(deadline) {
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := tb.Split(w, DirH, true); err != nil {
+		t.Fatal(err)
+	}
+	if gotSh != "powershell" {
+		t.Fatalf("split shell = %q, want the pane's shell powershell", gotSh)
+	}
+	if gotDir != p.Sess.CWD() {
+		t.Fatalf("split dir = %q, want pane cwd %q", gotDir, p.Sess.CWD())
+	}
+}
+
+// terminalFactory makes real powershell panes for the typing test.
+func terminalFactory(t *testing.T) NewPaneFunc {
+	t.Setenv("GOTTA_SHELL", "powershell")
+	return func(sh, dir string) (PaneContent, error) {
+		sess, err := session.NewAt(120, 32, sh, dir)
+		if err != nil {
+			return nil, err
+		}
+		return termview.NewOn(sess, theme.Dark)
+	}
+}
+
+func TestFocusedPaneGetsKeys(t *testing.T) {
+	w := &Workspace{NewPane: terminalFactory(t), Active: -1}
+	if err := w.AddTab(""); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		for _, tb := range w.Tabs {
+			for _, l := range tb.Leaves() {
+				l.Leaf.Close()
+			}
+		}
+	}()
+	tb := w.ActiveTab()
+	if err := tb.Split(w, DirH, true); err != nil {
+		t.Fatal(err)
+	}
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
+	leaves := tb.Leaves()
+	waitFor(t, tt, func() bool {
+		p, ok := leaves[0].Leaf.(*termview.Pane)
+		return ok && p.Sess.CWD() != ""
+	}, "left pane prompt")
+	waitFor(t, tt, func() bool {
+		p, ok := leaves[1].Leaf.(*termview.Pane)
+		return ok && p.Sess.CWD() != ""
+	}, "right pane prompt")
+	// Focus the left pane's editor directly: clicking the first
+	// "Gotta input" label races the pane that ends up owning it.
+	left := leaves[0].Leaf.(*termview.Pane)
+	right := leaves[1].Leaf.(*termview.Pane)
+	tb.FocusPane(w, leaves[0])
+	left.Focus()
+	tt.Frame()
+	tt.Type("echo left-only")
+	tt.Key(0, ui.KeyEnter)
+	waitFor(t, tt, func() bool {
+		for _, b := range left.Sess.Blocks() {
+			if b.Command == "echo left-only" && !b.Running() {
+				return true
+			}
+		}
+		return false
+	}, "left block done")
+	for _, b := range right.Sess.Blocks() {
+		if b.Command == "echo left-only" {
+			t.Fatal("unfocused pane received the command")
+		}
+	}
+}

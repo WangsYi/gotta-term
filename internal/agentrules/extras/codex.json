@@ -1,0 +1,42 @@
+{
+  "source": "gotta",
+  "comment": [
+    "Our own additions to what herdr publishes, merged over the upstream",
+    "bundle at load (see the Local rules section of agentrules.go). A file",
+    "here only ever adds: an alias, or a rule. Nothing upstream is taken",
+    "away, and no state is invented that the program does not show."
+  ],
+  "agents": [
+    {
+      "id": "codex",
+      "rules": [
+        {
+          "id": "gotta_menu_awaits_a_key",
+          "state": "blocked",
+          "priority": 550,
+          "region": "bottom_non_empty_lines(12)",
+          "visible_blocker": true,
+          "all": [
+            { "contains": ["press enter to continue"] },
+            { "regex": ["(?m)^\\s*[>❯›]"] }
+          ],
+          "not": [
+            { "regex": ["(?m)(?:^| )[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏](?: |$)"] }
+          ]
+        }
+      ],
+      "comment": [
+        "codex's TUI never sets a window title, so all four osc_title rules",
+        "upstream wrote for it are mute there; the rest of its rules were",
+        "written against prompt markers, which the engine now reads for a",
+        "program holding the alternate screen. Still uncovered by upstream is",
+        "a menu: signed out, choosing a provider, or offering an update,",
+        "codex sits on 'Press enter to continue' with one option highlighted",
+        "and nothing moves until a person presses a key. That is a program",
+        "waiting on somebody, which is what blocked means here. It sits",
+        "below weak_blocker (600) so a real question keeps its own reading,",
+        "and a spinner rules it out, so a turn in flight is never a menu."
+      ]
+    }
+  ]
+}

@@ -1,0 +1,186 @@
+package editorpane
+
+import (
+	"bytes"
+	"image"
+	"image/color"
+	"image/png"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/egoist/mygo/ui"
+
+	"gotta/internal/i18n"
+	"gotta/internal/theme"
+)
+
+func TestEditorViewPixels(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "f.go")
+	os.WriteFile(p, []byte("package main\n\nfunc main() {\n\tprintln(\"hi\")\n}\n"), 0o644)
+	ep := New(nil)
+	if err := ep.OpenFile(p, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	tt := ui.NewTester(func(c *ui.Context) { ep.View(c) }, 900, 500)
+	tt.Frame()
+	img := tt.Image()
+	var bright int
+	for y := 60; y < 490; y++ {
+		for x := 10; x < 880; x += 2 {
+			r, g, b, _ := img.At(x, y).RGBA()
+			if r+g+b > 900 {
+				bright++
+			}
+		}
+	}
+	t.Logf("bright px = %d texts=%v", bright, tt.Texts())
+	if bright == 0 {
+		t.Fatal("editor body blank")
+	}
+}
+
+// An image file renders its pixels centered, and the footer shows the
+// dimensions, not cursor position.
+func TestImagePreviewView(t *testing.T) {
+	dir := t.TempDir()
+	var buf bytes.Buffer
+	src := image.NewRGBA(image.Rect(0, 0, 40, 20))
+	for x := 0; x < 40; x++ {
+		for y := 0; y < 20; y++ {
+			src.Set(x, y, color.RGBA{200, 40, 40, 255})
+		}
+	}
+	if err := png.Encode(&buf, src); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(dir, "red.png")
+	os.WriteFile(p, buf.Bytes(), 0o644)
+	ep := New(nil)
+	if err := ep.OpenFile(p, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	tt := ui.NewTester(func(c *ui.Context) { ep.View(c) }, 900, 500)
+	tt.Frame()
+	img := tt.Image()
+	var red int
+	for y := 40; y < 470; y++ {
+		for x := 40; x < 870; x += 3 {
+			r, g, b, _ := img.At(x, y).RGBA()
+			if r > 40000 && g < 16000 && b < 16000 {
+				red++
+			}
+		}
+	}
+	if red == 0 {
+		t.Fatalf("no image pixels, texts=%v", tt.Texts())
+	}
+	if !tt.HasText("40×20") {
+		t.Fatalf("footer dims missing: %v", tt.Texts())
+	}
+}
+
+// A non-image binary file shows a hex dump of its head.
+func TestBinaryPreviewView(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "a.bin")
+	os.WriteFile(p, []byte{0xde, 0xad, 0xbe, 0xef, 0, 1, 2, 3, 0}, 0o644)
+	ep := New(nil)
+	if err := ep.OpenFile(p, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	tt := ui.NewTester(func(c *ui.Context) { ep.View(c) }, 900, 500)
+	tt.Frame()
+	texts := tt.Texts()
+	if !tt.HasText("Binary") {
+		t.Fatalf("binary footer missing: %v", texts)
+	}
+	found := false
+	for _, s := range texts {
+		if strings.Contains(s, "de ad be ef") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("hex dump missing: %v", texts)
+	}
+}
+
+// Markdown files open in the rendered preview; the footer toggle
+// switches back to the source editor.
+func TestMarkdownPreview(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "README.md")
+	os.WriteFile(p, []byte("# Big Title\n\nSome **bold** words.\n\n- one\n- two\n"), 0o644)
+	ep := New(theme.Dark)
+	if err := ep.OpenFile(p, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	f := ep.Active()
+	if !f.Preview {
+		t.Fatal("md file did not default to preview")
+	}
+	tt := ui.NewTester(func(c *ui.Context) { ep.View(c) }, 900, 500)
+	tt.Frame()
+	if !tt.HasText("Big Title") {
+		t.Fatalf("preview empty: %v", tt.Texts())
+	}
+	if !tt.HasText(i18n.T("gotta.editor.source")) {
+		t.Fatal("footer lacks the source toggle")
+	}
+	f.Preview = false
+	tt.Frame()
+	if !tt.HasText(i18n.T("gotta.editor.preview")) {
+		t.Fatal("footer lacks the preview toggle")
+	}
+}
+
+// The file tab's context menu carries path copies and close variants;
+// choosing one acts on that tab.
+func TestFileTabMenu(t *testing.T) {
+	dir := t.TempDir()
+	var paths []string
+	for _, name := range []string{"a.go", "b.go", "c.go"} {
+		p := filepath.Join(dir, name)
+		os.WriteFile(p, []byte("package main\n"), 0o644)
+		paths = append(paths, p)
+	}
+	ep := New(nil)
+	for _, p := range paths {
+		if err := ep.OpenFile(p, 0, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tt := ui.NewTester(func(c *ui.Context) { ep.View(c) }, 900, 500)
+	tt.Frame()
+	if err := tt.RightClick("b.go"); err != nil {
+		t.Fatalf("right click tab: %v", err)
+	}
+	for _, key := range []string{
+		"terminal.menu.copy_path", "gotta.editor.copy_name",
+		"gotta.editor.close_file", "gotta.editor.close_others", "gotta.editor.close_right",
+	} {
+		if want := i18n.T(key); !tt.HasText(want) {
+			t.Fatalf("tab menu missing %q: %v", want, tt.Texts())
+		}
+	}
+	if err := tt.Click(i18n.T("gotta.editor.close_right")); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if len(ep.Paths()) != 2 || ep.Paths()[1] != paths[1] {
+		t.Fatalf("close-right left %v", ep.Paths())
+	}
+	// Copy path puts the file's full location on the clipboard.
+	if err := tt.RightClick("b.go"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tt.Click(i18n.T("terminal.menu.copy_path")); err != nil {
+		t.Fatal(err)
+	}
+	if got := ep.svc.ReadClipboard(); got != paths[1] {
+		t.Fatalf("clipboard %q, want %q", got, paths[1])
+	}
+}

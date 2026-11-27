@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Windows Vet & Tests
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Vet and test
+        shell: pwsh
+        env:
+          GOWORK: off
+          CGO_ENABLED: "0"
+        run: |
+          go vet ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go tool mygo vet .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          go test -count=1 ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  validate-site:
+    name: Validate Scripts & Landing Page
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Validate release script syntax
+        run: sh -n scripts/build-release.sh
+
+      - name: Validate config, assets, and i18n keys
+        run: |
+          python3 - <<'EOF'
+          import json, os, re
+
+          for path in ("mygo.json", "site/release-meta.json"):
+              with open(path, "r", encoding="utf-8") as f:
+                  json.load(f)
+
+          required = [
+              "site/index.html",
+              "site/styles.css",
+              "site/app.js",
+              "site/release-meta.json",
+              "site/assets/icon.svg",
+              "site/assets/icon.png",
+          ]
+          for path in required:
+              if not os.path.isfile(path):
+                  raise SystemExit(f"missing required file: {path}")
+
+          html = open("site/index.html", "r", encoding="utf-8").read()
+          js = open("site/app.js", "r", encoding="utf-8").read()
+          keys = set(re.findall(r'data-i18n="([^"]+)"', html))
+          for lang in ("zh", "en"):
+              m = re.search(rf'\b{lang}\s*:\s*\{{(.*?)\n  \}},', js, re.S)
+              if not m:
+                  raise SystemExit(f"missing {lang} dictionary in site/app.js")
+              block = m.group(1)
+              defined = set(re.findall(r'"([^"]+)"\s*:', block))
+              missing = sorted(keys - defined)
+              if missing:
+                  raise SystemExit(f"{lang} missing keys in site/app.js: {missing}")
+          print(f"Validated {len(keys)} i18n keys across zh/en and {len(required)} site files.")
+          EOF

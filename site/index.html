@@ -1,0 +1,467 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Gotta (gotta-term) — Native Windows Command-Block &amp; Agent Terminal</title>
+  <meta name="description" content="Gotta (gotta-term) is a fast native Windows 10/11 ConPTY terminal built in Go on MyGo, combining structured command blocks, full-screen TUI fidelity, agent detection, multi-machine spaces, explorer, editor, and Git panels.">
+  <meta property="og:title" content="Gotta (gotta-term) — Native Windows Terminal">
+  <meta property="og:description" content="Structured command blocks, real ConPTY TUIs, coding-agent navigator, and Local/WSL/SSH/herdr workspaces in a single lightweight Windows executable.">
+  <meta property="og:type" content="website">
+  <meta property="og:image" content="assets/icon.png">
+  <meta name="theme-color" content="#0b0d10">
+  <link rel="icon" href="assets/icon.svg" type="image/svg+xml">
+  <link rel="alternate icon" href="assets/icon.png" type="image/png">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <div class="ambient-glow" aria-hidden="true"></div>
+
+  <header class="topbar">
+    <div class="container topbar-inner">
+      <a class="brand" href="#top" aria-label="gotta-term home">
+        <img src="assets/icon.svg" width="28" height="28" alt="Gotta icon">
+        <span class="brand-name">Gotta</span>
+        <span class="brand-slug">gotta-term</span>
+      </a>
+      <nav class="nav-links" aria-label="Primary navigation">
+        <a href="#features" data-i18n="nav.features">特性</a>
+        <a href="#preview" data-i18n="nav.preview">交互预览</a>
+        <a href="#download" data-i18n="nav.download">下载</a>
+        <a href="#shortcuts" data-i18n="nav.shortcuts">快捷键</a>
+      </nav>
+      <div class="nav-actions">
+        <button id="lang-toggle" class="btn-ghost btn-sm" type="button" aria-label="Switch language">EN</button>
+        <a id="nav-github" class="btn-outline btn-sm" href="https://github.com/WangsYi/gotta-term" target="_blank" rel="noopener noreferrer">
+          <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+            <path d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0112 6.844c.85.004 1.705.115 2.504.337 1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.019 10.019 0 0022 12.017C22 6.484 17.522 2 12 2z"/>
+          </svg>
+          <span>GitHub</span>
+        </a>
+      </div>
+    </div>
+  </header>
+
+  <main id="top">
+    <section class="hero">
+      <div class="container hero-inner">
+        <div class="hero-pill">
+          <span class="dot-live" aria-hidden="true"></span>
+          <span id="hero-version-tag">v0.1.5</span>
+          <span class="sep">·</span>
+          <span data-i18n="hero.pill_meta">Windows 10/11 ConPTY · 原生 Go · MIT</span>
+        </div>
+
+        <h1 class="hero-title" data-i18n="hero.title">专为命令行块与 Coding Agent 打造的原生 Windows 终端</h1>
+        <p class="hero-subtitle" data-i18n="hero.subtitle">
+          基于 MyGo 原生 UI 与 Windows Terminal ConPTY 打造，零 Electron 依赖。将结构化命令块、全屏 Agent TUI、多机工作空间、文件浏览器与 Git 面板融于单个原生可执行文件。
+        </p>
+
+        <div class="hero-cta">
+          <a id="cta-with-hc" class="btn-primary" href="#download">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="7 10 12 15 17 10"/>
+              <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            <span data-i18n="hero.cta_primary">下载完整安装包 (含 hc)</span>
+          </a>
+          <a id="cta-standalone" class="btn-outline" href="#download" data-i18n="hero.cta_secondary">仅下载基础安装包</a>
+          <a href="#preview" class="btn-ghost" data-i18n="hero.cta_preview">查看交互演示</a>
+        </div>
+
+        <p class="hero-footnote">
+          <span id="release-status" data-i18n="hero.footnote">提供 x64 NSIS 安装包（默认不勾选桌面快捷方式）与便携版 gotta.exe</span>
+        </p>
+      </div>
+    </section>
+
+    <section id="preview" class="showcase-section">
+      <div class="container">
+        <div class="showcase-toolbar">
+          <div class="toolbar-group" role="tablist" aria-label="Workspace view mode">
+            <button class="mode-pill is-active" type="button" data-view-mode="agent" data-i18n="preview.mode_agent">Agent 分屏与状态监控</button>
+            <button class="mode-pill" type="button" data-view-mode="blocks" data-i18n="preview.mode_blocks">命令块与嵌入式输入</button>
+          </div>
+          <div class="toolbar-controls">
+            <label class="control-item">
+              <span data-i18n="preview.divider_width">分割线宽度</span>
+              <input id="divider-width-range" type="range" min="1" max="8" value="2" aria-label="Split divider width">
+              <code id="divider-width-val">2px</code>
+            </label>
+            <div class="color-swatches" role="group" aria-label="Split divider color">
+              <button class="swatch is-active" type="button" data-color="#2a2f3a" style="background:#2a2f3a" title="Default"></button>
+              <button class="swatch" type="button" data-color="#f59e0b" style="background:#f59e0b" title="#f59e0b"></button>
+              <button class="swatch" type="button" data-color="#38bdf8" style="background:#38bdf8" title="#38bdf8"></button>
+              <button class="swatch" type="button" data-color="#8b5cf6" style="background:#8b5cf6" title="#8b5cf6"></button>
+            </div>
+          </div>
+        </div>
+
+        <div class="gotta-window" id="gotta-window" style="--split-width: 2px; --split-color: #2a2f3a;">
+          <div class="win-titlebar">
+            <div class="win-tabs">
+              <button class="win-tab is-active" type="button" data-tab="codex">
+                <span class="tab-dot dot-amber"></span>
+                <span>dev@ubuntu: ~/gotta-term</span>
+              </button>
+              <button class="win-tab" type="button" data-tab="blocks">
+                <span class="tab-dot dot-blue"></span>
+                <span>pwsh · C:\repo</span>
+              </button>
+              <span class="tab-add" aria-hidden="true">+</span>
+            </div>
+            <div class="win-caption" aria-hidden="true">
+              <span>—</span><span>□</span><span>×</span>
+            </div>
+          </div>
+
+          <div class="win-body">
+            <aside class="activity-rail" aria-label="Sidebar switcher">
+              <button class="rail-btn is-active" type="button" data-side="nav" title="Navigator">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <rect x="3" y="3" width="7" height="7" rx="1"/>
+                  <rect x="14" y="3" width="7" height="7" rx="1"/>
+                  <rect x="14" y="14" width="7" height="7" rx="1"/>
+                  <rect x="3" y="14" width="7" height="7" rx="1"/>
+                </svg>
+              </button>
+              <button class="rail-btn" type="button" data-side="explorer" title="Explorer (Alt+1)">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
+                </svg>
+              </button>
+              <button class="rail-btn" type="button" data-side="git" title="Git (Alt+2)">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                  <line x1="6" y1="3" x2="6" y2="15"/>
+                  <circle cx="18" cy="6" r="3"/>
+                  <circle cx="6" cy="18" r="3"/>
+                  <path d="M18 9a9 9 0 0 1-9 9"/>
+                </svg>
+              </button>
+            </aside>
+
+            <aside class="side-panel" id="side-panel">
+              <div class="side-content is-active" data-side-panel="nav">
+                <div class="side-header">
+                  <span>NAVIGATOR</span>
+                  <span class="side-plus">+</span>
+                </div>
+                <div class="side-search" data-i18n="preview.nav_search">搜索工作区或 Agent...</div>
+
+                <div class="space-group group-local">
+                  <div class="space-title">THIS MACHINE</div>
+                  <div class="space-row is-selected">
+                    <span>▸ Default</span>
+                    <span class="badge-num">2</span>
+                  </div>
+                </div>
+
+                <div class="space-group group-wsl">
+                  <div class="space-title">WSL</div>
+                  <div class="space-sub">▾ Ubuntu</div>
+                  <div class="space-row">
+                    <span>▸ Default</span>
+                    <span class="badge-num">1</span>
+                  </div>
+                </div>
+
+                <div class="space-group group-herdr">
+                  <div class="space-title">HERDR</div>
+                  <div class="space-sub">▾ ubuntu-vm <em class="muted">synced</em></div>
+                  <div class="space-row">
+                    <span>▾ workspace</span>
+                    <span class="badge-num">2</span>
+                  </div>
+                  <div class="pane-subrow">dev@ubuntu: ~/gotta-term</div>
+                </div>
+
+                <div class="space-group group-ssh">
+                  <div class="space-title">SSH</div>
+                  <div class="space-sub">▾ prod-box</div>
+                  <div class="space-row">
+                    <span>▸ Default</span>
+                    <span class="badge-num">1</span>
+                  </div>
+                </div>
+
+                <div class="agents-dock">
+                  <div class="agents-head" data-i18n="preview.agents_title">▾ Agents</div>
+                  <button class="agent-row state-blocked is-selected" type="button" data-focus-agent="codex">
+                    <span class="agent-ico" aria-hidden="true">◆</span>
+                    <span class="agent-label">codex · split-divider</span>
+                    <span class="agent-dot"></span>
+                  </button>
+                  <button class="agent-row state-working" type="button" data-focus-agent="claude">
+                    <span class="agent-ico" aria-hidden="true">✦</span>
+                    <span class="agent-label">claude · sshfs-cache</span>
+                    <span class="agent-dot"></span>
+                  </button>
+                  <button class="agent-row state-done" type="button" data-focus-agent="gemini">
+                    <span class="agent-ico" aria-hidden="true">✧</span>
+                    <span class="agent-label">gemini · conpty-vet</span>
+                    <span class="agent-dot"></span>
+                  </button>
+                </div>
+              </div>
+
+              <div class="side-content" data-side-panel="explorer">
+                <div class="side-header">
+                  <span>EXPLORER</span>
+                  <span class="side-plus">⟳</span>
+                </div>
+                <div class="tree-path">gotta-term (main)</div>
+                <ul class="file-tree">
+                  <li>▾ internal/</li>
+                  <li class="indent-1">▾ workspace/</li>
+                  <li class="indent-2 is-file">split.go <span class="git-m">M</span></li>
+                  <li class="indent-2">view.go</li>
+                  <li class="indent-2">agentscreen.go</li>
+                  <li class="indent-1">▸ session/</li>
+                  <li class="indent-1">▸ termview/</li>
+                  <li>▸ scripts/</li>
+                  <li class="ignored">node_modules/</li>
+                  <li>go.mod</li>
+                </ul>
+              </div>
+
+              <div class="side-content" data-side-panel="git">
+                <div class="side-header">
+                  <span>GIT · main</span>
+                  <span class="side-plus">✓</span>
+                </div>
+                <div class="git-section" data-i18n="preview.git_changes">变更 (3)</div>
+                <ul class="git-list">
+                  <li><span>M</span> internal/workspace/split.go</li>
+                  <li><span>M</span> internal/termview/pane.go</li>
+                  <li><span>A</span> internal/session/status.go</li>
+                </ul>
+                <div class="git-section" data-i18n="preview.git_commits">最近提交</div>
+                <ul class="git-commits">
+                  <li><code>8723b56</code> MIT &amp; open-source prep</li>
+                  <li><code>c18f009</code> SSH mux &amp; v0.1.5 baseline</li>
+                </ul>
+              </div>
+            </aside>
+
+            <div class="side-divider" aria-hidden="true"></div>
+
+            <div class="panes-stage">
+              <div class="pane-split is-active" data-stage="agent">
+                <div class="term-pane" data-pane="codex">
+                  <div class="pane-cue" title="Hover cue expands on pointer move">
+                    <span class="cue-collapsed">⋯</span>
+                    <span class="cue-expanded">Split ◫ · ⊟ · ⠿ · ⋯ · ×</span>
+                  </div>
+                  <div class="tui-body">
+                    <div class="tui-head">
+                      <span class="tui-tag tag-amber">codex</span>
+                      <span class="tui-title">WSL Ubuntu · ~/gotta-term</span>
+                    </div>
+                    <pre class="term-pre"><code><span class="c-muted">•</span> Running <span class="c-cyan">go test -count=1 ./internal/workspace</span>
+<span class="c-green">  PASS</span> TestLocalSplitDividerDragResizesPanes (0.14s)
+<span class="c-green">  PASS</span> TestSidebarSplitsIgnorePaneDividerSetting (0.09s)
+
+<span class="c-amber">?</span> Apply changes to <span class="c-strong">internal/workspace/split.go</span>?
+  <span class="tui-btn is-hot">[y] Allow</span>  <span class="tui-btn">[n] Reject</span>  <span class="tui-btn">[e] Edit</span></code></pre>
+                  </div>
+                </div>
+
+                <div class="custom-split-bar" id="custom-split-bar" aria-hidden="true"></div>
+
+                <div class="term-pane" data-pane="claude">
+                  <div class="pane-cue">
+                    <span class="cue-collapsed">⋯</span>
+                    <span class="cue-expanded">Split ◫ · ⊟ · ⠿ · ⋯ · ×</span>
+                  </div>
+                  <div class="tui-body">
+                    <div class="tui-head">
+                      <span class="tui-tag tag-cyan">claude</span>
+                      <span class="tui-title">HERDR ubuntu-vm · ssh:prod</span>
+                    </div>
+                    <pre class="term-pre"><code><span class="c-cyan">⠋</span> Auditing SSHFS handle cleanup on reconnect...
+  <span class="c-muted">OSC 7501 →</span> state=working app=claude progress=68%
+  <span class="c-muted">conpty   →</span> 120×34 · alt-screen · bracketed-paste
+
+<span class="c-muted">───────────────────────────</span>
+<span class="c-muted">&gt; Ready cleanly without obscuring bottom buttons</span></code></pre>
+                  </div>
+                </div>
+              </div>
+
+              <div class="blocks-stage" data-stage="blocks">
+                <div class="cmd-block">
+                  <div class="block-meta">
+                    <span>C:\repo\gotta-term</span>
+                    <span class="c-green">main · 0.42s · exit 0</span>
+                  </div>
+                  <div class="block-cmd">$ go test -count=1 ./internal/session</div>
+                  <pre class="term-pre"><code><span class="c-green">ok</span>  gotta/internal/session  72.664s</code></pre>
+                </div>
+                <div class="cmd-block">
+                  <div class="block-meta">
+                    <span>C:\repo\gotta-term</span>
+                    <span class="c-amber">main · 0.18s · exit 0</span>
+                  </div>
+                  <div class="block-cmd">$ sh scripts/build-release.sh</div>
+                  <pre class="term-pre"><code><span class="c-cyan">√ Built gotta 0.1.5</span>
+  gotta-setup-0.1.5-amd64-with-hc.exe   15.7 MB
+  gotta-setup-0.1.5-amd64.exe            9.3 MB
+  gotta.exe                             25.9 MB</code></pre>
+                </div>
+                <div class="block-input">
+                  <span class="prompt-glyph">❯</span>
+                  <span class="c-muted" data-i18n="preview.input_hint">输入命令、粘贴图片为路径，或按 Alt+1 / Alt+2 联动文件与 Git 面板…</span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <p class="preview-caption" data-i18n="preview.caption">
+          提示：将鼠标移到窗格顶部中央可预览悬停控制条（避免遮挡 Agent TUI 底部按钮）；可点击左侧 Rail、Agent 列表或上方滑块实时切换展示效果。
+        </p>
+      </div>
+    </section>
+
+    <section id="features" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="features.title">核心架构与实用设计</h2>
+          <p data-i18n="features.subtitle">克制且贴近日常高强度终端与编码 Agent 协同场景的工程实现</p>
+        </div>
+
+        <div class="card-grid six">
+          <article class="card">
+            <div class="card-tag">Go · MyGo · ConPTY</div>
+            <h3 data-i18n="f1.title">纯正原生性能，零 WebView</h3>
+            <p data-i18n="f1.desc">直接编译为原生 Windows 可执行文件，使用 MyGo 原生绘制引擎、Windows Terminal ConPTY（conpty.dll / OpenConsole.exe）与 libghostty-vt，冷启动快、内存占用低。</p>
+          </article>
+
+          <article class="card">
+            <div class="card-tag">Blocks + Alt-Screen</div>
+            <h3 data-i18n="f2.title">命令块与完整 TUI 兼容</h3>
+            <p data-i18n="f2.desc">基于会话随机 nonce 标记 PowerShell / bash / zsh 命令边界，支持过滤、书签与搜索；同时在 Bare / Raw 与备用屏下完整透传光标、鼠标与按键恢复，退出异常不串码。</p>
+          </article>
+
+          <article class="card">
+            <div class="card-tag">22 Agents · OSC 7501</div>
+            <h3 data-i18n="f3.title">专为编码 Agent 优化的侧边栏</h3>
+            <p data-i18n="f3.desc">内置 22 种 Agent 检测规则并支持 OSC 7501 状态协议，以「单色 Agent 图标 + 状态着色标题」单行紧凑展示运行中、待确认与完成状态，点击直达对应分屏。</p>
+          </article>
+
+          <article class="card">
+            <div class="card-tag">[appearance.panes]</div>
+            <h3 data-i18n="f4.title">无遮挡悬浮控制与自定义分屏</h3>
+            <p data-i18n="f4.desc">支持任意二叉树分屏、跨标签拖拽与编辑器独立窗口弹出。窗格控制仅在指针移入窗格顶部中央时轻量显现并向两侧展开，不遮挡 Codex / Claude 等 TUI 操作按钮；支持自定义分割线宽度与颜色。</p>
+          </article>
+
+          <article class="card">
+            <div class="card-tag">Local · WSL · SSH · herdr</div>
+            <h3 data-i18n="f5.title">跨机空间与共享连接</h3>
+            <p data-i18n="f5.desc">统一管理本机、WSL（保留 //wsl.localhost 语义）、原生 SSH 复用通道与可选 herdr-core（hc），并让文件树与 Git 面板随当前焦点终端目录自动联动。</p>
+          </article>
+
+          <article class="card">
+            <div class="card-tag">Paste · Themes · Keymap</div>
+            <h3 data-i18n="f6.title">图片路径落地粘贴与主题定制</h3>
+            <p data-i18n="f6.desc">剪贴板图片或文件会自动写入本地 %TEMP%\gotta 或 WSL / SSH 远端 /tmp 并转换为 Shell 引号路径粘贴；内置纯色/渐变及兼容 Warp YAML 的自定义主题与快捷键设置。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="download" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="dl.title">获取 Gotta</h2>
+          <p id="dl-subtitle" data-i18n="dl.subtitle">支持 Windows 10 / 11 (x64)，内置 ConPTY 运行时，开箱即用</p>
+        </div>
+
+        <div class="card-grid three">
+          <article class="card card-featured">
+            <div class="card-badge" data-i18n="dl.rec_badge">推荐安装</div>
+            <h3>with-hc Installer</h3>
+            <p class="artifact-name"><code id="file-with-hc">gotta-setup-0.1.5-amd64-with-hc.exe</code></p>
+            <p data-i18n="dl.with_hc_desc">完整 NSIS 安装包，附带 Windows hc.exe 与 Linux x86_64/arm64 herdr-core，适合初次安装或升级（安装完成页默认不勾选创建桌面快捷方式）。</p>
+            <a id="dl-with-hc" class="btn-primary btn-block" href="#source-build" data-i18n="dl.btn_download">前往下载</a>
+          </article>
+
+          <article class="card">
+            <div class="card-badge muted" data-i18n="dl.std_badge">精简安装包</div>
+            <h3>Standalone Installer</h3>
+            <p class="artifact-name"><code id="file-standalone">gotta-setup-0.1.5-amd64.exe</code></p>
+            <p data-i18n="dl.standalone_desc">不含 hc 的标准安装包；若原安装目录已存在 hc.exe，升级时会自动重命名保留原有核心而不会被删除。</p>
+            <a id="dl-standalone" class="btn-outline btn-block" href="#source-build" data-i18n="dl.btn_download">前往下载</a>
+          </article>
+
+          <article class="card">
+            <div class="card-badge muted" data-i18n="dl.port_badge">免安装</div>
+            <h3>Portable Executable</h3>
+            <p class="artifact-name"><code id="file-portable">gotta.exe</code></p>
+            <p data-i18n="dl.portable_desc">独立便携可执行文件，可直接放置于任意目录运行，并可通过 GitHub Release 中的 SHA256SUMS.txt 校验完整性。</p>
+            <a id="dl-portable" class="btn-outline btn-block" href="#source-build" data-i18n="dl.btn_download">前往下载</a>
+          </article>
+        </div>
+
+        <div class="release-links-row">
+          <a id="dl-all-releases" class="link-subtle" href="#source-build" target="_blank" rel="noopener noreferrer" data-i18n="dl.all_releases">查看全部 GitHub Releases ↗</a>
+          <a id="dl-checksums" class="link-subtle" href="#source-build" target="_blank" rel="noopener noreferrer" data-i18n="dl.checksums">校验和 SHA256SUMS.txt ↗</a>
+        </div>
+
+        <div id="source-build" class="build-box">
+          <div class="build-box-head">
+            <span data-i18n="dl.build_title">从源码直接构建（Go 1.27.3+，直连上游 MyGo，无需本地补丁）</span>
+            <button id="copy-build-cmd" class="btn-ghost btn-sm" type="button" data-i18n="dl.copy_cmd">复制命令</button>
+          </div>
+          <pre class="build-pre"><code id="build-cmd-code">go test ./...
+go tool mygo build .
+# Full release installers (+ with-hc):
+sh scripts/build-release.sh</code></pre>
+        </div>
+      </div>
+    </section>
+
+    <section id="shortcuts" class="section">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="keys.title">常用默认快捷键</h2>
+          <p data-i18n="keys.subtitle">所有快捷键均可直接在设置面板（Ctrl+,）或 settings.toml 中重新映射</p>
+        </div>
+
+        <div class="keys-grid">
+          <div class="key-item"><kbd>Ctrl+Shift+T</kbd><span data-i18n="k.new_tab">新建标签页</span></div>
+          <div class="key-item"><kbd>Ctrl+1 … Ctrl+9</kbd><span data-i18n="k.switch_tab">切换第 1–9 个标签页</span></div>
+          <div class="key-item"><kbd>Ctrl+Shift+D / E</kbd><span data-i18n="k.split">向右 / 向下分屏</span></div>
+          <div class="key-item"><kbd>Ctrl+Alt+←↑↓→</kbd><span data-i18n="k.focus">按方向切换焦点窗格</span></div>
+          <div class="key-item"><kbd>Ctrl+Shift+W</kbd><span data-i18n="k.close">关闭当前窗格</span></div>
+          <div class="key-item"><kbd>Ctrl+Shift+P</kbd><span data-i18n="k.palette">打开命令面板</span></div>
+          <div class="key-item"><kbd>Ctrl+,</kbd><span data-i18n="k.settings">打开设置界面</span></div>
+          <div class="key-item"><kbd>Alt+1 / Alt+2</kbd><span data-i18n="k.panels">切换文件浏览器 / Git 面板</span></div>
+          <div class="key-item"><kbd>Ctrl+Shift+O</kbd><span data-i18n="k.files">快速打开文件</span></div>
+          <div class="key-item"><kbd>Ctrl+Shift+N</kbd><span data-i18n="k.window">新建独立窗口</span></div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer-inner">
+      <div class="footer-brand">
+        <img src="assets/icon.svg" width="22" height="22" alt="">
+        <span>Gotta (gotta-term)</span>
+      </div>
+      <p class="footer-note" data-i18n="footer.note">
+        以 MIT 协议开源发布，由作者个人独立维护（不接受外部 Pull Request，欢迎阅读源码、使用及依 MIT 协议自行 Fork）。
+      </p>
+      <div class="footer-links">
+        <a id="link-readme" href="https://github.com/WangsYi/gotta-term#readme" target="_blank" rel="noopener noreferrer">README</a>
+        <a id="link-arch" href="https://github.com/WangsYi/gotta-term/blob/HEAD/docs/architecture.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.arch">架构说明</a>
+        <a id="link-contrib" href="https://github.com/WangsYi/gotta-term/blob/HEAD/CONTRIBUTING.md" target="_blank" rel="noopener noreferrer" data-i18n="footer.contrib">贡献政策</a>
+        <a id="link-license" href="https://github.com/WangsYi/gotta-term/blob/HEAD/LICENSE" target="_blank" rel="noopener noreferrer">MIT License</a>
+      </div>
+    </div>
+  </footer>
+
+  <script src="app.js"></script>
+</body>
+</html>

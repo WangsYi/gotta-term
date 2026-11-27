@@ -1,0 +1,210 @@
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      draft:
+        description: Create release as draft
+        type: boolean
+        default: false
+      prerelease:
+        description: Mark release as prerelease
+        type: boolean
+        default: false
+      force:
+        description: Rebuild and update assets & notes even if tag already exists
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          check-latest: true
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+
+      - name: Ensure python3 on Windows PATH
+        shell: bash
+        run: |
+          if ! python3 --version >/dev/null 2>&1; then
+            py_dir="$RUNNER_TEMP/pybin"
+            mkdir -p "$py_dir"
+            cp "$(command -v python)" "$py_dir/python3.exe"
+            echo "$py_dir" >> "$GITHUB_PATH"
+          fi
+
+      - name: Resolve and check release version
+        id: meta
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ver=$(python3 -c "import json; print(json.load(open('mygo.json'))['version'])")
+          echo "version=$ver" >> "$GITHUB_OUTPUT"
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            tag="${{ github.ref_name }}"
+            if [ "${tag#v}" != "$ver" ]; then
+              echo "ERROR: tag $tag does not match mygo.json version $ver" >&2
+              exit 1
+            fi
+            prerelease="false"
+            case "$tag" in
+              *-*) prerelease="true" ;;
+            esac
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            echo "draft=false" >> "$GITHUB_OUTPUT"
+            echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            tag="v$ver"
+            skip="false"
+            if [ "${{ inputs.force }}" != "true" ] && gh release view "$tag" >/dev/null 2>&1; then
+              skip="true"
+            fi
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            echo "draft=${{ inputs.draft }}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=${{ inputs.prerelease }}" >> "$GITHUB_OUTPUT"
+            echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          else
+            tag="v$ver"
+            skip="false"
+            if gh release view "$tag" >/dev/null 2>&1; then
+              skip="true"
+              echo "Release $tag already exists; skipping auto-release build for branch push."
+            fi
+            prerelease="false"
+            case "$tag" in
+              *-*) prerelease="true" ;;
+            esac
+            echo "tag=$tag" >> "$GITHUB_OUTPUT"
+            echo "draft=false" >> "$GITHUB_OUTPUT"
+            echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
+            echo "skip=$skip" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Build release binaries and installers
+        if: steps.meta.outputs.skip != 'true'
+        shell: bash
+        env:
+          GOWORK: off
+          CGO_ENABLED: "0"
+        run: bash scripts/build-release.sh
+
+      - name: Verify release artifacts
+        if: steps.meta.outputs.skip != 'true'
+        shell: bash
+        run: |
+          ver="${{ steps.meta.outputs.version }}"
+          for f in \
+            "build/release/gotta.exe" \
+            "build/release/gotta-setup-${ver}-amd64.exe" \
+            "build/release/gotta-setup-${ver}-amd64-with-hc.exe" \
+            "build/release/SHA256SUMS.txt"
+          do
+            if [ ! -f "$f" ]; then
+              echo "ERROR: expected release artifact missing: $f" >&2
+              exit 1
+            fi
+          done
+          cat build/release/SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        if: steps.meta.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: gotta-${{ steps.meta.outputs.version }}-windows-amd64
+          path: |
+            build/release/gotta.exe
+            build/release/gotta-setup-${{ steps.meta.outputs.version }}-amd64.exe
+            build/release/gotta-setup-${{ steps.meta.outputs.version }}-amd64-with-hc.exe
+            build/release/SHA256SUMS.txt
+          retention-days: 7
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.skip != 'true'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ver="${{ steps.meta.outputs.version }}"
+          tag="${{ steps.meta.outputs.tag }}"
+          auto_notes=$(gh api --method POST "repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+            -f tag_name="$tag" \
+            -f target_commitish="${GITHUB_SHA}" \
+            --jq .body 2>/dev/null || true)
+
+          notes="$RUNNER_TEMP/release-notes.md"
+          cat > "$notes" <<EOF
+          ## Gotta (\`gotta-term\`) v${ver}
+
+          ### Downloads / 下载选择
+          - **\`gotta-setup-${ver}-amd64-with-hc.exe\`** *(Recommended / 推荐)* — Windows installer with bundled \`hc.exe\` and Linux \`herdr-core\` (\`x86_64\` / \`arm64\`).
+          - **\`gotta-setup-${ver}-amd64.exe\`** — Standalone Windows installer without \`hc\` (keeps any existing \`hc.exe\` in the install folder).
+          - **\`gotta.exe\`** — Portable standalone Windows executable.
+          - **\`SHA256SUMS.txt\`** — SHA-256 checksums for all Windows binaries.
+
+          ### Highlights / 特性概览
+          - Native Windows 10/11 ConPTY terminal built in Go on MyGo (\`libghostty-vt\`, bundled \`conpty.dll\` & \`OpenConsole.exe\`).
+          - Structured command blocks alongside full-screen TUI & alt-screen compatibility, plus 22 coding-agent rules and OSC 7501 detection.
+          - Unobtrusive hover-only pane controls, customizable split dividers (\`[appearance.panes]\`), Explorer (\`Alt+1\`), Code Editor, and Git panel (\`Alt+2\`) over Local, WSL, and multiplexed SSH/SSHFS.
+          - Installer keeps desktop shortcut **unchecked by default** while preserving existing \`hc.exe\` on upgrade.
+
+          ### Checksums (SHA-256)
+          \`\`\`
+          $(cat build/release/SHA256SUMS.txt)
+          \`\`\`
+          EOF
+
+          if [ -n "$auto_notes" ]; then
+            printf "\n---\n\n%s\n" "$auto_notes" >> "$notes"
+          fi
+
+          args=(
+            "build/release/gotta-setup-${ver}-amd64-with-hc.exe"
+            "build/release/gotta-setup-${ver}-amd64.exe"
+            "build/release/gotta.exe"
+            "build/release/SHA256SUMS.txt"
+          )
+
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "${args[@]}" --clobber
+            edit_flags=(--title "gotta-term ${tag}" --notes-file "$notes")
+            if [ "${{ steps.meta.outputs.draft }}" = "false" ]; then
+              edit_flags+=(--draft=false)
+            fi
+            gh release edit "$tag" "${edit_flags[@]}"
+          else
+            flags=(--title "gotta-term ${tag}" --target "${GITHUB_SHA}" --notes-file "$notes")
+            if [ "${{ steps.meta.outputs.draft }}" = "true" ]; then
+              flags+=(--draft)
+            fi
+            if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
+              flags+=(--prerelease)
+            fi
+            gh release create "$tag" "${args[@]}" "${flags[@]}"
+          fi

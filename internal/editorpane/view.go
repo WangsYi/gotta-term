@@ -1,0 +1,294 @@
+package editorpane
+
+import (
+	"fmt"
+	"os"
+	"strings"
+
+	"gotta/internal/fonts"
+	"gotta/internal/i18n"
+	"gotta/internal/icons"
+	"path/filepath"
+
+	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
+	"github.com/egoist/mygo/ui/markdown"
+)
+
+// View builds the pane: a file-tab strip over the active editor and a
+// footer like Warp's (cursor position, language, line ending, encoding).
+func (p *Pane) View(c *ui.Context) ui.Element {
+	p.svc = c.Services()
+	p.pollWatches()
+	p.drainOpens()
+	u := p.th.UI()
+	col := ui.Column(c).Fill().Background(u.Background)
+	if len(p.files) == 0 {
+		return col.Center().Children(func() {
+			ui.Text(c, i18n.T("gotta.editor.open_file_to_edit")).TextColor(u.TextMuted)
+		})
+	}
+	return col.Children(func() {
+		if !p.tabsTop {
+			p.tabStrip(c, u)
+		}
+		f := p.Active()
+		if f == nil {
+			return
+		}
+		if p.errMsg != "" {
+			ui.Row(c).Padding(3, 10).Background(u.Surface).Children(func() {
+				ui.Text(c, p.errMsg).TextColor(u.Accent).FontSize(fonts.Scale(fonts.SizeCaption))
+			})
+		}
+		if f.Conflict {
+			ui.Row(c).Gap(8).Padding(3, 10).Background(u.Surface).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, i18n.T("gotta.editor.changed_on_disk")).TextColor(u.Accent).FontSize(fonts.Scale(fonts.SizeCaption)).Grow(1)
+				ui.Button(c, "Reload").OnClick(func() {
+					p.reload(f)
+					f.Conflict = false
+					p.invalidate()
+				})
+			})
+		}
+		switch {
+		case f.Loading:
+			ui.Box(c).Grow(1).Center().Children(func() {
+				ui.Text(c, i18n.T("gotta.explorer.remote_loading")).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeItem))
+			})
+		case f.OpenErr != "":
+			ui.Box(c).Grow(1).Center().Children(func() {
+				ui.Text(c, f.OpenErr).TextColor(u.Accent).FontSize(fonts.Scale(fonts.SizeItem))
+			})
+		case f.Kind == fileLog:
+			p.logBody(c, u, f)
+		case f.Kind == fileDiff:
+			editor.DiffView(c, f.Diff).Grow(1)
+		case f.Kind == fileMerge:
+			p.mergeBody(c, u, f)
+		case f.Kind == fileImage:
+			ui.Box(c).Grow(1).Center().Padding(12).Children(func() {
+				if f.Vid != nil {
+					ui.Video(c, f.Vid).Fit(ui.Contain)
+					return
+				}
+				ui.Image(c, f.Img).Fit(ui.Contain)
+			})
+		case f.Kind == fileBinary:
+			ui.Scroll(c).Grow(1).Children(func() {
+				ui.Text(c, hexDump(f.Bin)).Font(p.monoFamily()).FontSize(p.codeFontSize()).
+					TextColor(u.TextMuted).Padding(10, 14)
+			})
+		case f.Preview && f.Img != nil:
+			ui.Box(c).Grow(1).Center().Padding(12).Children(func() {
+				ui.Image(c, f.Img).Fit(ui.Contain)
+			})
+		case f.Preview && isMarkdown(f.Name()):
+			p.md.LoadImage = p.mdImages(f)
+			mdTh := markdown.DefaultTheme(u)
+			mdTh.Font = u.Font
+			mdTh.FontSize = fonts.Scale(fonts.SizeBody)
+			mdTh.CodeFont = p.monoFamily()
+			p.md.Theme = mdTh
+			ui.Scroll(c).Grow(1).Children(func() {
+				markdown.View(c, f.Buf.String(), &p.md).FillWidth().Padding(14, 20)
+			})
+		default:
+			editor.View(c, f.St).Grow(1)
+		}
+		p.footer(c, u, f)
+	})
+}
+
+// SetTabsTop moves the file-tab strip out of the pane: a host renders
+// it in the window's title bar instead (detached editor window).
+func (p *Pane) SetTabsTop(v bool) { p.tabsTop = v }
+
+// FileTabs renders the open-file tab chips for a host's title bar, as
+// tabStrip does inside the pane.
+func (p *Pane) FileTabs(c *ui.Context) { p.tabStrip(c, p.th.UI()) }
+
+// tabStrip renders open-file tabs with a dirty dot and a close x, like
+// Warp's editor pane's internal tab strip.
+func (p *Pane) tabStrip(c *ui.Context, u *ui.Theme) {
+	ui.Row(c).Padding(0, 4).Background(u.Surface).AlignItems(ui.Center).Children(func() {
+		for i, f := range p.files {
+			i, f := i, f
+			active := i == p.active
+			t := ui.Row(c).Gap(6).Padding(5, 10).AlignItems(ui.Center).
+				Tooltip(fileTip(f)).
+				OnClick(func() { p.active = i; p.invalidate() })
+			t.PopoverMenu(func(m *ui.Menu) { p.fileTabMenu(m, i) })
+			if active {
+				t = t.Background(u.Background)
+			}
+			t.Children(func() {
+				if svg, colored := icons.ForFile(f.Path, false, false); svg != nil {
+					if colored {
+						ui.Image(c, svg).Width(14).Height(14)
+					} else {
+						ui.Icon(c, svg).Width(14).TextColor(pick(u, active))
+					}
+				}
+				name := f.Name()
+				if f.DiffTitle != "" {
+					name = f.DiffTitle
+				}
+				if f.Dirty() {
+					name += " ●"
+				}
+				ui.Text(c, name).TextColor(pick(u, active)).FontSize(fonts.Scale(fonts.SizeItem)).SingleLine()
+				if f.ReadOnly {
+					ui.Text(c, i18n.T("gotta.editor.read_only")).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge))
+				}
+				ui.Text(c, "✕").TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).OnClick(func() { p.CloseTab(i) })
+			})
+		}
+	})
+}
+
+// fileTabMenu is a file tab's context menu: path copies and close
+// variants from the pane, then the owner's items (reveal, detach).
+func (p *Pane) fileTabMenu(m *ui.Menu, i int) {
+	f := p.files[i]
+	if m.Item(i18n.T("terminal.menu.copy_path")).Chosen() {
+		p.svc.WriteClipboard(fileTip(f))
+	}
+	if m.Item(i18n.T("gotta.editor.copy_name")).Chosen() {
+		p.svc.WriteClipboard(f.Name())
+	}
+	m.Separator()
+	if m.Item(i18n.T("gotta.editor.close_file")).Chosen() {
+		p.CloseTab(i)
+	}
+	if m.Item(i18n.T("gotta.editor.close_others")).Disabled(len(p.files) < 2).Chosen() {
+		p.CloseOthers(i)
+	}
+	if m.Item(i18n.T("gotta.editor.close_right")).Disabled(i >= len(p.files)-1).Chosen() {
+		p.CloseRight(i)
+	}
+	if p.OnTabMenu != nil {
+		m.Separator()
+		p.OnTabMenu(m, i)
+	}
+}
+
+// mdImages loads relative image paths through the file's own filesystem
+// (markdown.FileImages only reaches local files — remote reads go over
+// the ssh channel, off the UI thread per markdown.Options).
+func (p *Pane) mdImages(f *File) func(string) (ui.ImageSource, error) {
+	fsys := f.fs()
+	dir := fsys.Dir(f.Path)
+	return func(url string) (ui.ImageSource, error) {
+		if strings.Contains(url, "://") || strings.HasPrefix(url, "data:") {
+			return nil, os.ErrNotExist
+		}
+		p2 := strings.TrimPrefix(url, "file:")
+		if !fsys.IsAbs(p2) {
+			p2 = fsys.Join(dir, p2)
+		}
+		data, err := fsys.Read(p2)
+		if err != nil {
+			return nil, err
+		}
+		if strings.HasSuffix(strings.ToLower(p2), ".svg") {
+			return ui.ParseSVG(data)
+		}
+		return ui.DecodeBitmap(data)
+	}
+}
+
+func pick(u *ui.Theme, active bool) ui.Color {
+	if active {
+		return u.Text
+	}
+	return u.TextMuted
+}
+
+// footer is Warp's editor footer: cursor line:col, language, EOL, UTF-8 —
+// image and binary previews show their dimensions and size instead.
+func (p *Pane) footer(c *ui.Context, u *ui.Theme, f *File) {
+	var pos editor.Pos
+	lang := "Plain Text"
+	if f.Buf != nil {
+		pos = f.St.CursorPos()
+		if l := f.Buf.Language(); l != nil && l.Name != "" {
+			lang = l.Name
+		}
+	}
+	ui.Row(c).Gap(14).Padding(4, 12).Background(u.Surface).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, fmt.Sprintf("%s  ·  %d files", filepath.Dir(f.Path), len(p.files))).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).Grow(1).SingleLine()
+		switch f.Kind {
+		case fileDiff:
+			add, del := f.Diff.Stats()
+			ui.Text(c, fmt.Sprintf("+%d -%d", add, del)).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
+		case fileMerge:
+			done, total := f.Merge.progress()
+			ui.Text(c, fmt.Sprintf(i18n.T("gotta.git.resolved_n"), done, total)).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
+		case fileLog:
+			p.logFooter(c, u, f)
+		case fileImage:
+			ui.Text(c, fmt.Sprintf("%d×%d  ·  %s", f.ImgW, f.ImgH, humanSize(f.Size))).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
+		case fileBinary:
+			ui.Text(c, fmt.Sprintf("Binary  ·  %s", humanSize(f.Size))).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
+			return
+		default:
+			if f.Buf == nil { // a remote file still probing
+				return
+			}
+			if isMarkdown(f.Name()) || isSVG(f.Name()) {
+				label := i18n.T("gotta.editor.preview")
+				if f.Preview {
+					label = i18n.T("gotta.editor.source")
+				}
+				ui.Text(c, label).TextColor(u.Accent).FontSize(fonts.Scale(fonts.SizeCaption)).Cursor(ui.CursorPointer).
+					OnClick(func() { f.Preview = !f.Preview; p.invalidate() })
+			}
+			ui.Text(c, fmt.Sprintf("Ln %d, Col %d", pos.Line+1, pos.Col+1)).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
+			ui.Text(c, lang).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
+			ui.Text(c, f.Buf.LineEnding()).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
+			ui.Text(c, "UTF-8").TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
+		}
+	})
+}
+
+// hexDump formats bytes as offset/hex/ascii rows for the binary preview.
+func hexDump(data []byte) string {
+	var sb strings.Builder
+	for i := 0; i < len(data); i += 16 {
+		row := data[i:min(i+16, len(data))]
+		fmt.Fprintf(&sb, "%08x  ", i)
+		for j, b := range row {
+			if j == 8 {
+				sb.WriteString(" ")
+			}
+			fmt.Fprintf(&sb, "%02x ", b)
+		}
+		for j := len(row); j < 16; j++ {
+			if j == 8 {
+				sb.WriteString(" ")
+			}
+			sb.WriteString("   ")
+		}
+		sb.WriteString("  ")
+		for _, b := range row {
+			if b >= 0x20 && b < 0x7f {
+				sb.WriteByte(b)
+			} else {
+				sb.WriteByte('.')
+			}
+		}
+		sb.WriteByte('\n')
+	}
+	return sb.String()
+}
+
+func humanSize(n int64) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KB", float64(n)/(1<<10))
+	}
+	return fmt.Sprintf("%d B", n)
+}

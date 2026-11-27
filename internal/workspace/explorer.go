@@ -1,0 +1,1519 @@
+package workspace
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/ui"
+
+	"gotta/internal/editorpane"
+	"gotta/internal/filetree"
+	"gotta/internal/fonts"
+	"gotta/internal/hc"
+	"gotta/internal/i18n"
+	"gotta/internal/icons"
+	"gotta/internal/session"
+	"gotta/internal/settings"
+	"gotta/internal/shell"
+	"gotta/internal/sshconfig"
+	"gotta/internal/sshconn"
+	"gotta/internal/termview"
+	"gotta/internal/theme"
+	"gotta/internal/vfs"
+)
+
+// explorer is the left project panel: a lazy file tree rooted at the
+// git repository root containing the focused pane's cwd (Warp roots the
+// tree at the repo, falling back to the cwd itself).
+type explorer struct {
+	ws       *Workspace
+	tree     *filetree.Tree
+	width    float32
+	root     string
+	fsys     vfs.FS               // nil/Local → this machine; an SSHFS for remote trees
+	fsLabel  string               // header name for remote roots ("ssh:host")
+	auto     bool                 // root follows the focused pane's cwd
+	mtimes   map[string]time.Time // loaded dirs' last-seen mtime
+	svc      ui.Services
+	openIn   func(path string, line, col int)
+	cd       func(dir string)
+	rename   *filetree.Entry // entry being renamed inline
+	renBuf   string
+	selPath     string         // the row the user last clicked
+	reveal      string         // auto-follow target: expand the chain to this path
+	lastReveal  string         // the target reveal last ran for (change detection)
+	mountErr    string         // a remote root that failed to mount (ssh probe)
+	sshBackend  vfs.SSHBackend // shared SSH connection bound to current ssh:* mount
+	sshAuthHost string         // non-empty when mountErr can be resolved via password modal
+	sshAuthArgs []string
+	sshAuthCWD  string
+	sshProbeSeq uint64 // cancels stale async SSH mount probes
+	xferMu      sync.Mutex
+	xfers    []*xfer // in-flight and finished uploads/downloads
+	frac     float32    // slide-in/out progress, 1 = fully open
+	seen     bool       // frac's anim channel was Jump'd on this mount
+	split    splitState // sidebar width splitter state
+}
+
+func (w *Workspace) newExplorer() *explorer {
+	return &explorer{ws: w, width: 22, auto: settings.Current().Values().ExplorerAutoSync, mtimes: map[string]time.Time{}}
+}
+
+// fs resolves the tree's filesystem (local when none is mounted).
+func (e *explorer) fs() vfs.FS {
+	if e.fsys == nil {
+		return vfs.Local
+	}
+	return e.fsys
+}
+
+// remote reports a mounted non-default filesystem (WSL UNC or SSH),
+// where upload/download/drag-upload actions apply.
+func (e *explorer) remote() bool { return e.fsys != nil }
+
+// --- transfers -------------------------------------------------------------
+
+// xfer is an in-flight or just-finished upload/download, painted in the
+// explorer's footer. Workers write done; the view reads state.
+type xfer struct {
+	label string
+	dst   string // a download's local path — drives open/reveal buttons
+	mu    sync.Mutex
+	done  int64
+	total int64
+	err   string
+	fin   bool
+}
+
+func (x *xfer) add(n int64) {
+	x.mu.Lock()
+	x.done += n
+	x.mu.Unlock()
+}
+func (x *xfer) finish(err error) {
+	x.mu.Lock()
+	if err != nil {
+		x.err = err.Error()
+	}
+	x.fin = true
+	x.mu.Unlock()
+}
+
+func (x *xfer) state() (done, total int64, err string, fin bool) {
+	x.mu.Lock()
+	defer x.mu.Unlock()
+	return x.done, x.total, x.err, x.fin
+}
+
+// progress counts bytes through an io.Copy into a transfer.
+type progressWriter struct {
+	w  io.Writer
+	fn func(int64)
+}
+
+func (p *progressWriter) Write(b []byte) (int, error) {
+	n, err := p.w.Write(b)
+	p.fn(int64(n))
+	return n, err
+}
+
+// countReader counts bytes read for upload progress.
+type countReader struct {
+	r  io.Reader
+	fn func(int64)
+}
+
+func (c *countReader) Read(b []byte) (int, error) {
+	n, err := c.r.Read(b)
+	c.fn(int64(n))
+	return n, err
+}
+
+func (e *explorer) newXfer(label string, total int64) *xfer {
+	t := &xfer{label: label, total: total}
+	e.xferMu.Lock()
+	e.xfers = append(e.xfers, t)
+	e.xferMu.Unlock()
+	return t
+}
+
+func (e *explorer) xfersList() []*xfer {
+	e.xferMu.Lock()
+	defer e.xferMu.Unlock()
+	return append([]*xfer(nil), e.xfers...)
+}
+
+// dropXfer removes one row; clearDone drops every finished one.
+func (e *explorer) dropXfer(x *xfer) {
+	e.xferMu.Lock()
+	defer e.xferMu.Unlock()
+	e.xfers = slices.DeleteFunc(e.xfers, func(t *xfer) bool { return t == x })
+}
+
+func (e *explorer) clearDone() {
+	e.xferMu.Lock()
+	defer e.xferMu.Unlock()
+	e.xfers = slices.DeleteFunc(e.xfers, func(t *xfer) bool {
+		_, _, _, fin := t.state()
+		return fin
+	})
+}
+
+// download saves a remote file locally through the save dialog.
+func (e *explorer) download(ent *filetree.Entry) {
+	fsys, svc := e.fs(), e.svc
+	go func() {
+		dst, err := mygo.Dialog.Save(mygo.SaveDialogOptions{
+			Title:       i18n.T("file_tree.download"),
+			DefaultPath: ent.Name,
+		})
+		if dst == "" || err != nil {
+			return
+		}
+		st, _ := fsys.Stat(ent.Path)
+		t := e.newXfer(i18n.T("gotta.xfer.downloading", ent.Name), st.Size)
+		t.dst = dst
+		f, err := os.Create(dst)
+		if err == nil {
+			err = fsys.ReadTo(ent.Path, &progressWriter{w: f, fn: func(n int64) {
+				t.add(n)
+				svc.Invalidate()
+			}})
+		}
+		cerr := f.Close()
+		if err == nil {
+			err = cerr
+		}
+		t.finish(err)
+		svc.Invalidate()
+	}()
+}
+
+// upload copies local OS paths into dir — the menu's pick, or files
+// dropped from Explorer.
+func (e *explorer) upload(dir string, paths []string) {
+	fsys, svc := e.fs(), e.svc
+	go func() {
+		var total int64
+		var files []string
+		for _, p := range paths {
+			if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+				total += fi.Size()
+				files = append(files, p)
+			}
+		}
+		if len(files) == 0 {
+			return
+		}
+		t := e.newXfer(i18n.T("gotta.xfer.uploading", filepath.Base(files[0])), total)
+		for _, p := range files {
+			f, err := os.Open(p)
+			if err == nil {
+				dst := fsys.Join(dir, filepath.Base(p))
+				err = fsys.WriteFrom(dst, &countReader{r: f, fn: func(n int64) {
+					t.add(n)
+					svc.Invalidate()
+				}})
+				f.Close()
+			}
+			if err != nil {
+				t.finish(err)
+				return
+			}
+		}
+		t.finish(nil)
+		e.postReload(dir)
+	}()
+}
+
+// pickUpload opens the file dialog and uploads the picks into dir.
+func (e *explorer) pickUpload(dir string) {
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Title:    i18n.T("file_tree.upload_files"),
+			Multiple: true,
+		})
+		if err == nil && len(paths) > 0 {
+			e.upload(dir, paths)
+		}
+	}()
+}
+
+// gitRoot walks up from dir to the nearest directory holding .git, in
+// the filesystem's own path syntax (posix trees too — WSL's // UNC
+// paths stat through the local provider).
+func gitRoot(dir string) string { return gitRootFS(vfs.Local, dir) }
+
+func gitRootFS(fsys vfs.FS, dir string) string {
+	d := fsys.Clean(dir)
+	for {
+		if _, err := fsys.Stat(fsys.Join(d, ".git")); err == nil {
+			return d
+		}
+		up := fsys.Dir(d)
+		if up == d {
+			return fsys.Clean(dir)
+		}
+		d = up
+	}
+}
+
+// explorerFor keeps the tree on the focused pane's filesystem — local
+// git root, a WSL distro's UNC root, or an SSH host's remote home — in
+// auto mode; pinned roots stay until the picker switches.
+func (w *Workspace) explorerFor() *explorer {
+	if w.explorer == nil {
+		w.explorer = w.newExplorer()
+	}
+	e := w.explorer
+	if e.auto {
+		w.followFocusedPane(e)
+	} else if e.tree == nil && e.root == "" && e.fsLabel == "" {
+		w.followFocusedPane(e) // never mounted: start on the focused pane once
+	}
+	if e.tree == nil {
+		return e
+	}
+	v := settings.Current().Values()
+	e.tree.ShowHidden = v.EditorShowHiddenFiles
+	e.tree.ShowSizes = v.EditorShowFileSizes
+	e.openIn = func(p string, l, c2 int) { _ = w.OpenPathFS(e.fs(), p, l, c2) }
+	e.cd = func(dir string) { w.cdFocused(dir) }
+	e.tree.Drain()
+	e.stepReveal()
+	e.watchTick()
+	return e
+}
+
+// hcFocusedCWD resolves the herdr terminal behind a focused pane to the
+// folder the explorer should follow. The pane streams through an attach
+// client whose own cwd is gotta's folder, so the shell's cwd has to
+// come from the core's terminal record (or the core account's home).
+// A pane dragged into another tab still knows its terminal, so the
+// owning client is found in the clients' pane maps rather than assumed
+// to be the tab in front.
+func (w *Workspace) hcFocusedCWD(p PaneContent) (*hcUI, string) {
+	if p == nil {
+		return nil, ""
+	}
+	var owner *hcUI
+	addr := ""
+	for _, hu := range w.hcs {
+		if a := hu.ids[p]; a != "" {
+			owner, addr = hu, a
+			break
+		}
+	}
+	if addr == "" {
+		if tp, ok := p.(*termview.Pane); ok {
+			addr = tp.HCTerminal
+		}
+	}
+	if addr == "" {
+		return nil, ""
+	}
+	// Several clients may be open with overlapping short addresses;
+	// the one holding this pane is the one whose core reports its cwd.
+	if owner != nil && owner.sub != nil {
+		if t := owner.sub.Get(addr); t != nil {
+			return owner, hcFollowCWD(owner, termCWD(t))
+		}
+	}
+	for _, hu := range w.hcs {
+		if hu == owner || hu.sub == nil {
+			continue
+		}
+		if t := hu.sub.Get(addr); t != nil {
+			return hu, hcFollowCWD(hu, termCWD(t))
+		}
+	}
+	return nil, ""
+}
+
+// hcFollowCWD is the folder to follow: the core's cwd, or its home
+// before the terminal has reported one.
+func hcFollowCWD(hu *hcUI, cwd string) string {
+	if cwd != "" {
+		return cwd
+	}
+	return hu.home
+}
+
+// sourceFocusedCWD resolves a pane that streams a machine's terminal —
+// a herdr space's pane — to the folder the explorer follows: the
+// source keeps the terminal records the core reports, and the machine's
+// options say which filesystem that folder is on. A pane the source has
+// no record for answers "" and the tree keeps its root: guessing
+// "local" would root a remote machine's pane in this machine's files.
+func (w *Workspace) sourceFocusedCWD(p PaneContent) (*herdrSource, string) {
+	if p == nil {
+		return nil, ""
+	}
+	_, n := w.tabOfPane(p)
+	if n == nil || n.Source == "" {
+		return nil, ""
+	}
+	hs, ok := w.srcs.get(n.Source).(*herdrSource)
+	if !ok {
+		return nil, ""
+	}
+	if t := hs.Terminal(hcPaneAddr(p)); t != nil {
+		return hs, termCWD(t)
+	}
+	return hs, ""
+}
+
+// autoMountSource roots the explorer on a herdr machine's folder. The
+// machine the core runs on decides the filesystem — a distro, an ssh
+// hop, or this machine — the one mount every consumer shares.
+func (w *Workspace) autoMountSource(e *explorer, hs *herdrSource, cwd string) {
+	w.mountSourceFS(e, hs.opts, cwd)
+}
+
+// autoMountHC roots the explorer on a herdr terminal's folder. The core
+// may be local, in a WSL distro, over ssh, or on a machine the local
+// core reaches; each needs its own filesystem, and a WSL cwd under
+// /mnt is really a Windows drive.
+func (w *Workspace) autoMountHC(e *explorer, hu *hcUI, cwd string) {
+	if cwd == "" {
+		return // keep the mounted root until the core says where
+	}
+	w.mountSourceFS(e, hu.opts, cwd)
+}
+
+// mountSourceFS dispatches the shared mount to the explorer's own
+// followers: which filesystem to mount is sourceMount's one answer,
+// how to follow a cwd into it stays the explorer's business.
+func (w *Workspace) mountSourceFS(e *explorer, opts hc.Options, cwd string) {
+	switch m := sourceMount(opts); m.kind {
+	case machineWSL:
+		w.autoMountWSLCWD(e, m.host, cwd)
+	case machineSSH:
+		// A core on another machine: its name is usually an ssh target
+		// too. When it is not, the failed mount is shown instead of a
+		// tree this machine cannot read.
+		w.autoMountSSH(e, m.host, nil, cwd, nil)
+	default:
+		w.autoMountHCLocal(e, cwd)
+	}
+}
+
+// autoMountHCLocal maps a local core's cwd onto this machine: a
+// /mnt/<drive>/… path is the Windows drive that WSL mounts it as.
+func (w *Workspace) autoMountHCLocal(e *explorer, cwd string) {
+	if drive, rest, ok := mntDrive(cwd); ok {
+		w.autoLocalRoot(e, drive+`:\`+rest)
+		return
+	}
+	w.autoLocalRoot(e, filepath.FromSlash(cwd))
+}
+
+// followFocusedPane roots the auto explorer on the focused leaf:
+// an ssh tab's remote home, a wsl shell's distro, a herdr terminal's
+// cwd, the active file's filesystem when an editor has the focus,
+// else the local git root.
+func (w *Workspace) followFocusedPane(e *explorer) {
+	if tp := w.focusedTerm(); tp != nil {
+		// A pane of a herdr space streams a machine's terminal: the
+		// source, not this window's session, knows where it stands.
+		if hs, cwd := w.sourceFocusedCWD(tp); hs != nil {
+			if cwd == "" {
+				return // the machine has not reported one: keep the root
+			}
+			w.autoMountSource(e, hs, cwd)
+			return
+		}
+		// A herdr pane is an attach client: its session's cwd is
+		// gotta's own folder, not the shell's. The core reports the
+		// real one, and the client knows which filesystem it lives on.
+		if hu, cwd := w.hcFocusedCWD(tp); hu != nil {
+			w.autoMountHC(e, hu, cwd)
+			return
+		}
+		if ih := tp.Sess.InlineSSH(); ih != nil {
+			var cur *vfs.SSHFS
+			if tp.Sess.SSHFS != nil && tp.Sess.SSHFS.Host == ih.Host {
+				cur = tp.Sess.SSHFS
+			}
+			w.autoMountSSH(e, ih.Host, ih.Args, tp.Sess.CWD(), cur)
+			return
+		}
+		if tp.Sess.SSHHost != "" {
+			w.autoMountSSH(e, tp.Sess.SSHHost, tp.Sess.SSHArgs, tp.Sess.CWD(), tp.Sess.SSHFS)
+			return
+		}
+		if d, ok := strings.CutPrefix(tp.Sess.ShellID(), "wsl:"); ok {
+			w.autoMountWSL(e, tp.Sess, d)
+			return
+		}
+		w.autoLocal(e)
+		return
+	}
+	if ep := w.focusedEditor(); ep != nil {
+		w.autoMountEditor(e, ep)
+		return
+	}
+	// Non-pane leaves (settings…) keep the mounted root — focusing a
+	// settings tab must not snap the tree back to local and force a
+	// reconnect when a remote pane regains focus.
+	if t := w.ActiveTab(); t != nil && t.Focused != nil && t.Focused.Leaf != nil {
+		return
+	}
+	w.autoLocal(e)
+}
+
+// newTree roots a fresh tree; async directory loads invalidate the UI
+// so lazy expansion and reveals actually repaint.
+func (e *explorer) newTree(fsys vfs.FS, root string) {
+	e.root = fsys.Clean(root)
+	e.tree = filetree.NewFS(fsys, e.root)
+	svc := e.svc // snapshot on the UI thread: OnLoad fires on a worker
+	e.tree.OnLoad = func() { svc.Invalidate() }
+	e.tree.Expand(e.root)
+}
+
+// askReveal queues a path for the auto-follow reveal — run only when
+// it changed so a user's own selection isn't pinned every frame.
+func (e *explorer) askReveal(path string) {
+	if path != e.lastReveal {
+		e.reveal = path
+		e.lastReveal = path
+	}
+}
+
+// stepReveal walks the expansion one level closer to e.reveal per
+// frame, then selects it — how a cd or an opened file surfaces in a
+// lazily-loaded tree.
+func (e *explorer) stepReveal() {
+	if e.reveal == "" || e.tree == nil {
+		return
+	}
+	fsys := e.fs()
+	target := fsys.Clean(e.reveal)
+	var chain []string
+	for d := target; ; {
+		chain = append(chain, d)
+		if d == e.root {
+			break
+		}
+		if up := fsys.Dir(d); up != d {
+			d = up
+		} else {
+			e.reveal = "" // outside the root: nothing to reveal
+			return
+		}
+	}
+	for i := len(chain) - 1; i >= 0; i-- {
+		ent := e.tree.Entry(chain[i])
+		if ent == nil {
+			if i+1 < len(chain) {
+				e.tree.Expand(chain[i+1]) // its parent discovers it
+			}
+			return
+		}
+		if ent.Dir && !ent.Loaded {
+			e.tree.Expand(chain[i])
+			return
+		}
+	}
+	e.selPath = target
+	e.reveal = ""
+}
+
+// autoMountEditor follows an editor pane: a local file's tree roots at
+// its directory like a shell cwd; a remote file keeps the remote tree
+// it was opened from (same fs instance) or mounts its own directory,
+// so focusing the editor never snaps the explorer back to local.
+func (w *Workspace) autoMountEditor(e *explorer, ep *editorpane.Pane) {
+	f := ep.Active()
+	if f == nil {
+		w.autoLocal(e)
+		return
+	}
+	fsys := f.FS
+	if fsys == nil || fsys == vfs.Local {
+		w.autoLocalRoot(e, filepath.Dir(f.Path))
+		e.askReveal(f.Path)
+		return
+	}
+	if e.fsys == fsys && e.tree != nil {
+		e.askReveal(f.Path)
+		return // the file's own tree — keep its root
+	}
+	e.fsys = fsys
+	e.sshBackend, e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = nil, "", nil, ""
+	e.fsLabel, e.mountErr = "remote", ""
+	if sh, ok := fsys.(*vfs.SSHFS); ok {
+		e.fsLabel = "ssh:" + sh.Host
+		e.sshBackend = sh.Backend
+	} else if fsys.Local() {
+		e.fsLabel = ""
+	}
+	e.newTree(fsys, fsys.Dir(f.Path))
+	e.askReveal(f.Path)
+}
+
+func (w *Workspace) autoLocal(e *explorer) {
+	w.autoLocalRoot(e, w.focusedCWD())
+}
+
+// autoMountSSH follows an ssh context — a dedicated pane or a nested
+// ssh inside a local one. When the pane (or workspace pool) already owns
+// a shared SSH connection, the explorer waits for that connection to
+// finish authenticating and mounts directly over it (zero second
+// connection, works with password / 2FA / passphrase auth). When no
+// shared connection exists yet (inline ssh inside a local shell, or a
+// manual pick), it tries one silent key/agent dial and offers an
+// interactive password button if authentication is required.
+func (w *Workspace) autoMountSSH(e *explorer, host string, args []string, cwd string, sessFS *vfs.SSHFS) {
+	if host == "" {
+		return
+	}
+	key := "ssh:" + host
+	sharedFS := w.sshFSFor(host, args, sessFS)
+	var sharedBackend vfs.SSHBackend
+	if sharedFS != nil {
+		sharedBackend = sharedFS.Backend
+	}
+	if sharedBackend != nil && e.sshAuthHost == host && e.fsLabel == key {
+		// A shared client appeared (e.g. from another tab or auth dialog):
+		// clear the auth prompt and mount on it below.
+		e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = "", nil, ""
+	}
+	needMount := e.fsLabel != key || (sharedBackend != nil && e.sshBackend != sharedBackend)
+	if needMount {
+		e.sshProbeSeq++
+		seq := e.sshProbeSeq
+		e.fsys, e.root, e.tree = nil, "", nil
+		e.fsLabel, e.mountErr = key, ""
+		e.sshBackend = sharedBackend
+		e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = "", nil, ""
+
+		if sharedFS != nil && sharedBackend != nil {
+			go w.probeSharedSSH(e, seq, key, sharedFS, cwd)
+		} else if sessFS != nil && sessFS.Backend != nil {
+			// The focused SSH pane's own connection already failed or closed
+			// and no live pooled connection exists: surface its state instead
+			// of silently opening another connection behind its back.
+			if err := sessFS.Backend.Err(); err != nil {
+				if errors.Is(err, sshconn.ErrCanceled) {
+					e.mountErr = i18n.T("gotta.explorer.ssh_canceled")
+				} else {
+					e.mountErr = err.Error()
+				}
+			} else {
+				e.mountErr = i18n.T("gotta.explorer.ssh_canceled")
+			}
+		} else {
+			go w.probeSilentSSH(e, seq, key, host, append([]string(nil), args...), cwd)
+		}
+	}
+	fsys, _ := e.fsys.(*vfs.SSHFS)
+	if fsys == nil {
+		if e.sshAuthHost != "" && strings.HasPrefix(cwd, "/") {
+			e.sshAuthCWD = cwd
+		}
+		return
+	}
+	if strings.HasPrefix(cwd, "/") {
+		e.sshFollow(fsys, cwd)
+	}
+}
+
+func (w *Workspace) probeSharedSSH(e *explorer, seq uint64, key string, fsys *vfs.SSHFS, initialCWD string) {
+	b := fsys.Backend
+	<-b.Ready()
+	if err := b.Err(); err != nil {
+		w.post(func() {
+			if e.sshProbeSeq != seq || e.fsLabel != key {
+				return
+			}
+			if errors.Is(err, sshconn.ErrCanceled) {
+				e.mountErr = i18n.T("gotta.explorer.ssh_canceled")
+			} else {
+				e.mountErr = err.Error()
+			}
+			w.changed()
+		})
+		return
+	}
+	home, err := fsys.Home()
+	w.post(func() {
+		if e.sshProbeSeq != seq || e.fsLabel != key {
+			return
+		}
+		if err != nil {
+			e.mountErr = err.Error()
+			w.changed()
+			return
+		}
+		e.fsys = fsys
+		e.sshBackend = b
+		e.mountErr = ""
+		root := home
+		if strings.HasPrefix(initialCWD, "/") {
+			root = fsys.Clean(initialCWD)
+		}
+		if e.tree == nil {
+			e.newTree(fsys, root)
+		}
+		if strings.HasPrefix(initialCWD, "/") {
+			e.askReveal(initialCWD)
+		}
+		w.changed()
+	})
+}
+
+func (w *Workspace) probeSilentSSH(e *explorer, seq uint64, key, host string, args []string, initialCWD string) {
+	client := sshconn.NewClient(host, sshPath(), args)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	err := client.Dial(ctx, nil)
+	cancel()
+	if err != nil {
+		_ = client.Close()
+		authNeeded := errors.Is(err, sshconn.ErrAuthRequired) || errors.Is(err, sshconn.ErrHostKeyUnknown)
+		w.post(func() {
+			if e.sshProbeSeq != seq || e.fsLabel != key {
+				return
+			}
+			if authNeeded {
+				e.mountErr = i18n.T("gotta.explorer.ssh_auth_needed")
+				e.sshAuthHost = host
+				e.sshAuthArgs = args
+				e.sshAuthCWD = initialCWD
+			} else {
+				e.mountErr = err.Error()
+			}
+			w.changed()
+		})
+		return
+	}
+	fsys := vfs.NewSSHWithBackend(host, args, client)
+	home, herr := fsys.Home()
+	if herr != nil {
+		_ = client.Close()
+		w.post(func() {
+			if e.sshProbeSeq != seq || e.fsLabel != key {
+				return
+			}
+			e.mountErr = herr.Error()
+			w.changed()
+		})
+		return
+	}
+	w.pool().Register(client)
+	w.post(func() {
+		if e.sshProbeSeq != seq || e.fsLabel != key {
+			w.pruneSSHClients()
+			return
+		}
+		e.fsys = fsys
+		e.sshBackend = client
+		e.mountErr = ""
+		e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = "", nil, ""
+		if tp := w.focusedTerm(); tp != nil && tp.Sess != nil {
+			if ih := tp.Sess.InlineSSH(); ih != nil && ih.Host == host {
+				tp.Sess.SSHFS = fsys
+			}
+		}
+		root := home
+		if strings.HasPrefix(initialCWD, "/") {
+			root = fsys.Clean(initialCWD)
+		}
+		if e.tree == nil {
+			e.newTree(fsys, root)
+		}
+		if strings.HasPrefix(initialCWD, "/") {
+			e.askReveal(initialCWD)
+		}
+		w.changed()
+	})
+}
+
+// sshFollow tracks the remote cwd: reveal inside the mounted root,
+// remount when the shell cds out of it.
+func (e *explorer) sshFollow(fsys vfs.FS, cwd string) {
+	root := fsys.Clean(cwd)
+	inside := e.tree != nil && (root == e.root || strings.HasPrefix(root, e.root+"/"))
+	if !inside {
+		e.newTree(fsys, root)
+	}
+	e.askReveal(cwd)
+}
+
+// autoMountWSL follows a wsl pane: the tree roots at the session's
+// reported cwd (or the distro root when unreported) through
+// //wsl.localhost. A cwd under /mnt/<drive> maps back to the Windows
+// drive — the UNC provider denies /mnt and the files are local anyway.
+func (w *Workspace) autoMountWSL(e *explorer, s *session.Session, d string) {
+	w.autoMountWSLCWD(e, d, s.CWD())
+}
+
+// autoMountWSLCWD is the same with a cwd supplied by a herdr core: an
+// attach pane's own session reports gotta's folder, so the shell's cwd
+// has to come from the terminal record.
+func (w *Workspace) autoMountWSLCWD(e *explorer, d, cwd string) {
+	if drive, rest, ok := mntDrive(cwd); ok {
+		w.autoLocalRoot(e, drive+`:\`+rest)
+		return
+	}
+	fsys := vfs.Posix
+	base := "//wsl.localhost/" + d
+	if _, err := os.Stat(base); err != nil {
+		base = "//wsl$/" + d
+	}
+	root := base
+	if strings.HasPrefix(cwd, "/") {
+		cwdDir := fsys.Join(base, strings.TrimPrefix(cwd, "/"))
+		root = gitRootFS(fsys, cwdDir)
+		key := "wsl:" + d
+		if e.fsLabel != key || e.root != root || e.tree == nil {
+			e.fsys, e.fsLabel, e.mountErr = fsys, key, ""
+			e.sshBackend, e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = nil, "", nil, ""
+			e.newTree(fsys, root)
+		}
+		e.askReveal(cwdDir)
+		return
+	}
+	key := "wsl:" + d
+	if e.fsLabel != key || e.root != root || e.tree == nil {
+		e.fsys, e.fsLabel, e.mountErr = fsys, key, ""
+		e.sshBackend, e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = nil, "", nil, ""
+		e.newTree(fsys, root)
+	}
+}
+
+// mntDrive maps a /mnt/<drive>/path cwd to its Windows drive letter and
+// backslash path; non-/mnt paths and bare "/mnt" return false.
+func mntDrive(cwd string) (string, string, bool) {
+	if len(cwd) < 7 || !strings.HasPrefix(cwd, "/mnt/") {
+		return "", "", false
+	}
+	rest := cwd[5:]
+	if rest[1] != '/' {
+		return "", "", false
+	}
+	return strings.ToUpper(rest[:1]), strings.ReplaceAll(rest[2:], "/", `\`), true
+}
+
+// autoLocalRoot mounts the local tree at dir's git root and reveals
+// dir inside it — the tree follows the shell's cd.
+func (w *Workspace) autoLocalRoot(e *explorer, dir string) {
+	e.fsys, e.fsLabel, e.mountErr = nil, "", ""
+	e.sshBackend, e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = nil, "", nil, ""
+	root := gitRoot(dir)
+	if root != e.root || e.tree == nil {
+		e.newTree(vfs.Local, root)
+	}
+	e.askReveal(dir)
+}
+
+// mountExplorerTree roots the explorer on a chosen filesystem: WSL's
+// UNC (local fs) or an SSH host's remote dir.
+func (w *Workspace) mountExplorerTree(fsys vfs.FS, root, label string) {
+	e := w.explorer
+	if e == nil {
+		e = w.newExplorer()
+		w.explorer = e
+	}
+	e.sshProbeSeq++
+	e.auto, e.fsys, e.fsLabel, e.mountErr = false, fsys, label, ""
+	e.sshBackend, e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = nil, "", nil, ""
+	if sh, ok := fsys.(*vfs.SSHFS); ok {
+		e.sshBackend = sh.Backend
+	}
+	e.newTree(fsys, root)
+	w.changed()
+}
+
+// mountTypedPath mounts a path the user typed: //wsl… or other UNC
+// spellings go through Posix fs (keeps //), anything else is local.
+func (w *Workspace) mountTypedPath(p string) {
+	if p == "" {
+		return
+	}
+	if strings.HasPrefix(p, "//") || strings.HasPrefix(p, `\`) {
+		w.mountExplorerTree(vfs.Posix, p, "")
+		return
+	}
+	w.mountExplorerTree(vfs.Local, filepath.FromSlash(p), "")
+}
+
+// mountSSH mounts host's remote home in the explorer, reusing any live
+// shared SSH connection for host first, or offering password auth if
+// silent key/agent authentication fails.
+func (w *Workspace) mountSSH(host string) {
+	e := w.explorer
+	if e == nil {
+		e = w.newExplorer()
+		w.explorer = e
+	}
+	e.auto = false
+	e.fsLabel = ""
+	e.sshBackend = nil
+	w.autoMountSSH(e, host, nil, "", nil)
+	w.changed()
+}
+
+// cdFocused types cd into the focused terminal pane.
+func (w *Workspace) cdFocused(dir string) {
+	t := w.ActiveTab()
+	if t == nil || t.Focused == nil {
+		return
+	}
+	tp, ok := t.Focused.Leaf.(*termview.Pane)
+	if !ok || tp.Sess == nil {
+		return
+	}
+	if hu, _ := w.hcFocusedCWD(tp); hu != nil {
+		// A herdr pane is a raw attach client: Submit builds a shell
+		// block, which raw sessions ignore. Writing to the pty goes
+		// through hc attach into the core's own shell.
+		tp.Sess.SendInput([]byte("cd " + shellQuote(hcCDPath(hu, dir)) + "\r"))
+		return
+	}
+	tp.Sess.Submit("cd " + shellQuote(dir))
+}
+
+// hcCDPath turns a path the explorer can read into one the herdr shell
+// can cd to. A WSL distro sees /mnt/<drive> and its UNC root as /…;
+// an ssh core already uses posix paths; a local core wants its Windows
+// path unchanged.
+func hcCDPath(hu *hcUI, dir string) string {
+	if hu == nil || hu.opts.Wsl == "" {
+		return dir
+	}
+	d := hu.opts.Wsl
+	p := strings.ReplaceAll(dir, `\`, "/")
+	for _, prefix := range []string{"//wsl.localhost/" + d + "/", "//wsl$/" + d + "/"} {
+		if rest, ok := strings.CutPrefix(p, prefix); ok {
+			return "/" + rest
+		}
+	}
+	if len(dir) > 2 && dir[1] == ':' {
+		return "/mnt/" + strings.ToLower(dir[:1]) + "/" +
+			strings.ReplaceAll(strings.TrimLeft(dir[2:], `\/`), `\`, "/")
+	}
+	return dir
+}
+
+func shellQuote(p string) string {
+	if strings.ContainsAny(p, " 	'") {
+		return "'" + strings.ReplaceAll(p, "'", "''") + "'"
+	}
+	return p
+}
+
+// focusedCWD is the cwd of the active tab's focused leaf (fallback ".").
+func (w *Workspace) focusedCWD() string {
+	if t := w.ActiveTab(); t != nil && t.Focused != nil && t.Focused.Leaf != nil {
+		if cwd := t.Focused.Leaf.CWD(); cwd != "" {
+			return cwd
+		}
+	}
+	if d, err := os.Getwd(); err == nil {
+		return d
+	}
+	return "."
+}
+
+// watchTick polls loaded directories' mtimes about once a second; a
+// changed directory reloads, picking up file creates/deletes/renames.
+// Remote trees skip it: a stat per dir is an ssh call each.
+func (e *explorer) watchTick() {
+	if e.tree == nil || !e.fs().Local() || time.Since(e.mtimes["_tick"]) < time.Second {
+		return
+	}
+	e.mtimes["_tick"] = time.Now()
+	for _, ent := range e.tree.Visible() {
+		if !ent.Dir || !ent.Loaded {
+			continue
+		}
+		fi, err := os.Stat(ent.Path)
+		if err != nil {
+			continue
+		}
+		if last, ok := e.mtimes[ent.Path]; ok && !fi.ModTime().Equal(last) {
+			e.tree.ReloadPath(ent.Path)
+		}
+		e.mtimes[ent.Path] = fi.ModTime()
+	}
+}
+
+// view renders the explorer column: header with the root picker, rows
+// with icons and indent, italic dimmed ignored files, context menu.
+func (w *Workspace) explorerView(c *ui.Context, u *ui.Theme) ui.Element {
+	e := w.explorerFor()
+	e.svc = c.Services()
+	rootName := e.fsLabel
+	if rootName == "" {
+		rootName = e.fs().Base(e.root)
+	}
+	box := ui.Box(c).Fill().Clip()
+	return box.Background(box.AnimateColor("bg", u.Surface, easeTheme)).Children(func() {
+		ui.Column(c).Fill().Children(func() {
+			ui.Row(c).Padding(8, 10).AlignItems(ui.Center).Children(func() {
+				if e.width < 8 {
+					ui.Icon(c, icons.FolderOpen).Size(14, 14).TextColor(u.TextMuted).Grow(1)
+				} else {
+					ui.Text(c, i18n.T("gotta.explorer.title")).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge)).Bold().SingleLine().Grow(1)
+				}
+				// The root picker: a bordered chip drops the menu.
+				// Auto-follow owns the root, so it's disabled then.
+				pick := ui.Row(c).AlignItems(ui.Center).Gap(4).Padding(3, 7).Radius(4).Border(1, theme.ChromeDivider(u))
+				if pick.Hovered() && !e.auto {
+					pick = pick.Background(ui.Hex("#2a2a30"))
+				}
+				pick = pick.Children(func() {
+					ui.Text(c, rootName).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine()
+					ui.Icon(c, icons.ChevDown).Size(11, 11).TextColor(u.TextMuted)
+				}).PopoverMenuButton(w.explorerRootMenu)
+				if e.auto {
+					pick = pick.Disabled(true).Tooltip(i18n.T("gotta.explorer.root_auto"))
+				} else {
+					pick = pick.Cursor(ui.CursorPointer)
+				}
+				// One glyph for both syncs: left-click mounts the
+				// focused pane once, right-click toggles auto-follow
+				// (persisted); its color shows the mode.
+				syncCol := u.TextMuted
+				if e.auto {
+					syncCol = u.Accent
+				}
+				sy := ui.Row(c).AlignItems(ui.Center).Padding(2).Radius(3)
+				if sy.Hovered() {
+					sy = sy.Background(ui.Hex("#2a2a30"))
+				}
+				sy.Children(func() {
+					ui.Icon(c, icons.Locate).Size(12, 12).TextColor(syncCol)
+				}).Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.explorer.sync_hint")).
+					HandleInput(func(ev ui.InputEvent) bool {
+						if ev.Kind != ui.InputPointerDown {
+							return false
+						}
+						switch ev.Button {
+						case 0:
+							w.followFocusedPane(e)
+						case 1:
+							e.auto = !e.auto
+							settings.Current().Set(func(v *settings.Values) { v.ExplorerAutoSync = e.auto })
+							if e.auto {
+								w.followFocusedPane(e)
+							}
+						}
+						w.changed()
+						return true
+					})
+			})
+			scr := ui.Scroll(c).Grow(1).ClipY()
+			if e.remote() {
+				// Files dropped on empty space upload into the root.
+				if files := scr.DroppedFiles(); len(files) > 0 {
+					e.upload(e.root, files)
+				}
+			}
+			scr.Children(func() {
+				ui.Column(c).Children(func() {
+					if e.tree == nil && e.fsLabel != "" {
+						msg := e.mountErr
+						if msg == "" {
+							msg = i18n.T("gotta.explorer.remote_loading")
+						}
+						ui.Column(c).Gap(8).Padding(8, 12).Children(func() {
+							ui.Text(c, msg).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeItem))
+							if e.sshAuthHost != "" {
+								host, args, cwd := e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD
+								if ui.PrimaryButton(c, i18n.T("gotta.explorer.ssh_enter_pw")).Clicked() {
+									w.openSSHAuthDialog(host, args, cwd)
+								}
+							} else if e.mountErr != "" && strings.HasPrefix(e.fsLabel, "ssh:") {
+								if ui.Button(c, i18n.T("gotta.explorer.ssh_retry")).Clicked() {
+									host := strings.TrimPrefix(e.fsLabel, "ssh:")
+									e.fsLabel = ""
+									e.sshBackend = nil
+									if e.auto {
+										w.followFocusedPane(e)
+									} else {
+										w.mountSSH(host)
+									}
+									w.changed()
+								}
+							}
+						})
+					}
+					w.explorerRows(c, u, e)
+				})
+			})
+			// Blank space in the list carries the root's menu — trees
+			// that skip the fs watch (remote) still get a manual
+			// Refresh there. Rows' own menus win on row hits.
+			if e.tree != nil {
+				scr.PopoverMenu(func(m *ui.Menu) {
+					if root := e.tree.Entry(e.root); root != nil {
+						e.selPath = root.Path
+						w.explorerMenu(m, root, e)
+					}
+				})
+			}
+			if xs := e.xfersList(); len(xs) > 0 {
+				w.xferRows(c, u, e, xs)
+			}
+		})
+	})
+}
+
+// xferRows paints the transfer list: per-row progress and, once a
+// download lands, open / open-location icons. The trash clears rows
+// that finished.
+func (w *Workspace) xferRows(c *ui.Context, u *ui.Theme, e *explorer, xs []*xfer) {
+	anyDone := false
+	for _, t := range xs {
+		if _, _, _, fin := t.state(); fin {
+			anyDone = true
+		}
+	}
+	ui.Column(c).FillWidth().Padding(6, 10).Children(func() {
+		if anyDone {
+			ui.Row(c).AlignItems(ui.Center).Children(func() {
+				ui.Spacer(c)
+				ui.Icon(c, icons.Trash).Size(11, 11).TextColor(u.TextMuted).
+					Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.xfer.clear")).
+					OnClick(e.clearDone)
+			})
+		}
+		for _, t := range xs {
+			w.xferRow(c, u, e, t)
+		}
+	})
+}
+
+// xferRow paints one transfer: label, a proportional progress bar and
+// bytes/percent, the error, or its done-state action icons.
+func (w *Workspace) xferRow(c *ui.Context, u *ui.Theme, e *explorer, t *xfer) {
+	done, total, err, fin := t.state()
+	ui.Column(c).FillWidth().Children(func() {
+		ui.Row(c).AlignItems(ui.Center).Gap(6).Children(func() {
+			ui.Text(c, t.label).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted).Grow(1).SingleLine()
+			switch {
+			case err != "":
+				ui.Text(c, err).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(ui.Hex("#e06c75")).SingleLine()
+			case !fin && total > 0:
+				ui.Text(c, fmt.Sprintf("%s/%s  %d%%", humanSize(done), humanSize(total), done*100/max(total, 1))).
+					FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted).SingleLine()
+			}
+			if fin {
+				ico := func(svg *ui.SVG, tip string, fn func()) {
+					ui.Icon(c, svg).Size(13, 13).TextColor(u.TextMuted).
+						Cursor(ui.CursorPointer).Tooltip(tip).OnClick(fn)
+				}
+				if t.dst != "" && err == "" {
+					ico(icons.File, i18n.T("gotta.xfer.open"), func() { openPath(t.dst) })
+					ico(icons.FolderOpen, i18n.T("gotta.xfer.open_location"), func() { reveal(t.dst) })
+				}
+				ico(icons.Close, i18n.T("gotta.xfer.dismiss"), func() { e.dropXfer(t) })
+			}
+		})
+		frac := float32(1)
+		if total > 0 && !fin {
+			frac = float32(done) / float32(total)
+			if frac > 1 {
+				frac = 1
+			}
+		}
+		if err != "" {
+			frac = 1
+		}
+		ui.Row(c).FillWidth().Height(3).Margin(4, 0, 0, 0).Children(func() {
+			barBg := u.Accent
+			if err != "" {
+				barBg = ui.Hex("#e06c75")
+			}
+			ui.Box(c).Height(3).Grow(frac).Background(barBg)
+			ui.Box(c).Height(3).Grow(1 - frac).Background(u.Border)
+		})
+	})
+}
+
+// explorerRootMenu picks the tree's filesystem: this machine's cwd
+// (auto), a WSL distro's UNC root, or an SSH host's remote home.
+func (w *Workspace) explorerRootMenu(m *ui.Menu) {
+	e := w.explorerFor()
+	if item := m.Item(i18n.T("gotta.explorer.goto_path")); item.Chosen() {
+		w.promptText(i18n.T("gotta.explorer.goto_path"), `D:\dir, //wsl.localhost/Ubuntu/home, /home`, i18n.T("gotta.explorer.go"), func(p string) {
+			w.mountTypedPath(strings.TrimSpace(p))
+		})
+	}
+	m.Separator()
+	if item := m.Item(i18n.T("gotta.explorer.this_machine")); item.Chosen() {
+		if e != nil {
+			e.fsys, e.fsLabel = nil, ""
+			e.root, e.tree = "", nil
+			w.autoLocal(e)
+			w.changed()
+		}
+	}
+	var wsled []string
+	for _, sh := range shell.Available() {
+		if d, ok := strings.CutPrefix(sh.ID, "wsl:"); ok {
+			wsled = append(wsled, d)
+		}
+	}
+	hosts := sshconfig.Hosts(sshconfig.ConfigFile())
+	if len(wsled) > 0 || len(hosts) > 0 {
+		m.Separator()
+	}
+	for _, d := range wsled {
+		d := d
+		if m.Item("WSL  " + d).Chosen() {
+			// //wsl.localhost resolves where \\wsl.localhost can't:
+			// Go rewrites a leading \\ into a \\?\UNC\ name the wsl
+			// pseudo-provider doesn't know (vfs.PosixFS documents it).
+			root := "//wsl.localhost/" + d
+			if _, err := os.Stat(root); err != nil {
+				root = "//wsl$/" + d
+			}
+			w.mountExplorerTree(vfs.Posix, root, "wsl:"+d)
+		}
+	}
+	for _, h := range hosts {
+		h := h
+		if m.Item("SSH  " + h.Alias).Chosen() {
+			w.mountSSH(h.Alias)
+		}
+	}
+}
+
+func (w *Workspace) explorerRows(c *ui.Context, u *ui.Theme, e *explorer) {
+	if e.tree == nil {
+		return
+	}
+	// The ".." row re-roots the tree one level up — a click means a
+	// manual mount, so it also leaves auto-follow mode.
+	if e.root != "" {
+		if parent := e.fs().Dir(e.root); parent != "" && parent != e.root {
+			row := ui.Row(c).Gap(6).Padding(3, 8).PaddingStart(8).AlignItems(ui.Center)
+			if row.Hovered() {
+				row = row.Background(u.Accent.Alpha(0.10))
+			}
+			row.Children(func() {
+				ui.Icon(c, icons.FolderOpen).Size(14, 14).TextColor(u.TextMuted)
+				ui.Text(c, "..").TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeItem)).SingleLine()
+			}).OnClick(func() {
+				w.mountExplorerTree(e.fs(), parent, e.fsLabel)
+			})
+		}
+	}
+	entries := e.tree.Visible()
+	for _, ent := range entries {
+		ent := ent
+		if ent.Path == e.tree.Root && len(entries) > 1 {
+			continue // the root's own row is the header
+		}
+		depth := e.tree.DepthOf(ent)
+		row := ui.Row(c).Gap(6).Padding(3, 8).PaddingStart(8 + float32(depth)*14).
+			AlignItems(ui.Center)
+		bg := u.Accent.Alpha(0)
+		if ent.Path == e.selPath {
+			bg = u.Accent.Alpha(0.15)
+		}
+		row = row.Background(row.AnimateColor("sel", bg, ui.Animation{Duration: 100 * time.Millisecond}))
+		if e.remote() && ent.Dir {
+			// Files dragged in from Explorer upload into this directory.
+			if files := row.DroppedFiles(); len(files) > 0 {
+				e.upload(ent.Path, files)
+			}
+			if row.FileDragOver() {
+				row = row.Background(u.Accent.Alpha(0.22))
+			}
+		}
+		e.rowContent(c, row, u, ent)
+		row.OnClick(func() {
+			e.selPath = ent.Path
+			if ent.Dir {
+				if ent.Loaded {
+					e.tree.Collapse(ent.Path)
+				} else {
+					e.tree.Expand(ent.Path)
+				}
+				w.changed()
+				return
+			}
+			if e.openIn != nil {
+				e.openIn(ent.Path, 0, 0)
+			}
+			w.changed()
+		})
+		// A right-click selects the row first, then opens its menu —
+		// actions read selPath/the clicked row as one.
+		row.PopoverMenu(func(m *ui.Menu) {
+			e.selPath = ent.Path
+			w.explorerMenu(m, ent, e)
+		})
+	}
+}
+
+func (e *explorer) rowContent(c *ui.Context, row ui.Element, u *ui.Theme, ent *filetree.Entry) {
+	row.Children(func() {
+		if e.rename == ent {
+			ui.TextInput(c, &e.renBuf).OnSubmit(func() { e.finishRename() })
+			return
+		}
+		svg, colored := icons.ForFile(ent.Path, ent.Dir, ent.Loaded)
+		if ent.Dir {
+			mark := "▸"
+			if ent.Loaded {
+				mark = "▾"
+			}
+			ui.Text(c, mark).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge)).Width(12)
+		} else {
+			ui.Text(c, " ").Width(12)
+		}
+		if colored {
+			ui.Image(c, svg).Width(15).Height(15)
+		} else {
+			ui.Icon(c, svg).Width(15).TextColor(u.TextMuted)
+		}
+		if ent.Dir {
+			ui.Text(c, ent.Name).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeItem)).SingleLine().Grow(1)
+			return
+		}
+		t := ui.Text(c, ent.Name).FontSize(fonts.Scale(fonts.SizeItem)).SingleLine().Grow(1)
+		if ent.Ignored {
+			t = t.TextColor(u.TextMuted).Italic()
+		} else {
+			t = t.TextColor(u.Text)
+		}
+		if e.tree.ShowSizes {
+			ui.Text(c, humanSize(ent.Size)).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge))
+		}
+	})
+}
+
+// explorerMenu is Warp's file-tree context menu (file_tree/view.rs):
+// files get Open/Open in New Pane; dirs get New File/Folder and cd to
+// directory; everything gets copy paths, reveal, rename, delete.
+func (w *Workspace) explorerMenu(m *ui.Menu, ent *filetree.Entry, e *explorer) {
+	if !ent.Dir {
+		if m.Item(i18n.T("file_tree.open_file")).Chosen() {
+			e.openIn(ent.Path, 0, 0)
+		}
+		if m.Item(i18n.T("file_tree.open_in_new_pane")).Chosen() {
+			w.OpenPathSplitFS(e.fs(), ent.Path)
+		}
+		if e.remote() {
+			if m.Item(i18n.T("file_tree.download")).Chosen() {
+				e.download(ent)
+			}
+		}
+	} else {
+		if m.Item(i18n.T("file_tree.new_file")).Chosen() {
+			e.newUnder(ent.Path, false, w)
+		}
+		if m.Item(i18n.T("file_tree.new_folder")).Chosen() {
+			e.newUnder(ent.Path, true, w)
+		}
+		if e.remote() {
+			if m.Item(i18n.T("file_tree.upload_files")).Chosen() {
+				e.pickUpload(ent.Path)
+			}
+		}
+		if e.fs().Local() {
+			if m.Item(i18n.T("file_tree.cd_to_directory")).Chosen() && e.cd != nil {
+				e.cd(ent.Path)
+			}
+		}
+		if m.Item(i18n.T("file_tree.refresh")).Chosen() && e.tree != nil {
+			e.tree.ReloadPath(ent.Path)
+		}
+	}
+	m.Separator()
+	if m.Item(i18n.T("terminal.menu.copy_path")).Chosen() {
+		e.svc.WriteClipboard(ent.Path)
+	}
+	if m.Item(i18n.T("file_tree.copy_relative_path")).Chosen() {
+		e.svc.WriteClipboard(relPathFS(e.fs(), e.root, ent.Path))
+	}
+	if e.fs().Local() {
+		if m.Item(i18n.T("file_tree.reveal_explorer")).Chosen() {
+			reveal(ent.Path)
+		}
+	}
+	m.Separator()
+	if m.Item(i18n.T("file_tree.rename")).Chosen() {
+		e.rename, e.renBuf = ent, ent.Name
+		w.changed()
+	}
+	if m.Item(i18n.T("file_tree.delete")).Chosen() {
+		w.askClose("Delete?", fmt.Sprintf(" “%s” can't be undone.", ent.Name), "Delete", 1, func() {
+			fsys := e.fs()
+			go func() {
+				_ = fsys.Remove(ent.Path)
+				e.postReload(fsys.Dir(ent.Path))
+			}()
+		})
+	}
+}
+
+func (e *explorer) finishRename() {
+	if e.rename == nil {
+		return
+	}
+	old, name := e.rename, strings.TrimSpace(e.renBuf)
+	e.rename = nil
+	if name != "" && name != old.Name {
+		fsys := e.fs()
+		go func() {
+			_ = fsys.Rename(old.Path, fsys.Join(fsys.Dir(old.Path), name))
+			e.postReload(fsys.Dir(old.Path))
+		}()
+	}
+}
+
+// postReload reloads a tree dir on the UI thread after mutations done
+// in a goroutine (remote ops are ssh calls — never on the UI thread).
+func (e *explorer) postReload(dir string) {
+	e.ws.post(func() {
+		if e.tree != nil {
+			e.tree.ReloadPath(dir)
+			e.ws.changed()
+		}
+	})
+}
+
+func (e *explorer) newUnder(dir string, folder bool, w *Workspace) {
+	name := "untitled"
+	if folder {
+		name = "New Folder"
+	}
+	fsys := e.fs()
+	go func() {
+		p := fsys.Join(dir, name)
+		for i := 2; fsExists(fsys, p); i++ {
+			p = fsys.Join(dir, fmt.Sprintf("%s %d", name, i))
+		}
+		var err error
+		if folder {
+			err = fsys.MkdirAll(p)
+		} else {
+			err = fsys.Write(p, nil)
+		}
+		w.post(func() {
+			if err == nil && e.tree != nil {
+				e.tree.ReloadPath(dir)
+				w.changed()
+			}
+		})
+	}()
+}
+
+func fileExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func fsExists(fsys vfs.FS, p string) bool {
+	_, err := fsys.Stat(p)
+	return err == nil
+}
+
+func relPathFS(fsys vfs.FS, root, p string) string {
+	if r, err := fsys.Rel(root, p); err == nil {
+		return r
+	}
+	return p
+}
+
+// reveal opens Explorer.exe with the file selected (Windows).
+func reveal(path string) {
+	_ = exec.Command("explorer.exe", "/select,"+path).Start()
+}
+
+// openPath opens a downloaded file with its associated app.
+func openPath(path string) {
+	cmd := exec.Command("rundll32.exe", "url.dll,FileProtocolHandler", path)
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	_ = cmd.Start()
+}
+
+func humanSize(n int64) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%dM", n>>20)
+	case n >= 1<<10:
+		return fmt.Sprintf("%dK", n>>10)
+	default:
+		return fmt.Sprintf("%dB", n)
+	}
+}
+
+// FocusedCWDHook exposes the focused pane's cwd for main's scene hook.
+func (w *Workspace) FocusedCWD() string { return w.focusedCWD() }
+
+// Explorer exposes the explorer for tests and the scene hook.
+func (w *Workspace) Explorer() *explorer { return w.explorer }
+
+// SetAuto turns auto-follow on/off for tests and the scene hook; the
+// next frame re-follows the focused pane.
+func (e *explorer) SetAuto(on bool) { e.auto = on }
+
+// ExplorerMount is mountExplorerTree for tests and the scene hook.
+func (w *Workspace) ExplorerMount(fsys vfs.FS, root, label string) {
+	w.mountExplorerTree(fsys, root, label)
+}
+
+// ExplorerXferDemo seeds the transfer list for the scene hook: a done
+// download (with its local path), a done upload, one still running.
+func (w *Workspace) ExplorerXferDemo() {
+	e := w.Explorer()
+	if e == nil {
+		return
+	}
+	dl := e.newXfer(i18n.T("gotta.xfer.downloading", "report.pdf"), 2_400_000)
+	dl.dst = filepath.Join(os.TempDir(), "report.pdf")
+	dl.add(2_400_000)
+	dl.finish(nil)
+	up := e.newXfer(i18n.T("gotta.xfer.uploading", "backup.tar"), 9_100_000)
+	up.add(9_100_000)
+	up.finish(nil)
+	run := e.newXfer(i18n.T("gotta.xfer.uploading", "assets.zip"), 5_000_000)
+	run.add(1_700_000)
+}
+
+// Filesystem is the explorer's mounted FS (vfs.Local when local).
+func (e *explorer) Filesystem() vfs.FS { return e.fs() }
+
+// ExpandPath expands a tree directory by absolute or root-relative path.
+func (e *explorer) ExpandPath(rel string) {
+	if e.tree == nil {
+		return
+	}
+	fsys := e.fs()
+	p := rel
+	if !fsys.IsAbs(p) {
+		p = fsys.Join(e.root, rel)
+	}
+	p = fsys.Clean(p)
+	// expand every ancestor between root and p so nested expands work
+	relParts, err := fsys.Rel(e.root, p)
+	if err == nil && relParts != "." {
+		cur := e.root
+		e.tree.Expand(cur)
+		for _, seg := range strings.FieldsFunc(relParts, func(r rune) bool {
+			return r == '/' || r == '\\'
+		}) {
+			cur = fsys.Join(cur, seg)
+			e.tree.Expand(cur)
+		}
+	}
+}

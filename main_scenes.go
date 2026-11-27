@@ -1,0 +1,379 @@
+//go:build scenes
+
+package main
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/egoist/mygo"
+
+	"gotta/internal/editorpane"
+	"gotta/internal/hc"
+	"gotta/internal/session"
+	"gotta/internal/settings"
+	"gotta/internal/sshconfig"
+	"gotta/internal/termview"
+	"gotta/internal/vfs"
+	"gotta/internal/workspace"
+
+	"github.com/egoist/mygo/ui"
+)
+
+// sceneInit runs the GOTTA_DEMO/GOTTA_SCENE hooks, compiled in with
+// -tags scenes only: the plain build has no test scaffolding.
+func sceneInit(ws *workspace.Workspace) {
+	if t := ws.ActiveTab(); t != nil && t.Focused != nil {
+		if pane, ok := t.Focused.Leaf.(*termview.Pane); ok {
+			go runDemo(pane)
+		}
+	}
+}
+
+// runScenes runs the GOTTA_SCENE action list on the main thread.
+func runScenes(ws *workspace.Workspace) {
+	scene := strings.TrimSpace(os.Getenv("GOTTA_SCENE"))
+	if scene == "" {
+		return
+	}
+	go func() {
+		d, _ := strconv.Atoi(os.Getenv("GOTTA_SCENE_DELAY"))
+		if d <= 0 {
+			d = 2500
+		}
+		time.Sleep(time.Duration(d) * time.Millisecond)
+		for _, a := range strings.Split(scene, ",") {
+			a = strings.TrimSpace(a)
+			if a == "" {
+				continue
+			}
+			mygo.RunOnMain(func() {
+				runSceneAction(ws, a)
+				fmt.Printf("scene %s: %d tabs\n", a, len(ws.Tabs))
+			})
+			time.Sleep(300 * time.Millisecond)
+		}
+	}()
+}
+
+// runDemo submits GOTTA_DEMO's commands (";" separated) one by one
+// once each finishes — a test hook for real-window screenshots.
+func runDemo(pane *termview.Pane) {
+	demo := strings.TrimSpace(os.Getenv("GOTTA_DEMO"))
+	if demo == "" {
+		return
+	}
+	var cmds []string
+	for _, cmd := range strings.Split(demo, ";") {
+		if cmd = strings.TrimSpace(cmd); cmd != "" {
+			cmds = append(cmds, cmd)
+		}
+	}
+	if len(cmds) == 0 {
+		return
+	}
+	i := 0
+	pane.Sess.SetOnDone(func(b *session.Block) {
+		if d := os.Getenv("GOTTA_DUMP"); d != "" {
+			f, _ := os.OpenFile(d, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644)
+			fmt.Fprintf(f, "block %d %q exit=%d rows=%d out=%q\n", b.ID, b.Command, b.ExitCode(), b.DisplayRows(), b.Output())
+			f.Close()
+		}
+		if i < len(cmds) {
+			pane.Sess.Submit(cmds[i])
+			i++
+		}
+	})
+	go func() {
+		for len(pane.Sess.CWD()) == 0 {
+			time.Sleep(50 * time.Millisecond)
+		}
+		if pane.Sess.Bare() {
+			// Bare sessions have no blocks to submit against — type
+			// each command straight at the PTY.
+			for _, cmd := range cmds {
+				pane.Sess.SendInput([]byte(cmd + "\r"))
+				time.Sleep(800 * time.Millisecond)
+			}
+			return
+		}
+		pane.Sess.Submit(cmds[0])
+		i++
+	}()
+}
+
+// focusedTerm is the focused terminal leaf (scenes only).
+func focusedTerm(ws *workspace.Workspace) *termview.Pane {
+	t := ws.ActiveTab()
+	if t == nil || t.Focused == nil {
+		return nil
+	}
+	if p, ok := t.Focused.Leaf.(*termview.Pane); ok {
+		return p
+	}
+	return nil
+}
+
+// runSceneAction is the GOTTA_SCENE hook's action interpreter.
+func runSceneAction(ws *workspace.Workspace, a string) {
+	defer func() {
+		fmt.Printf("  -> %d tabs\n", len(ws.Tabs))
+	}()
+	switch {
+	case strings.HasPrefix(a, "rename:"):
+		if t := ws.ActiveTab(); t != nil {
+			t.Rename = strings.TrimPrefix(a, "rename:")
+		}
+	case strings.HasPrefix(a, "color:"):
+		if t := ws.ActiveTab(); t != nil {
+			t.Color = strings.TrimPrefix(a, "color:")
+		}
+	case a == "pin":
+		ws.PinTab(ws.Active)
+	case a == "reopen":
+		ws.ReopenClosedSession()
+	case strings.HasPrefix(a, "shell:"):
+		dir := ""
+		if t := ws.ActiveTab(); t != nil {
+			dir = t.FocusedCWD()
+		}
+		if err := ws.AddTabShell(strings.TrimPrefix(a, "shell:"), dir); err != nil {
+			fmt.Printf("  AddTabShell: %v\n", err)
+		}
+	case a == "split":
+		if t := ws.ActiveTab(); t != nil {
+			if err := t.Split(ws, workspace.DirH, true); err != nil {
+				fmt.Printf("  Split: %v\n", err)
+			}
+		}
+	case strings.HasPrefix(a, "group:"):
+		// A coloured group with the active tab in it: group:<name>[:<colour>].
+		// The navigator's Edge-style drawers, put on screen without a
+		// person clicking one into being.
+		rest := strings.TrimPrefix(a, "group:")
+		name, color := rest, ""
+		if i := strings.Index(rest, ":"); i >= 0 {
+			name, color = rest[:i], rest[i+1:]
+		}
+		ws.GroupDemo(name, color)
+	case strings.HasPrefix(a, "hcsession:"):
+		// A named hc session: its own core, its own document — a scene
+		// can show a machine's spaces without touching anyone's.
+		ws.ConnectHC(hc.Options{Session: strings.TrimPrefix(a, "hcsession:")}, "hc scene")
+	case strings.HasPrefix(a, "wait:"):
+		// A scene-side pause: dials and shells land between actions.
+		if ms, err := strconv.Atoi(strings.TrimPrefix(a, "wait:")); err == nil {
+			time.Sleep(time.Duration(ms) * time.Millisecond)
+		}
+	case strings.HasPrefix(a, "ssh:"):
+		ws.AddTabSSH(sshconfig.Host{Alias: strings.TrimPrefix(a, "ssh:")})
+	case a == "palette":
+		ws.OpenPalette()
+	case strings.HasPrefix(a, "palq:"):
+		ws.SetPaletteQuery(strings.TrimPrefix(a, "palq:"))
+	case a == "palmode:theme":
+		ws.EnterThemeMode()
+	case a == "palmode:files":
+		ws.EnterFilesMode()
+	case a == "explorer":
+		ws.ToggleExplorer()
+	case strings.HasPrefix(a, "cmd:"):
+		// Type into the pane a scene just made, once its shell is up: the
+		// way to put a running program — an agent, a ping — in front of the
+		// camera. GOTTA_DEMO can only reach the pane the window opened with.
+		if t := ws.ActiveTab(); t != nil && t.Focused != nil {
+			if p, ok := t.Focused.Leaf.(*termview.Pane); ok {
+				cmd := strings.TrimPrefix(a, "cmd:")
+				go func() {
+					for i := 0; len(p.Sess.CWD()) == 0 && i < 100; i++ {
+						time.Sleep(100 * time.Millisecond)
+					}
+					p.Sess.Submit(cmd)
+				}()
+			}
+		}
+	case a == "outline":
+		ws.OutlineOpen()
+	case a == "gitpanel":
+		ws.GitOpen()
+	case strings.HasPrefix(a, "gittab:"):
+		ws.GitOpen()
+		ws.GitTab(strings.TrimPrefix(a, "gittab:"))
+	case a == "xferdemo":
+		ws.ExplorerXferDemo()
+	case a == "xauto":
+		if e := ws.Explorer(); e != nil {
+			e.SetAuto(true)
+			fmt.Printf("  xauto: auto=%v cwd=%q\n", true, ws.FocusedCWD())
+		} else {
+			fmt.Println("  xauto: no explorer")
+		}
+	case a == "detacheditor":
+		if t := ws.ActiveTab(); t != nil && t.Focused != nil {
+			if ep, ok := t.Focused.Leaf.(*editorpane.Pane); ok {
+				ws.DetachEditor(ep)
+			}
+		}
+	case a == "editdirty":
+		if t := ws.ActiveTab(); t != nil && t.Focused != nil {
+			if ep, ok := t.Focused.Leaf.(*editorpane.Pane); ok && ep.Active() != nil {
+				ep.Active().Buf.Set("// edited in the app\n" + ep.Active().Buf.String())
+			}
+		}
+	case strings.HasPrefix(a, "expand:"):
+		if e := ws.Explorer(); e != nil {
+			e.ExpandPath(strings.TrimPrefix(a, "expand:"))
+		}
+	case strings.HasPrefix(a, "xroot:"):
+		ws.ExplorerMount(vfs.Posix, strings.TrimPrefix(a, "xroot:"), strings.TrimPrefix(a, "xroot:"))
+	case strings.HasPrefix(a, "xopen:"):
+		if e := ws.Explorer(); e != nil {
+			_ = ws.OpenPathFS(e.Filesystem(), strings.TrimPrefix(a, "xopen:"), 0, 0)
+		}
+	case strings.HasPrefix(a, "openfile:"):
+		parts := strings.Split(strings.TrimPrefix(a, "openfile:"), ":")
+		line := 0
+		if len(parts) > 1 && parts[0] != "" {
+			if n, err := strconv.Atoi(parts[len(parts)-1]); err == nil && len(parts) > 1 {
+				// keep Windows drive colon intact: only strip a
+				// trailing :line when the path before it exists
+				cand := strings.Join(parts[:len(parts)-1], ":")
+				if _, err := os.Stat(filepath.Join(ws.FocusedCWD(), cand)); err == nil {
+					line = n
+					parts = parts[:len(parts)-1]
+				}
+			}
+		}
+		p := strings.Join(parts, ":")
+		if !filepath.IsAbs(p) {
+			p = filepath.Join(ws.FocusedCWD(), p)
+		}
+		_ = ws.OpenPath(p, line, 0)
+	case strings.HasPrefix(a, "paldown:"):
+		if n, err := strconv.Atoi(strings.TrimPrefix(a, "paldown:")); err == nil {
+			for i := 0; i < n; i++ {
+				ws.PaletteDown()
+			}
+		}
+	case strings.HasPrefix(a, "setpage:"):
+		ws.OpenSettingsPage(strings.TrimPrefix(a, "setpage:"))
+	case strings.HasPrefix(a, "settings-search:"):
+		if sp := ws.ActiveSettingsPane(); sp != nil {
+			sp.SetQuery(strings.TrimPrefix(a, "settings-search:"))
+			ws.Refresh()
+			fmt.Println("  settings-search ok, query:", sp.Query())
+		} else {
+			fmt.Println("  settings-search: no settings pane")
+		}
+	case strings.HasPrefix(a, "keys-search:"):
+		workspace.SetKeysQuery(strings.TrimPrefix(a, "keys-search:"))
+		ws.Refresh()
+	case strings.HasPrefix(a, "theme:"):
+		name := strings.TrimPrefix(a, "theme:")
+		settings.Current().Set(func(v *settings.Values) { v.Theme = name })
+	case a == "confirm-tab":
+		settings.Current().Set(func(v *settings.Values) { v.ConfirmCloseSession = true })
+		if t := ws.ActiveTab(); t != nil && t.Focused != nil && t.Focused.Leaf != nil {
+			if p, ok := t.Focused.Leaf.(*termview.Pane); ok {
+				go func() {
+					for len(p.Sess.CWD()) == 0 {
+						time.Sleep(100 * time.Millisecond)
+					}
+					p.Sess.Submit("ping 127.0.0.1 -t")
+					time.Sleep(1500 * time.Millisecond)
+					mygo.RunOnMain(func() { ws.RequestCloseTab(ws.Active) })
+				}()
+			}
+		}
+	case strings.HasPrefix(a, "sel:"):
+		if p := focusedTerm(ws); p != nil {
+			i, _ := strconv.Atoi(strings.TrimPrefix(a, "sel:"))
+			p.ClickBlock(i, 0)
+			fmt.Println("  sel blocks:", len(p.Sess.Blocks()), "count:", p.SelCount())
+		} else {
+			fmt.Println("  sel: no term pane")
+		}
+	case strings.HasPrefix(a, "seladd:"):
+		if p := focusedTerm(ws); p != nil {
+			i, _ := strconv.Atoi(strings.TrimPrefix(a, "seladd:"))
+			p.ClickBlock(i, ui.Ctrl)
+		}
+	case strings.HasPrefix(a, "mark:"):
+		if p := focusedTerm(ws); p != nil {
+			i, _ := strconv.Atoi(strings.TrimPrefix(a, "mark:"))
+			p.BookmarkIdx(i)
+		}
+	case strings.HasPrefix(a, "filter:"):
+		if p := focusedTerm(ws); p != nil {
+			parts := strings.SplitN(strings.TrimPrefix(a, "filter:"), ":", 2)
+			i, _ := strconv.Atoi(parts[0])
+			q := ""
+			if len(parts) > 1 {
+				q = parts[1]
+			}
+			p.SetFilterQ(i, q)
+			f := p.FilterFor(p.Sess.Blocks()[i])
+			fmt.Println("  filter set:", f != nil, f.Query, f.Active)
+		}
+	case strings.HasPrefix(a, "findbar:"):
+		if p := focusedTerm(ws); p != nil {
+			p.OpenFindQ(strings.TrimPrefix(a, "findbar:"))
+		}
+	case strings.HasPrefix(a, "scrolly:"):
+		if p := focusedTerm(ws); p != nil {
+			f, _ := strconv.ParseFloat(strings.TrimPrefix(a, "scrolly:"), 32)
+			p.ScrollY(float32(f))
+		}
+	case a == "sessclose":
+		if p := focusedTerm(ws); p != nil {
+			p.Sess.Close()
+		}
+	case a == "exit":
+		if p := focusedTerm(ws); p != nil {
+			p.Sess.Submit("exit")
+		}
+	case strings.HasPrefix(a, "set:"):
+		kv := strings.TrimPrefix(a, "set:")
+		if k, v, ok := strings.Cut(kv, "="); ok {
+			settings.Current().Set(func(vv *settings.Values) { applySceneKV(vv, k, v) })
+		}
+	default:
+		ws.Run(a)
+	}
+}
+
+// applySceneKV is the scene hook's settings writer ("set:font_size=…").
+func applySceneKV(v *settings.Values, k, val string) {
+	switch k {
+	case "font_size":
+		if f, err := strconv.ParseFloat(val, 32); err == nil {
+			v.FontSize = float32(f)
+		}
+	case "ui_font":
+		v.UIFontName = val
+	case "editor_font":
+		v.EditorFontName = val
+	case "editor_font_size":
+		if f, err := strconv.ParseFloat(val, 32); err == nil {
+			v.EditorFontSize = float32(f)
+		}
+	case "ui_zoom":
+		if f, err := strconv.ParseFloat(val, 32); err == nil {
+			v.UIZoom = float32(f)
+		}
+	case "ui_text_scale":
+		if f, err := strconv.ParseFloat(val, 32); err == nil {
+			v.UITextScale = float32(f)
+		}
+	case "theme":
+		v.Theme = val
+	case "font":
+		v.FontName = val
+	case "language":
+		v.Language = val
+	}
+}
