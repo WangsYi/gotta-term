@@ -1,5 +1,5 @@
-name: Bug Report / 问题反馈
-description: Report a reproducible crash, UI glitch, or ConPTY / SSH / WSL issue in gotta-term.
+name: 问题反馈 / Bug Report
+description: 反馈可复现的崩溃、界面异常或 ConPTY / SSH / WSL 问题（Report a reproducible crash, UI glitch, or ConPTY / SSH / WSL issue）.
 title: "[Bug]: "
 labels:
   - bug
@@ -7,47 +7,49 @@ body:
   - type: markdown
     attributes:
       value: |
+        请尽可能提供运行环境与复现步骤以便定位问题（`gotta-term` 为个人维护项目，欢迎提交问题反馈，不接受外部 PR）。
+
         Please share environment details so the issue can be diagnosed accurately. (`gotta-term` is personally maintained; bug reports are appreciated, while external PRs are not accepted.)
   - type: dropdown
     id: edition
     attributes:
-      label: Installer / Edition (版本形式)
+      label: 版本形式 (Installer / Edition)
       options:
         - gotta-setup-*-with-hc.exe
-        - gotta-setup-*.exe (standalone)
-        - gotta.exe (portable)
-        - Built from source
+        - gotta-setup-*.exe (standalone / 独立安装包)
+        - gotta.exe (portable / 便携版)
+        - Built from source / 从源码构建
     validations:
       required: true
   - type: input
     id: version
     attributes:
-      label: Gotta Version (版本号)
-      placeholder: "e.g. 0.1.5"
+      label: Gotta 版本号 (Gotta Version)
+      placeholder: "例如 / e.g. 0.1.5"
     validations:
       required: true
   - type: input
     id: os
     attributes:
-      label: Windows Version & Architecture (系统版本)
-      placeholder: "e.g. Windows 11 24H2 x64"
+      label: 系统版本与架构 (Windows Version & Architecture)
+      placeholder: "例如 / e.g. Windows 11 24H2 x64"
     validations:
       required: true
   - type: textarea
     id: repro
     attributes:
-      label: Steps to Reproduce (复现步骤)
-      description: Commands, shell (pwsh / bash / zsh / WSL / SSH), or UI actions that trigger the issue.
+      label: 复现步骤 (Steps to Reproduce)
+      description: 请说明触发问题的命令、Shell 类型（pwsh / bash / zsh / WSL / SSH）或界面操作 / Commands, shell, or UI actions that trigger the issue.
     validations:
       required: true
   - type: textarea
     id: actual
     attributes:
-      label: Expected vs Actual Behavior (预期与实际表现)
+      label: 预期与实际表现 (Expected vs Actual Behavior)
     validations:
       required: true
   - type: textarea
     id: logs
     attributes:
-      label: Logs or Screenshots (日志或截图)
-      description: Optional output or screenshots.
+      label: 日志或截图 (Logs or Screenshots)
+      description: 可选：贴出相关日志或截图 / Optional output or screenshots.

@@ -162,19 +162,33 @@ jobs:
           cat > "$notes" <<EOF
           ## Gotta (\`gotta-term\`) v${ver}
 
-          ### Downloads / 下载选择
-          - **\`gotta-setup-${ver}-amd64-with-hc.exe\`** *(Recommended / 推荐)* — Windows installer with bundled \`hc.exe\` and Linux \`herdr-core\` (\`x86_64\` / \`arm64\`).
-          - **\`gotta-setup-${ver}-amd64.exe\`** — Standalone Windows installer without \`hc\` (keeps any existing \`hc.exe\` in the install folder).
+          ### 下载选择
+          - **\`gotta-setup-${ver}-amd64-with-hc.exe\`** *（推荐）* — Windows 完整安装包，内置 \`hc.exe\` 与 Linux \`herdr-core\`（\`x86_64\` / \`arm64\`）。
+          - **\`gotta-setup-${ver}-amd64.exe\`** — Windows 独立安装包（不含 \`hc\`，升级时自动保留安装目录内已有的 \`hc.exe\`）。
+          - **\`gotta.exe\`** — 免安装便携版 Windows 可执行文件。
+          - **\`SHA256SUMS.txt\`** — 全部 Windows 产物的 SHA-256 校验值。
+
+          ### 特性与说明
+          - 基于 Go、MyGo 原生 UI 与内置 Windows Terminal ConPTY（\`conpty.dll\` / \`OpenConsole.exe\`）及 \`libghostty-vt\` 构建的 Windows 10/11 原生终端。
+          - 兼顾结构化命令块与全屏 TUI / 备用屏体验，内置 22 种编码 Agent 检测规则及 OSC 7501 状态协议。
+          - 窗格顶部中央悬停才显示的无遮挡控制条、可自定义分屏分割线（\`[appearance.panes]\`），以及联动本地 / WSL / 复用 SSH·SSHFS 的文件浏览器（\`Alt+1\`）、代码编辑器与 Git 面板（\`Alt+2\`）。
+          - 安装完成页默认**不勾选**创建桌面快捷方式，升级时自动保留已有 \`hc.exe\`。
+
+          ---
+
+          ### Downloads (English)
+          - **\`gotta-setup-${ver}-amd64-with-hc.exe\`** *(Recommended)* — Windows installer with bundled \`hc.exe\` and Linux \`herdr-core\` (\`x86_64\` / \`arm64\`).
+          - **\`gotta-setup-${ver}-amd64.exe\`** — Standalone Windows installer without \`hc\` (preserves any existing \`hc.exe\` in the install folder on upgrade).
           - **\`gotta.exe\`** — Portable standalone Windows executable.
           - **\`SHA256SUMS.txt\`** — SHA-256 checksums for all Windows binaries.
 
-          ### Highlights / 特性概览
+          ### Highlights (English)
           - Native Windows 10/11 ConPTY terminal built in Go on MyGo (\`libghostty-vt\`, bundled \`conpty.dll\` & \`OpenConsole.exe\`).
           - Structured command blocks alongside full-screen TUI & alt-screen compatibility, plus 22 coding-agent rules and OSC 7501 detection.
           - Unobtrusive hover-only pane controls, customizable split dividers (\`[appearance.panes]\`), Explorer (\`Alt+1\`), Code Editor, and Git panel (\`Alt+2\`) over Local, WSL, and multiplexed SSH/SSHFS.
           - Installer keeps desktop shortcut **unchecked by default** while preserving existing \`hc.exe\` on upgrade.
 
-          ### Checksums (SHA-256)
+          ### SHA-256 校验和 / Checksums
           \`\`\`
           $(cat build/release/SHA256SUMS.txt)
           \`\`\`

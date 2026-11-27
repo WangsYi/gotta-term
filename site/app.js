@@ -1,5 +1,6 @@
 const I18N = {
   zh: {
+    "page.title": "Gotta (gotta-term) — 原生 Windows 命令块与 Coding Agent 终端",
     "nav.features": "特性",
     "nav.preview": "交互预览",
     "nav.download": "下载",
@@ -77,6 +78,7 @@ const I18N = {
     "footer.contrib": "贡献政策",
   },
   en: {
+    "page.title": "Gotta (gotta-term) — Native Windows Command-Block & Agent Terminal",
     "nav.features": "Features",
     "nav.preview": "Preview",
     "nav.download": "Download",
@@ -157,14 +159,30 @@ const I18N = {
 
 function detectLang() {
   try {
+    const q = new URLSearchParams(window.location.search).get("lang");
+    if (q === "zh" || q === "en") return q;
+  } catch (_) {}
+  try {
     const saved = localStorage.getItem("gotta-site-lang");
     if (saved === "zh" || saved === "en") return saved;
   } catch (_) {}
-  const nav = (navigator.language || "").toLowerCase();
-  return nav.startsWith("zh") ? "zh" : "en";
+  return "zh";
 }
 
 let currentLang = detectLang();
+let currentRepoUrl = "";
+
+function syncDocLinks() {
+  if (!currentRepoUrl) return;
+  const readmeEl = document.getElementById("link-readme");
+  const archEl = document.getElementById("link-arch");
+  if (readmeEl) {
+    readmeEl.href = currentLang === "en" ? `${currentRepoUrl}/blob/HEAD/README.en.md` : `${currentRepoUrl}#readme`;
+  }
+  if (archEl) {
+    archEl.href = currentLang === "en" ? `${currentRepoUrl}/blob/HEAD/docs/architecture.en.md` : `${currentRepoUrl}/blob/HEAD/docs/architecture.md`;
+  }
+}
 
 function applyLang(lang) {
   currentLang = lang === "en" ? "en" : "zh";
@@ -174,6 +192,9 @@ function applyLang(lang) {
   } catch (_) {}
 
   const dict = I18N[currentLang];
+  if (dict["page.title"]) {
+    document.title = dict["page.title"];
+  }
   document.querySelectorAll("[data-i18n]").forEach((el) => {
     const key = el.getAttribute("data-i18n");
     if (dict[key]) {
@@ -184,6 +205,7 @@ function applyLang(lang) {
   if (toggle) {
     toggle.textContent = currentLang === "zh" ? "EN" : "中文";
   }
+  syncDocLinks();
 }
 
 function inferRepoSlug() {
@@ -221,6 +243,7 @@ function wireRepoLinks(meta) {
   };
 
   if (repoUrl) {
+    currentRepoUrl = repoUrl;
     setHref("nav-github", repoUrl);
     setHref("cta-with-hc", `${dlBase}/${fWithHc}`);
     setHref("cta-standalone", `${dlBase}/${fStd}`);
@@ -229,10 +252,9 @@ function wireRepoLinks(meta) {
     setHref("dl-portable", `${dlBase}/${fPort}`);
     setHref("dl-all-releases", `${repoUrl}/releases`);
     setHref("dl-checksums", `${dlBase}/SHA256SUMS.txt`);
-    setHref("link-readme", `${repoUrl}#readme`);
-    setHref("link-arch", `${repoUrl}/blob/HEAD/docs/architecture.md`);
     setHref("link-contrib", `${repoUrl}/blob/HEAD/CONTRIBUTING.md`);
     setHref("link-license", `${repoUrl}/blob/HEAD/LICENSE`);
+    syncDocLinks();
   }
 
   return { repo, repoUrl };
