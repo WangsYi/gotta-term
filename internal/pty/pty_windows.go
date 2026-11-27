@@ -279,13 +279,15 @@ func (p *PTY) Close() error {
 	// output, then the pipe goes.
 	go func() {
 		procClosePseudoConsole.Call(console)
-		p.out.Close()
-		// The wait goroutine owns the handle: closing it here would leave
-		// WaitForSingleObject on an invalid handle, which corrupts the Go
-		// scheduler's events (semawakeup crashes).
+		// Terminate the client before closing p.out so no live child keeps
+		// the ConPTY output pipe open while p.out.Close cancels reads.
+		// The wait goroutine owns the process handle: closing the handle
+		// itself here would leave WaitForSingleObject on an invalid handle,
+		// which corrupts the Go scheduler's events (semawakeup crashes).
 		if process != 0 {
 			syscall.TerminateProcess(process, 0)
 		}
+		p.out.Close()
 	}()
 	return nil
 }

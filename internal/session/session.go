@@ -62,7 +62,7 @@ type Session struct {
 	pending  bool // no block output text forwarded yet for this command
 	// pipe carries commands to PowerShell's host reader instead of typing
 	// them into the console — nothing echoes, nothing repaints.
-	pipe      *os.File
+	pipe      io.Closer
 	pipeErr   error
 	pipeReady chan struct{}
 	// cmdCh queues commands until the shell connects to the pipe, so
@@ -198,7 +198,7 @@ func newAt(cols, rows int, sh, dir string, bare bool) (*Session, error) {
 	}
 	nonce := make([]byte, 8)
 	_, _ = rand.Read(nonce)
-	s := &Session{nonce: hex.EncodeToString(nonce), shellID: sh, bare: bare}
+	s := &Session{nonce: hex.EncodeToString(nonce), shellID: sh, bare: bare, done: make(chan struct{})}
 	// Override, don't duplicate: env names CommandFor sets (WSLENV...)
 	// replace the inherited ones, as CreateProcess takes the first of a
 	// duplicated name.
@@ -245,6 +245,7 @@ func newAt(cols, rows int, sh, dir string, bare bool) (*Session, error) {
 	}
 	sess, err := startSession(s, pty.Options{Path: path, Args: args, Env: env, Dir: dir, Cols: cols, Rows: rows})
 	if err != nil {
+		s.Close()
 		return nil, err
 	}
 	if bare {
@@ -434,7 +435,9 @@ func startSession(s *Session, opts pty.Options) (*Session, error) {
 	s.pty = p
 	s.cols, s.rows = opts.Cols, opts.Rows
 	s.shifter = newCupShifter(opts.Cols)
-	s.done = make(chan struct{})
+	if s.done == nil {
+		s.done = make(chan struct{})
+	}
 	go s.route()
 	go s.watchExit(p)
 	return s, nil
@@ -830,11 +833,11 @@ func (s *Session) Close() {
 		close(s.done)
 	}
 	s.mu.Unlock()
-	if pipe != nil {
-		pipe.Close()
-	}
 	if s.pty != nil {
 		s.pty.Close()
+	}
+	if pipe != nil {
+		_ = pipe.Close()
 	}
 	s.mu.Lock()
 	init := s.init
