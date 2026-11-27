@@ -1,157 +1,126 @@
 const I18N = {
   zh: {
-    "page.title": "Gotta (gotta-term) — 原生 Windows 命令块与 Coding Agent 终端",
+    "page.title": "Gotta (gotta-term) — 原生 Windows 终端 & hc (herdr) 客户端",
+    "nav.hc": "hc 客户端",
     "nav.features": "特性",
-    "nav.preview": "交互预览",
     "nav.download": "下载",
-    "nav.shortcuts": "快捷键",
-    "hero.pill_meta": "Windows 10/11 ConPTY · 原生 Go · MIT",
-    "hero.title": "专为命令行块与 Coding Agent 打造的原生 Windows 终端",
+    "hero.pill_meta": "Windows 10/11 · 原生 Go · hc 客户端",
+    "hero.title": "原生 Windows 终端，也是开箱即用的 hc 客户端",
     "hero.subtitle":
-      "基于 MyGo 原生 UI 与 Windows Terminal ConPTY 打造，零 Electron 依赖。将结构化命令块、全屏 Agent TUI、多机工作空间、文件浏览器与 Git 面板融于单个原生可执行文件。",
-    "hero.cta_primary": "下载完整安装包 (含 hc)",
-    "hero.cta_secondary": "仅下载基础安装包",
-    "hero.cta_preview": "查看交互演示",
-    "hero.footnote": "提供 x64 NSIS 安装包（默认不勾选桌面快捷方式）与便携版 gotta.exe",
-    "preview.mode_agent": "Agent 分屏与状态监控",
-    "preview.mode_blocks": "命令块与嵌入式输入",
-    "preview.divider_width": "分割线宽度",
-    "preview.nav_search": "搜索工作区或 Agent...",
+      "基于 Go、MyGo 原生 UI 与内置 Windows Terminal ConPTY 打造，零 Electron 依赖。全面接管 herdr-core (hc) 多机空间，并集结构化命令块、编码 Agent 导航与文件/Git 面板。",
+    "hero.cta_primary": "下载完整版（内置 hc）",
+    "hero.cta_secondary": "基础安装包",
+    "hero.footnote": "提供 x64 NSIS 安装包（默认不勾选桌面快捷方式）、便携版与内置 SHA-256 自动更新",
+    "preview.nav_search": "筛选机器、空间或 Agent...",
     "preview.agents_title": "▾ Agents",
     "preview.git_changes": "变更 (3)",
     "preview.git_commits": "最近提交",
-    "preview.input_hint": "输入命令、粘贴图片为路径，或按 Alt+1 / Alt+2 联动文件与 Git 面板…",
-    "preview.caption":
-      "提示：将鼠标移到窗格顶部中央可预览悬停控制条（避免遮挡 Agent TUI 底部按钮）；可点击左侧 Rail、Agent 列表或上方滑块实时切换展示效果。",
-    "features.title": "核心架构与实用设计",
-    "features.subtitle": "克制且贴近日常高强度终端与编码 Agent 协同场景的工程实现",
-    "f1.title": "纯正原生性能，零 WebView",
+    "hc.badge": "HERDR CORE · HC CLIENT",
+    "hc.title": "原生 herdr (hc) 桌面客户端",
+    "hc.pitch":
+      "不只是本地终端，更是为你管理本机、WSL 与远端 SSH 节点上持久终端会话的原生 Windows 控制台。",
+    "hc.flow": "Windows Gotta  ⇄  本机 / WSL / SSH  ⇄  herdr-core (hc)",
+    "hc.p1_title": "多机无缝接入",
+    "hc.p1_desc":
+      "一键直连本机、WSL 发行版及 SSH 主机上的 herdr-core，远端缺少核心时支持弹窗一键安装。",
+    "hc.p2_title": "双向同步与会话保活",
+    "hc.p2_desc":
+      "空间、标签页与分屏与 herdr-app 文档双向实时同步；关闭客户端后远端终端与 Agent 继续运行，重连即恢复。",
+    "hc.p3_title": "开箱即用，升级无忧",
+    "hc.p3_desc":
+      "完整版直接附带 Windows hc.exe 与 Linux x86_64/arm64 核心；独立精简升级包亦会自动保留已有 hc.exe。",
+    "features.title": "核心能力",
+    "features.subtitle": "克制而高效的原生工程细节",
+    "f1.title": "纯原生性能与自动更新",
     "f1.desc":
-      "直接编译为原生 Windows 可执行文件，使用 MyGo 原生绘制引擎、Windows Terminal ConPTY（conpty.dll / OpenConsole.exe）与 libghostty-vt，冷启动快、内存占用低。",
-    "f2.title": "命令块与完整 TUI 兼容",
+      "直接编译为原生 Windows 可执行文件，内置 ConPTY 与 libghostty-vt，并支持 GitHub Releases SHA-256 校验自动更新。",
+    "f2.title": "编码 Agent 实时状态导航",
     "f2.desc":
-      "基于会话随机 nonce 标记 PowerShell / bash / zsh 命令边界，支持过滤、书签与搜索；同时在 Bare / Raw 与备用屏下完整透传光标、鼠标与按键恢复，退出异常不串码。",
-    "f3.title": "专为编码 Agent 优化的侧边栏",
+      "支持 22 种 Agent 规则与 OSC 7501 协议，单行图标与着色状态一眼分辨运行/待确认/完成，窗格悬停条不遮挡 TUI 按钮。",
+    "f3.title": "文件树、编辑器与 Git 联动",
     "f3.desc":
-      "内置 22 种 Agent 检测规则并支持 OSC 7501 状态协议，以「单色 Agent 图标 + 状态着色标题」单行紧凑展示运行中、待确认与完成状态，点击直达对应分屏。",
-    "f4.title": "无遮挡悬浮控制与自定义分屏",
-    "f4.desc":
-      "支持任意二叉树分屏、跨标签拖拽与编辑器独立窗口弹出。窗格控制仅在指针移入窗格顶部中央时轻量显现并向两侧展开，不遮挡 Codex / Claude 等 TUI 操作按钮；支持自定义分割线宽度与颜色。",
-    "f5.title": "跨机空间与共享连接",
-    "f5.desc":
-      "统一管理本机、WSL（保留 //wsl.localhost 语义）、原生 SSH 复用通道与可选 herdr-core（hc），并让文件树与 Git 面板随当前焦点终端目录自动联动。",
-    "f6.title": "图片路径落地粘贴与主题定制",
-    "f6.desc":
-      "剪贴板图片或文件会自动写入本地 %TEMP%\\gotta 或 WSL / SSH 远端 /tmp 并转换为 Shell 引号路径粘贴；内置纯色/渐变及兼容 Warp YAML 的自定义主题与快捷键设置。",
-    "dl.title": "获取 Gotta",
-    "dl.subtitle": "支持 Windows 10 / 11 (x64)，内置 ConPTY 运行时，开箱即用",
-    "dl.rec_badge": "推荐安装",
-    "dl.std_badge": "精简安装包",
-    "dl.port_badge": "免安装",
+      "按 Alt+1 / Alt+2 呼出文件浏览器与 Git 面板，跨本机、WSL 与复用 SSHFS 自动跟随当前焦点窗格目录。",
+    "dl.title": "下载 Gotta",
+    "dl.subtitle": "支持 Windows 10 / 11 (x64)，开箱即用",
+    "dl.rec_badge": "推荐 · 完整 hc 版",
+    "dl.std_badge": "独立精简版",
+    "dl.port_badge": "免安装便携版",
     "dl.with_hc_desc":
-      "完整 NSIS 安装包，附带 Windows hc.exe 与 Linux x86_64/arm64 herdr-core，适合初次安装或升级（安装完成页默认不勾选创建桌面快捷方式）。",
+      "附带 hc.exe 与 Linux herdr-core，推荐用于直接接入多机环境（默认不勾选桌面快捷方式）。",
     "dl.standalone_desc":
-      "不含 hc 的标准安装包；若原安装目录已存在 hc.exe，升级时会自动重命名保留原有核心而不会被删除。",
+      "不含 hc 的标准 NSIS 安装包；若原目录已有 hc.exe，升级时会自动保留。",
     "dl.portable_desc":
-      "独立便携可执行文件，可直接放置于任意目录运行，并可通过 GitHub Release 中的 SHA256SUMS.txt 校验完整性。",
+      "单文件直接运行，支持应用内校验 SHA-256 原子替换升级。",
     "dl.btn_download": "立即下载",
-    "dl.all_releases": "查看全部 GitHub Releases ↗",
+    "dl.all_releases": "全部 GitHub Releases ↗",
     "dl.checksums": "校验和 SHA256SUMS.txt ↗",
-    "dl.build_title": "从源码直接构建（Go 1.27.3+，直连上游 MyGo，无需本地补丁）",
-    "dl.copy_cmd": "复制命令",
+    "dl.build_title": "从源码构建（Go 1.27.3+）",
+    "dl.copy_cmd": "复制",
     "dl.copied_cmd": "已复制",
-    "keys.title": "常用默认快捷键",
-    "keys.subtitle": "所有快捷键均可直接在设置面板（Ctrl+,）或 settings.toml 中重新映射",
-    "k.new_tab": "新建标签页",
-    "k.switch_tab": "切换第 1–9 个标签页",
-    "k.split": "向右 / 向下分屏",
-    "k.focus": "按方向切换焦点窗格",
-    "k.close": "关闭当前窗格",
-    "k.palette": "打开命令面板",
-    "k.settings": "打开设置界面",
-    "k.panels": "切换文件浏览器 / Git 面板",
-    "k.files": "快速打开文件",
-    "k.window": "新建独立窗口",
-    "footer.note":
-      "以 MIT 协议开源发布，由作者个人独立维护（不接受外部 Pull Request，欢迎阅读源码、使用及依 MIT 协议自行 Fork）。",
+    "footer.note": "MIT 开源许可 · 个人独立维护（不接受外部 PR，欢迎阅读源码、使用及自行 Fork）。",
     "footer.arch": "架构说明",
     "footer.contrib": "贡献政策",
   },
   en: {
-    "page.title": "Gotta (gotta-term) — Native Windows Command-Block & Agent Terminal",
+    "page.title": "Gotta (gotta-term) — Native Windows Terminal & First-Class hc Client",
+    "nav.hc": "hc Client",
     "nav.features": "Features",
-    "nav.preview": "Preview",
     "nav.download": "Download",
-    "nav.shortcuts": "Shortcuts",
-    "hero.pill_meta": "Windows 10/11 ConPTY · Native Go · MIT",
-    "hero.title": "A Native Windows Terminal Built for Command Blocks & Coding Agents",
+    "hero.pill_meta": "Windows 10/11 · Native Go · hc Client",
+    "hero.title": "Native Windows Terminal & First-Class hc Client",
     "hero.subtitle":
-      "Written in Go on top of MyGo's native UI and Windows Terminal ConPTY — zero Electron overhead. Combines structured command blocks, full-screen TUI fidelity, multi-machine spaces, explorer, editor, and Git panels in one binary.",
-    "hero.cta_primary": "Download Installer (with hc)",
-    "hero.cta_secondary": "Standalone Installer",
-    "hero.cta_preview": "Interactive Preview",
-    "hero.footnote": "Windows x64 NSIS installers (desktop shortcut unchecked by default) & portable gotta.exe",
-    "preview.mode_agent": "Agent Splits & Live Status",
-    "preview.mode_blocks": "Command Blocks & Input",
-    "preview.divider_width": "Divider width",
-    "preview.nav_search": "Search spaces and agents...",
+      "Zero-Electron Windows terminal built in Go on MyGo and bundled ConPTY. Connects seamlessly to herdr-core (hc) multi-machine spaces with structured blocks, coding-agent tracking, and integrated Explorer/Git panels.",
+    "hero.cta_primary": "Download (with hc)",
+    "hero.cta_secondary": "Standalone Setup",
+    "hero.footnote":
+      "x64 NSIS installers (desktop shortcut unchecked by default), portable exe & SHA-256 auto-updates",
+    "preview.nav_search": "Filter hosts, spaces, or agents...",
     "preview.agents_title": "▾ Agents",
     "preview.git_changes": "Changes (3)",
     "preview.git_commits": "Recent commits",
-    "preview.input_hint": "Type a command, paste images as quoted paths, or press Alt+1 / Alt+2…",
-    "preview.caption":
-      "Tip: Hover top-center inside a pane to expand its non-intrusive controls; click the left rail, agent rows, or divider controls above.",
-    "features.title": "Engineering & Architecture",
-    "features.subtitle": "Focused, native Windows workflows tailored for daily engineering and CLI coding agents",
-    "f1.title": "Pure Native Performance",
+    "hc.badge": "HERDR CORE · HC CLIENT",
+    "hc.title": "First-Class herdr (hc) Client",
+    "hc.pitch":
+      "More than a local terminal — a fast native Windows frontend for persistent sessions across this machine, WSL, and remote SSH hosts.",
+    "hc.flow": "Windows Gotta  ⇄  Local / WSL / SSH  ⇄  herdr-core (hc)",
+    "hc.p1_title": "Instant Multi-Host Connect",
+    "hc.p1_desc":
+      "Connect straight to local, WSL, and SSH herdr-core hosts — with one-click remote deployment when missing.",
+    "hc.p2_title": "Two-Way Sync & Session Persistence",
+    "hc.p2_desc":
+      "Spaces, tabs, and splits sync bidirectionally with herdr-app; remote terminals and agents keep running when you close the window.",
+    "hc.p3_title": "Bundled & Upgrade-Safe",
+    "hc.p3_desc":
+      "The with-hc installer bundles Windows hc.exe and Linux x86_64/arm64 cores; standalone upgrades preserve any existing hc.exe.",
+    "features.title": "Core Highlights",
+    "features.subtitle": "Focused engineering for daily terminal & coding-agent workflows",
+    "f1.title": "Native Speed & Auto-Updates",
     "f1.desc":
-      "Compiles straight to a native Windows binary over MyGo, bundled Windows Terminal ConPTY (conpty.dll & OpenConsole.exe), and libghostty-vt without Chromium or WebView2.",
-    "f2.title": "Command Blocks + Full-Screen TUIs",
+      "Compiles to a native Windows binary with bundled ConPTY and libghostty-vt, plus SHA-256 verified GitHub Releases auto-updates.",
+    "f2.title": "Live Coding-Agent Navigator",
     "f2.desc":
-      "Per-session nonce markers capture PowerShell, bash, and zsh block boundaries with filtering and search, while bare/raw and alt-screen sessions pass straight through with clean mode resets.",
-    "f3.title": "Agent-Aware Navigator",
+      "Tracks 22 coding agents plus OSC 7501 in compact state-tinted rows; hover-only top pane cues never obscure TUI controls.",
+    "f3.title": "Integrated Explorer, Editor & Git",
     "f3.desc":
-      "Detects 22 coding agents using bundled rules and OSC 7501 records, displaying each agent as a crisp single-line monochrome icon plus state-tinted title that jumps straight to its pane.",
-    "f4.title": "Hover-Only Chrome & Custom Dividers",
-    "f4.desc":
-      "Arbitrary binary split trees, cross-tab pane drag-and-drop, and popped-out editor windows. Top-center controls stay hidden until pane hover and expand cleanly above TUI buttons, with configurable divider width & color.",
-    "f5.title": "Local, WSL, SSH & herdr Spaces",
-    "f5.desc":
-      "Unifies local shells, WSL (preserving //wsl.localhost paths), multiplexed SSH/SSHFS, and optional herdr-core (hc), keeping Explorer (Alt+1) and Git (Alt+2) synced to your focused pane.",
-    "f6.title": "Smart Clipboard & YAML Themes",
-    "f6.desc":
-      "Clipboard files and images materialize in %TEMP%\\gotta or remote /tmp as shell-quoted paths. Supports solid/gradient themes, Warp YAML themes, and custom keybindings.",
+      "Press Alt+1 / Alt+2 for a lazy file tree, tabbed editor, and Git panel that follow your focused Local, WSL, SSH, or hc pane.",
     "dl.title": "Download Gotta",
-    "dl.subtitle": "Ready for Windows 10 / 11 (x64) with bundled ConPTY binaries",
+    "dl.subtitle": "Ready for Windows 10 / 11 (x64)",
     "dl.rec_badge": "Recommended",
-    "dl.std_badge": "Minimal Setup",
+    "dl.std_badge": "Standalone",
     "dl.port_badge": "Portable",
     "dl.with_hc_desc":
-      "Complete NSIS installer bundling Windows hc.exe plus Linux x86_64/arm64 herdr-core binaries. Desktop shortcut stays unchecked by default.",
+      "Bundles hc.exe and Linux herdr-core for immediate multi-host use (desktop shortcut unchecked by default).",
     "dl.standalone_desc":
-      "Installer without hc. Safe for upgrading existing installations: any pre-existing hc.exe in the target directory is preserved cleanly.",
+      "Standard NSIS setup without hc; upgrades automatically preserve any existing hc.exe.",
     "dl.portable_desc":
-      "Standalone executable ready to run from any folder. Verify file integrity anytime against SHA256SUMS.txt attached to each GitHub Release.",
+      "Single portable executable with built-in SHA-256 verified self-replacement updates.",
     "dl.btn_download": "Download",
-    "dl.all_releases": "Browse all GitHub Releases ↗",
+    "dl.all_releases": "All GitHub Releases ↗",
     "dl.checksums": "SHA256SUMS.txt ↗",
-    "dl.build_title": "Build from source (Go 1.27.3+, builds directly against upstream MyGo)",
-    "dl.copy_cmd": "Copy commands",
+    "dl.build_title": "Build from source (Go 1.27.3+)",
+    "dl.copy_cmd": "Copy",
     "dl.copied_cmd": "Copied",
-    "keys.title": "Default Shortcuts",
-    "keys.subtitle": "Every keybinding can be customized in Settings (Ctrl+,) or settings.toml",
-    "k.new_tab": "New tab",
-    "k.switch_tab": "Switch to tab 1–9",
-    "k.split": "Split pane right / down",
-    "k.focus": "Move pane focus",
-    "k.close": "Close current pane",
-    "k.palette": "Command palette",
-    "k.settings": "Open Settings",
-    "k.panels": "Toggle Explorer / Git panel",
-    "k.files": "Quick open file palette",
-    "k.window": "New window",
-    "footer.note":
-      "Open-source under the MIT License and personally maintained (external PRs are not accepted; reading, personal builds, and forks are welcome).",
+    "footer.note": "MIT License · Personally maintained (external PRs not accepted; reading, builds & forks welcome).",
     "footer.arch": "Architecture",
     "footer.contrib": "Contributing",
   },
@@ -313,31 +282,8 @@ async function hydrateLatestRelease() {
 }
 
 function setupInteractivePreview() {
-  const win = document.getElementById("gotta-window");
-  const modeBtns = document.querySelectorAll(".mode-pill");
-  const stages = document.querySelectorAll("[data-stage]");
   const railBtns = document.querySelectorAll(".rail-btn");
   const sidePanels = document.querySelectorAll("[data-side-panel]");
-  const tabs = document.querySelectorAll(".win-tab");
-
-  const setViewMode = (mode) => {
-    modeBtns.forEach((b) => b.classList.toggle("is-active", b.dataset.viewMode === mode));
-    stages.forEach((s) => s.classList.toggle("is-active", s.dataset.stage === mode));
-    tabs.forEach((t) => {
-      const want = mode === "blocks" ? "blocks" : "codex";
-      t.classList.toggle("is-active", t.dataset.tab === want);
-    });
-  };
-
-  modeBtns.forEach((btn) => {
-    btn.addEventListener("click", () => setViewMode(btn.dataset.viewMode));
-  });
-
-  tabs.forEach((tab) => {
-    tab.addEventListener("click", () => {
-      setViewMode(tab.dataset.tab === "blocks" ? "blocks" : "agent");
-    });
-  });
 
   railBtns.forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -349,29 +295,11 @@ function setupInteractivePreview() {
 
   document.querySelectorAll(".agent-row").forEach((row) => {
     row.addEventListener("click", () => {
-      setViewMode("agent");
       document.querySelectorAll(".agent-row").forEach((r) => r.classList.toggle("is-selected", r === row));
       const paneKey = row.dataset.focusAgent === "claude" ? "claude" : "codex";
       document.querySelectorAll(".term-pane").forEach((p) => {
         p.classList.toggle("is-focused", p.dataset.pane === paneKey);
       });
-    });
-  });
-
-  const widthInput = document.getElementById("divider-width-range");
-  const widthLabel = document.getElementById("divider-width-val");
-  if (widthInput && win && widthLabel) {
-    widthInput.addEventListener("input", () => {
-      const val = `${widthInput.value}px`;
-      win.style.setProperty("--split-width", val);
-      widthLabel.textContent = val;
-    });
-  }
-
-  document.querySelectorAll(".swatch").forEach((sw) => {
-    sw.addEventListener("click", () => {
-      document.querySelectorAll(".swatch").forEach((s) => s.classList.toggle("is-active", s === sw));
-      if (win) win.style.setProperty("--split-color", sw.dataset.color);
     });
   });
 
