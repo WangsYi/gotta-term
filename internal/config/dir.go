@@ -9,7 +9,7 @@ import (
 )
 
 // Version is the fallback app release version (mygo.json "version").
-const Version = "0.1.8"
+const Version = "0.1.9"
 
 // Repo is the GitHub repository slug used for release checks and links.
 const Repo = "WangsYi/gotta-term"

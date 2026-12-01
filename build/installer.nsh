@@ -58,7 +58,18 @@ Var gottaMovedCore
   RMDir /r "$INSTDIR\gotta"
 !macroend
 
+; 0.1.6–0.1.8 briefly used org.gotta-term.gotta as the uninstall key,
+; which made Windows list the same install beside com.example.gotta.
+; Remove that transitional entry during install; the files and the user's
+; settings stay put, and the current com.example.gotta entry is rewritten
+; with the new version. Do not run the old uninstaller: it would also stop
+; the herdr core whose terminals are meant to survive the update.
+!macro gottaDropLegacyIdentity
+  DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\org.gotta-term.gotta"
+!macroend
+
 !macro customInit
+  !insertmacro gottaDropLegacyIdentity
   !insertmacro gottaFreeCore
   !insertmacro gottaDropStray
 !macroend

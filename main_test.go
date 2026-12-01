@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"os"
+	"strings"
 	"testing"
 
 	"gotta/internal/config"
@@ -16,13 +18,24 @@ import (
 
 func TestFallbackVersionMatchesMyGoJSON(t *testing.T) {
 	var meta struct {
-		Version string `json:"version"`
+		Version    string `json:"version"`
+		Identifier string `json:"identifier"`
 	}
 	if err := json.Unmarshal(embeddedMygoJSON, &meta); err != nil {
 		t.Fatal(err)
 	}
 	if config.Version != meta.Version {
 		t.Fatalf("config.Version = %q, mygo.json version = %q", config.Version, meta.Version)
+	}
+	if meta.Identifier != "com.example.gotta" {
+		t.Fatalf("installer identifier = %q, want the original com.example.gotta", meta.Identifier)
+	}
+	script, err := os.ReadFile("build/installer.nsh")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(script), `DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\org.gotta-term.gotta"`) {
+		t.Fatal("installer does not remove the transitional org.gotta-term.gotta entry")
 	}
 }
 
