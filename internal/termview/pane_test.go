@@ -182,6 +182,18 @@ func TestAutosuggest(t *testing.T) {
 	}
 }
 
+func sameDir(a, b string) bool {
+	if a == "" || b == "" {
+		return false
+	}
+	if strings.EqualFold(filepath.Clean(a), filepath.Clean(b)) {
+		return true
+	}
+	ai, errA := os.Stat(a)
+	bi, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(ai, bi)
+}
+
 func TestCompletionMenu(t *testing.T) {
 	p, tt := newPaneTester(t)
 	waitPrompt(t, p, tt)
@@ -189,9 +201,8 @@ func TestCompletionMenu(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "completable-file.txt"), nil, 0o644)
 	os.WriteFile(filepath.Join(dir, "completable-other.md"), nil, 0o644)
 	runCmd(t, p, tt, "cd '"+dir+"'")
-	want := filepath.ToSlash(dir)
 	waitFor(t, tt, func() bool {
-		return filepath.ToSlash(p.Sess.CWD()) == want
+		return sameDir(p.Sess.CWD(), dir)
 	}, "cwd changed")
 	tt.Click(i18n.T("gotta.input.label"))
 	tt.Type("cat complet")
@@ -226,6 +237,7 @@ func TestCompletionEnter(t *testing.T) {
 		}
 	}
 	runCmd(t, p, tt, "Set-Location -LiteralPath '"+strings.ReplaceAll(dir, "'", "''")+"'")
+	waitFor(t, tt, func() bool { return sameDir(p.Sess.CWD(), dir) }, "cwd changed")
 	tt.Click(i18n.T("gotta.input.label"))
 	tt.Type("cat p")
 	waitFor(t, tt, func() bool { return p.complOpen }, "completion menu")
@@ -441,8 +453,14 @@ func TestRealShell(t *testing.T) {
 	if fail.DisplayRows() != 0 {
 		t.Fatalf("exit3: %d rows, want 0", fail.DisplayRows())
 	}
+	markerDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(markerDir, "real-shell-marker.txt"), []byte("ok"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runCmd(t, p, tt, "Set-Location -LiteralPath '"+strings.ReplaceAll(markerDir, "'", "''")+"'")
+	waitFor(t, tt, func() bool { return sameDir(p.Sess.CWD(), markerDir) }, "cwd changed")
 	dir := runCmd(t, p, tt, "dir")
-	if dir.ExitCode() != 0 || !strings.Contains(dir.Output(), "pane_test.go") {
+	if dir.ExitCode() != 0 || !strings.Contains(dir.Output(), "real-shell-marker.txt") {
 		t.Fatalf("dir: code=%d out=%q", dir.ExitCode(), dir.Output())
 	}
 	if histPath != "" {
