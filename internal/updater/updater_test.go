@@ -281,7 +281,7 @@ func TestManagerFlowSkipCancelAndApply(t *testing.T) {
 		CurrentVersion: func() string { return "0.1.5" },
 		ExePath:        func() (string, error) { return fakeExe, nil },
 		DetectMode:     func(string) InstallMode { return ModePortable },
-		Apply: func(mode InstallMode, exePath, downloadedPath, workDir string) (bool, error) {
+		Apply: func(mode InstallMode, exePath, downloadedPath, workDir, version string) (bool, error) {
 			data, _ := os.ReadFile(downloadedPath)
 			mu.Lock()
 			applied = string(data)

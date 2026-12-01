@@ -11,6 +11,6 @@ func DetectInstallMode(string) InstallMode { return ModePortable }
 func CleanupLeftovers() {}
 
 // ApplyDownloaded reports that in-app auto-update is currently Windows-only.
-func ApplyDownloaded(InstallMode, string, string, string) (bool, error) {
+func ApplyDownloaded(InstallMode, string, string, string, string) (bool, error) {
 	return false, errors.New("updater: in-app updates are only supported on Windows")
 }

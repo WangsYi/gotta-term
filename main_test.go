@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"testing"
 
+	"gotta/internal/config"
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/session"
@@ -11,6 +13,18 @@ import (
 
 	"github.com/egoist/mygo/ui"
 )
+
+func TestFallbackVersionMatchesMyGoJSON(t *testing.T) {
+	var meta struct {
+		Version string `json:"version"`
+	}
+	if err := json.Unmarshal(embeddedMygoJSON, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if config.Version != meta.Version {
+		t.Fatalf("config.Version = %q, mygo.json version = %q", config.Version, meta.Version)
+	}
+}
 
 // The pane builds and shows the input placeholder in a tester.
 func TestView(t *testing.T) {

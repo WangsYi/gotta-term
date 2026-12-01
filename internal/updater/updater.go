@@ -101,11 +101,11 @@ const (
 )
 
 var trustedDownloadHosts = map[string]bool{
-	"github.com":                             true,
-	"api.github.com":                         true,
-	"objects.githubusercontent.com":          true,
-	"release-assets.githubusercontent.com":   true,
-	"github-releases.githubusercontent.com":  true,
+	"github.com":                            true,
+	"api.github.com":                        true,
+	"objects.githubusercontent.com":         true,
+	"release-assets.githubusercontent.com":  true,
+	"github-releases.githubusercontent.com": true,
 }
 
 // CompareVersions compares two semver-style strings ("0.1.6", "v0.1.5",
@@ -672,7 +672,7 @@ type ManagerConfig struct {
 	CurrentVersion func() string
 	ExePath        func() (string, error)
 	DetectMode     func(exePath string) InstallMode
-	Apply          func(mode InstallMode, exePath, downloadedPath, workDir string) (relaunchSelf bool, err error)
+	Apply          func(mode InstallMode, exePath, downloadedPath, workDir, version string) (relaunchSelf bool, err error)
 }
 
 // Manager coordinates background checks, downloads, verification, and UI updates.
@@ -682,7 +682,7 @@ type Manager struct {
 	currentVersion    func() string
 	exePath           func() (string, error)
 	detectMode        func(string) InstallMode
-	applyFn           func(InstallMode, string, string, string) (bool, error)
+	applyFn           func(InstallMode, string, string, string, string) (bool, error)
 	onBeforeRestart   func(portableRelaunch bool)
 	skippedVersion    func() string
 	setSkippedVersion func(string)
@@ -1041,7 +1041,7 @@ func (m *Manager) DownloadAndApply() {
 		m.emitLocked()
 		m.mu.Unlock()
 
-		relaunchSelf, err := applyFn(mode, exe, downloadedPath, workDir)
+		relaunchSelf, err := applyFn(mode, exe, downloadedPath, workDir, rel.Version)
 		if err != nil {
 			m.mu.Lock()
 			m.snap.Status = StatusError

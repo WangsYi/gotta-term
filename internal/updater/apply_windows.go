@@ -83,7 +83,7 @@ func cleanupLeftoversIn(dir, exeBase, tempDir string) {
 // ApplyDownloaded applies a verified update artifact according to mode.
 // Portable mode replaces the executable in place and requests relaunchSelf=true;
 // installer modes spawn a hidden detached PowerShell helper and return false.
-func ApplyDownloaded(mode InstallMode, exePath, downloadedPath, workDir string) (bool, error) {
+func ApplyDownloaded(mode InstallMode, exePath, downloadedPath, workDir, version string) (bool, error) {
 	if real, err := filepath.EvalSymlinks(exePath); err == nil {
 		exePath = real
 	}
@@ -93,7 +93,7 @@ func ApplyDownloaded(mode InstallMode, exePath, downloadedPath, workDir string) 
 		}
 		return true, nil
 	}
-	if err := launchInstallerHelper(exePath, downloadedPath, workDir); err != nil {
+	if err := launchInstallerHelper(exePath, downloadedPath, workDir, version); err != nil {
 		return false, err
 	}
 	return false, nil
@@ -167,7 +167,7 @@ func canWriteDir(dir string) bool {
 	return true
 }
 
-func launchInstallerHelper(exePath, installerPath, workDir string) error {
+func launchInstallerHelper(exePath, installerPath, workDir, version string) error {
 	absExe, err := filepath.Abs(exePath)
 	if err != nil {
 		return err
@@ -207,35 +207,79 @@ func launchInstallerHelper(exePath, installerPath, workDir string) error {
 		"GOTTA_UPD_DIR="+installDir,
 		"GOTTA_UPD_EXE="+absExe,
 		"GOTTA_UPD_WORKDIR="+workDir,
+		"GOTTA_UPD_VERSION="+version,
 		"GOTTA_UPD_SILENT="+silent,
 	)
 	return cmd.Start()
 }
 
 func installerHelperScript() string {
-	return `$ErrorActionPreference = 'SilentlyContinue'
+	return `$ErrorActionPreference = 'Stop'
 $pidToWait = [int]$env:GOTTA_UPD_PID
 $inst = $env:GOTTA_UPD_INSTALLER
 $dir = $env:GOTTA_UPD_DIR
 $exe = $env:GOTTA_UPD_EXE
 $work = $env:GOTTA_UPD_WORKDIR
+$expected = $env:GOTTA_UPD_VERSION
 $silent = $env:GOTTA_UPD_SILENT -eq '1'
-for ($i = 0; $i -lt 300; $i++) {
-  if (-not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }
-  Start-Sleep -Milliseconds 100
+$skipRelaunch = $env:GOTTA_UPD_SKIP_RELAUNCH -eq '1'
+$log = Join-Path $work 'update.log'
+function Write-Log([string]$message) {
+  Add-Content -LiteralPath $log -Value ((Get-Date -Format o) + ' ' + $message) -Encoding UTF8
 }
-if (Test-Path -LiteralPath $inst) {
+$installed = $false
+try {
+  Write-Log ('starting update to ' + $expected + ' using ' + $inst)
+  for ($i = 0; $i -lt 300; $i++) {
+    if ($pidToWait -le 0 -or -not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }
+    Start-Sleep -Milliseconds 100
+  }
+  if (-not (Test-Path -LiteralPath $inst)) {
+    throw ('downloaded installer is missing: ' + $inst)
+  }
+  $start = @{FilePath = $inst; Wait = $true; PassThru = $true}
   if ($silent -and $dir) {
-    $null = Start-Process -FilePath $inst -ArgumentList "/S /D=$dir" -Wait -PassThru
-  } else {
-    $null = Start-Process -FilePath $inst -Wait -PassThru
+    $start.ArgumentList = "/S /D=$dir"
+  }
+  Write-Log ('running installer for ' + $dir)
+  $process = Start-Process @start
+  if ($process.ExitCode -ne 0) {
+    throw ('installer exited with code ' + $process.ExitCode)
+  }
+  if (-not $exe -or -not (Test-Path -LiteralPath $exe)) {
+    throw ('installed executable is missing: ' + $exe)
+  }
+  $actual = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
+  if ([string]::IsNullOrWhiteSpace($actual)) {
+    throw 'installed executable has no product version'
+  }
+  $actual = $actual.Trim().TrimStart('v')
+  if ($expected -and $actual -ne $expected.TrimStart('v')) {
+    throw ('version after install is ' + $actual + ', expected ' + $expected)
+  }
+  $installed = $true
+  Write-Log ('update installed successfully; version ' + $actual)
+} catch {
+  Write-Log ('update failed: ' + $_.Exception.Message)
+  if (-not $skipRelaunch) {
+    if ($exe -and (Test-Path -LiteralPath $exe)) {
+      Start-Process -FilePath $exe | Out-Null
+    }
+    Add-Type -AssemblyName PresentationFramework
+    [System.Windows.MessageBox]::Show(
+      ('Gotta update failed.' + [Environment]::NewLine + [Environment]::NewLine + $_.Exception.Message + [Environment]::NewLine + [Environment]::NewLine + 'Log: ' + $log),
+      'Gotta update',
+      [System.Windows.MessageBoxButton]::OK,
+      [System.Windows.MessageBoxImage]::Error) | Out-Null
   }
 }
-if ($exe -and (Test-Path -LiteralPath $exe)) {
-  Start-Process -FilePath $exe | Out-Null
-}
-if ($work -and (Test-Path -LiteralPath $work)) {
-  Remove-Item -LiteralPath $work -Recurse -Force
+if ($installed) {
+  if (-not $skipRelaunch -and $exe) {
+    Start-Process -FilePath $exe | Out-Null
+  }
+  if ($work -and (Test-Path -LiteralPath $work)) {
+    Remove-Item -LiteralPath $work -Recurse -Force
+  }
 }
 `
 }

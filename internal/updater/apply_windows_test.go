@@ -3,8 +3,10 @@
 package updater
 
 import (
+	"context"
 	"encoding/base64"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -81,8 +83,16 @@ func TestReplacePortableExecutableAndCleanup(t *testing.T) {
 
 func TestInstallerHelperScriptEncoding(t *testing.T) {
 	script := installerHelperScript()
-	if !strings.Contains(script, `"/S /D=$dir"`) {
-		t.Fatalf("helper script missing silent NSIS /S /D=$dir argument:\n%s", script)
+	for _, want := range []string{
+		`$start.ArgumentList = "/S /D=$dir"`,
+		`$process.ExitCode -ne 0`,
+		`VersionInfo.ProductVersion`,
+		`GOTTA_UPD_VERSION`,
+		`update.log`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("helper script missing %q:\n%s", want, script)
+		}
 	}
 	b64 := encodePowerShellUTF16LE(script)
 	raw, err := base64.StdEncoding.DecodeString(b64)
@@ -95,5 +105,50 @@ func TestInstallerHelperScriptEncoding(t *testing.T) {
 	}
 	if decoded := string(utf16.Decode(u16)); decoded != script {
 		t.Fatalf("roundtrip UTF-16LE mismatch")
+	}
+}
+
+func TestInstallerHelperInstallsExpectedVersion(t *testing.T) {
+	installer := os.Getenv("GOTTA_TEST_INSTALLER")
+	version := os.Getenv("GOTTA_TEST_INSTALL_VERSION")
+	if installer == "" || version == "" {
+		t.Skip("set GOTTA_TEST_INSTALLER and GOTTA_TEST_INSTALL_VERSION to run the real NSIS update flow")
+	}
+	installer, err := filepath.Abs(installer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "installed gotta")
+	exe := filepath.Join(dir, "gotta.exe")
+	work := t.TempDir()
+	t.Setenv("GOTTA_UPD_PID", "0")
+	t.Setenv("GOTTA_UPD_INSTALLER", installer)
+	t.Setenv("GOTTA_UPD_DIR", dir)
+	t.Setenv("GOTTA_UPD_EXE", exe)
+	t.Setenv("GOTTA_UPD_WORKDIR", work)
+	t.Setenv("GOTTA_UPD_VERSION", version)
+	t.Setenv("GOTTA_UPD_SILENT", "1")
+	t.Setenv("GOTTA_UPD_SKIP_RELAUNCH", "1")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive",
+		"-EncodedCommand", encodePowerShellUTF16LE(installerHelperScript())).CombinedOutput()
+	if err != nil {
+		log, _ := os.ReadFile(filepath.Join(work, "update.log"))
+		t.Fatalf("installer helper failed: %v\n%s\nlog:\n%s", err, out, log)
+	}
+	t.Setenv("GOTTA_TEST_EXE", exe)
+	got, err := exec.Command("powershell.exe", "-NoProfile", "-Command",
+		`(Get-Item -LiteralPath $env:GOTTA_TEST_EXE).VersionInfo.ProductVersion`).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if actual := strings.TrimSpace(string(got)); actual != version {
+		log, _ := os.ReadFile(filepath.Join(work, "update.log"))
+		t.Fatalf("installed version = %q, want %q\nlog:\n%s", actual, version, log)
+	}
+	if _, err := os.Stat(work); !os.IsNotExist(err) {
+		t.Fatalf("successful update kept its work directory: %v", err)
 	}
 }
