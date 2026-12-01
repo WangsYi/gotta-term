@@ -424,11 +424,14 @@ func TestRealShell(t *testing.T) {
 	if _, err := exec.LookPath("pwsh"); err != nil {
 		t.Skip("pwsh not installed")
 	}
-	histPath := pwshHistoryPath(t)
-	var histBefore []byte
-	if histPath != "" {
-		histBefore, _ = os.ReadFile(histPath)
+	histPath := filepath.Join(t.TempDir(), "psreadline-history.txt")
+	profile := filepath.Join(t.TempDir(), "history.ps1")
+	profileBody := "Set-PSReadLineOption -HistorySavePath '" + strings.ReplaceAll(histPath, "'", "''") + "' -HistorySaveStyle SaveIncrementally\n"
+	if err := os.WriteFile(profile, []byte(profileBody), 0o644); err != nil {
+		t.Fatal(err)
 	}
+	t.Setenv("GOTTA_EXTRA_PROFILE", profile)
+	var histBefore []byte
 	p, tt := newPaneTesterShell(t, "")
 	waitPrompt(t, p, tt)
 
@@ -481,17 +484,6 @@ func TestRealShell(t *testing.T) {
 		}
 	}
 	shot(t, tt, "realshell.png")
-}
-
-// pwshHistoryPath resolves the PSReadLine history file the session's pwsh
-// shares, without launching the shell.
-func pwshHistoryPath(t *testing.T) string {
-	out, err := exec.Command("pwsh", "-NoProfile", "-NonInteractive", "-Command",
-		`(Get-PSReadLineOption).HistorySavePath`).Output()
-	if err != nil {
-		t.Skipf("no PSReadLine history path: %v", err)
-	}
-	return strings.TrimSpace(string(out))
 }
 
 // TestForeignProfile loads a fixture profile that installs its own OSC
