@@ -54,21 +54,27 @@ func TestExplorerOpenFile(t *testing.T) {
 	waitFor(t, tt, func() bool {
 		e.tree.Drain()
 		root := e.tree.Entry(e.root)
-		return root != nil && root.Loaded && e.reveal == ""
+		return root != nil && root.Loaded
 	}, "tree loaded")
-	tt.Frame()
-	// Collapse auto-revealed internal/ so root rows stay in the viewport,
-	// then expand docs/ and click main.go.
+	// autoLocalRoot queues an async reveal of the test cwd (internal/workspace);
+	// cancel it and collapse internal/ if it already expanded before our click,
+	// so clicking "internal" deterministically exercises expansion.
+	e.reveal = ""
 	if ent := e.tree.Entry(filepath.Join(e.root, "internal")); ent != nil && ent.Loaded {
-		tt.Click("internal")
-		tt.Frame()
+		e.tree.Collapse(ent.Path)
 	}
-	tt.Click("docs")
+	tt.Frame()
+	// expand internal/, click main.go
+	tt.Click("internal")
 	tt.Frame()
 	waitFor(t, tt, func() bool {
 		e.tree.Drain()
-		return tt.HasText("architecture.md")
-	}, "docs expanded")
+		return tt.HasText("workspace")
+	}, "internal expanded")
+	// Collapse internal/ so main.go sits inside the 720px viewport regardless
+	// of how many subpackages live under internal/.
+	tt.Click("internal")
+	tt.Frame()
 	r, ok := tt.Find("main.go")
 	if !ok {
 		t.Fatalf("main.go not listed: %v", tt.Texts())
@@ -209,7 +215,7 @@ func TestFileSearchMode(t *testing.T) {
 	tt.Frame()
 	var saw bool
 	for _, it := range w.pal.items {
-		if filepath.Base(it.Title) == "m4_test.go" {
+		if it.Title == "m4_test.go" {
 			saw = true
 			it.run(w)
 		}

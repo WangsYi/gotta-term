@@ -1,7 +1,6 @@
 package workspace
 
 import (
-	"math"
 	"os"
 	"runtime"
 	"strings"
@@ -319,7 +318,7 @@ func TestAHCAgentCarriesItsTerminalTitleAndKind(t *testing.T) {
 	perm := "permission"
 	terms := []hc.Terminal{
 		{Address: "t1", State: "live", CreatedMS: 1, Reported: true,
-			Title:      "Ping | dev",
+			Title:      "Ping | wangs",
 			Foreground: &hc.Foreground{Name: "pwsh.exe"},
 			Status:     &hc.Status{State: "done", App: "codex"}},
 		{Address: "t2", State: "live", CreatedMS: 2, Reported: true,
@@ -338,7 +337,7 @@ func TestAHCAgentCarriesItsTerminalTitleAndKind(t *testing.T) {
 	w.useSpace(tab.Space)
 
 	a := w.navAgentFor(tab, leaf)
-	if a == nil || a.name != "codex" || a.state != "done" || a.msg != "Ping | dev" {
+	if a == nil || a.name != "codex" || a.state != "done" || a.msg != "Ping | wangs" {
 		t.Fatalf("tree agent = %+v, want codex/done with Terminal.Title", a)
 	}
 	rows := w.navAgentEntries()
@@ -346,7 +345,7 @@ func TestAHCAgentCarriesItsTerminalTitleAndKind(t *testing.T) {
 	for _, r := range rows {
 		got[r.term.Address] = r.msg
 	}
-	if got["t1"] != "Ping | dev" {
+	if got["t1"] != "Ping | wangs" {
 		t.Fatalf("t1 detail = %q, want Terminal.Title", got["t1"])
 	}
 	if got["t2"] != "permission" {
@@ -357,8 +356,8 @@ func TestAHCAgentCarriesItsTerminalTitleAndKind(t *testing.T) {
 	}
 	tt := frameOutline(w)
 	tt.Frame()
-	if n := countText(tt.Texts(), "Ping | dev"); n != 2 {
-		t.Fatalf("expected Ping | dev in both tree and agent list, got %d: %v", n, tt.Texts())
+	if n := countText(tt.Texts(), "Ping | wangs"); n != 2 {
+		t.Fatalf("expected Ping | wangs in both tree and agent list, got %d: %v", n, tt.Texts())
 	}
 	if !tt.HasText("permission") {
 		t.Fatalf("blocked kind missing from sidebar: %v", tt.Texts())
@@ -396,7 +395,7 @@ func (s *screenHC) ReadScreen(addr string) string {
 }
 
 // Multi-turn sessions in Codex set Terminal.Title once from the first prompt
-// ("Ping | dev") and leave it fixed across later turns. extractAgentTask
+// ("Ping | wangs") and leave it fixed across later turns. extractAgentTask
 // must surface live working steps/spinners, blocker questions, and the latest
 // submitted prompt rather than sticking on turn 1.
 func TestExtractAgentTaskTracksCurrentWorkAcrossTurns(t *testing.T) {
@@ -486,7 +485,7 @@ func TestAHCAgentPrefersCurrentWorkOverFirstTurnTitle(t *testing.T) {
 				State:     "live",
 				CreatedMS: 1,
 				Reported:  true,
-				Title:     "Ping | dev",
+				Title:     "Ping | wangs",
 				Status:    &hc.Status{State: "working", App: "codex"},
 			},
 		},
@@ -535,7 +534,7 @@ func TestAHCAgentPrefersCurrentWorkOverFirstTurnTitle(t *testing.T) {
 	if n := countText(tt.Texts(), "查找育儿百科"); n != 2 {
 		t.Fatalf("expected current turn prompt in both tree and list, got %d: %v", n, tt.Texts())
 	}
-	if tt.HasText("Ping | dev") {
+	if tt.HasText("Ping | wangs") {
 		t.Fatalf("stale turn-1 title leaked when current prompt was available: %v", tt.Texts())
 	}
 }
@@ -657,7 +656,7 @@ func TestParseHerdrSnapshotDirectlyPreservesAgentMetadataAndTitle(t *testing.T) 
 					"id": "p1",
 					"tab_id": "tab1",
 					"terminal_id": "t1",
-					"cwd": "C:/work/gotta",
+					"cwd": "D:/work/warp-go",
 					"terminal_title": "⠋ codex — Fix mux sync",
 					"terminal_title_stripped": "Fix mux sync",
 					"agent_status": "working",
@@ -667,7 +666,7 @@ func TestParseHerdrSnapshotDirectlyPreservesAgentMetadataAndTitle(t *testing.T) 
 					"id": "p2",
 					"tab_id": "tab1",
 					"terminal_id": "t2",
-					"cwd": "C:/work/gotta",
+					"cwd": "D:/work/warp-go",
 					"terminal_title_stripped": "pwsh.exe",
 					"focused": true
 				}
@@ -909,63 +908,67 @@ func TestHerdrMuxEmptyStateAgentsDoNotStayListed(t *testing.T) {
 	}
 }
 
-func TestAgentRowsRenderSingleLineIconAndTitle(t *testing.T) {
+// Scrolling a long Agents list must keep the section header ("Agents" / "代理")
+// pinned above the scroll container rather than scrolling it out of view.
+func TestStickyAgentsHeaderRemainsPinnedOnScroll(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
-	tab := w.ActiveTab()
-	leaf := tab.Leaves()[0]
-	w.paneTold = map[*PaneNode]session.ProgramStatus{
-		leaf: {App: "codex", State: "blocked", Msg: "approve?"},
+	var terms []hc.Terminal
+	for i := 0; i < 12; i++ {
+		terms = append(terms, hc.Terminal{
+			Address:   "box-01/a" + string(rune('a'+i)),
+			State:     "live",
+			CreatedMS: int64(i + 1),
+			Reported:  true,
+			Status:    &hc.Status{State: "working", App: "codex", Title: "task-" + string(rune('a'+i))},
+		})
 	}
+	src := newHerdrSource(hc.Options{Machine: "box-01"}, nil, &fakeHC{terms: terms})
+	w.srcs.add(src)
+	w.setFold(outlineSectAgents, true)
 
-	tt := frameOutline(w)
+	w.OutlineOpen()
+	if e := w.explorerFor(); e != nil {
+		e.frac = 1
+		e.seen = true
+	}
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 460)
 	tt.Frame()
 
-	if got := countText(tt.Texts(), "approve?"); got != 2 {
-		t.Fatalf("expected title in both tree and agent list, got %d: %v", got, tt.Texts())
-	}
-	if got := countText(tt.Texts(), "codex"); got != 2 {
-		t.Fatalf("expected agent icon label in both tree and agent list, got %d: %v", got, tt.Texts())
-	}
-	if got := countText(tt.Texts(), "●"); got != 0 {
-		t.Fatalf("legacy dot bullet still rendered %d times: %v", got, tt.Texts())
-	}
-	// Only the tab-level folded summary badge emits "blocked"; neither the
-	// pane row nor the agent list row prints a redundant state word.
-	if got := countText(tt.Texts(), "blocked"); got != 1 {
-		t.Fatalf("expected only tab-level state word, got %d: %v", got, tt.Texts())
-	}
-	iconR, ok := tt.Find("codex")
+	headBefore, ok := tt.Find(i18n.T("gotta.outline.agents"))
 	if !ok {
-		t.Fatalf("codex icon label missing: %v", tt.Texts())
+		t.Fatalf("agents header missing: %v", tt.Texts())
 	}
-	titleR, ok := tt.Find("approve?")
+	firstRow, ok := tt.Find("task-a")
 	if !ok {
-		t.Fatalf("title missing: %v", tt.Texts())
+		t.Fatalf("first agent task missing: %v", tt.Texts())
 	}
-	if dy := math.Abs(float64((iconR.Y + iconR.H/2) - (titleR.Y + titleR.H/2))); dy >= 2 {
-		t.Fatalf("agent icon (%+v) and title (%+v) are not on the same line (dy=%v)", iconR, titleR, dy)
+	if firstRow.Y >= 460 {
+		t.Fatalf("first agent task laid out outside viewport: %+v (head=%+v)", firstRow, headBefore)
 	}
+	laterBefore, okLater := tt.Find("task-f")
 
-	// Mux child agents render single-line [icon][title] without state badge text.
-	w.paneTold = nil
-	w.muxStates = map[*PaneNode]*muxState{
-		leaf: {
-			Kind: "herdr",
-			Children: []muxChild{
-				{Kind: "agent", ID: "codex-1", Agent: "codex", Label: "codex · api", State: "blocked", Msg: "approve?"},
-				{Kind: "agent", ID: "gemini-1", Agent: "gemini", Label: "gemini · docs", State: "done", Msg: "Updated README"},
-			},
-		},
+	// Scroll down inside the agents list body below the header.
+	scrollX := firstRow.X + 10
+	scrollY := firstRow.Y + firstRow.H/2
+	for i := 0; i < 6; i++ {
+		tt.Wheel(scrollX, scrollY, 0, 120)
 	}
+	tt.Advance(500 * time.Millisecond)
 	tt.Frame()
-	if !tt.HasText("Updated README") {
-		t.Fatalf("mux child agent title missing: %v", tt.Texts())
+
+	headAfter, ok := tt.Find(i18n.T("gotta.outline.agents"))
+	if !ok {
+		t.Fatalf("agents header disappeared after scrolling agents list: %v", tt.Texts())
 	}
-	if !tt.HasText("gemini") {
-		t.Fatalf("mux child agent icon label missing: %v", tt.Texts())
+	if headAfter.Y != headBefore.Y {
+		t.Fatalf("agents header Y moved on scroll: before=%v after=%v", headBefore.Y, headAfter.Y)
 	}
-	if got := countText(tt.Texts(), "done"); got != 0 {
-		t.Fatalf("mux child agent printed redundant state word %q: %v", "done", tt.Texts())
+	// Verify the list below actually scrolled.
+	if afterRow, ok := tt.Find("task-a"); ok && afterRow.Y >= firstRow.Y {
+		t.Fatalf("agent list did not scroll: task-a Y before=%v after=%v", firstRow.Y, afterRow.Y)
+	}
+	if laterAfter, ok := tt.Find("task-f"); okLater && ok && laterAfter.Y >= laterBefore.Y {
+		t.Fatalf("agent list later row did not scroll: task-f Y before=%v after=%v", laterBefore.Y, laterAfter.Y)
 	}
 }

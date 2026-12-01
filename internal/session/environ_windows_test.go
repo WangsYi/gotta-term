@@ -85,26 +85,20 @@ func TestFreshEnvIsNotJustTheProcessCopy(t *testing.T) {
 	}
 	machine := registryEnv(syscall.HKEY_LOCAL_MACHINE, machineEnvKey)
 	var reg string
-	var regExpand bool
 	for _, v := range machine {
 		if strings.EqualFold(v.Name, "Path") {
 			reg = v.Value
-			regExpand = v.Expand
 		}
 	}
 	if reg == "" {
 		t.Fatal("the system hive names no Path")
 	}
-	env := freshEnv()
-	got := envValue(env, "Path")
-	first := strings.Split(reg, ";")[0]
-	if regExpand {
-		first = expandRefs(first, func(name string) (string, bool) {
-			v := envValue(env, name)
-			return v, v != ""
-		})
-	}
+	got := envValue(freshEnv(), "Path")
+	// REG_EXPAND_SZ paths reach the child expanded; compare against the same
+	// expansion rather than looking for a literal "%SystemRoot%" in it.
+	systemPath := envValue(buildEnv(inheritedEnv(), machine, nil), "Path")
+	first := strings.Split(systemPath, ";")[0]
 	if !strings.Contains(strings.ToLower(got), strings.ToLower(first)) {
-		t.Fatalf("Path %q does not carry the system hive's %q", got, reg)
+		t.Fatalf("Path %q does not carry the system hive's expanded %q (raw %q)", got, first, reg)
 	}
 }

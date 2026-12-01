@@ -104,6 +104,7 @@ type Conn struct {
 	RmFunc     func(context.Context, string) error
 	KillFunc   func(context.Context, string) error
 	KeepFunc   func(context.Context, string, bool) error
+	DocGetFunc func(ctx context.Context, name, on string) (Doc, error)
 	DocSetFunc func(ctx context.Context, name, on string, value any, version uint64) (uint64, error)
 }
 

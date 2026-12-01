@@ -1564,20 +1564,19 @@ func (w *Workspace) hcSourceRefresh(src *herdrSource) {
 			} else if w.srcErr != "" {
 				w.srcErr = ""
 			}
-			// A restore or a connect may have aimed the strip at this
-			// machine before its document arrived: now it has, the
-			// space fills with the tabs the machine keeps.
-			if cur := w.curSpace(); cur.Source == src.key {
-				w.enterSpace(cur.Key)
-			}
 			w.healTabSpaces()
+			w.bindRestoredTabs(src)
 			// A restored window's own space was unknown until this read:
-			// it lands there now, with the tabs the machine keeps.
+			// it lands there now.
 			if key := w.restoreSpace; key != "" {
 				switch {
 				case w.spaceOf(key) != nil:
 					w.restoreSpace = ""
-					w.enterSpace(key)
+					if len(w.spaceTabs(key)) > 0 {
+						w.useSpace(key)
+					} else {
+						w.enterSpace(key)
+					}
 				case err == nil && machineOfSpace(key) == src.key:
 					// This machine's document answered and no longer has
 					// the space: there is nowhere to land.

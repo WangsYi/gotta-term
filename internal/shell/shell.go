@@ -27,6 +27,15 @@ var bashIntegration string
 //go:embed zsh.sh
 var zshIntegration string
 
+//go:embed zshenv.sh
+var zshenvIntegration string
+
+//go:embed zprofile.sh
+var zprofileIntegration string
+
+//go:embed wsl.sh
+var wslLauncher string
+
 // Command returns the program and arguments for an interactive shell with
 // the integration installed. On Windows: pwsh from PATH, else
 // powershell.exe. Elsewhere: $SHELL, falling back to /bin/sh.
@@ -60,7 +69,15 @@ func windowsCommand(name string) (path string, args []string, env []string, err 
 			[]string{"GOTTA_CONPTY=1"}, nil
 	case strings.HasPrefix(name, "wsl:"):
 		distro := name[4:]
+		boot, err := writeScript("wsl.sh", wslLauncher)
+		if err != nil {
+			return "", nil, nil, err
+		}
 		rc, err := writeScript("bash.sh", bashIntegration)
+		if err != nil {
+			return "", nil, nil, err
+		}
+		zdot, err := zshDir()
 		if err != nil {
 			return "", nil, nil, err
 		}
@@ -70,8 +87,8 @@ func windowsCommand(name string) (path string, args []string, env []string, err 
 		if have := os.Getenv("WSLENV"); have != "" {
 			wslenv = strings.TrimSuffix(have, ":") + ":" + wslenv
 		}
-		return "wsl.exe", []string{"wsl.exe", "-d", distro, "--exec", "bash",
-				"--rcfile", winToWsl(rc), "-i"},
+		return "wsl.exe", []string{"wsl.exe", "-d", distro, "--exec", "sh",
+				winToWsl(boot), winToWsl(rc), winToWsl(zdot)},
 			[]string{"WSLENV=" + wslenv}, nil
 	}
 	script, err := writeScript("integration.ps1", pwshIntegration)
@@ -121,13 +138,16 @@ func unixCommand() (path string, args []string, env []string, err error) {
 	base := filepath.Base(sh)
 	switch base {
 	case "zsh":
-		// A shadow ZDOTDIR whose .zshrc sources the real one and then the
-		// integration, so the user's zshrc still runs.
+		// A shadow ZDOTDIR whose startup scripts restore the real one and then
+		// install the integration, so the user's zsh startup files still run.
 		dir, err := zshDir()
 		if err != nil {
 			return "", nil, nil, err
 		}
-		env := []string{"ZDOTDIR=" + dir, "__WARPGO_REAL_ZDOTDIR=" + os.Getenv("ZDOTDIR")}
+		env := []string{"__GOTTA_SHADOW_ZDOTDIR=" + dir, "ZDOTDIR=" + dir}
+		if orig, ok := os.LookupEnv("ZDOTDIR"); ok {
+			env = append(env, "__GOTTA_ORIG_ZDOTDIR="+orig, "__GOTTA_ORIG_ZDOTDIR_SET=1")
+		}
 		return sh, []string{base, "-i"}, env, nil
 	case "bash":
 		rc, err := writeScript("bash.sh", bashIntegration)
@@ -176,19 +196,26 @@ func realPwsh() string {
 	return p
 }
 
+func writeScriptFile(p, contents string) error {
+	if strings.HasSuffix(p, ".sh") || strings.Contains(filepath.Base(p), ".zsh") || filepath.Base(p) == ".zprofile" {
+		contents = strings.ReplaceAll(contents, "\r\n", "\n")
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	if b, err := os.ReadFile(p); err == nil && string(b) == contents {
+		return nil // unchanged across sessions: skip the write
+	}
+	return os.WriteFile(p, []byte(contents), 0o644)
+}
+
 func writeScript(name, contents string) (string, error) {
 	dir, err := config.Dir()
 	if err != nil {
 		return "", err
 	}
 	p := filepath.Join(dir, "shell", name)
-	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-		return "", err
-	}
-	if b, err := os.ReadFile(p); err == nil && string(b) == contents {
-		return p, nil // unchanged across sessions: skip the write
-	}
-	if err := os.WriteFile(p, []byte(contents), 0o644); err != nil {
+	if err := writeScriptFile(p, contents); err != nil {
 		return "", err
 	}
 	return p, nil
@@ -200,11 +227,16 @@ func zshDir() (string, error) {
 		return "", err
 	}
 	d := filepath.Join(dir, "shell", "zdotdir")
-	if err := os.MkdirAll(d, 0o755); err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(filepath.Join(d, ".zshrc"), []byte(zshIntegration), 0o644); err != nil {
-		return "", err
+	for _, f := range []struct {
+		name, body string
+	}{
+		{".zshenv", zshenvIntegration},
+		{".zprofile", zprofileIntegration},
+		{".zshrc", zshIntegration},
+	} {
+		if err := writeScriptFile(filepath.Join(d, f.name), f.body); err != nil {
+			return "", err
+		}
 	}
 	return d, nil
 }

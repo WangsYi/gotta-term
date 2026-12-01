@@ -52,6 +52,26 @@ func TestADistroWithACoreKeepsItsPlainRows(t *testing.T) {
 	}
 }
 
+func TestWSLMachineRowSwitchesFromTheLocalSpace(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	w.pushTabIn(&fakePane{title: "arch", cwd: "~"}, "arch", spaceKey("wsl:archlinux", localSpaceID))
+	w.useSpace(spaceKey("", localSpaceID))
+
+	tt := frameOutline(w)
+	tt.Frame()
+	row, ok := tt.Find("archlinux")
+	if !ok {
+		t.Fatalf("no WSL machine row: %v", tt.Texts())
+	}
+	tt.ClickAt(row.X+row.W/2, row.Y+row.H/2)
+	tt.Frame()
+
+	if got, want := w.curSpaceKey(), spaceKey("wsl:archlinux", localSpaceID); got != want {
+		t.Fatalf("WSL machine click landed in %q, want %q", got, want)
+	}
+}
+
 // The same holds for a host an ssh tab and an ssh core both reach.
 func TestAHostWithACoreKeepsItsPlainRows(t *testing.T) {
 	testStore(t)

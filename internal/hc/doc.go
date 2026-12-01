@@ -21,8 +21,11 @@ type Doc struct {
 const DocNameHerdr = "herdr-app"
 
 // DocGet reads a document from a machine's core. on selects the machine
-// ("" is this one).
+// ("" is this one). DocGetFunc, when set, answers in tests without a daemon.
 func (c *Conn) DocGet(ctx context.Context, name, on string) (Doc, error) {
+	if c.DocGetFunc != nil {
+		return c.DocGetFunc(ctx, name, on)
+	}
 	p := map[string]any{"name": name}
 	if on != "" {
 		p["on"] = on

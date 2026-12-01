@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo/ui"
+
+	"gotta/internal/i18n"
 )
 
 // dragGrip presses the pane's drag handle and releases at (x, y).
@@ -12,6 +14,7 @@ func dragGrip(t *testing.T, tt *ui.Tester, w *Workspace, gx, gy, x, y float32) {
 	tt.Move(gx, gy) // hover so the controls mount
 	tt.Frame()
 	tt.Press(gx, gy)
+	tt.Frame()
 	for i := 1; i <= 6; i++ {
 		tt.Move(gx+float32(i)*(x-gx)/6, gy+float32(i)*(y-gy)/6)
 		tt.Frame()
@@ -20,7 +23,6 @@ func dragGrip(t *testing.T, tt *ui.Tester, w *Workspace, gx, gy, x, y float32) {
 	tt.Frame()
 }
 
-// gripXY is where the drag handle sits in a leaf: centered along its top edge.
 func leafRect(t *testing.T, tb *Tab, n *PaneNode) ui.Rect {
 	t.Helper()
 	r := tb.bounds[n]
@@ -30,10 +32,18 @@ func leafRect(t *testing.T, tb *Tab, n *PaneNode) ui.Rect {
 	return r
 }
 
-func gripXY(t *testing.T, tb *Tab, n *PaneNode) (float32, float32) {
+func gripXY(t *testing.T, tt *ui.Tester, tb *Tab, n *PaneNode) (float32, float32) {
 	t.Helper()
-	r := leafRect(t, tb, n)
-	return r.X + r.W/2, r.Y + 8
+	leaf := leafRect(t, tb, n)
+	// Commit the leaf's hover before pressing its controls, for lone panes
+	// (which mount them on hover) and split panes alike.
+	tt.Move(leaf.X+leaf.W/2, leaf.Y+leaf.H/2)
+	tt.Frame()
+	r, ok := tt.Find(i18n.T("gotta.pane.drag"))
+	if !ok {
+		t.Fatal("pane drag grip is not labelled")
+	}
+	return r.X + r.W/2, r.Y + r.H/2
 }
 
 // Dragging a pane onto a target's right edge tiles it there.
@@ -55,7 +65,7 @@ func TestPaneDragTile(t *testing.T) {
 	targetLeaf := target.Leaf
 	tr := leafRect(t, tb, target)
 	// Drag src's grip to target's right edge (the dropRight strip).
-	gx, gy := gripXY(t, tb, src)
+	gx, gy := gripXY(t, tt, tb, src)
 	dragGrip(t, tt, w, gx, gy, tr.X+tr.W-20, tr.Y+tr.H/2)
 	// src detached, target's node split with src on its right:
 	// [target's leaf | src]. The target node object is orphaned by the
@@ -86,7 +96,7 @@ func TestPaneDragSwap(t *testing.T) {
 	src, target := leaves[0], leaves[1]
 	srcLeaf, targetLeaf := src.Leaf, target.Leaf
 	tr := leafRect(t, tb, target)
-	gx, gy := gripXY(t, tb, src)
+	gx, gy := gripXY(t, tt, tb, src)
 	dragGrip(t, tt, w, gx, gy, tr.X+tr.W/2, tr.Y+tr.H/2)
 	if src.Leaf != targetLeaf || target.Leaf != srcLeaf {
 		t.Fatal("center drop didn't swap leaves")
@@ -107,11 +117,12 @@ func TestPaneDragPreview(t *testing.T) {
 	leaves := tb.Leaves()
 	src, target := leaves[0], leaves[1]
 	tr := leafRect(t, tb, target)
-	gx, gy := gripXY(t, tb, src)
+	gx, gy := gripXY(t, tt, tb, src)
 	tx, ty := tr.X+tr.W/2, tr.Y+tr.H/2
 	tt.Move(gx, gy)
 	tt.Frame()
 	tt.Press(gx, gy)
+	tt.Frame()
 	for i := 1; i <= 6; i++ {
 		tt.Move(gx+float32(i)*(tx-gx)/6, gy+float32(i)*(ty-gy)/6)
 		tt.Frame()
@@ -142,7 +153,7 @@ func TestPaneDragNoTarget(t *testing.T) {
 	tt.Frame()
 	leaves := tb.Leaves()
 	src := leaves[0]
-	gx, gy := gripXY(t, tb, src)
+	gx, gy := gripXY(t, tt, tb, src)
 	dragGrip(t, tt, w, gx, gy, gx, gy) // release on itself, over its own zones
 	if tb.LeafCount() != 2 {
 		t.Fatalf("self drop changed leaves: %d", tb.LeafCount())
@@ -244,7 +255,7 @@ func TestLonePaneDragsIntoAnotherTab(t *testing.T) {
 	if dst == src {
 		dst = w.Tabs[1]
 	}
-	gx, gy := gripXY(t, src, src.Root)
+	gx, gy := gripXY(t, tt, src, src.Root)
 	row := dst.stripBounds
 	tt.Move(gx, gy) // hover reveals the chip on a lone pane
 	tt.Frame()

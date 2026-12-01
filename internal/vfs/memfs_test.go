@@ -57,3 +57,40 @@ func TestPosixClean(t *testing.T) {
 		}
 	}
 }
+
+// Join and Dir must check the // prefix before calling path.Join or
+// path.Dir, because both normalize away a leading // internally.
+func TestPosixJoinAndDir(t *testing.T) {
+	joinCases := []struct {
+		elems []string
+		want  string
+	}{
+		{[]string{"//wsl.localhost/archlinux/tmp", "gotta-paste"}, "//wsl.localhost/archlinux/tmp/gotta-paste"},
+		{[]string{"", "//wsl.localhost/archlinux/tmp", "gotta-paste", "a.png"}, "//wsl.localhost/archlinux/tmp/gotta-paste/a.png"},
+		{[]string{"//wsl.localhost/archlinux/tmp", "..", "home"}, "//wsl.localhost/archlinux/home"},
+		{[]string{"//wsl$/Ubuntu/tmp", "gotta-paste"}, "//wsl$/Ubuntu/tmp/gotta-paste"},
+		{[]string{"/", "a", "b"}, "/a/b"},
+		{[]string{"/tmp", "gotta-paste"}, "/tmp/gotta-paste"},
+		{[]string{"", ""}, ""},
+	}
+	for _, c := range joinCases {
+		if got := Posix.Join(c.elems...); got != c.want {
+			t.Errorf("Posix.Join(%q) = %q, want %q", c.elems, got, c.want)
+		}
+	}
+
+	dirCases := []struct {
+		in   string
+		want string
+	}{
+		{"//wsl.localhost/archlinux/tmp/gotta-paste/a.png", "//wsl.localhost/archlinux/tmp/gotta-paste"},
+		{"//wsl.localhost/archlinux", "//wsl.localhost"},
+		{"/tmp/a.png", "/tmp"},
+		{"/", "/"},
+	}
+	for _, c := range dirCases {
+		if got := Posix.Dir(c.in); got != c.want {
+			t.Errorf("Posix.Dir(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}

@@ -40,16 +40,16 @@ var navBlockOrder = []int{navLocal, navWSL, navHerdr, navSSH}
 // row the window is showing, and navWHover for the one under the
 // pointer.
 const (
-	navWBlock   = 0.04
-	navWBorder  = 0.10
-	navWHead    = 0.14
-	navWMachine = 0.09
-	navWSpace   = 0.065
-	navWTab     = 0.04
-	navWPane    = 0.02
-	navWActive  = 0.10
-	navWHover   = 0.05
-	navWAgent   = 0.11
+	navWBlock   = 0.015
+	navWBorder  = 0.045
+	navWHead    = 0.04
+	navWMachine = 0.025
+	navWSpace   = 0.015
+	navWTab     = 0.0
+	navWPane    = 0.0
+	navWActive  = 0.14
+	navWHover   = 0.045
+	navWAgent   = 0.09
 )
 
 // Indentation per level, in DIP. With icons gone the indent is one of
@@ -155,8 +155,10 @@ const navActiveWash = 0.05
 func navRow(c *ui.Context, s navRowSpec) {
 	// The panel's own scrollbar and the divider beside it both ride over
 	// the rows' right edge, so the last thing on a row keeps that much
-	// clear of it.
-	row := ui.Row(c).FillWidth().Height(s.height).Padding(0, 6).PaddingEnd(22).Gap(6).
+	// clear of it. Rows stay square because navBlock's Radius(7).Clip()
+	// rounds the card's outer corners; per-row radii pinch inward at
+	// every seam between adjacent rows.
+	row := ui.Row(c).FillWidth().Height(s.height).Padding(0, 6).PaddingEnd(18).Gap(6).
 		PaddingStart(s.indent).AlignItems(ui.Center)
 	if s.click != nil || s.dbl != nil {
 		row = row.Cursor(ui.CursorPointer)
@@ -741,7 +743,7 @@ func (w *Workspace) navPane(c *ui.Context, u *ui.Theme, tint ui.Color, ti int, t
 				if dim {
 					col = col.Alpha(0.62)
 				}
-				title := navAgentTitle(a.msg, n.Name, a.name)
+				title := navAgentTitle(a.msg, n.paneLabel(), a.name)
 				navAgentIcon(c, a.name, title, 14, col)
 				ui.Text(c, title).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(500).
 					TextColor(col).SingleLine().Ellipsis("…").Grow(1).
@@ -793,7 +795,7 @@ func (w *Workspace) navShellWord(n *PaneNode) string {
 	return ""
 }
 
-// navPaneMenu is a pane's menu: the splits, the rename, the close — the
+// navPaneMenu is a pane's menu: the splits and the close — the
 // same actions the pane's own chip carries, so the navigator is not a
 // read-only picture of the window.
 func (w *Workspace) navPaneMenu(m *ui.Menu, ti int, t *Tab, n *PaneNode) {
@@ -806,15 +808,6 @@ func (w *Workspace) navPaneMenu(m *ui.Menu, ti int, t *Tab, n *PaneNode) {
 		w.Active = ti
 		t.Focused = n
 		_ = t.Split(w, DirV, true)
-	}
-	m.Separator()
-	if m.Item(i18n.T("terminal.menu.rename_pane")).Chosen() {
-		w.Active = ti
-		w.renamePane(t, n)
-	}
-	if n.Name != "" && m.Item(i18n.T("terminal.menu.reset_pane_name")).Chosen() {
-		w.Active = ti
-		w.setPaneName(t, n, "")
 	}
 	m.Separator()
 	if m.Item(i18n.T("gotta.outline.close_pane")).Chosen() {

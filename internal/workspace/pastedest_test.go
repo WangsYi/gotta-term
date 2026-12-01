@@ -55,8 +55,8 @@ func TestADistroTerminalPastesIntoTheDistrosTmp(t *testing.T) {
 	if !strings.HasPrefix(dest.Dir, "//wsl") || !strings.HasSuffix(dest.Dir, "/tmp") {
 		t.Errorf("paste lands in %q, want the distro's /tmp under //wsl", dest.Dir)
 	}
-	if dest.Show != "/tmp" || !dest.Upload {
-		t.Errorf("the shell sees %q with upload=%v", dest.Show, dest.Upload)
+	if dest.Show != "/tmp" || !dest.Upload || !dest.Async {
+		t.Errorf("the shell sees %q with upload=%v async=%v", dest.Show, dest.Upload, dest.Async)
 	}
 }
 

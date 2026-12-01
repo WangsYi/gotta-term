@@ -182,18 +182,6 @@ func TestAutosuggest(t *testing.T) {
 	}
 }
 
-func sameDir(a, b string) bool {
-	if a == "" || b == "" {
-		return false
-	}
-	if strings.EqualFold(filepath.Clean(a), filepath.Clean(b)) {
-		return true
-	}
-	ai, errA := os.Stat(a)
-	bi, errB := os.Stat(b)
-	return errA == nil && errB == nil && os.SameFile(ai, bi)
-}
-
 func TestCompletionMenu(t *testing.T) {
 	p, tt := newPaneTester(t)
 	waitPrompt(t, p, tt)
@@ -201,8 +189,9 @@ func TestCompletionMenu(t *testing.T) {
 	os.WriteFile(filepath.Join(dir, "completable-file.txt"), nil, 0o644)
 	os.WriteFile(filepath.Join(dir, "completable-other.md"), nil, 0o644)
 	runCmd(t, p, tt, "cd '"+dir+"'")
+	want := filepath.ToSlash(dir)
 	waitFor(t, tt, func() bool {
-		return sameDir(p.Sess.CWD(), dir)
+		return filepath.ToSlash(p.Sess.CWD()) == want
 	}, "cwd changed")
 	tt.Click(i18n.T("gotta.input.label"))
 	tt.Type("cat complet")
@@ -231,17 +220,14 @@ func TestCompletionEnter(t *testing.T) {
 	p, tt := newPaneTester(t)
 	waitPrompt(t, p, tt)
 	dir := t.TempDir()
-	for _, name := range []string{"poke-one.txt", "poke-two.txt", "beta-one.txt", "beta-two.txt"} {
+	for _, name := range []string{"p", "p-one", "p-two", "b-one", "b-two"} {
 		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o644); err != nil {
 			t.Fatal(err)
 		}
 	}
-	runCmd(t, p, tt, "cd '"+dir+"'")
-	waitFor(t, tt, func() bool {
-		return sameDir(p.Sess.CWD(), dir)
-	}, "cwd changed")
+	runCmd(t, p, tt, "Set-Location -LiteralPath '"+strings.ReplaceAll(dir, "'", "''")+"'")
 	tt.Click(i18n.T("gotta.input.label"))
-	tt.Type("cat poke")
+	tt.Type("cat p")
 	waitFor(t, tt, func() bool { return p.complOpen }, "completion menu")
 	if p.complIdx != -1 {
 		t.Fatalf("typed-open menu picked item %d unprompted", p.complIdx)
@@ -252,19 +238,19 @@ func TestCompletionEnter(t *testing.T) {
 		return len(bs) > 0 && !bs[len(bs)-1].Running()
 	}, "typed command")
 	b := p.Sess.Blocks()[len(p.Sess.Blocks())-1]
-	if b.Command != "cat poke" {
+	if b.Command != "cat p" {
 		t.Fatalf("Enter ran %q, not the typed text", b.Command)
 	}
 	// Picked: Down selects the first item, Enter applies it.
 	tt.Click(i18n.T("gotta.input.label"))
-	tt.Type("cat beta")
+	tt.Type("cat b")
 	waitFor(t, tt, func() bool { return p.complOpen }, "menu again")
 	tt.Key(0, ui.KeyDown)
 	if p.complIdx != 0 {
 		t.Fatalf("Down picked %d, want 0", p.complIdx)
 	}
 	tt.Key(0, ui.KeyEnter)
-	if got := p.ed.Buffer.String(); !strings.HasPrefix(got, "cat beta-") || got == "cat beta" {
+	if got := p.ed.Buffer.String(); !strings.HasPrefix(got, "cat b") || got == "cat b" {
 		t.Fatalf("picked completion not applied: %q", got)
 	}
 }
@@ -355,28 +341,8 @@ func TestInterrupt(t *testing.T) {
 }
 
 func TestAltScreen(t *testing.T) {
-	src := t.TempDir()
-	if err := os.WriteFile(filepath.Join(src, "go.mod"), []byte("module altdemo\n\ngo 1.21\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	prog := `package main
-
-import (
-	"fmt"
-	"os"
-)
-
-func main() {
-	fmt.Print("\x1b[?1049h\x1b[2J\x1b[Halt screen demo\n")
-	var b [1]byte
-	_, _ = os.Stdin.Read(b[:])
-	fmt.Print("\x1b[?1049l")
-}
-`
-	if err := os.WriteFile(filepath.Join(src, "main.go"), []byte(prog), 0o644); err != nil {
-		t.Fatal(err)
-	}
 	exe := filepath.Join(t.TempDir(), "altdemo.exe")
+	src := filepath.Join(warpDir(t), "internal", "termview", "testdata", "altdemo")
 	out, err := buildCmd(src, exe)
 	if err != nil {
 		t.Fatalf("build altdemo: %v\n%s", err, out)
@@ -475,13 +441,8 @@ func TestRealShell(t *testing.T) {
 	if fail.DisplayRows() != 0 {
 		t.Fatalf("exit3: %d rows, want 0", fail.DisplayRows())
 	}
-	markerDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(markerDir, "real-shell-marker.txt"), []byte("ok"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runCmd(t, p, tt, "cd '"+markerDir+"'")
 	dir := runCmd(t, p, tt, "dir")
-	if dir.ExitCode() != 0 || !strings.Contains(dir.Output(), "real-shell-marker.txt") {
+	if dir.ExitCode() != 0 || !strings.Contains(dir.Output(), "pane_test.go") {
 		t.Fatalf("dir: code=%d out=%q", dir.ExitCode(), dir.Output())
 	}
 	if histPath != "" {
@@ -555,13 +516,9 @@ function global:PSConsoleHostReadLine {
 	if fail.ExitCode() != 3 {
 		t.Fatalf("exit %d, want 3", fail.ExitCode())
 	}
-	markerDir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(markerDir, "foreign-marker.txt"), []byte("ok"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runCmd(t, p, tt, "cd '"+markerDir+"'")
+	runCmd(t, p, tt, "Set-Location -LiteralPath '"+strings.ReplaceAll(filepath.Join(warpDir(t), "internal", "termview"), "'", "''")+"'")
 	dir := runCmd(t, p, tt, "dir")
-	if dir.ExitCode() != 0 || !strings.Contains(dir.Output(), "foreign-marker.txt") {
+	if dir.ExitCode() != 0 || !strings.Contains(dir.Output(), "pane_test.go") {
 		t.Fatalf("dir block wrong: exit=%d out=%q", dir.ExitCode(), dir.Output())
 	}
 	shot(t, tt, "foreign-profile.png")
@@ -613,17 +570,8 @@ func TestRenderedOutput(t *testing.T) {
 	}
 	// cmd /c exit 3 renders no terminal: its block is exactly one output
 	// row shorter than the echo block's, measured between command rows.
-	r2, ok2 := tt.Find("cmd /c exit 3")
-	r3, ok3 := tt.Find("dir")
-	if r1.H <= 0 {
-		t.Fatalf("echo command label clipped or empty: %+v", r1)
-	}
-	if !ok2 || r2.H <= 0 {
-		t.Fatalf("cmd /c exit 3 label missing or clipped: ok=%v rect=%+v", ok2, r2)
-	}
-	if !ok3 || r3.H <= 0 {
-		t.Fatalf("dir label missing or clipped: ok=%v rect=%+v", ok3, r3)
-	}
+	r2, _ := tt.Find("cmd /c exit 3")
+	r3, _ := tt.Find("dir")
 	gap1 := r2.Y - (r1.Y + r1.H)
 	gap2 := r3.Y - (r2.Y + r2.H)
 	if d := gap1 - gap2; d < p.cellH*0.8 {

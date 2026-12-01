@@ -51,7 +51,10 @@ func TestWSLIntegration(t *testing.T) {
 	for b.Running() {
 		time.Sleep(50 * time.Millisecond)
 	}
-	if strings.TrimSpace(b.Output()) != "wsl-ok" || b.ExitCode() != 0 {
+	out := strings.TrimSpace(b.Output())
+	// A distro whose login shell is zsh can leave its PROMPT_EOL_MARK after
+	// the output; it is prompt rendering, not part of the command's result.
+	if (out != "wsl-ok" && out != "wsl-ok\n%") || b.ExitCode() != 0 {
 		t.Fatalf("out=%q exit=%d", b.Output(), b.ExitCode())
 	}
 }

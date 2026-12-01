@@ -10,6 +10,7 @@ import (
 	"gotta/internal/icons"
 	"gotta/internal/keymap"
 	"gotta/internal/settings"
+	"gotta/internal/theme"
 )
 
 // detached is an editor pane popped out into a window of its own. Its
@@ -178,26 +179,35 @@ func (d *detached) view(c *ui.Context) {
 	d.pane.ApplyTheme(th)
 	d.pane.ApplyFont(edFontFamily(v), v.EditorFontSize, v.EditorLineHeight)
 	d.pane.ApplyOptions(v.EditorTabSize, v.EditorSoftWrap, v.EditorLineNumbers)
-	ui.Column(c).Fill().Background(u.Background).Children(func() {
-		// Notepad-style title bar: the file tabs live up here under the
-		// native window controls, the dock-back button at their right.
+	ui.Column(c).Fill().Background(theme.Canvas(u)).Children(func() {
+		// Detached editor: one unified floating rounded card starting cardInset
+		// from the window edge, with the file tabs and dock-back button integrated
+		// seamlessly inside the card's top row (matching the main workstation).
 		bar := c.TitleBar()
-		barH, capH := tabBarHeight(c), captionBarHeight(c)
-		ui.Row(c).Height(barH).Shrink(0).Background(u.Surface).AlignItems(ui.Center).
-			DragWindow().Children(func() {
-			ui.Row(c).Shrink(1).MinWidth(0).Clip().Children(func() {
-				d.pane.FileTabs(c)
-			})
-			ui.Spacer(c)
-			ui.Row(c).Height(capH).AlignSelf(ui.Start).Shrink(0).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, icons.PiP).Size(16, 16).TextColor(u.TextMuted).Margin(0, 8).
-					Label(i18n.T("gotta.editor.dock_back")).
-					Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.editor.dock_back")).
-					OnClick(func() { w.dockEditor(d) })
-				ui.Box(c).Width(bar.Right).Height(capH).Shrink(0)
+		barH, capH := tabBarInnerHeight(c), captionInnerHeight(c)
+		ui.Box(c).Grow(1).FillWidth().Padding(cardInset).Children(func() {
+			ui.Column(c).Fill().Background(u.Background).
+				Radius(10).Border(1, theme.CardBorder(u)).Clip().Children(func() {
+				ui.Row(c).Height(barH).FillWidth().Shrink(0).Background(u.Background).
+					Padding(0, 0, 0, 4).AlignItems(ui.Center).DragWindow().Children(func() {
+					ui.Row(c).Shrink(1).MinWidth(0).Clip().Children(func() {
+						d.pane.FileTabs(c)
+					})
+					ui.Spacer(c)
+					ui.Row(c).Height(capH).AlignSelf(ui.Start).Shrink(0).AlignItems(ui.Center).Children(func() {
+						ui.Icon(c, icons.PiP).Size(16, 16).TextColor(u.TextMuted).Margin(0, 8).
+							Label(i18n.T("gotta.editor.dock_back")).
+							Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.editor.dock_back")).
+							OnClick(func() { w.dockEditor(d) })
+						if bar.Right > 0 {
+							pad := max(bar.Right-cardOuterEdge, 0)
+							ui.Box(c).Width(pad).Height(capH).Shrink(0)
+						}
+					})
+				})
+				d.pane.View(c).Grow(1)
 			})
 		})
-		d.pane.View(c).Grow(1)
 	})
 	if a := d.ask; a != nil && a.open {
 		dialogAsk(c, &a.open, a.title, a.message, a.confirm, false, a.onYes)

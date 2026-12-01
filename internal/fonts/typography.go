@@ -85,14 +85,14 @@ func MonoStack(name string) string {
 }
 
 // UIStack returns the UI font stack, preferring name when non-empty and
-// appending DefaultUIFamily for CJK and symbol fallback.
+// appending PlatformUIFallback for CJK and symbol fallback.
 func UIStack(name string) string {
 	name = strings.TrimSpace(name)
-	if name == "" {
+	if name == "" || strings.EqualFold(name, UIPrimary) {
 		return DefaultUIFamily
 	}
-	if strings.Contains(strings.ToLower(name), strings.ToLower(DefaultUIFamily)) {
+	if strings.Contains(strings.ToLower(name), strings.ToLower(PlatformUIFallback)) {
 		return name
 	}
-	return name + ", " + DefaultUIFamily
+	return name + ", " + PlatformUIFallback
 }

@@ -18,8 +18,8 @@ import (
 // what the layout tests are about. The panes themselves are fakePane,
 // so no attach process is spawned.
 type hcFakeCore struct {
-	mu   sync.Mutex
-	ns   []hc.Terminal
+	mu     sync.Mutex
+	ns     []hc.Terminal
 	ran    []hc.RunParams
 	rmed   []string
 	killed []string
@@ -612,6 +612,7 @@ func TestHCFillInitialOpensATabPerTerminal(t *testing.T) {
 // new window dials the same core, adopts the streams the panes are
 // already running, and keeps the layout exactly as it was.
 func TestHCAdoptBringsTheClientAlong(t *testing.T) {
+	stubHCResolve(t)
 	w1, hu, tb, core := newHCCore(t,
 		liveTerm("t1", `C://work`, 1), liveTerm("t2", `C://work`, 2))
 	if err := w1.hcMount(tb, hu, "t1", false, DirH); err != nil {

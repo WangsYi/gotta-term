@@ -6,7 +6,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"gotta/internal/hc"
 	"gotta/internal/keymap"
 	"gotta/internal/session"
 	"gotta/internal/settings"
@@ -21,10 +20,6 @@ func testStore(t *testing.T) *settings.Store {
 	// in a test does not show up in the person's menu.
 	t.Setenv("GOTTA_HC_CONNS", filepath.Join(t.TempDir(), "herdr-connections.json"))
 	t.Setenv("GOTTA_HC_PREF", filepath.Join(t.TempDir(), "herdr-hc.json"))
-	t.Setenv("GOTTA_HC_NAMES", filepath.Join(t.TempDir(), "herdr-pane-names.json"))
-	t.Setenv("GOTTA_HC_DIR", filepath.Join(t.TempDir(), "herdr-core"))
-	prevHCCfg := hc.CurrentConfig()
-	hc.SetConfig(hc.Config{Mode: hc.ModeAuto})
 	s := &settings.Store{}
 	old := settings.Current()
 	settings.SetCurrent(s)
@@ -34,16 +29,31 @@ func testStore(t *testing.T) *settings.Store {
 	t.Cleanup(func() {
 		close(s.Stop())
 		settings.SetCurrent(old)
-		hc.SetConfig(prevHCCfg)
 	})
 	return s
 }
 
 func realWS(t *testing.T) *Workspace {
 	t.Helper()
+	return realWSBare(t, false)
+}
+
+func realBareWS(t *testing.T) *Workspace {
+	t.Helper()
+	return realWSBare(t, true)
+}
+
+func realWSBare(t *testing.T, bare bool) *Workspace {
+	t.Helper()
 	t.Setenv("GOTTA_SHELL", "powershell")
 	w := &Workspace{NewPane: func(sh, dir string) (PaneContent, error) {
-		sess, err := session.NewAt(120, 32, sh, dir)
+		var sess *session.Session
+		var err error
+		if bare {
+			sess, err = session.NewBare(120, 32, sh, dir)
+		} else {
+			sess, err = session.NewAt(120, 32, sh, dir)
+		}
 		if err != nil {
 			return nil, err
 		}
@@ -101,6 +111,53 @@ func TestSettingsLeaf(t *testing.T) {
 	tt.Frame()
 	if _, ok := tt.Find("Appearance"); !ok {
 		t.Fatal("Appearance page not rendered")
+	}
+}
+
+// Opening Settings multiple times reuses the single existing Settings pane,
+// switching its active page and focusing it across spaces/splits.
+func TestOpenSettingsPageReusesSinglePane(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	w.OpenSettingsPage("Appearance")
+	if len(w.Tabs) != 2 || w.Active != 1 {
+		t.Fatalf("first open: tabs=%d active=%d", len(w.Tabs), w.Active)
+	}
+	settingsTab := w.Tabs[1]
+
+	// Switch back to the terminal tab and open another settings page.
+	w.Activate(0)
+	w.OpenSettingsPage("Keyboard shortcuts")
+	if len(w.Tabs) != 2 {
+		t.Fatalf("second open created duplicate settings tab: tabs=%d", len(w.Tabs))
+	}
+	if w.Active != 1 || w.Tabs[1] != settingsTab {
+		t.Fatalf("second open active=%d, want 1 (same tab)", w.Active)
+	}
+	sp := w.ActiveSettingsPane()
+	if sp == nil || sp.Page != "Keyboard shortcuts" {
+		t.Fatalf("active settings pane = %+v, want page Keyboard shortcuts", sp)
+	}
+
+	// Even when the Settings leaf sits inside an unfocused split or another space,
+	// OpenSettingsPage focuses and updates it instead of adding a new tab.
+	settingsTab.Space = spaceKey("", "work")
+	w.addOwnSpace("", "work")
+	w.useSpace(spaceKey("", localSpaceID))
+	otherLeaf := &PaneNode{Leaf: &fakePane{title: "helper"}}
+	settingsNode := settingsTab.Focused
+	settingsTab.Root = &PaneNode{Dir: DirH, Percent: 50, Ch: [2]*PaneNode{otherLeaf, settingsNode}}
+	settingsTab.Focused = otherLeaf
+
+	w.OpenSettingsPage("Editor")
+	if len(w.Tabs) != 2 {
+		t.Fatalf("split/cross-space open created duplicate settings tab: tabs=%d", len(w.Tabs))
+	}
+	if w.Active != 1 || settingsTab.Focused != settingsNode {
+		t.Fatalf("did not focus existing settings split leaf: active=%d focused=%p want %p", w.Active, settingsTab.Focused, settingsNode)
+	}
+	if sp.Page != "Editor" {
+		t.Fatalf("settings page = %q, want Editor", sp.Page)
 	}
 }
 

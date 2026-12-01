@@ -546,42 +546,42 @@ func (w *Workspace) herdrBar(c *ui.Context, th *theme.Theme, hu *herdrUI) {
 	u := th.UI()
 	ui.Row(c).Height(36).FillWidth().Gap(4).Padding(5, 10).AlignItems(ui.Center).
 		Background(u.Surface).Children(func() {
-			for _, ws := range hu.snap.Workspaces {
-				hu.wsPill(c, th, w, ws)
-			}
-			if ui.Button(c, "+ ws").Tooltip("New workspace").Clicked() {
-				w.herdrOp(func(cl *herdr.Client) error {
-					_, err := cl.CreateWorkspace("", "")
-					return err
-				})
-			}
-			ui.Text(c, "│").TextColor(u.TextMuted).Padding(4, 0)
-			for _, tb := range hu.snap.TabsOf(hu.ws) {
-				hu.tabPill(c, th, w, tb)
-			}
-			if ui.Button(c, "+ tab").Tooltip("New tab").Clicked() {
-				ws := hu.ws
-				w.herdrOp(func(cl *herdr.Client) error {
-					_, err := cl.CreateTab(ws, "")
-					return err
-				})
-			}
-			if ui.Button(c, "⟳").Tooltip("Refresh now").Clicked() {
-				w.herdrRefresh()
-			}
-			if hu.blocked > 0 {
-				ui.Box(c).Padding(2, 6).Radius(9).Background(ui.Hex("#3a2226")).Children(func() {
-					ui.Textf(c, "⚠ %d blocked", hu.blocked).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(ui.Hex("#e05561"))
-				})
-			}
-			if hu.notice != "" && time.Since(hu.noticeAt) < 12*time.Second {
-				ui.Text(c, hu.notice).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(ui.Hex("#e05561"))
-				c.After(500 * time.Millisecond) // let the notice expire
-			}
-			if hu.err != "" {
-				ui.Text(c, hu.err).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(ui.Hex("#e05561"))
-			}
-		})
+		for _, ws := range hu.snap.Workspaces {
+			hu.wsPill(c, th, w, ws)
+		}
+		if ui.Button(c, "+ ws").Tooltip("New workspace").Clicked() {
+			w.herdrOp(func(cl *herdr.Client) error {
+				_, err := cl.CreateWorkspace("", "")
+				return err
+			})
+		}
+		ui.Text(c, "│").TextColor(u.TextMuted).Padding(4, 0)
+		for _, tb := range hu.snap.TabsOf(hu.ws) {
+			hu.tabPill(c, th, w, tb)
+		}
+		if ui.Button(c, "+ tab").Tooltip("New tab").Clicked() {
+			ws := hu.ws
+			w.herdrOp(func(cl *herdr.Client) error {
+				_, err := cl.CreateTab(ws, "")
+				return err
+			})
+		}
+		if ui.Button(c, "⟳").Tooltip("Refresh now").Clicked() {
+			w.herdrRefresh()
+		}
+		if hu.blocked > 0 {
+			ui.Box(c).Padding(2, 6).Radius(9).Background(ui.Hex("#e05561").Alpha(0.16)).Children(func() {
+				ui.Textf(c, "⚠ %d blocked", hu.blocked).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(ui.Hex("#e05561"))
+			})
+		}
+		if hu.notice != "" && time.Since(hu.noticeAt) < 12*time.Second {
+			ui.Text(c, hu.notice).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(ui.Hex("#e05561"))
+			c.After(500 * time.Millisecond) // let the notice expire
+		}
+		if hu.err != "" {
+			ui.Text(c, hu.err).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(ui.Hex("#e05561"))
+		}
+	})
 }
 
 // wsPill is one workspace: its agent dot, its label, a click to switch
@@ -927,6 +927,7 @@ func newStopCtx(stop <-chan struct{}) context.Context {
 	}()
 	return ctx
 }
+
 // splitPane splits the focused pane of t. Tab.Split is the door: it
 // decides whose split this is — the core's for a client tab, the
 // server's for a mirrored one, this window's otherwise — so every

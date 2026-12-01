@@ -56,6 +56,91 @@ func TestTabBarView(t *testing.T) {
 	}
 }
 
+type focusableFakePane struct {
+	fakePane
+	focused bool
+}
+
+func (p *focusableFakePane) SetDim(bool)     {}
+func (p *focusableFakePane) SetFocused(f bool) { p.focused = f }
+func (p *focusableFakePane) View(c *ui.Context) ui.Element {
+	box := ui.Box(c).Fill().Focusable()
+	if p.focused {
+		box.Focus()
+	}
+	return box.Children(func() { ui.Text(c, p.title) })
+}
+
+func TestTabRenameInlineEditSubmitCancelAndBlur(t *testing.T) {
+	testStore(t)
+	w := &Workspace{
+		NewPane: func(sh, dir string) (PaneContent, error) {
+			return &focusableFakePane{fakePane: fakePane{title: dir, cwd: dir}}, nil
+		},
+		Active: -1,
+	}
+	if err := w.AddTab(`d:\alpha`); err != nil {
+		t.Fatal(err)
+	}
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
+	waitFor(t, tt, func() bool { return tt.HasText("alpha") }, "tab title")
+
+	// 1. Entering rename preserves the visible title and keeps focus in TextInput
+	// instead of letting the terminal pane steal focus back on View.
+	tb := w.ActiveTab()
+	w.editTabName(tb)
+	if !tb.editing || tb.editBuf != "alpha" {
+		t.Fatalf("edit start: editing=%v buf=%q", tb.editing, tb.editBuf)
+	}
+	tt.Frame()
+	if !tb.editing {
+		t.Fatal("inline edit exited immediately on first frame")
+	}
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("custom")
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if tb.editing || tb.Rename != "custom" || !tb.named || !tt.HasText("custom") {
+		t.Fatalf("after submit: editing=%v rename=%q named=%v texts=%v", tb.editing, tb.Rename, tb.named, tt.Texts())
+	}
+
+	// 2. Escape cancels edits without overwriting existing tab name.
+	w.editTabName(tb)
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("ignored")
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if tb.editing || tb.Rename != "custom" {
+		t.Fatalf("after escape: editing=%v rename=%q", tb.editing, tb.Rename)
+	}
+
+	// 3. Clicking outside exits edit mode and leaves an untouched dynamic title dynamic.
+	if err := w.AddTab(`d:\beta`); err != nil {
+		t.Fatal(err)
+	}
+	tb2 := w.ActiveTab()
+	tt.Frame()
+	w.editTabName(tb2)
+	tt.Frame()
+	tt.ClickAt(600, 400)
+	tt.Frame()
+	if tb2.editing || tb2.Rename != "" || tb2.named || !tt.HasText("beta") {
+		t.Fatalf("after blur unchanged: editing=%v rename=%q named=%v", tb2.editing, tb2.Rename, tb2.named)
+	}
+
+	// 4. Editing text and clicking elsewhere commits the edited tab name.
+	w.editTabName(tb2)
+	tt.Frame()
+	tt.Key(ui.Cmd, ui.KeyA)
+	tt.Type("gamma")
+	tt.ClickAt(600, 400)
+	tt.Frame()
+	if tb2.editing || tb2.Rename != "gamma" || !tb2.named || !tt.HasText("gamma") {
+		t.Fatalf("after blur edited: editing=%v rename=%q named=%v", tb2.editing, tb2.Rename, tb2.named)
+	}
+}
+
 func TestSplitViewAndFocus(t *testing.T) {
 	w, tt := newWSView(t)
 	waitFor(t, tt, func() bool { return tt.HasText("d:\\one") }, "pane")

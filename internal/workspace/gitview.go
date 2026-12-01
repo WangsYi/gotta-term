@@ -11,8 +11,8 @@ import (
 	"gotta/internal/fonts"
 	"gotta/internal/gitcmd"
 	"gotta/internal/i18n"
-	"gotta/internal/settings"
 	"gotta/internal/icons"
+	"gotta/internal/settings"
 	"gotta/internal/theme"
 )
 
@@ -38,7 +38,7 @@ func (w *Workspace) gitView(c *ui.Context, u *ui.Theme) {
 	}
 	g.sync()
 	var chip ui.Element
-	ui.Box(c).Fill().Clip().Background(u.Surface).Children(func() {
+	ui.Box(c).Fill().Clip().Background(theme.SidebarBg(u)).Children(func() {
 		ui.Column(c).Fill().Children(func() {
 			chip = g.header(c, u)
 			g.body(c, u)
@@ -55,13 +55,16 @@ func (w *Workspace) gitView(c *ui.Context, u *ui.Theme) {
 // anchor, so it comes back to gitView.
 func (g *gitPanel) header(c *ui.Context, u *ui.Theme) ui.Element {
 	var chip ui.Element
-	ui.Row(c).Padding(8, 10).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, i18n.T("gotta.git.title")).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge)).Bold()
-		chip = ui.Row(c).Gap(3).Padding(2, 6).Radius(4).AlignItems(ui.Center).
-			Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.git.open_folder")).
-			OnClick(g.openPicker).Children(func() {
+	ui.Row(c).Padding(6, 10).Gap(4).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, i18n.T("gotta.git.title")).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600)
+		chip = ui.Row(c).Gap(4).Padding(3, 7).Radius(6).AlignItems(ui.Center).
+			Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.git.open_folder"))
+		if chip.Hovered() {
+			chip = chip.Background(theme.PillHover(u))
+		}
+		chip.OnClick(g.openPicker).Children(func() {
 			ui.Icon(c, icons.FolderOpen).Size(12, 12).TextColor(u.TextMuted)
-			ui.Text(c, g.folderLabel()).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine().Ellipsis("…")
+			ui.Text(c, g.folderLabel()).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(500).SingleLine().Ellipsis("…")
 			ui.Icon(c, icons.ChevDown).Size(11, 11).TextColor(u.TextMuted)
 		})
 		ui.Box(c).Grow(1)
@@ -77,8 +80,14 @@ func (g *gitPanel) header(c *ui.Context, u *ui.Theme) ui.Element {
 		if !g.pinned {
 			syncCol = u.Accent
 		}
-		ui.Row(c).AlignItems(ui.Center).Padding(2).Radius(3).Children(func() {
-			ui.Icon(c, icons.Locate).Size(12, 12).TextColor(syncCol)
+		loc := ui.Row(c).Size(24, 24).Radius(6).Justify(ui.Center).AlignItems(ui.Center)
+		if !g.pinned {
+			loc = loc.Background(u.Accent.Alpha(0.14))
+		} else if loc.Hovered() {
+			loc = loc.Background(theme.PillHover(u))
+		}
+		loc.Children(func() {
+			ui.Icon(c, icons.Locate).Size(13, 13).TextColor(syncCol)
 		}).Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.git.follow_hint")).
 			HandleInput(func(ev ui.InputEvent) bool {
 				if ev.Kind != ui.InputPointerDown {
@@ -100,20 +109,24 @@ func (g *gitPanel) header(c *ui.Context, u *ui.Theme) ui.Element {
 		more := g.iconBtn(c, u, icons.More, "Git", nil)
 		more.Menu(func(m *ui.Menu) { g.moreMenu(m) })
 	})
+	ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
 	return chip
 }
 
 // iconBtn is a small clickable icon; fn==nil leaves it for .Menu.
 func (g *gitPanel) iconBtn(c *ui.Context, u *ui.Theme, icon *ui.SVG, tip string, fn func()) ui.Element {
-	r := ui.Row(c).Padding(3).Radius(3).Tooltip(tip).Cursor(ui.CursorPointer)
+	r := ui.Row(c).Size(24, 24).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+		Tooltip(tip).Cursor(ui.CursorPointer)
+	col := u.TextMuted
 	if r.Hovered() {
-		r = r.Background(u.Accent.Alpha(0.18))
+		r = r.Background(theme.PillHover(u))
+		col = u.Text
 	}
 	if fn != nil {
 		r = r.OnClick(fn)
 	}
 	r.Children(func() {
-		ui.Icon(c, icon).Size(14, 14).TextColor(u.TextMuted)
+		ui.Icon(c, icon).Size(13, 13).TextColor(col)
 	})
 	return r
 }
@@ -226,9 +239,9 @@ func (g *gitPanel) body(c *ui.Context, u *ui.Theme) {
 			})
 		})
 	case g.resErr != "":
-		ui.Box(c).Grow(1).Center().Padding(14).Children(func() {
-			ui.Column(c).Gap(10).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, g.resErr).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeItem))
+		ui.Box(c).Grow(1).FillWidth().Center().Padding(14).Children(func() {
+			ui.Column(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, g.resErr).FillWidth().TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
 				ui.Button(c, i18n.T("gotta.git.open_folder")).OnClick(g.openPicker)
 			})
 		})
@@ -297,14 +310,15 @@ func (g *gitPanel) branchRow(c *ui.Context, u *ui.Theme) {
 			name = g.st.Branch
 		}
 	}
-	row := ui.Row(c).Margin(0, 6).Padding(4, 8).Gap(6).Radius(4).AlignItems(ui.Center).
+	row := ui.Row(c).Margin(6, 8, 2, 8).Padding(5, 8).Gap(6).Radius(7).AlignItems(ui.Center).
+		Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
 		Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.git.branches"))
 	if row.Hovered() {
-		row = row.Background(u.Accent.Alpha(0.12))
+		row = row.Background(theme.PillHover(u))
 	}
 	row.Menu(func(m *ui.Menu) { g.branchMenu(m) }).Children(func() {
 		ui.Icon(c, icons.GitBranch).Size(14, 14).TextColor(u.Accent)
-		ui.Text(c, name).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeItem)).Bold().SingleLine()
+		ui.Text(c, name).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).SingleLine()
 		if ahead > 0 {
 			ui.Text(c, fmt.Sprintf("↑%d", ahead)).TextColor(gitColAdd).FontSize(fonts.Scale(fonts.SizeCaption))
 		}
@@ -318,16 +332,20 @@ func (g *gitPanel) branchRow(c *ui.Context, u *ui.Theme) {
 	})
 }
 
-// tabRow is the Changes | Log switcher.
+// tabRow is the Changes | Log | Branches segmented switcher.
 func (g *gitPanel) tabRow(c *ui.Context, u *ui.Theme) {
-	ui.Row(c).Gap(2).Padding(2, 8).Children(func() {
+	ui.Row(c).Margin(4, 8, 4, 8).Padding(2).Gap(2).Radius(7).
+		Background(theme.TrayBg(u)).Children(func() {
 		for i, key := range []string{"gotta.git.changes", "gotta.git.history", "gotta.git.branches_tab"} {
 			i := i
 			col := u.TextMuted
-			tab := ui.Row(c).Padding(3, 8).Radius(4).Cursor(ui.CursorPointer)
+			tab := ui.Row(c).Grow(1).Padding(4, 6).Radius(5).Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 			if g.tab == i {
 				col = u.Text
-				tab = tab.Background(u.Accent.Alpha(0.16))
+				tab = tab.Background(theme.TrayChip(u))
+			} else if tab.Hovered() {
+				tab = tab.Background(theme.PillHover(u))
+				col = u.Text
 			}
 			tab.OnClick(func() {
 				g.tab = i
@@ -339,7 +357,7 @@ func (g *gitPanel) tabRow(c *ui.Context, u *ui.Theme) {
 				}
 				g.ws.changed()
 			}).Children(func() {
-				ui.Text(c, i18n.T(key)).TextColor(col).FontSize(fonts.Scale(fonts.SizeCaption))
+				ui.Text(c, i18n.T(key)).TextColor(col).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(500).SingleLine()
 			})
 		}
 	})
@@ -487,9 +505,11 @@ func statusBadge(c *ui.Context, ch gitcmd.Change, kind changeGroup) {
 // changeRow is one changed file: badge, icon, name, hover actions,
 // click for diff, right-click for the full menu.
 func (g *gitPanel) changeRow(c *ui.Context, u *ui.Theme, ch gitcmd.Change, kind changeGroup) {
-	row := ui.Row(c).Padding(3, 8).PaddingStart(20).Gap(6).AlignItems(ui.Center)
-	if g.sel == ch.Path && row.Hovered() || g.sel == ch.Path {
-		row = row.Background(u.Accent.Alpha(0.13))
+	row := ui.Row(c).Margin(1, 6).Padding(4, 8).PaddingStart(14).Gap(6).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+	if g.sel == ch.Path {
+		row = row.Background(theme.PillActive(u))
+	} else if row.Hovered() {
+		row = row.Background(theme.PillHover(u))
 	}
 	row.Children(func() {
 		mark := "☐"
@@ -653,12 +673,12 @@ func (g *gitPanel) branchesView(c *ui.Context, u *ui.Theme) {
 // branchEntry: icon, name, track info; click checks out (locals),
 // right-click opens the shared per-branch menu.
 func (g *gitPanel) branchEntry(c *ui.Context, u *ui.Theme, b gitcmd.Branch, cur string, remote bool) {
-	row := ui.Row(c).Padding(3, 12).PaddingStart(20).Gap(6).AlignItems(ui.Center)
+	row := ui.Row(c).Margin(1, 6).Padding(4, 10).PaddingStart(16).Gap(6).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 	isCur := !remote && b.Name == cur
 	if isCur {
-		row = row.Background(u.Accent.Alpha(0.10))
+		row = row.Background(theme.PillActive(u))
 	} else if row.Hovered() {
-		row = row.Background(u.Accent.Alpha(0.08))
+		row = row.Background(theme.PillHover(u))
 	}
 	row.Children(func() {
 		if isCur {
@@ -678,7 +698,9 @@ func (g *gitPanel) branchEntry(c *ui.Context, u *ui.Theme, b gitcmd.Branch, cur 
 				g.op(func(ctx context.Context, cli *gitcmd.Client) (string, error) { return cli.Switch(ctx, b.Name) })
 			})
 			g.iconBtn(c, u, icons.Trash, i18n.T("gotta.git.delete"), func() {
-				g.op(func(ctx context.Context, cli *gitcmd.Client) (string, error) { return cli.DeleteBranch(ctx, b.Name, false) })
+				g.op(func(ctx context.Context, cli *gitcmd.Client) (string, error) {
+					return cli.DeleteBranch(ctx, b.Name, false)
+				})
 			})
 		}
 	})
@@ -770,41 +792,43 @@ func (g *gitPanel) commitRow(c *ui.Context, u *ui.Theme, cm gitcmd.Commit, gr gr
 	// Stretch, not Center: the graph strip fills the row as laid out —
 	// its lanes must run through expanded file lists, not stop at a
 	// fixed height parked in the middle.
-	row := ui.Row(c).AlignItems(ui.Stretch)
+	row := ui.Row(c).AlignItems(ui.Stretch).Radius(6).Margin(0, 4)
 	if g.sel == "sha:"+cm.SHA {
-		row = row.Background(u.Accent.Alpha(0.10))
+		row = row.Background(theme.PillActive(u))
+	} else if row.Hovered() {
+		row = row.Background(theme.PillHover(u))
 	}
 	mono := fonts.MonoStack(settings.Current().Values().FontName)
 	row.Children(func() {
 		graphStrip(c, gr)
 		col := ui.Column(c).Grow(1).Padding(3, 10).PaddingStart(0).Gap(2)
 		col.Children(func() {
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-			mark := "▸"
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				mark := "▸"
+				if open {
+					mark = "▾"
+				}
+				ui.Text(c, mark).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge)).Width(12)
+				ui.Text(c, cm.Short).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge)).Font(mono).SingleLine()
+				for _, r := range cm.Refs {
+					g.refChip(c, u, r)
+				}
+				ui.Text(c, cm.Subject).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeItem)).SingleLine().Ellipsis("…").Grow(1)
+			})
+			ui.Row(c).PaddingStart(16).Gap(6).Children(func() {
+				ui.Text(c, cm.Author+" · "+cm.When).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge)).SingleLine().Ellipsis("…")
+			})
 			if open {
-				mark = "▾"
-			}
-			ui.Text(c, mark).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge)).Width(12)
-			ui.Text(c, cm.Short).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge)).Font(mono).SingleLine()
-			for _, r := range cm.Refs {
-				g.refChip(c, u, r)
-			}
-			ui.Text(c, cm.Subject).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeItem)).SingleLine().Ellipsis("…").Grow(1)
-		})
-		ui.Row(c).PaddingStart(16).Gap(6).Children(func() {
-			ui.Text(c, cm.Author+" · "+cm.When).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge)).SingleLine().Ellipsis("…")
-		})
-		if open {
-			if expanded == nil {
-				ui.Row(c).PaddingStart(16).Children(func() {
-					ui.Text(c, "…").TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
-				})
-			} else {
-				for _, cf := range expanded {
-					g.commitFileRow(c, u, cm, cf)
+				if expanded == nil {
+					ui.Row(c).PaddingStart(16).Children(func() {
+						ui.Text(c, "…").TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
+					})
+				} else {
+					for _, cf := range expanded {
+						g.commitFileRow(c, u, cm, cf)
+					}
 				}
 			}
-		}
 		})
 	})
 	row.OnClick(func() {
@@ -1245,7 +1269,9 @@ func (g *gitPanel) commitMenu(m *ui.Menu, cm gitcmd.Commit) {
 			g.op(func(ctx context.Context, cli *gitcmd.Client) (string, error) { return cli.Reset(ctx, cm.SHA, "--soft") })
 		}
 		if sm.Item(i18n.T("gotta.git.reset_mixed")).Chosen() {
-			g.op(func(ctx context.Context, cli *gitcmd.Client) (string, error) { return cli.Reset(ctx, cm.SHA, "--mixed") })
+			g.op(func(ctx context.Context, cli *gitcmd.Client) (string, error) {
+				return cli.Reset(ctx, cm.SHA, "--mixed")
+			})
 		}
 		if sm.Item(i18n.T("gotta.git.reset_hard")).Chosen() {
 			w.ask = &confirmAsk{

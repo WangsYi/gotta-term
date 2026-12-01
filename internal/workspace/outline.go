@@ -16,52 +16,60 @@ import (
 	"gotta/internal/theme"
 )
 
-// activityRailWidth is the width in DIPs of the far-left activity bar.
-const activityRailWidth = 38
-
-// The sidebar's pages, switched from the activity bar like VS Code's.
+// The sidebar's pages, switched from the top sidebar card header or status bar.
 const (
 	sideExplorer = iota
 	sideOutline
 	sideGit
 )
 
-// activityBar is the always-visible icon rail on the window's left edge,
-// running the window's full height: each item opens the sidebar to its
-// page, clicking the active one collapses the sidebar — the way VS
-// Code's activity bar behaves. The outline leads: its spaces drive the
-// tab group on the right, so it is the first thing on the rail. The
-// rail itself drags the window from wherever it is empty.
-func (w *Workspace) activityBar(c *ui.Context, u *ui.Theme) {
-	ui.Column(c).Width(activityRailWidth).Background(u.Surface).FillHeight().DragWindow().Children(func() {
-		w.activityItem(c, u, icons.ListTree, sideOutline, "gotta.outline.title")
-		w.activityItem(c, u, icons.FolderOpen, sideExplorer, "gotta.explorer.title")
-		w.activityItem(c, u, icons.GitBranch, sideGit, "gotta.git.title")
+// sideCardHeader is the compact top chrome integrated inside the top of the
+// floating Sidebar Card: collapse-sidebar icon on the left, recessed capsule
+// switcher (Navigator / Files / Git) on the right.
+func (w *Workspace) sideCardHeader(c *ui.Context, u *ui.Theme) {
+	ui.Row(c).Height(tabBarInnerHeight(c)).FillWidth().Shrink(0).
+		Background(theme.SidebarBg(u)).Padding(0, 8, 0, 8).Gap(4).
+		AlignItems(ui.Center).DragWindow().Children(func() {
+		// Left: collapse sidebar toggle.
+		colBtn := ui.Row(c).Size(26, 26).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+			Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.sidebar.toggle")).Label(i18n.T("gotta.sidebar.toggle"))
+		colFg := u.TextMuted
+		if colBtn.Hovered() {
+			colBtn = colBtn.Background(theme.PillHover(u))
+			colFg = u.Text
+		}
+		colBtn.OnClick(func() {
+			w.explorerOpen = false
+			w.changed()
+		}).Children(func() {
+			ui.Icon(c, icons.PanelLeftClose).Size(15, 15).TextColor(colFg)
+		})
+
+		ui.Spacer(c)
+
+		// Right: recessed capsule tray holding Navigator / Files / Git.
+		ui.Row(c).Padding(2).Gap(1).Radius(7).Background(theme.TrayBg(u)).AlignItems(ui.Center).Children(func() {
+			w.sideHeaderTab(c, u, icons.ListTree, sideOutline, "gotta.outline.title")
+			w.sideHeaderTab(c, u, icons.FolderOpen, sideExplorer, "gotta.explorer.title")
+			w.sideHeaderTab(c, u, icons.GitBranch, sideGit, "gotta.git.title")
+		})
 	})
 }
 
-func (w *Workspace) activityItem(c *ui.Context, u *ui.Theme, icon *ui.SVG, view int, tip string) {
+func (w *Workspace) sideHeaderTab(c *ui.Context, u *ui.Theme, icon *ui.SVG, view int, tip string) {
 	active := w.explorerOpen && w.sideView == view
-	row := ui.Row(c).Height(38).FillWidth().AlignItems(ui.Center)
-	row.Children(func() {
-		rail := ui.Transparent
-		if active {
-			rail = u.Accent
-		}
-		ui.Box(c).Size(2, 22).Background(rail)
-		ic := ui.Row(c).Grow(1).FillHeight().Justify(ui.Center).AlignItems(ui.Center)
-		col := u.TextMuted
-		if active {
-			col = u.Text
-		}
-		if ic.Hovered() {
-			ic = ic.Background(ui.Hex("#2a2a30"))
-		}
-		ic.Children(func() {
-			ui.Icon(c, icon).Size(18, 18).TextColor(col)
-		})
-	})
-	row.Cursor(ui.CursorPointer).Tooltip(i18n.T(tip)).OnClick(func() {
+	b := ui.Row(c).Size(24, 22).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
+		Cursor(ui.CursorPointer).Tooltip(i18n.T(tip)).Label(i18n.T(tip))
+	col := u.TextMuted
+	switch {
+	case active:
+		b = b.Background(theme.TrayChip(u))
+		col = u.Text
+	case b.Hovered():
+		b = b.Background(theme.PillHover(u))
+		col = u.Text
+	}
+	b.OnClick(func() {
 		if active {
 			w.explorerOpen = false
 		} else {
@@ -69,6 +77,8 @@ func (w *Workspace) activityItem(c *ui.Context, u *ui.Theme, icon *ui.SVG, view 
 			w.explorerOpen = true
 		}
 		w.changed()
+	}).Children(func() {
+		ui.Icon(c, icon).Size(13, 13).TextColor(col)
 	})
 }
 
@@ -99,7 +109,7 @@ func (w *Workspace) OutlineOpen() {
 // shape of the sidebar never changes under the user. A client tab says
 // so with a badge, and everything below that badge belongs to herdr.
 func (w *Workspace) outlineView(c *ui.Context, u *ui.Theme) {
-	ui.Box(c).Fill().Clip().Background(u.Surface).Children(func() {
+	ui.Box(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().Clip().Background(theme.SidebarBg(u)).Children(func() {
 		ui.Column(c).Fill().Children(func() {
 			w.outlineHead(c, u)
 			w.outlineFilter(c, u)
@@ -121,25 +131,30 @@ func (w *Workspace) outlineView(c *ui.Context, u *ui.Theme) {
 // is listed before it is connected, so the connection menu lives here
 // rather than beside an empty list.
 func (w *Workspace) outlineHead(c *ui.Context, u *ui.Theme) {
-	ui.Row(c).Height(36).FillWidth().Padding(0, 8, 0, 8).Gap(2).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, i18n.T("gotta.outline.title")).TextColor(u.Text.Alpha(0.9)).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).Grow(1)
-		b := ui.Row(c).Size(24, 24).Justify(ui.Center).AlignItems(ui.Center).Radius(3).
+	ui.Row(c).Height(34).FillWidth().Shrink(0).Padding(0, 10, 0, 12).Gap(4).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, i18n.T("gotta.outline.title")).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).Grow(1)
+		b := ui.Row(c).Size(24, 24).Justify(ui.Center).AlignItems(ui.Center).Radius(6).
 			Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.conn.new")).Label(i18n.T("gotta.conn.new"))
 		if b.Hovered() {
-			b = b.Background(u.Background)
+			b = b.Background(theme.PillHover(u))
 		}
 		b.PopoverMenuButton(w.newSessionMenu).Children(func() {
-			ui.Icon(c, icons.Plus).Size(13, 13).TextColor(u.TextMuted)
+			ui.Icon(c, icons.Plus).Size(14, 14).TextColor(u.TextMuted)
 		})
 	})
 }
 
 // outlineFilter is the search field: one query, both sections.
 func (w *Workspace) outlineFilter(c *ui.Context, u *ui.Theme) {
-	ui.Row(c).FillWidth().Padding(0, 8).Gap(4).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).FillWidth().Shrink(0).Padding(0, 10).Gap(4).AlignItems(ui.Center).Children(func() {
 		ui.Box(c).Height(30).Grow(1).Children(func() {
-			ui.TextInput(c, &w.outlineQuery).Fill().Placeholder(i18n.T("gotta.outline.filter")).FontSize(fonts.Scale(fonts.SizeCaption)).
-				Background(u.Background.Alpha(0.4)).Border(1, theme.ChromeDivider(u))
+			inp := ui.TextInput(c, &w.outlineQuery).Fill().
+				Label(i18n.T("gotta.outline.filter")).
+				Placeholder(i18n.T("gotta.outline.filter")).FontSize(fonts.Scale(fonts.SizeCaption)).
+				Radius(7).Background(theme.InputBg(u)).Border(1, theme.CardBorder(u))
+			if inp.Focused() {
+				w.sideInputFocused = true
+			}
 		})
 		if w.outlineQuery != "" {
 			w.outlineButton(c, u, icons.Close, i18n.T("gotta.outline.clear"), func() {
@@ -148,7 +163,7 @@ func (w *Workspace) outlineFilter(c *ui.Context, u *ui.Theme) {
 			})
 		}
 	})
-	ui.Box(c).Height(6)
+	ui.Box(c).Height(6).Shrink(0)
 }
 
 // outlineFooter is the page's status line: a transient agent notice
@@ -175,8 +190,8 @@ func (w *Workspace) outlineFooter(c *ui.Context, u *ui.Theme) {
 	if line == "" {
 		return
 	}
-	ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
-	ui.Row(c).FillWidth().Padding(5, 10).Children(func() {
+	ui.Box(c).FillWidth().Height(1).Shrink(0).Background(theme.ChromeDivider(u))
+	ui.Row(c).FillWidth().Shrink(0).Padding(5, 10).Children(func() {
 		ui.Text(c, line).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(col).SingleLine().Ellipsis("…")
 	})
 }

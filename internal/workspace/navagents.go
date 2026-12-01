@@ -37,11 +37,9 @@ import (
 // outlineSectAgents is the fold key of the list.
 const outlineSectAgents = "agents"
 
-// navAgentsHead washes the section's head. It is deliberately not the
-// accent: the accent in the built-in themes is the red of "this needs
-// you", and a section at rest — empty, folded, everything idle — must not
-// announce itself in that colour.
-var navAgentsHead = ui.Hex("#7d8794").Alpha(0.09)
+// navAgentsHead is kept quiet so the Agents section separates via a hairline
+// rather than a heavy flat band at the bottom of the sidebar card.
+var navAgentsHead = ui.Transparent
 
 // navAgentEntry is one line of the list.
 type navAgentEntry struct {
@@ -175,7 +173,7 @@ func (w *Workspace) navAgentEntries() []navAgentEntry {
 				// read: it belongs with the core's rows in the list, above
 				// the ones this app recognised from pixels.
 				screen: !a.told,
-				where: where,
+				where:  where,
 			})
 		}
 	}
@@ -261,7 +259,7 @@ func (w *Workspace) navAgentsSplit(c *ui.Context, u *ui.Theme, tree func()) {
 		w.treePct = 75
 	}
 	scroll := func(body func()) {
-		ui.Scroll(c).Grow(1).ClipY().Children(func() {
+		ui.Scroll(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().ClipY().Children(func() {
 			ui.Column(c).FillWidth().Children(body)
 		})
 	}
@@ -278,42 +276,62 @@ func (w *Workspace) navAgentsSplit(c *ui.Context, u *ui.Theme, tree func()) {
 		color:    theme.ChromeDivider(u),
 	},
 		func() { scroll(tree) },
-		func() { scroll(func() { w.navAgents(c, u) }) }).Fill()
+		func() {
+			// Pin the Agents section header above the scroll area so scrolling
+			// long agent lists never pushes the section title out of sight.
+			rows := w.navAgentEntries()
+			ui.Column(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
+				w.navAgentsHead(c, u, rows, true)
+				ui.Scroll(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().ClipY().TrackScroll(&w.agentsScroll).Children(func() {
+					ui.Column(c).FillWidth().Children(func() { w.navAgentsBody(c, u, rows) })
+				})
+			})
+		}).Grow(1).Shrink(1).MinHeight(0).FillWidth()
 }
 
-// navAgents draws the section: its head, and one row per agent.
+// navAgents draws the folded/inline Agents section: its head and, if open, its body.
 func (w *Workspace) navAgents(c *ui.Context, u *ui.Theme) {
 	rows := w.navAgentEntries()
+	head := w.foldOpen(outlineSectAgents, true)
+	w.navAgentsHead(c, u, rows, head)
+	if !head {
+		return
+	}
+	w.navAgentsBody(c, u, rows)
+}
+
+func (w *Workspace) navAgentsHead(c *ui.Context, u *ui.Theme, rows []navAgentEntry, open bool) {
 	blocked := 0
 	for _, r := range rows {
 		if r.state == "blocked" {
 			blocked++
 		}
 	}
-	head := w.foldOpen(outlineSectAgents, true)
-	navRow(c, navRowSpec{
-		height: navRowHHead,
-		bg:     func(navRowState) ui.Color { return navAgentsHead },
-		click:  func() { w.toggleOutlineFold(outlineSectAgents, true) },
-		build: func(navRowState) {
-			navCaret(c, u, head, func() { w.toggleOutlineFold(outlineSectAgents, true) })
-			ui.Text(c, i18n.T("gotta.outline.agents")).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
-				TextColor(u.Text.Alpha(0.85)).Grow(1).Shrink(0.2).MinWidth(64)
-			if blocked > 0 {
-				ui.Row(c).Height(18).Padding(0, 6).Radius(4).Justify(ui.Center).AlignItems(ui.Center).
-					Background(ui.Hex("#e05561").Alpha(0.16)).Border(1, ui.Hex("#e05561").Alpha(0.32)).
-					Shrink(3).Children(func() {
-					ui.Text(c, fmt.Sprintf("%d %s", blocked, i18n.T("gotta.outline.blocked"))).
-						FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).TextColor(ui.Hex("#e05561")).SingleLine()
-				})
-			} else if len(rows) > 0 {
-				navCountChip(c, u, ui.Hex("#7d8794"), len(rows), false, "")
-			}
-		},
+	ui.Box(c).FillWidth().Shrink(0).Children(func() {
+		navRow(c, navRowSpec{
+			height: navRowHHead,
+			bg:     func(navRowState) ui.Color { return navAgentsHead },
+			click:  func() { w.toggleOutlineFold(outlineSectAgents, true) },
+			build: func(navRowState) {
+				navCaret(c, u, open, func() { w.toggleOutlineFold(outlineSectAgents, true) })
+				ui.Text(c, i18n.T("gotta.outline.agents")).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
+					TextColor(u.Text.Alpha(0.85)).Grow(1).Shrink(0.2).MinWidth(64)
+				if blocked > 0 {
+					ui.Row(c).Height(18).Padding(0, 6).Radius(4).Justify(ui.Center).AlignItems(ui.Center).
+						Background(ui.Hex("#e05561").Alpha(0.16)).Border(1, ui.Hex("#e05561").Alpha(0.32)).
+						Shrink(3).Children(func() {
+						ui.Text(c, fmt.Sprintf("%d %s", blocked, i18n.T("gotta.outline.blocked"))).
+							FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).TextColor(ui.Hex("#e05561")).SingleLine()
+					})
+				} else if len(rows) > 0 {
+					navCountChip(c, u, ui.Hex("#7d8794"), len(rows), false, "")
+				}
+			},
+		})
 	})
-	if !head {
-		return
-	}
+}
+
+func (w *Workspace) navAgentsBody(c *ui.Context, u *ui.Theme, rows []navAgentEntry) {
 	if len(rows) == 0 {
 		if w.outlineQ() != "" {
 			w.outlineHint(c, u, i18n.T("gotta.outline.no_match"))

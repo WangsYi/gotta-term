@@ -45,9 +45,9 @@ func hcChoose(r hc.Resolved, bundled, bundledVer string) (bin string, ask bool) 
 // hcBundledBin, hcBinVersion and hcResolve are tested via stubs so tests
 // do not depend on a local hc installation.
 var (
+	hcResolve    = hc.Resolve
 	hcBundledBin = hc.BundledBin
 	hcBinVersion = hc.Version
-	hcResolve    = hc.Resolve
 )
 
 // hcResolveThen picks the hc for a connection and hands it to ready,
@@ -137,11 +137,11 @@ func (w *Workspace) hcNoBinDialog(c *ui.Context) {
 			ui.Text(c, i18n.T("gotta.hc.no_bin_body")).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(u.TextMuted)
 			ui.Column(c).FillWidth().Gap(4).Padding(10).Radius(6).
 				Background(u.Background.Alpha(0.5)).Children(func() {
-					ui.Text(c, i18n.T("gotta.hc.no_bin_win")).FontSize(fonts.Scale(fonts.SizeCaption)).
-						TextColor(u.Text).SingleLine().Ellipsis("…")
-					ui.Text(c, i18n.T("gotta.hc.no_bin_unix")).FontSize(fonts.Scale(fonts.SizeCaption)).
-						TextColor(u.TextMuted.Alpha(0.85)).SingleLine().Ellipsis("…")
-				})
+				ui.Text(c, i18n.T("gotta.hc.no_bin_win")).FontSize(fonts.Scale(fonts.SizeCaption)).
+					TextColor(u.Text).SingleLine().Ellipsis("…")
+				ui.Text(c, i18n.T("gotta.hc.no_bin_unix")).FontSize(fonts.Scale(fonts.SizeCaption)).
+					TextColor(u.TextMuted.Alpha(0.85)).SingleLine().Ellipsis("…")
+			})
 			if a.bad != "" {
 				ui.Text(c, a.bad).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(ui.Hex("#e05561")).
 					SingleLine().Ellipsis("…")
@@ -232,8 +232,9 @@ func (w *Workspace) hcVerPick(c *ui.Context, label, bin, prefer string, a *hcVer
 // hcConnAsk is the connection editor: one connection's fields, or the
 // list of them all in manage mode.
 type hcConnAsk struct {
-	open   bool
-	manage bool
+	open      bool
+	manage    bool
+	focusName bool
 	// the fields of the connection being edited
 	name    string
 	machine string
@@ -255,7 +256,7 @@ func (w *Workspace) hcConnDialog(c *ui.Context) {
 		return
 	}
 	u := c.Theme()
-	if !a.noted {
+	if !a.manage && !a.noted {
 		// Which hc this connection will use is worth knowing before
 		// connecting: it is the one thing the dialog cannot show from
 		// its own fields.
@@ -270,25 +271,34 @@ func (w *Workspace) hcConnDialog(c *ui.Context) {
 			}
 			ui.Text(c, i18n.T("gotta.hc.conn_title")).Bold()
 			ui.Text(c, i18n.T("gotta.hc.conn_name")).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted)
-			ui.TextInput(c, &a.name).AutoFocus().FillWidth().
+			nameIn := ui.TextInput(c, &a.name).AutoFocus().FillWidth().
 				Placeholder("ubuntu-vm").
 				OnSubmit(func() { w.hcConnConnect() })
+			if a.focusName {
+				nameIn.Focus()
+				a.focusName = false
+			}
 			ui.Text(c, i18n.T("gotta.hc.conn_machine")).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted)
 			ui.TextInput(c, &a.machine).FillWidth().
-				Placeholder(i18n.T("gotta.hc.conn_machine_hint"))
+				Placeholder(i18n.T("gotta.hc.conn_machine_hint")).
+				OnSubmit(func() { w.hcConnConnect() })
 			ui.Text(c, i18n.T("gotta.hc.conn_via")).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted)
 			ui.TextInput(c, &a.via).FillWidth().
-				Placeholder("user@host")
+				Placeholder("user@host").
+				OnSubmit(func() { w.hcConnConnect() })
 			ui.Text(c, i18n.T("gotta.hc.conn_wsl")).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted)
 			ui.TextInput(c, &a.wsl).FillWidth().
-				Placeholder(i18n.T("gotta.hc.conn_wsl_hint"))
+				Placeholder(i18n.T("gotta.hc.conn_wsl_hint")).
+				OnSubmit(func() { w.hcConnConnect() })
 			ui.Text(c, i18n.T("gotta.hc.conn_session")).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted)
 			ui.TextInput(c, &a.session).FillWidth().
-				Placeholder(i18n.T("gotta.hc.conn_session_hint"))
+				Placeholder(i18n.T("gotta.hc.conn_session_hint")).
+				OnSubmit(func() { w.hcConnConnect() })
 			ui.Text(c, i18n.T("gotta.hc.conn_bin")).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted)
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.TextInput(c, &a.bin).Grow(1).
-					Placeholder(i18n.T("gotta.hc.conn_bin_hint"))
+					Placeholder(i18n.T("gotta.hc.conn_bin_hint")).
+					OnSubmit(func() { w.hcConnConnect() })
 				if ui.Button(c.Key("conn-bin-browse"), i18n.T("gotta.hc.browse")).Clicked() {
 					w.pickHCFileAsync(a.bin, func(picked string) {
 						if w.connAsk == a {
@@ -387,9 +397,10 @@ func (w *Workspace) hcConnManage(c *ui.Context, u *ui.Theme, a *hcConnAsk) {
 				SingleLine().Ellipsis("…")
 			if ui.Button(c, i18n.T("gotta.hc.manage_edit")).Clicked() {
 				a.manage = false
+				a.focusName = true
 				a.name, a.machine, a.via = cn.Name, cn.Machine, cn.Via
 				a.wsl, a.session, a.bin, a.edit = cn.Wsl, cn.Session, cn.Bin, cn.Name
-				a.bad = ""
+				a.bad, a.note, a.noted = "", "", false
 				w.changed()
 			}
 			if ui.Button(c, i18n.T("gotta.hc.manage_delete")).Clicked() {
@@ -407,8 +418,9 @@ func (w *Workspace) hcConnManage(c *ui.Context, u *ui.Theme, a *hcConnAsk) {
 	ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
 		if ui.Button(c, i18n.T("gotta.hc.manage_new")).Clicked() {
 			a.manage = false
+			a.focusName = true
 			a.name, a.machine, a.via, a.wsl, a.session, a.bin = "", "", "", "", "", ""
-			a.edit, a.bad = "", ""
+			a.edit, a.bad, a.note, a.noted = "", "", "", false
 			w.changed()
 		}
 		if ui.Button(c, i18n.T("common.cancel")).Clicked() {
@@ -497,7 +509,7 @@ type hcDeployAsk struct {
 	// the machine answers with, and what this app would put there.
 	remoteVer string
 	localVer  string
-	same      bool   // the same version: nothing to install
+	same      bool // the same version: nothing to install
 	bad       string
 }
 
@@ -582,9 +594,9 @@ func (w *Workspace) hcDeployDialog(c *ui.Context) {
 				ui.Text(c, i18n.T("gotta.hc.deploy_body")).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(u.TextMuted)
 				ui.Column(c).FillWidth().Gap(4).Padding(10).Radius(6).
 					Background(u.Background.Alpha(0.5)).Children(func() {
-						ui.Text(c, hc.FarInstallLine()).FontSize(fonts.Scale(fonts.SizeCaption)).
-							TextColor(u.Text).SingleLine().Ellipsis("…")
-					})
+					ui.Text(c, hc.FarInstallLine()).FontSize(fonts.Scale(fonts.SizeCaption)).
+						TextColor(u.Text).SingleLine().Ellipsis("…")
+				})
 				if a.bad != "" {
 					ui.Text(c, a.bad).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(ui.Hex("#e05561")).
 						SingleLine().Ellipsis("…")

@@ -12,8 +12,22 @@ import (
 	"gotta/internal/termview"
 )
 
+func openSSHMenu(t *testing.T, tt *ui.Tester) {
+	t.Helper()
+	if err := tt.Click(i18n.T("gotta.menu.main_menu")); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	r, ok := tt.Find(i18n.T("gotta.menu.new_session"))
+	if !ok {
+		t.Fatalf("new session submenu missing: %v", tt.Texts())
+	}
+	tt.Move(r.X+r.W/2, r.Y+r.H/2)
+	tt.Frame()
+}
+
 // The new-session menu lists ~/.ssh/config hosts; choosing one opens a
-// tab whose session runs the ssh connect as a block.
+// raw terminal whose process is the ssh connection itself.
 func TestSSHMenu(t *testing.T) {
 	testStore(t)
 	cfg := filepath.Join(t.TempDir(), "config")
@@ -24,13 +38,7 @@ func TestSSHMenu(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
 
-	// The + button next to the space chip opens the new-session menu.
-	if r, ok := tt.Find(i18n.T("gotta.conn.new")); !ok {
-		t.Fatal("new connection button missing")
-	} else {
-		tt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
-	}
-	tt.Frame()
+	openSSHMenu(t, tt)
 	// The hosts live in the SSH submenu: hovering it opens the list.
 	r, ok := tt.Find(i18n.T("gotta.menu.ssh"))
 	if !ok {
@@ -76,12 +84,7 @@ func TestSSHCustomDialog(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
 
-	if r, ok := tt.Find(i18n.T("gotta.conn.new")); !ok {
-		t.Fatal("new connection button missing")
-	} else {
-		tt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
-	}
-	tt.Frame()
+	openSSHMenu(t, tt)
 	r, ok := tt.Find(i18n.T("gotta.menu.ssh"))
 	if !ok {
 		t.Fatalf("ssh submenu not in menu: %v", tt.Texts())

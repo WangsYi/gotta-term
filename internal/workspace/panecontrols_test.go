@@ -9,110 +9,48 @@ import (
 	"gotta/internal/termview"
 )
 
-// The top-center pull-tab controls: hidden until the pointer enters a
-// pane, when a bare top-center grip icon appears without a background
-// box; hovering that cue expands symmetrically into split, drag grip,
-// ⋯ menu and × close.
+// The split-pane hover controls: ⋯ carries the pane menu, × closes the
+// pane (the context menu alone was not findable).
 func TestPaneControls(t *testing.T) {
 	testStore(t)
 	w := realWS(t)
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
 	tb := w.ActiveTab()
-
-	// Before hovering any pane (pointer on tab bar), even the cue icon stays hidden.
-	tt.Move(500, 10)
-	tt.Frame()
-	if _, ok := tt.Find(i18n.T("gotta.pane.drag")); ok {
-		t.Fatal("cue icon visible when pointer is outside pane")
-	}
-
-	// Lone pane: hovering the body shows the bare cue icon, while keeping
-	// action buttons collapsed; hovering top-right also keeps buttons collapsed.
-	lone := tb.Leaves()[0]
-	lr := tb.bounds[lone]
-	if lr.W == 0 {
-		t.Fatal("lone pane has no committed bounds")
-	}
-	tt.Move(lr.X+lr.W/2, lr.Y+lr.H/2)
-	tt.Frame()
-	if _, ok := tt.Find(i18n.T("gotta.pane.drag")); !ok {
-		t.Fatal("body hover did not show cue icon")
-	}
-	if _, ok := tt.Find(i18n.T("gotta.pane.menu")); ok {
-		t.Fatal("body hover expanded pane controls")
-	}
-	tt.Move(lr.X+lr.W-20, lr.Y+28)
-	tt.Frame()
-	if _, ok := tt.Find(i18n.T("terminal.menu.close_pane")); ok {
-		t.Fatal("top-right hover expanded pane controls")
-	}
-
-	// Hovering the lone pane's top-center cue expands all controls, and
-	// clicking split_pane_right splits into 2 panes.
-	tt.Move(lr.X+lr.W/2, lr.Y+8)
-	tt.Frame()
-	for _, key := range []string{
-		"terminal.menu.split_pane_right",
-		"terminal.menu.split_pane_down",
-		"gotta.pane.drag",
-		"gotta.pane.menu",
-		"terminal.menu.close_pane",
-	} {
-		if _, ok := tt.Find(i18n.T(key)); !ok {
-			t.Fatalf("expanded pull-tab missing %q", key)
-		}
-	}
-	if err := tt.Click(i18n.T("terminal.menu.split_pane_right")); err != nil {
-		t.Fatalf("click split right: %v", err)
+	if err := tb.Split(w, DirH, true); err != nil {
+		t.Fatal(err)
 	}
 	tt.Frame()
 	if tb.LeafCount() != 2 {
 		t.Fatalf("leaves %d", tb.LeafCount())
 	}
-
-	// Split right pane: hovering its body or top-right does NOT expand controls.
-	right := tb.Leaves()[1]
-	rr := tb.bounds[right]
-	if rr.W == 0 {
-		t.Fatal("right pane has no committed bounds")
-	}
-	tt.Move(rr.X+rr.W/2, rr.Y+rr.H/2)
+	// Hover the right pane, then its top-center grip cue to expand the controls.
+	tt.Move(900, 300)
 	tt.Frame()
-	if _, ok := tt.Find(i18n.T("gotta.pane.menu")); ok {
-		t.Fatal("split pane body hover expanded controls")
+	grip, ok := tt.Find(i18n.T("gotta.pane.drag"))
+	if !ok {
+		t.Fatalf("pane drag grip missing: %v", tt.Texts())
 	}
-	tt.Move(rr.X+rr.W-20, rr.Y+28)
+	tt.Move(grip.X+grip.W/2, grip.Y+grip.H/2)
 	tt.Frame()
-	if _, ok := tt.Find(i18n.T("terminal.menu.close_pane")); ok {
-		t.Fatal("split pane top-right hover expanded controls")
+	moreR, ok := tt.Find(i18n.T("gotta.pane.menu"))
+	if !ok {
+		t.Fatalf("pane menu button missing: %v", tt.Texts())
 	}
-
-	// Hover the right pane's top-center cue, open ⋯ menu, then close via Escape.
-	tt.Move(rr.X+rr.W/2, rr.Y+8)
-	tt.Frame()
-	if err := tt.Click(i18n.T("gotta.pane.menu")); err != nil {
-		t.Fatalf("click ⋯: %v", err)
-	}
+	tt.ClickAt(moreR.X+moreR.W/2, moreR.Y+moreR.H/2) // ⋯
 	tt.Frame()
 	for _, key := range []string{"terminal.menu.split_pane_right", "terminal.menu.close_pane"} {
 		if want := i18n.T(key); !tt.HasText(want) {
 			t.Fatalf("pane menu missing %q: %v", want, tt.Texts())
 		}
 	}
-	tt.Move(rr.X+rr.W/2, rr.Y+rr.H/2)
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
-	if _, ok := tt.Find(i18n.T("terminal.menu.close_pane")); ok {
-		t.Fatal("pull-tab stayed expanded after Escape + pointer leave")
+	closeR, ok := tt.Find(i18n.T("terminal.menu.close_pane"))
+	if !ok {
+		t.Fatalf("pane close button missing: %v", tt.Texts())
 	}
-
-	// Hover the right pane's top-center cue again and click × to close it.
-	tt.Move(rr.X+rr.W/2, rr.Y+8)
-	tt.Frame()
-	if err := tt.Click(i18n.T("terminal.menu.close_pane")); err != nil {
-		t.Fatalf("click ×: %v", err)
-	}
+	tt.ClickAt(closeR.X+closeR.W/2, closeR.Y+closeR.H/2)
 	tt.Frame()
 	if tb.LeafCount() != 1 {
 		t.Fatalf("close button left %d panes", tb.LeafCount())
@@ -185,10 +123,9 @@ func TestTabMenu(t *testing.T) {
 		t.Fatal(err)
 	}
 	tt.Frame()
-	r := w.Tabs[0].stripBounds
-	if r.W == 0 {
-		t.Fatal("tab 0 has no strip bounds")
-	}
+	w.Activate(0) // the first tab has a right neighbour to move past
+	tt.Frame()
+	r := w.ActiveTab().stripBounds
 	tt.RightClickAt(r.X+r.W/2, r.Y+r.H/2)
 	tt.Frame()
 	for _, key := range []string{

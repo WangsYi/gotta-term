@@ -37,33 +37,35 @@ import (
 // git repository root containing the focused pane's cwd (Warp roots the
 // tree at the repo, falling back to the cwd itself).
 type explorer struct {
-	ws       *Workspace
-	tree     *filetree.Tree
-	width    float32
-	root     string
-	fsys     vfs.FS               // nil/Local → this machine; an SSHFS for remote trees
-	fsLabel  string               // header name for remote roots ("ssh:host")
-	auto     bool                 // root follows the focused pane's cwd
-	mtimes   map[string]time.Time // loaded dirs' last-seen mtime
-	svc      ui.Services
-	openIn   func(path string, line, col int)
-	cd       func(dir string)
-	rename   *filetree.Entry // entry being renamed inline
-	renBuf   string
-	selPath     string         // the row the user last clicked
-	reveal      string         // auto-follow target: expand the chain to this path
-	lastReveal  string         // the target reveal last ran for (change detection)
-	mountErr    string         // a remote root that failed to mount (ssh probe)
-	sshBackend  vfs.SSHBackend // shared SSH connection bound to current ssh:* mount
-	sshAuthHost string         // non-empty when mountErr can be resolved via password modal
-	sshAuthArgs []string
-	sshAuthCWD  string
-	sshProbeSeq uint64 // cancels stale async SSH mount probes
-	xferMu      sync.Mutex
-	xfers    []*xfer // in-flight and finished uploads/downloads
-	frac     float32    // slide-in/out progress, 1 = fully open
-	seen     bool       // frac's anim channel was Jump'd on this mount
-	split    splitState // sidebar width splitter state
+	ws           *Workspace
+	tree         *filetree.Tree
+	width        float32
+	root         string
+	fsys         vfs.FS               // nil/Local → this machine; an SSHFS for remote trees
+	fsLabel      string               // header name for remote roots ("ssh:host")
+	auto         bool                 // root follows the focused pane's cwd
+	mtimes       map[string]time.Time // loaded dirs' last-seen mtime
+	svc          ui.Services
+	openIn       func(path string, line, col int)
+	cd           func(dir string)
+	rename       *filetree.Entry // entry being renamed inline
+	renBuf       string
+	selPath      string         // the row the user last clicked
+	reveal       string         // auto-follow target: expand the chain to this path
+	lastReveal   string         // the target reveal last ran for (change detection)
+	mountErr     string         // a remote root that failed to mount (ssh probe)
+	sshBackend   vfs.SSHBackend // shared SSH connection bound to current ssh:* mount
+	sshHome      string         // cached remote home directory for current ssh:* mount
+	sshTargetCWD string         // latest remote cwd requested while an SSH mount probe is in flight
+	sshAuthHost  string         // non-empty when mountErr can be resolved via password modal
+	sshAuthArgs  []string
+	sshAuthCWD   string
+	sshProbeSeq  uint64 // cancels stale async SSH mount probes
+	xferMu       sync.Mutex
+	xfers        []*xfer    // in-flight and finished uploads/downloads
+	frac         float32    // slide-in/out progress, 1 = fully open
+	seen         bool       // frac's anim channel was Jump'd on this mount
+	split        splitState // sidebar width splitter state
 }
 
 func (w *Workspace) newExplorer() *explorer {
@@ -396,6 +398,10 @@ func (w *Workspace) autoMountHC(e *explorer, hu *hcUI, cwd string) {
 // followers: which filesystem to mount is sourceMount's one answer,
 // how to follow a cwd into it stays the explorer's business.
 func (w *Workspace) mountSourceFS(e *explorer, opts hc.Options, cwd string) {
+	w.mountSourceFSMode(e, opts, cwd, false)
+}
+
+func (w *Workspace) mountSourceFSMode(e *explorer, opts hc.Options, cwd string, jump bool) {
 	switch m := sourceMount(opts); m.kind {
 	case machineWSL:
 		w.autoMountWSLCWD(e, m.host, cwd)
@@ -403,9 +409,13 @@ func (w *Workspace) mountSourceFS(e *explorer, opts hc.Options, cwd string) {
 		// A core on another machine: its name is usually an ssh target
 		// too. When it is not, the failed mount is shown instead of a
 		// tree this machine cannot read.
-		w.autoMountSSH(e, m.host, nil, cwd, nil)
+		w.autoMountSSHAt(e, m.host, nil, cwd, nil, jump)
 	default:
-		w.autoMountHCLocal(e, cwd)
+		if cwd != "" {
+			w.autoMountHCLocal(e, cwd)
+		} else {
+			w.autoLocal(e)
+		}
 	}
 }
 
@@ -419,26 +429,51 @@ func (w *Workspace) autoMountHCLocal(e *explorer, cwd string) {
 	w.autoLocalRoot(e, filepath.FromSlash(cwd))
 }
 
+// openExplorerAtFocused switches the sidebar to Files and jumps the tree to
+// the focused pane's current working directory (including remote SSH / SSH
+// herdr targets when auto-sync is off).
+func (w *Workspace) openExplorerAtFocused() {
+	if w.explorer == nil {
+		w.explorer = w.newExplorer()
+	}
+	e := w.explorer
+	if e.svc == (ui.Services{}) && w.svc != (ui.Services{}) {
+		e.svc = w.svc
+	}
+	w.sideView = sideExplorer
+	w.explorerOpen = true
+	e.lastReveal = ""
+	w.followFocusedPaneMode(e, true)
+	w.changed()
+}
+
 // followFocusedPane roots the auto explorer on the focused leaf:
 // an ssh tab's remote home, a wsl shell's distro, a herdr terminal's
 // cwd, the active file's filesystem when an editor has the focus,
 // else the local git root.
 func (w *Workspace) followFocusedPane(e *explorer) {
+	w.followFocusedPaneMode(e, false)
+}
+
+func (w *Workspace) followFocusedPaneMode(e *explorer, jump bool) {
 	if tp := w.focusedTerm(); tp != nil {
 		// A pane of a herdr space streams a machine's terminal: the
 		// source, not this window's session, knows where it stands.
 		if hs, cwd := w.sourceFocusedCWD(tp); hs != nil {
-			if cwd == "" {
+			if cwd == "" && !jump {
 				return // the machine has not reported one: keep the root
 			}
-			w.autoMountSource(e, hs, cwd)
+			w.mountSourceFSMode(e, hs.opts, cwd, jump)
 			return
 		}
 		// A herdr pane is an attach client: its session's cwd is
 		// gotta's own folder, not the shell's. The core reports the
 		// real one, and the client knows which filesystem it lives on.
 		if hu, cwd := w.hcFocusedCWD(tp); hu != nil {
-			w.autoMountHC(e, hu, cwd)
+			if cwd == "" && !jump {
+				return
+			}
+			w.mountSourceFSMode(e, hu.opts, cwd, jump)
 			return
 		}
 		if ih := tp.Sess.InlineSSH(); ih != nil {
@@ -446,11 +481,11 @@ func (w *Workspace) followFocusedPane(e *explorer) {
 			if tp.Sess.SSHFS != nil && tp.Sess.SSHFS.Host == ih.Host {
 				cur = tp.Sess.SSHFS
 			}
-			w.autoMountSSH(e, ih.Host, ih.Args, tp.Sess.CWD(), cur)
+			w.autoMountSSHAt(e, ih.Host, ih.Args, tp.Sess.CWD(), cur, jump)
 			return
 		}
 		if tp.Sess.SSHHost != "" {
-			w.autoMountSSH(e, tp.Sess.SSHHost, tp.Sess.SSHArgs, tp.Sess.CWD(), tp.Sess.SSHFS)
+			w.autoMountSSHAt(e, tp.Sess.SSHHost, tp.Sess.SSHArgs, tp.Sess.CWD(), tp.Sess.SSHFS, jump)
 			return
 		}
 		if d, ok := strings.CutPrefix(tp.Sess.ShellID(), "wsl:"); ok {
@@ -552,7 +587,7 @@ func (w *Workspace) autoMountEditor(e *explorer, ep *editorpane.Pane) {
 		return // the file's own tree — keep its root
 	}
 	e.fsys = fsys
-	e.sshBackend, e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = nil, "", nil, ""
+	e.sshBackend, e.sshHome, e.sshTargetCWD, e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = nil, "", "", "", nil, ""
 	e.fsLabel, e.mountErr = "remote", ""
 	if sh, ok := fsys.(*vfs.SSHFS); ok {
 		e.fsLabel = "ssh:" + sh.Host
@@ -568,6 +603,30 @@ func (w *Workspace) autoLocal(e *explorer) {
 	w.autoLocalRoot(e, w.focusedCWD())
 }
 
+// resolveSSHPath maps a remote cwd (absolute POSIX or ~ / ~/...) onto fsys.
+func resolveSSHPath(fsys vfs.FS, home, cwd string) string {
+	cwd = strings.TrimSpace(cwd)
+	if cwd == "" {
+		return ""
+	}
+	if cwd == "~" {
+		if home != "" {
+			return fsys.Clean(home)
+		}
+		return ""
+	}
+	if strings.HasPrefix(cwd, "~/") {
+		if home != "" {
+			return fsys.Clean(fsys.Join(home, strings.TrimPrefix(cwd, "~/")))
+		}
+		return ""
+	}
+	if strings.HasPrefix(cwd, "/") {
+		return fsys.Clean(cwd)
+	}
+	return ""
+}
+
 // autoMountSSH follows an ssh context — a dedicated pane or a nested
 // ssh inside a local one. When the pane (or workspace pool) already owns
 // a shared SSH connection, the explorer waits for that connection to
@@ -577,6 +636,10 @@ func (w *Workspace) autoLocal(e *explorer) {
 // manual pick), it tries one silent key/agent dial and offers an
 // interactive password button if authentication is required.
 func (w *Workspace) autoMountSSH(e *explorer, host string, args []string, cwd string, sessFS *vfs.SSHFS) {
+	w.autoMountSSHAt(e, host, args, cwd, sessFS, false)
+}
+
+func (w *Workspace) autoMountSSHAt(e *explorer, host string, args []string, cwd string, sessFS *vfs.SSHFS, jump bool) {
 	if host == "" {
 		return
 	}
@@ -591,13 +654,14 @@ func (w *Workspace) autoMountSSH(e *explorer, host string, args []string, cwd st
 		// clear the auth prompt and mount on it below.
 		e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = "", nil, ""
 	}
-	needMount := e.fsLabel != key || (sharedBackend != nil && e.sshBackend != sharedBackend)
+	needMount := e.fsLabel != key || (sharedBackend != nil && e.sshBackend != sharedBackend) || (jump && e.fsys == nil && e.mountErr != "")
 	if needMount {
 		e.sshProbeSeq++
 		seq := e.sshProbeSeq
 		e.fsys, e.root, e.tree = nil, "", nil
 		e.fsLabel, e.mountErr = key, ""
 		e.sshBackend = sharedBackend
+		e.sshHome, e.sshTargetCWD = "", cwd
 		e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = "", nil, ""
 
 		if sharedFS != nil && sharedBackend != nil {
@@ -618,16 +682,27 @@ func (w *Workspace) autoMountSSH(e *explorer, host string, args []string, cwd st
 		} else {
 			go w.probeSilentSSH(e, seq, key, host, append([]string(nil), args...), cwd)
 		}
+	} else if cwd != "" {
+		e.sshTargetCWD = cwd
 	}
 	fsys, _ := e.fsys.(*vfs.SSHFS)
 	if fsys == nil {
-		if e.sshAuthHost != "" && strings.HasPrefix(cwd, "/") {
+		if e.sshAuthHost != "" && (strings.HasPrefix(cwd, "/") || cwd == "~" || strings.HasPrefix(cwd, "~/")) {
 			e.sshAuthCWD = cwd
 		}
 		return
 	}
-	if strings.HasPrefix(cwd, "/") {
-		e.sshFollow(fsys, cwd)
+	if target := resolveSSHPath(fsys, e.sshHome, cwd); target != "" {
+		if jump {
+			if e.tree == nil || e.root != target {
+				e.newTree(fsys, target)
+			}
+			e.selPath = target
+			e.reveal = ""
+			e.lastReveal = target
+			return
+		}
+		e.sshFollow(fsys, target)
 	}
 }
 
@@ -660,17 +735,22 @@ func (w *Workspace) probeSharedSSH(e *explorer, seq uint64, key string, fsys *vf
 		}
 		e.fsys = fsys
 		e.sshBackend = b
+		e.sshHome = home
 		e.mountErr = ""
-		root := home
-		if strings.HasPrefix(initialCWD, "/") {
-			root = fsys.Clean(initialCWD)
+		wantCWD := e.sshTargetCWD
+		if wantCWD == "" {
+			wantCWD = initialCWD
 		}
-		if e.tree == nil {
+		root := home
+		if target := resolveSSHPath(fsys, home, wantCWD); target != "" {
+			root = target
+		}
+		if e.tree == nil || e.root != root {
 			e.newTree(fsys, root)
 		}
-		if strings.HasPrefix(initialCWD, "/") {
-			e.askReveal(initialCWD)
-		}
+		e.selPath = root
+		e.reveal = ""
+		e.lastReveal = root
 		w.changed()
 	})
 }
@@ -720,6 +800,7 @@ func (w *Workspace) probeSilentSSH(e *explorer, seq uint64, key, host string, ar
 		}
 		e.fsys = fsys
 		e.sshBackend = client
+		e.sshHome = home
 		e.mountErr = ""
 		e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = "", nil, ""
 		if tp := w.focusedTerm(); tp != nil && tp.Sess != nil {
@@ -727,16 +808,20 @@ func (w *Workspace) probeSilentSSH(e *explorer, seq uint64, key, host string, ar
 				tp.Sess.SSHFS = fsys
 			}
 		}
-		root := home
-		if strings.HasPrefix(initialCWD, "/") {
-			root = fsys.Clean(initialCWD)
+		wantCWD := e.sshTargetCWD
+		if wantCWD == "" {
+			wantCWD = initialCWD
 		}
-		if e.tree == nil {
+		root := home
+		if target := resolveSSHPath(fsys, home, wantCWD); target != "" {
+			root = target
+		}
+		if e.tree == nil || e.root != root {
 			e.newTree(fsys, root)
 		}
-		if strings.HasPrefix(initialCWD, "/") {
-			e.askReveal(initialCWD)
-		}
+		e.selPath = root
+		e.reveal = ""
+		e.lastReveal = root
 		w.changed()
 	})
 }
@@ -780,7 +865,7 @@ func (w *Workspace) autoMountWSLCWD(e *explorer, d, cwd string) {
 		key := "wsl:" + d
 		if e.fsLabel != key || e.root != root || e.tree == nil {
 			e.fsys, e.fsLabel, e.mountErr = fsys, key, ""
-			e.sshBackend, e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = nil, "", nil, ""
+			e.sshBackend, e.sshHome, e.sshTargetCWD, e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = nil, "", "", "", nil, ""
 			e.newTree(fsys, root)
 		}
 		e.askReveal(cwdDir)
@@ -789,7 +874,7 @@ func (w *Workspace) autoMountWSLCWD(e *explorer, d, cwd string) {
 	key := "wsl:" + d
 	if e.fsLabel != key || e.root != root || e.tree == nil {
 		e.fsys, e.fsLabel, e.mountErr = fsys, key, ""
-		e.sshBackend, e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = nil, "", nil, ""
+		e.sshBackend, e.sshHome, e.sshTargetCWD, e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = nil, "", "", "", nil, ""
 		e.newTree(fsys, root)
 	}
 }
@@ -811,7 +896,7 @@ func mntDrive(cwd string) (string, string, bool) {
 // dir inside it — the tree follows the shell's cd.
 func (w *Workspace) autoLocalRoot(e *explorer, dir string) {
 	e.fsys, e.fsLabel, e.mountErr = nil, "", ""
-	e.sshBackend, e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = nil, "", nil, ""
+	e.sshBackend, e.sshHome, e.sshTargetCWD, e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = nil, "", "", "", nil, ""
 	root := gitRoot(dir)
 	if root != e.root || e.tree == nil {
 		e.newTree(vfs.Local, root)
@@ -829,7 +914,7 @@ func (w *Workspace) mountExplorerTree(fsys vfs.FS, root, label string) {
 	}
 	e.sshProbeSeq++
 	e.auto, e.fsys, e.fsLabel, e.mountErr = false, fsys, label, ""
-	e.sshBackend, e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = nil, "", nil, ""
+	e.sshBackend, e.sshHome, e.sshTargetCWD, e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = nil, "", "", "", nil, ""
 	if sh, ok := fsys.(*vfs.SSHFS); ok {
 		e.sshBackend = sh.Backend
 	}
@@ -961,42 +1046,53 @@ func (w *Workspace) explorerView(c *ui.Context, u *ui.Theme) ui.Element {
 		rootName = e.fs().Base(e.root)
 	}
 	box := ui.Box(c).Fill().Clip()
-	return box.Background(box.AnimateColor("bg", u.Surface, easeTheme)).Children(func() {
+	return box.Background(box.AnimateColor("bg", theme.SidebarBg(u), easeTheme)).Children(func() {
 		ui.Column(c).Fill().Children(func() {
-			ui.Row(c).Padding(8, 10).AlignItems(ui.Center).Children(func() {
-				if e.width < 8 {
-					ui.Icon(c, icons.FolderOpen).Size(14, 14).TextColor(u.TextMuted).Grow(1)
-				} else {
-					ui.Text(c, i18n.T("gotta.explorer.title")).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge)).Bold().SingleLine().Grow(1)
+			ui.Row(c).Height(34).Padding(0, 8, 2, 10).Gap(6).AlignItems(ui.Center).Children(func() {
+				// Workspace/host pill header inspired by the reference UI:
+				// signature mint-teal rounded badge + root/host name + chevron.
+				badgeCol := theme.PillActive(u)
+				badgeIcon := icons.FolderOpen
+				badgeFg := u.Accent
+				if strings.HasPrefix(e.fsLabel, "ssh:") {
+					badgeCol = theme.BadgeTeal(u)
+					badgeFg = ui.Hex("#13161C")
+					badgeIcon = icons.Globe
+				} else if strings.HasPrefix(e.fsLabel, "wsl:") {
+					badgeCol = u.Accent.Alpha(0.22)
+					badgeIcon = icons.Terminal
 				}
-				// The root picker: a bordered chip drops the menu.
-				// Auto-follow owns the root, so it's disabled then.
-				pick := ui.Row(c).AlignItems(ui.Center).Gap(4).Padding(3, 7).Radius(4).Border(1, theme.ChromeDivider(u))
+				pick := ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(26).
+					AlignItems(ui.Center).Gap(7).Padding(0, 6, 0, 2).Radius(6)
 				if pick.Hovered() && !e.auto {
-					pick = pick.Background(ui.Hex("#2a2a30"))
+					pick = pick.Background(theme.PillHover(u))
 				}
 				pick = pick.Children(func() {
-					ui.Text(c, rootName).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine()
-					ui.Icon(c, icons.ChevDown).Size(11, 11).TextColor(u.TextMuted)
+					ui.Row(c).Size(20, 20).Radius(6).Background(badgeCol).
+						Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Children(func() {
+						ui.Icon(c, badgeIcon).Size(12, 12).TextColor(badgeFg)
+					})
+					ui.Text(c, rootName).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(500).
+						SingleLine().Ellipsis("…").Shrink(1).MinWidth(0)
+					ui.Icon(c, icons.ChevDown).Size(11, 11).TextColor(u.TextMuted).Shrink(0)
 				}).PopoverMenuButton(w.explorerRootMenu)
 				if e.auto {
 					pick = pick.Disabled(true).Tooltip(i18n.T("gotta.explorer.root_auto"))
 				} else {
 					pick = pick.Cursor(ui.CursorPointer)
 				}
-				// One glyph for both syncs: left-click mounts the
-				// focused pane once, right-click toggles auto-follow
-				// (persisted); its color shows the mode.
+				// Auto-follow sync toggle: left-click mounts focused pane once,
+				// right-click toggles persisted auto-follow.
 				syncCol := u.TextMuted
+				sy := ui.Row(c).Size(24, 24).Justify(ui.Center).AlignItems(ui.Center).Radius(6).Shrink(0)
 				if e.auto {
 					syncCol = u.Accent
-				}
-				sy := ui.Row(c).AlignItems(ui.Center).Padding(2).Radius(3)
-				if sy.Hovered() {
-					sy = sy.Background(ui.Hex("#2a2a30"))
+					sy = sy.Background(theme.PillActive(u))
+				} else if sy.Hovered() {
+					sy = sy.Background(theme.PillHover(u))
 				}
 				sy.Children(func() {
-					ui.Icon(c, icons.Locate).Size(12, 12).TextColor(syncCol)
+					ui.Icon(c, icons.Locate).Size(13, 13).TextColor(syncCol)
 				}).Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.explorer.sync_hint")).
 					HandleInput(func(ev ui.InputEvent) bool {
 						if ev.Kind != ui.InputPointerDown {
@@ -1202,9 +1298,9 @@ func (w *Workspace) explorerRows(c *ui.Context, u *ui.Theme, e *explorer) {
 	// manual mount, so it also leaves auto-follow mode.
 	if e.root != "" {
 		if parent := e.fs().Dir(e.root); parent != "" && parent != e.root {
-			row := ui.Row(c).Gap(6).Padding(3, 8).PaddingStart(8).AlignItems(ui.Center)
+			row := ui.Row(c).Gap(6).Margin(0.5, 6).Padding(2.5, 8).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 			if row.Hovered() {
-				row = row.Background(u.Accent.Alpha(0.10))
+				row = row.Background(theme.PillHover(u))
 			}
 			row.Children(func() {
 				ui.Icon(c, icons.FolderOpen).Size(14, 14).TextColor(u.TextMuted)
@@ -1221,13 +1317,17 @@ func (w *Workspace) explorerRows(c *ui.Context, u *ui.Theme, e *explorer) {
 			continue // the root's own row is the header
 		}
 		depth := e.tree.DepthOf(ent)
-		row := ui.Row(c).Gap(6).Padding(3, 8).PaddingStart(8 + float32(depth)*14).
-			AlignItems(ui.Center)
-		bg := u.Accent.Alpha(0)
-		if ent.Path == e.selPath {
-			bg = u.Accent.Alpha(0.15)
+		row := ui.Row(c).Gap(6).Margin(0.5, 6).Padding(2.5, 8).PaddingStart(8 + float32(depth)*14).
+			Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+		sel := ent.Path == e.selPath
+		bg := ui.Transparent
+		switch {
+		case sel:
+			bg = theme.PillActive(u)
+		case row.Hovered():
+			bg = theme.PillHover(u)
 		}
-		row = row.Background(row.AnimateColor("sel", bg, ui.Animation{Duration: 100 * time.Millisecond}))
+		row = row.Background(row.AnimateColor("sel", bg, ui.Animation{Duration: 90 * time.Millisecond}))
 		if e.remote() && ent.Dir {
 			// Files dragged in from Explorer upload into this directory.
 			if files := row.DroppedFiles(); len(files) > 0 {
@@ -1239,6 +1339,7 @@ func (w *Workspace) explorerRows(c *ui.Context, u *ui.Theme, e *explorer) {
 		}
 		e.rowContent(c, row, u, ent)
 		row.OnClick(func() {
+			e.reveal = ""
 			e.selPath = ent.Path
 			if ent.Dir {
 				if ent.Loaded {
@@ -1266,7 +1367,7 @@ func (w *Workspace) explorerRows(c *ui.Context, u *ui.Theme, e *explorer) {
 func (e *explorer) rowContent(c *ui.Context, row ui.Element, u *ui.Theme, ent *filetree.Entry) {
 	row.Children(func() {
 		if e.rename == ent {
-			ui.TextInput(c, &e.renBuf).OnSubmit(func() { e.finishRename() })
+			ui.TextInput(c, &e.renBuf).AutoFocus().OnSubmit(func() { e.finishRename() })
 			return
 		}
 		svg, colored := icons.ForFile(ent.Path, ent.Dir, ent.Loaded)

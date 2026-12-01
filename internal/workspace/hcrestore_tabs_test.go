@@ -2,6 +2,8 @@ package workspace
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -204,5 +206,201 @@ func TestARestoredMachineIsDialedAgain(t *testing.T) {
 	src, ok := w.srcs.get("box-01").(*herdrSource)
 	if !ok || src.Status() != SourceOnline {
 		t.Fatalf("the machine is %v, want it online", w.srcs.get("box-01"))
+	}
+}
+
+// Restoring a layout-backed herdr source must reopen ONLY the saved tabs from
+// workspace.json, bind them to their document entries, and not open extra
+// un-opened/closed tabs that remain in the core's herdr-app document.
+func TestRestoreDoesNotOpenExtraDocTabs(t *testing.T) {
+	testStore(t)
+	bin := filepath.Join(t.TempDir(), "hc.exe")
+	if err := os.WriteFile(bin, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stubBundled(t, bin, "")
+
+	layout := hc.Layout{Spaces: []hc.Space{{
+		ID: "sp1", Name: "checkout",
+		Tabs: []hc.LayoutTab{
+			{ID: "tb1", Name: "first", Root: &hc.PaneBox{Type: "block", ID: "b1", Content: &hc.BoxContent{Terminal: "t1"}}},
+			{ID: "tb2", Name: "second", Root: &hc.PaneBox{Type: "block", ID: "b2", Content: &hc.BoxContent{Terminal: "t2"}}},
+			{ID: "tb3", Name: "third", Root: &hc.PaneBox{Type: "block", ID: "b3", Content: &hc.BoxContent{Terminal: "t3"}}},
+		},
+	}}}
+	rawLayout, err := json.Marshal(layout)
+	if err != nil {
+		t.Fatal(err)
+	}
+	terms := []hc.Terminal{
+		{Address: "box-01/t1", State: "live", CreatedMS: 1},
+		{Address: "box-01/t2", State: "live", CreatedMS: 2},
+		{Address: "box-01/t3", State: "live", CreatedMS: 3},
+	}
+
+	oldDial, oldBridge := hcDial, hcBridgePane
+	t.Cleanup(func() { hcDial, hcBridgePane = oldDial, oldBridge })
+	hcDial = func(context.Context, hc.Options) (*hc.Conn, hcSource, error) {
+		conn := &hc.Conn{
+			DocGetFunc: func(context.Context, string, string) (hc.Doc, error) {
+				return hc.Doc{Value: rawLayout, Version: 1}, nil
+			},
+		}
+		return conn, &fakeHC{terms: terms}, nil
+	}
+	hcBridgePane = func(ws *Workspace, opts hc.Options, addr string, cols, rows int) (PaneContent, error) {
+		return &fakePane{title: addr, hc: addr}, nil
+	}
+
+	w := newWS(t)
+	saved := &WinState{
+		Sources: []SourceState{{Key: "box-01", Machine: "box-01", Bin: bin}},
+		Cur:     spaceKey("box-01", "sp1"),
+		Active:  0,
+		Tabs: []TabState{{
+			Rename: "first",
+			Named:  true,
+			Space:  spaceKey("box-01", "sp1"),
+			Root:   &NodeState{Source: "box-01", Term: "box-01/t1"},
+		}},
+	}
+	w.Apply(saved)
+
+	untilReal(t, "restored herdr source and held tab", func() bool {
+		w.drainWork()
+		src, ok := w.srcs.get("box-01").(*herdrSource)
+		return ok && src.Status() == SourceOnline && src.loaded && len(w.held) == 0
+	})
+
+	if len(w.Tabs) != 1 {
+		t.Fatalf("restored %d tabs, want ONLY 1 saved tab (extra doc tabs opened on restart)", len(w.Tabs))
+	}
+	if w.curSpaceKey() != spaceKey("box-01", "sp1") {
+		t.Fatalf("curSpaceKey = %q, want box-01/sp1", w.curSpaceKey())
+	}
+	if got := hcPaneAddr(w.Tabs[0].Focused.Leaf); got != "box-01/t1" {
+		t.Fatalf("restored pane = %q, want box-01/t1", got)
+	}
+	src := w.srcs.get("box-01").(*herdrSource)
+	if got := src.openTab(Ref{Source: "box-01", Group: "sp1", Entry: "tb1"}); got != w.Tabs[0] {
+		t.Fatalf("restored tab not bound in src.open: got=%v want=%v", got, w.Tabs[0])
+	}
+}
+
+// Restoring a layout-less SSH herdr core (no herdr-app document, "_" floor space)
+// must open only the saved tabs rather than spawning tabs for every live terminal
+// running on the remote core.
+func TestRestoreLayoutlessSSHHerdrDoesNotOpenAllLiveTerminals(t *testing.T) {
+	testStore(t)
+	sub := &fakeHC{terms: []hc.Terminal{
+		{Address: "t1", State: "live", CreatedMS: 1},
+		{Address: "t2", State: "live", CreatedMS: 2},
+		{Address: "t3", State: "live", CreatedMS: 3},
+	}}
+
+	oldDial, oldBridge := hcDial, hcBridgePane
+	t.Cleanup(func() { hcDial, hcBridgePane = oldDial, oldBridge })
+	hcDial = func(context.Context, hc.Options) (*hc.Conn, hcSource, error) {
+		conn := &hc.Conn{
+			DocGetFunc: func(context.Context, string, string) (hc.Doc, error) {
+				return hc.Doc{}, errors.New("not_found")
+			},
+		}
+		return conn, sub, nil
+	}
+	hcBridgePane = func(ws *Workspace, opts hc.Options, addr string, cols, rows int) (PaneContent, error) {
+		return &fakePane{title: addr, hc: addr}, nil
+	}
+
+	w := newWS(t)
+	saved := &WinState{
+		Sources: []SourceState{{Key: "ssh-box", Via: "ssh-box"}},
+		Cur:     spaceKey("ssh-box", "_"),
+		Active:  0,
+		Tabs: []TabState{{
+			Space: spaceKey("ssh-box", "_"),
+			Root:  &NodeState{Source: "ssh-box", Term: "t1"},
+		}},
+	}
+	w.Apply(saved)
+
+	untilReal(t, "ssh herdr source restore", func() bool {
+		w.drainWork()
+		src, ok := w.srcs.get("ssh-box").(*herdrSource)
+		return ok && src.Status() == SourceOnline && src.loaded && len(w.held) == 0
+	})
+
+	if len(w.Tabs) != 1 {
+		t.Fatalf("ssh herdr restore opened %d tabs, want ONLY 1 saved tab (t2/t3 leaked)", len(w.Tabs))
+	}
+	if got := hcPaneAddr(w.Tabs[0].Focused.Leaf); got != "t1" {
+		t.Fatalf("restored pane = %q, want t1", got)
+	}
+
+	// Background SourceAdded on a layout-less core must not auto-open unasked tabs either.
+	src := w.srcs.get("ssh-box").(*herdrSource)
+	if src.watch != nil {
+		src.watch(SourceEvent{Kind: SourceAdded, Ref: Ref{Source: "ssh-box", Term: "t2"}})
+		w.drainWork()
+	}
+	if len(w.Tabs) != 1 {
+		t.Fatalf("SourceAdded opened extra herdr tabs: %d, want 1", len(w.Tabs))
+	}
+}
+
+// Mixed local + held herdr restore must preserve the restored local tab
+// instead of having openHeld overwrite it via stale startupTabs count.
+func TestRestoreMixedLocalAndHeldHerdrKeepsLocalTab(t *testing.T) {
+	testStore(t)
+	bin := filepath.Join(t.TempDir(), "hc.exe")
+	if err := os.WriteFile(bin, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	stubBundled(t, bin, "")
+
+	oldDial, oldBridge := hcDial, hcBridgePane
+	t.Cleanup(func() { hcDial, hcBridgePane = oldDial, oldBridge })
+	hcDial = func(context.Context, hc.Options) (*hc.Conn, hcSource, error) {
+		conn := &hc.Conn{
+			DocGetFunc: func(context.Context, string, string) (hc.Doc, error) {
+				return hc.Doc{}, errors.New("not_found")
+			},
+		}
+		return conn, &fakeHC{terms: hcTerms()}, nil
+	}
+	hcBridgePane = func(ws *Workspace, opts hc.Options, addr string, cols, rows int) (PaneContent, error) {
+		return &fakePane{title: addr, hc: addr}, nil
+	}
+
+	w := newWS(t)
+	saved := &WinState{
+		Sources: []SourceState{{Key: "box-01", Machine: "box-01", Bin: bin}},
+		Cur:     spaceKey("", localSpaceID),
+		Active:  0,
+		Tabs: []TabState{
+			{
+				Rename: "local-kept",
+				Space:  spaceKey("", localSpaceID),
+				Root:   &NodeState{Cwd: t.TempDir()},
+			},
+			{
+				Space: spaceKey("box-01", "_"),
+				Root:  &NodeState{Source: "box-01", Term: "box-01/t1"},
+			},
+		},
+	}
+	w.Apply(saved)
+
+	untilReal(t, "held herdr tab lands alongside local tab", func() bool {
+		w.drainWork()
+		src, ok := w.srcs.get("box-01").(*herdrSource)
+		return ok && src.Status() == SourceOnline && src.loaded && len(w.held) == 0
+	})
+
+	if len(w.Tabs) != 2 {
+		t.Fatalf("got %d tabs after mixed restore, want 2 (local tab was clobbered)", len(w.Tabs))
+	}
+	if w.Tabs[0].Rename != "local-kept" {
+		t.Fatalf("tab 0 rename = %q, want local-kept", w.Tabs[0].Rename)
 	}
 }

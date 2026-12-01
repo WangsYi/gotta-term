@@ -2,8 +2,11 @@ package workspace
 
 import (
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
+
+	"gotta/internal/i18n"
 )
 
 // The outline lists every tab of the space on screen as that space's card;
@@ -19,17 +22,17 @@ func TestOutlinePanel(t *testing.T) {
 	}
 	w.Tabs[0].Rename = "first"
 	w.Active = 0
+	w.explorerOpen = false
 
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
 
-	// Open the outline through the activity rail's first item (top of the
-	// outline leads, its spaces drive the tab group.
-	tt.ClickAt(16, 15)
-	tt.Frame()
-	// Explorer off, outline on: tab and pane titles listed.
+	// Open the outline through the status bar's navigator button (the sidebar
+	// starts closed above, so clicking Navigator opens the sidebar card).
+	w.toggleSidePage(sideOutline)
+	tt.Advance(300 * time.Millisecond)
 	if w.sideView != sideOutline || !w.explorerOpen {
-		t.Fatalf("activity item: sideView=%d open=%v", w.sideView, w.explorerOpen)
+		t.Fatalf("navigator toggle: sideView=%d open=%v", w.sideView, w.explorerOpen)
 	}
 	if !tt.HasText("first") || !tt.HasText("two") {
 		t.Fatalf("outline rows: %v", tt.Texts())
@@ -46,16 +49,46 @@ func TestOutlinePanel(t *testing.T) {
 		t.Fatalf("row click: active=%d", w.Active)
 	}
 
-	// Clicking the active activity item collapses the sidebar.
-	tt.ClickAt(16, 15)
-	tt.Frame()
-	if w.explorerOpen {
-		t.Fatal("active item did not collapse the sidebar")
+	// Clicking the sidebar header's Explorer icon switches to Files.
+	exBtn, ok := tt.Find(i18n.T("gotta.explorer.title"))
+	if !ok {
+		t.Fatalf("explorer header button missing: %v", tt.Texts())
 	}
-	// And the explorer item still opens its own page.
-	tt.ClickAt(16, 45)
+	tt.ClickAt(exBtn.X+exBtn.W/2, exBtn.Y+exBtn.H/2)
 	tt.Frame()
 	if w.sideView != sideExplorer || !w.explorerOpen {
-		t.Fatalf("explorer item: sideView=%d open=%v", w.sideView, w.explorerOpen)
+		t.Fatalf("explorer switch: sideView=%d open=%v", w.sideView, w.explorerOpen)
+	}
+
+	// Clicking the sidebar collapse toggle collapses the sidebar cleanly.
+	colBtn, ok := tt.Find(i18n.T("gotta.sidebar.toggle"))
+	if !ok {
+		t.Fatalf("sidebar collapse button missing: %v", tt.Texts())
+	}
+	tt.ClickAt(colBtn.X+colBtn.W/2, colBtn.Y+colBtn.H/2)
+	tt.Frame()
+	if w.explorerOpen {
+		t.Fatal("sidebar toggle did not collapse the sidebar")
+	}
+}
+
+// Bottom-right status bar omits duplicate sidebar/settings utility buttons.
+func TestStatusBarHasNoDuplicateUtilityButtons(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	w.explorerOpen = false
+
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
+	tt.Frame()
+
+	for _, dup := range []string{
+		i18n.T("gotta.outline.title"),
+		i18n.T("gotta.explorer.title"),
+		i18n.T("gotta.git.title"),
+		i18n.T("menu.settings"),
+	} {
+		if _, ok := tt.Find(dup); ok {
+			t.Fatalf("unexpected duplicate status bar toggle %q when sidebar is closed", dup)
+		}
 	}
 }

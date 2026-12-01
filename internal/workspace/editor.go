@@ -33,11 +33,11 @@ func (t *Tab) SplitContent(w *Workspace, dir int, pane PaneContent, second bool)
 	old := *t.Focused
 	*t.Focused = PaneNode{Dir: dir, Percent: 50}
 	if second {
-		t.Focused.Ch[0] = &PaneNode{Leaf: old.Leaf, Name: old.Name, Source: old.Source}
+		t.Focused.Ch[0] = &PaneNode{Leaf: old.Leaf, Source: old.Source}
 		t.Focused.Ch[1] = newLeaf
 	} else {
 		t.Focused.Ch[0] = newLeaf
-		t.Focused.Ch[1] = &PaneNode{Leaf: old.Leaf, Name: old.Name, Source: old.Source}
+		t.Focused.Ch[1] = &PaneNode{Leaf: old.Leaf, Source: old.Source}
 	}
 	pane.OnExit(func() { w.post(func() { w.paneExited(t, pane) }) })
 	t.Focused = newLeaf

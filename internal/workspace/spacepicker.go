@@ -37,20 +37,20 @@ func (w *Workspace) switcherShown() bool {
 }
 
 // spaceSwitcher draws the current space's name at the strip's left,
-// beside the menu button, and opens the spaces on a click.
+// beside the sidebar toggle, and opens the spaces on a click.
 func (w *Workspace) spaceSwitcher(c *ui.Context, th *theme.Theme) {
 	u := th.UI()
 	sp := w.curSpace()
-	el := ui.Row(c).Height(tabBarHeight(c)).Shrink(0).Padding(0, 8, 0, 10).Gap(6).
-		AlignItems(ui.Center).Radius(6).Background(u.TextMuted.Alpha(0.10))
+	el := ui.Row(c).Height(26).Shrink(0).Padding(0, 8, 0, 10).Gap(6).
+		AlignItems(ui.Center).Radius(7).Background(theme.TrayBg(u))
 	if el.Hovered() {
-		el = el.Background(u.TextMuted.Alpha(0.18))
+		el = el.Background(theme.PillHover(u))
 	}
 	el.Children(func() {
 		if sp.Source == "" || isNormalMachine(sp.Source) {
-			ui.Icon(c, icons.Folder).Size(13, 13).TextColor(u.TextMuted)
+			ui.Icon(c, icons.Folder).Size(13, 13).TextColor(theme.BadgeTeal(u))
 		} else {
-			ui.Icon(c, icons.Terminal).Size(13, 13).TextColor(u.TextMuted)
+			ui.Icon(c, icons.Terminal).Size(13, 13).TextColor(u.Accent)
 		}
 		ui.Text(c, sp.Name).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(u.Text).SingleLine().
 			Ellipsis("…").MaxWidth(spaceChip - 64)
@@ -72,9 +72,9 @@ func (w *Workspace) spaceTooltip(sp WSpace) string {
 // put away, this is where a machine is connected.
 func (w *Workspace) newConnButton(c *ui.Context, th *theme.Theme) {
 	u := th.UI()
-	el := ui.Row(c).Size(28, 28).Justify(ui.Center).AlignItems(ui.Center).Radius(5)
+	el := ui.Row(c).Size(28, 28).Justify(ui.Center).AlignItems(ui.Center).Radius(6)
 	if el.Hovered() {
-		el = el.Background(u.TextMuted.Alpha(0.18))
+		el = el.Background(theme.PillHover(u))
 	}
 	el.Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.conn.new")).Label(i18n.T("gotta.conn.new")).
 		PopoverMenuButton(w.newSessionMenu).Children(func() {

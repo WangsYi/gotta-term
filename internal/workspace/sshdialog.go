@@ -198,18 +198,20 @@ func (w *Workspace) submitSSHAuth() {
 			e.sshProbeSeq++
 			e.fsys = fsys
 			e.sshBackend = client
+			e.sshHome = home
+			e.sshTargetCWD = cwd
 			e.fsLabel = "ssh:" + host
 			e.mountErr = ""
 			e.sshAuthHost = ""
 			e.sshAuthArgs = nil
 			root := home
-			if strings.HasPrefix(cwd, "/") {
-				root = fsys.Clean(cwd)
+			if target := resolveSSHPath(fsys, home, cwd); target != "" {
+				root = target
 			}
 			e.newTree(fsys, root)
-			if strings.HasPrefix(cwd, "/") {
-				e.askReveal(cwd)
-			}
+			e.selPath = root
+			e.reveal = ""
+			e.lastReveal = root
 			if tp := w.focusedTerm(); tp != nil && tp.Sess != nil {
 				if ih := tp.Sess.InlineSSH(); ih != nil && ih.Host == host {
 					tp.Sess.SSHFS = fsys

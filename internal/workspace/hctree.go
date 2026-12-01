@@ -76,7 +76,6 @@ func (w *Workspace) hcReconnect(hu *hcUI) {
 			old := hu.c
 			hu.c, hu.sub, hu.offline, hu.err = c, sub, false, ""
 			w.hcSourceRefresh(w.hcSourceUp(opts, c, sub))
-			hu.seedNames()
 			hu.watch(w)
 			if old != nil {
 				go func() { _ = old.Close() }()
@@ -115,13 +114,6 @@ func (w *Workspace) hcRowMenu(m *ui.Menu, hu *hcUI, t hc.Terminal) {
 			w.hcNewShellAt(hu, termCWD(&t))
 		}
 		m.Separator()
-		if m.Item(i18n.T("gotta.outline.rename_pane")).Chosen() {
-			w.hcRenamePane(hu, t.Address)
-		}
-		if hu.names[t.Address] != "" && m.Item(i18n.T("gotta.outline.reset_pane_name")).Chosen() {
-			w.hcResetPaneName(hu, t.Address)
-		}
-		m.Separator()
 		if m.Item(i18n.T("gotta.outline.keep")).Checked(t.Keep).Chosen() {
 			addr, keep := t.Address, !t.Keep
 			w.hcDo(hu, "keep", func() error { return hu.c.Keep(hu.hcCtx(), addr, keep) })
@@ -139,13 +131,6 @@ func (w *Workspace) hcRowMenu(m *ui.Menu, hu *hcUI, t hc.Terminal) {
 		}
 		return
 	}
-	if m.Item(i18n.T("gotta.outline.rename_pane")).Chosen() {
-		w.hcRenamePane(hu, t.Address)
-	}
-	if hu.names[t.Address] != "" && m.Item(i18n.T("gotta.outline.reset_pane_name")).Chosen() {
-		w.hcResetPaneName(hu, t.Address)
-	}
-	m.Separator()
 	if m.Item(i18n.T("gotta.outline.remove")).Chosen() {
 		addr := t.Address
 		w.hcDo(hu, "rm", func() error { return hu.c.Rm(hu.hcCtx(), addr) })
@@ -153,9 +138,9 @@ func (w *Workspace) hcRowMenu(m *ui.Menu, hu *hcUI, t hc.Terminal) {
 }
 
 // hcPaneMenu is what the terminal itself answers to a right-click in a
-// client tab: another pane either way, another terminal, the name of
-// the pane being looked at, and closing it. The pane is a stream, so
-// every one of these asks the core rather than opening anything here.
+// client tab: another pane either way, another terminal, and closing it.
+// The pane is a stream, so every one of these asks the core rather than
+// opening anything here.
 func (w *Workspace) hcPaneMenu(m *ui.Menu, hu *hcUI) {
 	if m.Item(i18n.T("terminal.menu.split_pane_right")).Chosen() {
 		w.hcSplit(hu, DirH)
@@ -166,15 +151,11 @@ func (w *Workspace) hcPaneMenu(m *ui.Menu, hu *hcUI) {
 	if m.Item(i18n.T("gotta.outline.new_terminal")).Chosen() {
 		w.hcNewTab(hu)
 	}
-	m.Separator()
-	if m.Item(i18n.T("terminal.menu.rename_pane")).Chosen() {
-		w.hcRenamePane(hu, hu.sel)
-	}
-	if hu.names[hu.sel] != "" && m.Item(i18n.T("terminal.menu.reset_pane_name")).Chosen() {
-		w.hcResetPaneName(hu, hu.sel)
-	}
-	if tp := w.focusedTerm(); tp != nil && m.Item(i18n.T("terminal.menu.reset_terminal")).Chosen() {
-		tp.ResetInput()
+	if tp := w.focusedTerm(); tp != nil {
+		m.Separator()
+		if m.Item(i18n.T("terminal.menu.reset_terminal")).Chosen() {
+			tp.ResetInput()
+		}
 	}
 	m.Separator()
 	if m.Item(i18n.T("terminal.menu.close_pane")).Chosen() {
@@ -185,47 +166,6 @@ func (w *Workspace) hcPaneMenu(m *ui.Menu, hu *hcUI) {
 	if hu.sel != "" && m.Item(i18n.T("gotta.outline.end_terminal")).Chosen() {
 		w.hcEndPane(hu.on, hu)
 	}
-}
-
-// hcRenamePane names one pane. The core has no rename — a terminal is
-// named when it starts — so the name is the client's own, kept by
-// address so the tree, the chips and a remount all say the same thing.
-func (w *Workspace) hcRenamePane(hu *hcUI, addr string) {
-	if hu == nil || addr == "" || hu.sub == nil {
-		return
-	}
-	term := hu.sub.Get(addr)
-	if term == nil {
-		return
-	}
-	w.promptTextValue(i18n.T("gotta.outline.rename_pane"), hu.paneName(*term), hu.paneName(*term), i18n.T("gotta.outline.rename"), func(name string) {
-		if w.hcs[hu.on] != hu {
-			return
-		}
-		hu.ensure()
-		hu.names[addr] = name
-		// The name belongs to the terminal, not to this pane: written
-		// down, it is still there after a restart.
-		hcRememberName(hu.opts, addr, term.CreatedMS, name)
-		w.changed()
-	})
-}
-
-// hcResetPaneName gives a pane back the label its terminal carries: the
-// name the user typed is not the terminal's to keep forever.
-func (w *Workspace) hcResetPaneName(hu *hcUI, addr string) {
-	if hu == nil || addr == "" {
-		return
-	}
-	created := int64(0)
-	if hu.sub != nil {
-		if term := hu.sub.Get(addr); term != nil {
-			created = term.CreatedMS
-		}
-	}
-	delete(hu.names, addr)
-	hcRememberName(hu.opts, addr, created, "")
-	w.changed()
 }
 
 // hcDo runs one core action off the UI thread and reports what failed.

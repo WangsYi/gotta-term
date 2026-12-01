@@ -115,18 +115,130 @@ func DividerDefault(t *Theme) ui.Color {
 }
 
 // ChromeDivider returns a quiet hairline for window chrome and sidebars
-// (activity rail seam, sidebar splitters, section hairlines, inactive tab
-// separators), much softer than Border and DividerDefault so structural edges
-// stay crisp without competing with content.
+// (sidebar splitters, section hairlines, subtle separators), soft enough
+// that structural edges guide the eye without wireframe clutter.
 func ChromeDivider(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.RGBA(255, 255, 255, 0.065)
+		return ui.RGBA(255, 255, 255, 0.045)
 	}
 	fg := u.Text
 	if !u.Dark {
 		fg = ui.Hex("#000000")
 	}
-	return blend(fg, 0.065, u.Background)
+	return blend(fg, 0.05, u.Background)
+}
+
+// Canvas returns the deep obsidian outer window recess and status-bar backdrop
+// behind the elevated floating rounded cards.
+func Canvas(u *ui.Theme) ui.Color {
+	if u == nil {
+		return ui.Hex("#121419")
+	}
+	if u.Dark {
+		return blend(ui.Hex("#000000"), 0.34, u.Background)
+	}
+	return blend(ui.Hex("#000000"), 0.065, u.Background)
+}
+
+// SidebarBg returns the floating sidebar card surface — twinned with the main
+// workspace card so both islands float cleanly over the darker outer Canvas.
+func SidebarBg(u *ui.Theme) ui.Color {
+	if u == nil {
+		return ui.Hex("#1B1E25")
+	}
+	return u.Background
+}
+
+// CardBorder returns the whisper-subtle 1px rim framing floating rounded
+// islands, dialogs, menus and recessed controls.
+func CardBorder(u *ui.Theme) ui.Color {
+	if u == nil {
+		return ui.Hex("#242730")
+	}
+	if u.Dark {
+		return blend(u.Text, 0.045, u.Background)
+	}
+	return blend(ui.Hex("#000000"), 0.08, u.Background)
+}
+
+// TrayBg returns the subtly recessed capsule background behind segmented
+// switcher controls.
+func TrayBg(u *ui.Theme) ui.Color {
+	if u == nil {
+		return ui.Hex("#15171D")
+	}
+	if u.Dark {
+		return blend(ui.Hex("#000000"), 0.24, u.Background)
+	}
+	return blend(ui.Hex("#000000"), 0.05, u.Background)
+}
+
+// TrayChip returns the lifted neutral chip surface for the active item inside
+// a segmented capsule tray.
+func TrayChip(u *ui.Theme) ui.Color {
+	if u == nil {
+		return ui.Hex("#2B303C")
+	}
+	if u.Dark {
+		return blend(u.Text, 0.085, u.Background)
+	}
+	return u.Background
+}
+
+// PillActive returns the velvety accent-tinted surface for active pill tabs
+// and selected rows (designed to read cleanly without heavy borders).
+func PillActive(u *ui.Theme) ui.Color {
+	if u == nil {
+		return ui.Hex("#223045")
+	}
+	if u.Dark {
+		return blend(u.Accent, 0.16, u.Background)
+	}
+	return blend(u.Accent, 0.12, u.Background)
+}
+
+// PillActiveBorder returns a soft subtle edge for active pills where a crisp
+// outline is desired (e.g. segmented controls).
+func PillActiveBorder(u *ui.Theme) ui.Color {
+	if u == nil {
+		return ui.Hex("#2D405C")
+	}
+	if u.Dark {
+		return blend(u.Accent, 0.22, u.Background)
+	}
+	return blend(u.Accent, 0.22, u.Background)
+}
+
+// PillHover returns a gentle theme-aware hover wash for icon buttons, inactive
+// pill tabs, and list rows.
+func PillHover(u *ui.Theme) ui.Color {
+	if u == nil {
+		return ui.Hex("#232730")
+	}
+	if u.Dark {
+		return blend(u.Text, 0.045, u.Background)
+	}
+	return blend(ui.Hex("#000000"), 0.045, u.Background)
+}
+
+// InputBg returns the recessed fill for search and inline text inputs.
+func InputBg(u *ui.Theme) ui.Color {
+	if u == nil {
+		return ui.Hex("#15171D")
+	}
+	if u.Dark {
+		return blend(ui.Hex("#000000"), 0.22, u.Background)
+	}
+	return blend(ui.Hex("#000000"), 0.035, u.Background)
+}
+
+// BadgeTeal returns the refined teal badge tint used for remote/SSH host and
+// workspace chips.
+func BadgeTeal(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#1E8E8C")
+	}
+	return ui.Hex("#6EC2BF")
 }
 
 // HexOf returns c as "#rrggbb", or "#rrggbbaa" when it is not opaque.
@@ -170,7 +282,11 @@ func (t *Theme) UI() *ui.Theme {
 	u.Text = t.Foreground
 	u.Accent = t.Accent
 	u.AccentText = ui.Hex("#ffffff")
-	u.Surface = t.Surface
+	if t.Dark {
+		u.Surface = blend(t.Foreground, 0.035, t.Background)
+	} else {
+		u.Surface = blend(ui.Hex("#000000"), 0.025, t.Background)
+	}
 	u.SurfaceHover = t.Surface.Alpha(0.85)
 	u.Border = t.Border
 	u.TextMuted = t.Muted

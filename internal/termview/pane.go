@@ -49,6 +49,9 @@ type Pane struct {
 	svcMu  sync.Mutex
 	svc    ui.Services
 
+	pasteMu sync.Mutex
+	pasteSt pasteState
+
 	cellW, cellH float32
 	cols, rows   int
 
@@ -83,8 +86,8 @@ type Pane struct {
 	histItems []history.Entry
 	histIdx   int
 
-	complOpen bool
-	compl     *complete.Result
+	complOpen     bool
+	compl         *complete.Result
 	complIdx      int           // -1: menu open, nothing picked — Enter submits the typed text
 	complSeq      int           // stale-result guard for completions-while-typing
 	complCh       chan complMsg // background completion results
@@ -343,7 +346,11 @@ done:
 	// through to the block layout rather than freezing a dead frame.
 	if p.Sess.Alt() {
 		if r := p.Sess.Running(); r != nil {
-			return p.termView(c, r.Term).Fill().Bind(&p.runH).Focus()
+			tv := p.termView(c, r.Term).Fill().Bind(&p.runH)
+			if p.wfocus {
+				tv.Focus()
+			}
+			return tv
 		}
 	}
 	blocks := p.Sess.Blocks()
@@ -443,15 +450,18 @@ done:
 			ui.Box(c).Absolute().Top(0).Left(0).Right(0).Children(func() { p.stickyBar(c, t, sb) })
 		}
 		if p.dim {
-			// Warp's inactive-pane overlay: foreground at 10% opacity.
-			// PassThrough: it shades the pane without taking its
-			// pointer, or an idle pane would answer a right-click
-			// differently from the pane beside it.
-			ui.Box(c).Absolute().Fill().Background(t.Text.Alpha(0.10)).PassThrough()
+			// Subtle deepening overlay for inactive panes so dark surfaces stay
+			// rich and velvety instead of washing out to milky gray.
+			shade := ui.Hex("#000000").Alpha(0.14)
+			if !t.Dark {
+				shade = ui.Hex("#0F172A").Alpha(0.035)
+			}
+			ui.Box(c).Absolute().Fill().Background(shade).PassThrough()
 		}
 		if dragOver {
 			ui.Box(c).Absolute().Fill().Border(2, t.Accent)
 		}
+		p.pasteOverlay(c, t)
 	})
 	if p.Sess.Exited() {
 		// Shell gone: keep the scrollback; Warp shows shell_exited, or
@@ -667,18 +677,23 @@ func (p *Pane) bareView(c *ui.Context, t *ui.Theme) ui.Element {
 	body = body.Bind(&p.paneH).PopoverMenu(func(m *ui.Menu) { p.bareMenu(m) })
 	return body.Children(func() {
 		if it := p.Sess.InitTerm(); it != nil {
-			tv := p.termView(c, it).Fill().Bind(&p.runH)
-			if p.wfocus {
-				tv.Focus()
-			}
+			ui.Box(c).Fill().Padding(6, 10).Children(func() {
+				tv := p.termView(c, it).Fill().Bind(&p.runH)
+				if p.wfocus {
+					tv.Focus()
+				}
+			})
 		}
 		if p.dim {
-			// Warp's inactive-pane overlay: foreground at 10% opacity.
-			// PassThrough: it shades the pane without taking its
-			// pointer, or an idle pane would answer a right-click
-			// differently from the pane beside it.
-			ui.Box(c).Absolute().Fill().Background(t.Text.Alpha(0.10)).PassThrough()
+			// Subtle deepening overlay for inactive panes so dark surfaces stay
+			// rich and velvety instead of washing out to milky gray.
+			shade := ui.Hex("#000000").Alpha(0.14)
+			if !t.Dark {
+				shade = ui.Hex("#0F172A").Alpha(0.035)
+			}
+			ui.Box(c).Absolute().Fill().Background(shade).PassThrough()
 		}
+		p.pasteOverlay(c, t)
 	})
 }
 
@@ -744,7 +759,10 @@ func (p *Pane) blockView(c *ui.Context, b *session.Block) {
 			} else if rows := b.DisplayRows(); rows > 0 && hasOutput(b) {
 				tv := p.termView(c, b.Term).FillWidth().Height(float32(rows) * p.cellH)
 				if b.Running() {
-					tv.Bind(&p.runH).Focus()
+					tv.Bind(&p.runH)
+					if p.wfocus {
+						tv.Focus()
+					}
 				}
 				// Ctrl-hover link: Warp's "[Ctrl Click]" tooltip; the
 				// block menu gains the link items for this link.
@@ -1375,6 +1393,9 @@ func (p *Pane) inputKey(ev ui.InputEvent) bool {
 		p.moveSel(1)
 		return true
 	case ev.Key == ui.KeyV && ev.Mods == ui.Ctrl:
+		if ev.Repeat {
+			return true
+		}
 		// Rich paste: files and images become quoted paths.
 		p.Paste()
 		return true
@@ -1462,12 +1483,7 @@ func (p *Pane) Paste() {
 		}
 		paths, files := clipRead()
 		if len(paths)+len(files) > 0 {
-			dest := p.Sess.PasteDest
-			if dest != nil && dest.Async {
-				go func() { t.Paste(p.resolvePaste(paths, files, dest)) }()
-			} else {
-				t.Paste(p.resolvePaste(paths, files, dest))
-			}
+			p.dispatchRichPaste(paths, files, p.Sess.PasteDest, t.Paste)
 			return
 		}
 		p.svcMu.Lock()
@@ -1695,4 +1711,3 @@ func (p *Pane) RunningCommands() int {
 	}
 	return n
 }
-

@@ -8,6 +8,7 @@ import (
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
+	"gotta/internal/theme"
 	"path/filepath"
 
 	"github.com/egoist/mygo/ui"
@@ -108,41 +109,56 @@ func (p *Pane) SetTabsTop(v bool) { p.tabsTop = v }
 // tabStrip does inside the pane.
 func (p *Pane) FileTabs(c *ui.Context) { p.tabStrip(c, p.th.UI()) }
 
-// tabStrip renders open-file tabs with a dirty dot and a close x, like
-// Warp's editor pane's internal tab strip.
+// tabStrip renders open-file tabs as rounded floating pills matching the
+// main workspace tab bar.
 func (p *Pane) tabStrip(c *ui.Context, u *ui.Theme) {
-	ui.Row(c).Padding(0, 4).Background(u.Surface).AlignItems(ui.Center).Children(func() {
-		for i, f := range p.files {
-			i, f := i, f
-			active := i == p.active
-			t := ui.Row(c).Gap(6).Padding(5, 10).AlignItems(ui.Center).
-				Tooltip(fileTip(f)).
-				OnClick(func() { p.active = i; p.invalidate() })
-			t.PopoverMenu(func(m *ui.Menu) { p.fileTabMenu(m, i) })
-			if active {
-				t = t.Background(u.Background)
-			}
-			t.Children(func() {
-				if svg, colored := icons.ForFile(f.Path, false, false); svg != nil {
-					if colored {
-						ui.Image(c, svg).Width(14).Height(14)
-					} else {
-						ui.Icon(c, svg).Width(14).TextColor(pick(u, active))
+	bg := u.Background
+	if p.tabsTop {
+		bg = ui.Transparent
+	}
+	ui.Column(c).FillWidth().Children(func() {
+		ui.Row(c).Padding(5, 8, 3, 8).Gap(4).Background(bg).AlignItems(ui.Center).Children(func() {
+			for i, f := range p.files {
+				i, f := i, f
+				active := i == p.active
+				t := ui.Row(c).Height(26).Gap(6).Padding(0, 8, 0, 10).Radius(6).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Tooltip(fileTip(f)).
+					OnClick(func() { p.active = i; p.invalidate() })
+				t.PopoverMenu(func(m *ui.Menu) { p.fileTabMenu(m, i) })
+				if active {
+					t = t.Background(theme.PillActive(u))
+				} else if t.Hovered() {
+					t = t.Background(theme.PillHover(u))
+				}
+				t.Children(func() {
+					if svg, colored := icons.ForFile(f.Path, false, false); svg != nil {
+						if colored {
+							ui.Image(c, svg).Width(14).Height(14)
+						} else {
+							ui.Icon(c, svg).Width(14).TextColor(pick(u, active))
+						}
 					}
-				}
-				name := f.Name()
-				if f.DiffTitle != "" {
-					name = f.DiffTitle
-				}
-				if f.Dirty() {
-					name += " ●"
-				}
-				ui.Text(c, name).TextColor(pick(u, active)).FontSize(fonts.Scale(fonts.SizeItem)).SingleLine()
-				if f.ReadOnly {
-					ui.Text(c, i18n.T("gotta.editor.read_only")).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge))
-				}
-				ui.Text(c, "✕").TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).OnClick(func() { p.CloseTab(i) })
-			})
+					name := f.Name()
+					if f.DiffTitle != "" {
+						name = f.DiffTitle
+					}
+					if f.Dirty() {
+						name += " ●"
+					}
+					weight := 400
+					if active {
+						weight = 500
+					}
+					ui.Text(c, name).TextColor(pick(u, active)).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(weight).SingleLine()
+					if f.ReadOnly {
+						ui.Text(c, i18n.T("gotta.editor.read_only")).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge))
+					}
+					ui.Text(c, "✕").TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).OnClick(func() { p.CloseTab(i) })
+				})
+			}
+		})
+		if !p.tabsTop {
+			ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
 		}
 	})
 }
@@ -216,7 +232,8 @@ func (p *Pane) footer(c *ui.Context, u *ui.Theme, f *File) {
 			lang = l.Name
 		}
 	}
-	ui.Row(c).Gap(14).Padding(4, 12).Background(u.Surface).AlignItems(ui.Center).Children(func() {
+	ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
+	ui.Row(c).Gap(14).Padding(5, 12).Background(theme.SidebarBg(u)).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, fmt.Sprintf("%s  ·  %d files", filepath.Dir(f.Path), len(p.files))).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).Grow(1).SingleLine()
 		switch f.Kind {
 		case fileDiff:

@@ -93,9 +93,24 @@ func (s *SettingsPane) Close()        {}
 func (s *SettingsPane) Exited() bool  { return false }
 func (s *SettingsPane) OnExit(func()) {}
 
-// OpenSettingsPage opens Settings as a new tab at the page.
+// OpenSettingsPage opens Settings at page, or focuses and updates the single
+// existing Settings pane when one is already open.
 func (w *Workspace) OpenSettingsPage(page string) {
-	w.Tabs = append(w.Tabs, NewTabWith(NewSettingsPane(w, page)))
+	for i, t := range w.Tabs {
+		for _, n := range t.Leaves() {
+			if sp, ok := n.Leaf.(*SettingsPane); ok {
+				if page != "" {
+					sp.Page = page
+				}
+				t.Focused = n
+				w.Activate(i)
+				return
+			}
+		}
+	}
+	t := NewTabWith(NewSettingsPane(w, page))
+	t.Space = w.spaceForTab(w.curSpaceKey(), t)
+	w.Tabs = append(w.Tabs, t)
 	w.Activate(len(w.Tabs) - 1)
 	if w.invalidate != nil {
 		w.invalidate()
@@ -126,9 +141,12 @@ func (s *SettingsPane) View(c *ui.Context) ui.Element {
 	return ui.Row(c).FillHeight().FillWidth().Children(func() {
 		// Nav rail: search box + pages; a non-matching page drops out of
 		// the nav (Warp's filtered_pages behavior).
-		ui.Column(c).Width(220).FillHeight().Background(t.Surface).Padding(12, 10).ClipY().Children(func() {
+		ui.Column(c).Width(220).FillHeight().Background(theme.SidebarBg(t)).
+			BorderEndWidth(1).BorderColor(theme.ChromeDivider(t)).
+			Padding(14, 10).Gap(2).ClipY().Children(func() {
 			ui.Box(c).Height(34).Children(func() {
-				ui.TextInput(c, &s.query).Fill().Placeholder(i18n.T("gotta.settings.search"))
+				ui.TextInput(c, &s.query).Fill().Placeholder(i18n.T("gotta.settings.search")).
+					Radius(7).Background(theme.InputBg(t)).Border(1, theme.CardBorder(t))
 			})
 			ui.Box(c).Height(10)
 			for _, pg := range settingPages {
@@ -136,14 +154,20 @@ func (s *SettingsPane) View(c *ui.Context) ui.Element {
 					continue
 				}
 				it := pg
-				row := ui.Row(c).Height(34).FillWidth().Padding(0, 10).AlignItems(ui.Center).Radius(4)
+				row := ui.Row(c).Height(34).FillWidth().Padding(0, 12).AlignItems(ui.Center).Radius(7)
 				if pg == page {
-					row = row.Background(t.Background)
+					row = row.Background(theme.PillActive(t))
 				} else if row.Hovered() {
-					row = row.Background(t.Background.Alpha(0.5))
+					row = row.Background(theme.PillHover(t))
 				}
 				row.Children(func() {
-					ui.Text(c, pageLabel(pg)).FontSize(fonts.Scale(fonts.SizeBody))
+					weight := 400
+					col := t.TextMuted
+					if pg == page {
+						weight = 500
+						col = t.Text
+					}
+					ui.Text(c, pageLabel(pg)).FontSize(fonts.Scale(fonts.SizeBody)).FontWeight(weight).TextColor(col)
 				}).Cursor(ui.CursorPointer).HandleInput(func(ev ui.InputEvent) bool {
 					if ev.Kind == ui.InputPointerDown {
 						s.Page = it
@@ -154,7 +178,7 @@ func (s *SettingsPane) View(c *ui.Context) ui.Element {
 			}
 		})
 		ui.Scroll(c).Grow(1).FillHeight().Children(func() {
-			ui.Column(c).FillWidth().Padding(18, 24).Children(func() {
+			ui.Column(c).FillWidth().Padding(20, 28).Children(func() {
 				s.renderPage(c, t, v)
 			})
 		})
@@ -276,17 +300,20 @@ func (s *SettingsPane) renderPage(c *ui.Context, t *ui.Theme, v settings.Values)
 	if s.Page != "Keyboard shortcuts" {
 		s.capturing, s.conflict = "", "" // leaving the page drops a capture
 	}
-	ui.Text(c, pageLabel(s.Page)).FontSize(fonts.Scale(fonts.SizeTitle)).Bold().Padding(0, 0, 12, 0)
+	ui.Text(c, pageLabel(s.Page)).FontSize(fonts.Scale(fonts.SizeTitle)).Bold().Padding(0, 0, 14, 0)
 	any := false
 	for _, wgt := range s.widgets(s.Page, v) {
 		if !widgetMatch(wgt.terms, s.query) {
 			continue
 		}
 		any = true
-		if wgt.header != "" {
-			ui.Text(c, wgt.header).FontSize(fonts.Scale(fonts.SizeSubtitle)).Bold().Padding(10, 0, 6, 0)
-		}
-		wgt.render(c)
+		ui.Column(c).FillWidth().Margin(0, 0, 12, 0).Padding(14, 18).
+			Radius(10).Background(t.Surface).Border(1, theme.CardBorder(t)).Children(func() {
+			if wgt.header != "" {
+				ui.Text(c, wgt.header).FontSize(fonts.Scale(fonts.SizeSubtitle)).Bold().Padding(0, 0, 8, 0)
+			}
+			wgt.render(c)
+		})
 	}
 	if !any {
 		ui.Text(c, i18n.T("gotta.settings.no_match", s.query)).TextColor(t.TextMuted)

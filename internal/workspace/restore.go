@@ -94,9 +94,6 @@ type HCTabGroup struct {
 // leaf carries its open file paths and the focused one; an SSH leaf
 // the connect spec and extra args so it reopens on the remote.
 type NodeState struct {
-	// Name is the name a person gave the pane; empty means the pane
-	// shows its content's own title.
-	Name    string   `json:"name,omitempty"`
 	Cwd     string   `json:"cwd,omitempty"`
 	Shell   string   `json:"shell,omitempty"` // "pwsh", "wsl:<distro>"; "" is the default
 	SSHHost string   `json:"ssh_host,omitempty"`
@@ -303,7 +300,7 @@ func packNode(n *PaneNode) *NodeState {
 		if ep, ok := n.Leaf.(*editorpane.Pane); ok {
 			return &NodeState{Files: ep.Paths(), Active: ep.ActivePath()}
 		}
-		st := &NodeState{Name: n.Name, Cwd: n.Leaf.CWD(), Source: n.Source}
+		st := &NodeState{Cwd: n.Leaf.CWD(), Source: n.Source}
 		if n.Source != "" {
 			// A source pane is a stream: the shell it runs here is an
 			// attach client, and saving that as the pane's shell would
@@ -343,6 +340,7 @@ func (w *Workspace) Apply(s *WinState) {
 			// A saved machine view needs no tab of its own any more: the
 			// machine is in Sources, its document decides its spaces,
 			// and the strip lands there once the layout arrives.
+			w.restoreLegacyHC = true
 			continue
 		}
 		if ts.Root == nil {
@@ -370,12 +368,6 @@ func (w *Workspace) Apply(s *WinState) {
 		w.wireSpecExit(t, root)
 		w.Tabs = append(w.Tabs, t)
 	}
-	if len(w.held) > 0 {
-		// The startup tab waits for the tabs still on their way: they
-		// replace it when they arrive, and dropping it now would leave
-		// an empty window in the meantime.
-		w.startupTabs = keep
-	}
 	if len(w.Tabs) > keep {
 		for _, t := range w.Tabs[:keep] {
 			for _, l := range t.Leaves() {
@@ -383,6 +375,12 @@ func (w *Workspace) Apply(s *WinState) {
 			}
 		}
 		w.Tabs = w.Tabs[keep:]
+		w.startupTabs = 0
+	} else if len(w.held) > 0 {
+		// The startup tab waits for the tabs still on their way: they
+		// replace it when they arrive, and dropping it now would leave
+		// an empty window in the meantime.
+		w.startupTabs = keep
 	}
 	// The strip lands in the space it showed when the window closed. A
 	// machine's space is not known until its document has been read, so
@@ -448,14 +446,14 @@ func (w *Workspace) rebuild(n *NodeState) (*PaneNode, error) {
 			if len(ep.Paths()) == 0 {
 				return nil, errEmpty // nothing left to restore
 			}
-			return &PaneNode{Leaf: ep, Name: n.Name}, nil
+			return &PaneNode{Leaf: ep}, nil
 		}
 		if n.SSHHost != "" {
 			pane, err := w.makeSSHPane(n.SSHHost, n.SSHArgs)
 			if err != nil {
 				return nil, err
 			}
-			return &PaneNode{Leaf: pane, Name: n.Name}, nil
+			return &PaneNode{Leaf: pane}, nil
 		}
 		if n.Source != "" {
 			src := w.srcs.get(n.Source)
@@ -467,13 +465,13 @@ func (w *Workspace) rebuild(n *NodeState) (*PaneNode, error) {
 			// was closed comes back as its place, not as hc's error:
 			// it fills itself with a terminal where it sat.
 			if hs, ok := src.(*herdrSource); ok && hs.Missing(n.Term) {
-				return &PaneNode{Leaf: w.newMissingPane(hs, n.Term, n.Cwd), Name: n.Name, Source: n.Source}, nil
+				return &PaneNode{Leaf: w.newMissingPane(hs, n.Term, n.Cwd), Source: n.Source}, nil
 			}
 			p, err := hcBridgePane(w, dial.Dial(), n.Term, 0, 0)
 			if err != nil {
 				return nil, err
 			}
-			return &PaneNode{Leaf: p, Name: n.Name, Source: n.Source}, nil
+			return &PaneNode{Leaf: p, Source: n.Source}, nil
 		}
 		sh := n.Shell
 		if sh == "" {
@@ -483,7 +481,7 @@ func (w *Workspace) rebuild(n *NodeState) (*PaneNode, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &PaneNode{Leaf: pane, Name: n.Name}, nil
+		return &PaneNode{Leaf: pane}, nil
 	}
 	a, err := w.rebuild(n.Ch[0])
 	if err != nil {

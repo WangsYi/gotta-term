@@ -55,7 +55,7 @@ func sourceMount(opts hc.Options) machineMount {
 func hcPasteDest(opts hc.Options) *session.PasteDest {
 	switch m := sourceMount(opts); m.kind {
 	case machineWSL:
-		return &session.PasteDest{FS: m.fs, Dir: m.base + "/tmp", Show: "/tmp", Upload: true}
+		return &session.PasteDest{FS: m.fs, Dir: m.base + "/tmp", Show: "/tmp", Upload: true, Async: true}
 	case machineSSH:
 		return &session.PasteDest{FS: m.fs, Dir: "/tmp", Show: "/tmp", Upload: true, Async: true}
 	}

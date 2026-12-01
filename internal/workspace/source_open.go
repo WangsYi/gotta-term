@@ -2,7 +2,6 @@ package workspace
 
 import (
 	"errors"
-	"slices"
 
 	"github.com/egoist/mygo/ui"
 
@@ -62,6 +61,26 @@ func (w *Workspace) openSourceEntry(src Source, ref Ref, name string) *Tab {
 	return t
 }
 
+func sameTermAddr(hs *herdrSource, have, want string) bool {
+	if have == "" || want == "" {
+		return false
+	}
+	if have == want {
+		return true
+	}
+	if hs != nil {
+		if m := hs.machine; m != "" {
+			if have == m+"/"+want || m+"/"+have == want {
+				return true
+			}
+		}
+		if rep := hs.repairedTerm(want); rep != "" && sameTermAddr(nil, have, rep) {
+			return true
+		}
+	}
+	return false
+}
+
 // tabStreaming finds the window tab already streaming exactly the
 // terminals a source entry names, in that entry's space. A restart
 // rebuilds a machine's tabs from the window's own save before the
@@ -76,24 +95,58 @@ func (w *Workspace) tabStreaming(src Source, ref Ref) *Tab {
 	if len(want) == 0 {
 		return nil
 	}
+	hs, _ := src.(*herdrSource)
 	key := spaceKey(src.Key(), ref.Group)
 	for _, t := range w.Tabs {
 		if w.tabSpace(t) != key {
 			continue
 		}
-		got := make([]string, 0, len(t.Leaves()))
+		var got []string
+		mismatch := false
 		for _, n := range t.Leaves() {
+			if n.Source == "" {
+				continue // skip local leaves (e.g. a split editor)
+			}
 			if n.Source != src.Key() {
-				got = nil
+				mismatch = true
 				break
 			}
 			got = append(got, hcPaneAddr(n.Leaf))
 		}
-		if slices.Equal(got, want) {
+		if mismatch || len(got) != len(want) {
+			continue
+		}
+		allMatch := true
+		for i := range want {
+			if !sameTermAddr(hs, got[i], want[i]) {
+				allMatch = false
+				break
+			}
+		}
+		if allMatch {
 			return t
 		}
 	}
 	return nil
+}
+
+// bindRestoredTabs links already-restored tabs back to their herdr document
+// entries in hs.open without opening any additional tabs.
+func (w *Workspace) bindRestoredTabs(hs *herdrSource) {
+	if hs == nil {
+		return
+	}
+	for _, g := range hs.Groups() {
+		for _, e := range g.Entries {
+			ref := Ref{Source: hs.key, Group: g.ID, Entry: e.ID}
+			if existing := hs.openTab(ref); existing != nil && indexOfTab(w.Tabs, existing) >= 0 {
+				continue
+			}
+			if t := w.tabStreaming(hs, ref); t != nil {
+				hs.remember(ref, t)
+			}
+		}
+	}
 }
 
 // specTerms are the terminals a spec's leaves stream, in order.
@@ -198,7 +251,7 @@ func (w *Workspace) leafForSpec(s *PaneSpec) (*PaneNode, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &PaneNode{Leaf: p, Name: s.Name}, nil
+		return &PaneNode{Leaf: p}, nil
 	}
 	src := w.srcs.get(s.Source)
 	if src == nil {
@@ -213,11 +266,11 @@ func (w *Workspace) leafForSpec(s *PaneSpec) (*PaneNode, error) {
 	// it stood — attaching to it would only put hc's error screen in
 	// the pane, which is the bug this branch exists to fix.
 	if hs, ok := src.(*herdrSource); ok && hs.Missing(s.Term) {
-		return &PaneNode{Leaf: w.newMissingPane(hs, s.Term, s.Cwd), Name: s.Name, Source: s.Source}, nil
+		return &PaneNode{Leaf: w.newMissingPane(hs, s.Term, s.Cwd), Source: s.Source}, nil
 	}
 	p, err := hcBridgePane(w, dial.Dial(), s.Term, 0, 0)
 	if err != nil {
 		return nil, err
 	}
-	return &PaneNode{Leaf: p, Name: s.Name, Source: s.Source}, nil
+	return &PaneNode{Leaf: p, Source: s.Source}, nil
 }

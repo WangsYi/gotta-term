@@ -68,10 +68,12 @@ func Palette(c *ui.Context, w *Workspace, th *theme.Theme) {
 				col = col.Opacity(v).Scale(0.97+0.03*v, 0.97+0.03*v).
 					TransformOrigin(0.5, 0).
 					Background(col.AnimateColor("bg", t.Surface, easeTheme)).
-					Radius(8).Border(1, t.Border).Clip()
+					Radius(10).Border(1, theme.CardBorder(t)).
+					Shadow(0, 14, 36, 0, ui.RGBA(0, 0, 0, 0.48)).Clip()
 				col.Children(func() {
-					ui.Row(c).Padding(10, 14).Children(func() {
+					ui.Row(c).Padding(10, 14).AlignItems(ui.Center).Children(func() {
 						ui.TextInput(c, &st.query).FillWidth().Focus().FontSize(fonts.Scale(fonts.SizeSubtitle)).
+							Radius(7).Background(theme.InputBg(t)).Border(1, theme.CardBorder(t)).
 							OnSubmit(func() { w.paletteEnter() }).
 							OnChange(func() { st.idx = 0 })
 						if st.mode == "theme" {
@@ -81,16 +83,18 @@ func Palette(c *ui.Context, w *Workspace, th *theme.Theme) {
 							ui.Text(c, i18n.T("gotta.palette.files")).TextColor(t.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).Padding(0, 8)
 						}
 					})
-					ui.Divider(c)
+					ui.Box(c).FillWidth().Height(1).Background(theme.CardBorder(t))
 					if len(items) == 0 {
 						ui.Text(c, i18n.T("gotta.find.no_results")).TextColor(t.TextMuted).Padding(10, 14)
 					}
 					ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
-						ui.Column(c).FillWidth().Padding(4, 8).Children(func() {
+						ui.Column(c).FillWidth().Padding(6, 8).Gap(2).Children(func() {
 							for i, it := range items {
-								row := ui.Row(c).Height(34).FillWidth().Padding(0, 10).AlignItems(ui.Center).Radius(4)
+								row := ui.Row(c).Height(34).FillWidth().Padding(0, 10).AlignItems(ui.Center).Radius(7)
 								if i == st.idx {
-									row = row.Background(t.Accent.Alpha(0.15))
+									row = row.Background(theme.PillActive(t))
+								} else if row.Hovered() {
+									row = row.Background(theme.PillHover(t))
 								}
 								row.Children(func() {
 									if strings.HasPrefix(it.ID, "file:") {
@@ -106,7 +110,9 @@ func Palette(c *ui.Context, w *Workspace, th *theme.Theme) {
 									ui.Text(c, it.Title).FontSize(fonts.Scale(fonts.SizeBody))
 									ui.Spacer(c)
 									if it.Hint != "" {
-										ui.Text(c, it.Hint).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(t.TextMuted)
+										ui.Row(c).Padding(2, 6).Radius(5).Background(theme.PillHover(t)).Children(func() {
+											ui.Text(c, it.Hint).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(t.TextMuted)
+										})
 									}
 								})
 								it2 := it

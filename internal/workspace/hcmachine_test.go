@@ -15,6 +15,7 @@ import (
 // show, and what the fetch would have said.
 func stubMachines(t *testing.T, set hcMachineSet, err error) {
 	t.Helper()
+	stubHCResolve(t)
 	old := hcMachines
 	t.Cleanup(func() { hcMachines = old })
 	hcMachines = func(w *Workspace) {
@@ -221,6 +222,7 @@ func TestHCTearOutCarriesTheMachine(t *testing.T) {
 		t.Fatalf("the pane streams %q", got)
 	}
 }
+
 // The client names its tab after its mode and machine — unless the user
 // renamed it, which is the one title a client must not keep
 // overwriting.
@@ -241,6 +243,7 @@ func TestHCUserRenameSticks(t *testing.T) {
 // The picker is drawn when it is open: the rows a person chooses
 // between, and nothing else.
 func TestHCMachineDialogListsTheMachines(t *testing.T) {
+	stubHCResolve(t)
 	w, _, _, _ := newHCCore(t)
 	w.Tabs = w.Tabs[:0]
 	w.Active = -1

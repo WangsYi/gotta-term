@@ -62,7 +62,7 @@ func captionBarHeight(c *ui.Context) float32 {
 }
 
 const (
-	tabMinWidth = 84.0  // two CJK characters and an ellipsis, at least
+	tabMinWidth = 84.0 // two CJK characters and an ellipsis, at least
 	tabMaxWidth = 220.0
 )
 
@@ -144,18 +144,16 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 		}
 		w.Win.SetWindowButtonsTheme(src)
 	}
-	root := ui.Column(c).Fill().Children(func() {
-		// The sidebar runs the window's full height now: it governs the
-		// tab group on the right, so the tab bar sits only over its own
-		// group, right of the navigator — the way herdr-app's sidebar
-		// runs past the strip it drives.
-		ui.Row(c).Fill().Children(func() {
-			w.activityBar(c, th.UI())
-			// The rail's edge: one faint line between the activity bar
-			// and whatever sits beside it, there open or closed.
-			ui.Box(c).Width(1).AlignSelf(ui.Stretch).Background(theme.ChromeDivider(th.UI()))
+	u := th.UI()
+	w.sideInputFocused = false
+	root := ui.Column(c).Fill().Background(theme.Canvas(u)).Children(func() {
+		// Floating rounded-card workstation: optional Sidebar Card on the left
+		// and primary full-height Terminal/Split Card on the right, resting on
+		// the deep outer Canvas above the compact workstation status bar.
+		ui.Row(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
 			w.sideSplit(c, th)
 		})
+		w.statusBar(c, u)
 		if w.paletteOpen {
 			Palette(c, w, th)
 		}
@@ -342,16 +340,40 @@ func (w *Workspace) tabBody(c *ui.Context, th *theme.Theme, t *Tab) {
 	w.nodeView(c, th, t, t.Root)
 }
 
-// sideSplit is the full-height sidebar and the tab area beside it. The
-// navigator governs the tab group on the right, so both run the
-// window's whole height and the tab bar sits only over its own group.
-// The sidebar slides in and out as one piece; once settled, the
-// divider between it and the tab area stays draggable.
+// Floating card inset and inner top-bar geometry: both the Sidebar Card and
+// Main Workspace Card float over the darker obsidian Canvas starting at
+// y = cardInset from the top of the window, with their top headers integrated
+// seamlessly inside the rounded cards.
+const (
+	cardInset     = float32(4)
+	cardOuterEdge = cardInset + 1 // 4 DIP margin + 1 DIP card border
+)
+
+func tabBarInnerHeight(c *ui.Context) float32 {
+	capIn := captionInnerHeight(c)
+	return max(float32(36), max(tabBarHeight(c)-cardOuterEdge, capIn))
+}
+
+func captionInnerHeight(c *ui.Context) float32 {
+	h := captionBarHeight(c) - 2*cardOuterEdge
+	if h < 12 {
+		h = 12
+	}
+	return h
+}
+
+// sideSplit lays out two elevated floating rounded cards side-by-side over the
+// darker obsidian Canvas — matching the architectural floating-island rhythm
+// while keeping the terminal canvas full-height and primary.
 func (w *Workspace) sideSplit(c *ui.Context, th *theme.Theme) {
-	right := func() {
-		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Fill().Children(func() {
-			w.tabBar(c, th)
-			w.content(c, th)
+	u := th.UI()
+	mainCard := func(padLeft float32) {
+		ui.Box(c).Grow(1).Shrink(1).MinWidth(0).Fill().Padding(cardInset, cardInset, 0, padLeft).Children(func() {
+			ui.Column(c).Fill().Background(u.Background).
+				Radius(10).Border(1, theme.CardBorder(u)).Clip().Children(func() {
+				w.tabBar(c, th)
+				w.content(c, th)
+			})
 		})
 	}
 	var e *explorer
@@ -359,7 +381,7 @@ func (w *Workspace) sideSplit(c *ui.Context, th *theme.Theme) {
 		e = w.explorerFor()
 	}
 	if e == nil || (!w.explorerOpen && e.frac <= 0.01) {
-		right()
+		mainCard(cardInset)
 		return
 	}
 	row := ui.Row(c).Grow(1).Shrink(1).MinWidth(0).FillHeight()
@@ -378,17 +400,23 @@ func (w *Workspace) sideSplit(c *ui.Context, th *theme.Theme) {
 	}
 	row.Children(func() {
 		if frac <= 0.01 {
-			right()
+			mainCard(cardInset)
 			return
 		}
 		sp := e.width * frac
-		u := th.UI()
+		leftCard := func() {
+			ui.Box(c).Fill().Padding(cardInset, 2, 0, cardInset).Children(func() {
+				ui.Column(c).Fill().Background(theme.SidebarBg(u)).
+					Radius(10).Border(1, theme.CardBorder(u)).Clip().Children(func() {
+					w.sideCardHeader(c, u)
+					w.sidePanelView(c, u)
+				})
+			})
+		}
 		uiSplitPercent(c, &sp, &e.split, splitOpts{
 			width: 1,
-			color: theme.ChromeDivider(u),
-		}, func() {
-			w.sidePanelView(c, u)
-		}, right).MinWidth(0).Fill()
+			color: ui.Transparent,
+		}, leftCard, func() { mainCard(2) }).MinWidth(0).Fill()
 		if frac >= 0.99 {
 			e.width = sp // the divider binds through once settled
 		}
@@ -417,7 +445,7 @@ func (w *Workspace) leafView(c *ui.Context, th *theme.Theme, t *Tab, n *PaneNode
 		SetFocused(bool)
 	}); ok {
 		fp.SetDim(v.DimInactivePanes && t.LeafCount() > 1 && n != t.Focused && !solo)
-		fp.SetFocused(n == t.Focused || solo)
+		fp.SetFocused((n == t.Focused || solo) && !w.focusCaptured())
 	}
 	if ap, ok := p.(interface {
 		ApplySettings(string, float32, float32, bool, bool, bool, bool, *theme.Theme)
@@ -478,10 +506,10 @@ func (w *Workspace) leafView(c *ui.Context, th *theme.Theme, t *Tab, n *PaneNode
 
 func (w *Workspace) tabBar(c *ui.Context, th *theme.Theme) {
 	t := c.Theme()
-	barH, capH := tabBarHeight(c), captionBarHeight(c)
+	barH, capH := tabBarInnerHeight(c), captionInnerHeight(c)
 	var h ui.Handle
 	bar := ui.Row(c).Height(barH).FillWidth().MinWidth(0).Bind(&h).DragWindow().Clip()
-	bar = bar.Background(bar.AnimateColor("bg", t.Surface, easeTheme))
+	bar = bar.Background(bar.AnimateColor("bg", t.Background, easeTheme))
 	bar = bar.HandleInput(func(ev ui.InputEvent) bool {
 		// The strip scrolls like Windows Terminal's: the wheel walks the
 		// space's tabs while they overflow.
@@ -511,12 +539,12 @@ func (w *Workspace) tabBar(c *ui.Context, th *theme.Theme) {
 		// sidebar's slide laid tabs out over the buttons beside them.
 		avail := h.Bounds(c).W
 		if winW, _ := c.Size(); winW > 0 {
-			row := winW - (activityRailWidth + 1) // the activity rail and its edge line
-			avail = row
-			if e := w.explorerFor(); e != nil && (w.explorerOpen || e.frac > 0.01) {
+			row := winW
+			avail = row - 2*cardOuterEdge
+			if e := w.explorer; e != nil && (w.explorerOpen || e.frac > 0.01) {
 				// The sidebar takes its percentage of the row, sliding
 				// in with frac, plus the 1 DIP split divider.
-				avail -= row*(e.width/100)*e.frac + 1
+				avail = row - row*(e.width/100)*e.frac - 1 - cardOuterEdge - 3
 			}
 			// SplitPercent enforces a minimum pane width on the sidebar, so
 			// last frame's laid-out bar width may be narrower than row*frac.
@@ -529,14 +557,13 @@ func (w *Workspace) tabBar(c *ui.Context, th *theme.Theme) {
 		}
 		// What the tabs must leave alone: the + and the app menu, and the
 		// room the native window buttons take — the engine measures it.
-		reserved := 76 + c.TitleBar().Right
+		reserved := 82 + max(c.TitleBar().Right-cardOuterEdge, 0)
 		if w.updateBadgeShown(updater.Default().Snapshot()) {
 			reserved += 86
 		}
 		if w.switcherShown() {
-			// The space chip and the + beside it take their width out of
-			// what the strip has for tabs.
-			reserved += spaceChip + 12 + 28
+			// Sidebar expand toggle + space chip + connection + button.
+			reserved += 36 + spaceChip + 12 + 28
 		}
 		// The strip shows one space's tabs: the work area the sidebar
 		// switched to. Another space's tabs wait under their space, the
@@ -593,15 +620,27 @@ func (w *Workspace) tabBar(c *ui.Context, th *theme.Theme) {
 		// Keep the scrollable/animating left strip in a shrinking, clipped
 		// flex container so overflowing tabs or a sliding sidebar can never
 		// shove the pinned app menu into the native window controls.
-		ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(barH).AlignItems(ui.Center).Clip().Children(func() {
+		ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(barH).Padding(0, 0, 0, 6).AlignItems(ui.Center).Clip().Children(func() {
 			if w.switcherShown() {
-				ui.Box(c).Width(2)
+				// Compact sidebar expand toggle when the sidebar is collapsed.
+				sb := ui.Row(c).Size(26, 26).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.sidebar.toggle")).Label(i18n.T("gotta.sidebar.toggle"))
+				if sb.Hovered() {
+					sb = sb.Background(theme.PillHover(t))
+				}
+				sb.OnClick(func() {
+					w.explorerOpen = true
+					w.changed()
+				}).Children(func() {
+					ui.Icon(c, icons.PanelLeftOpen).Size(15, 15).TextColor(t.TextMuted)
+				})
+				ui.Box(c).Width(4)
 				w.spaceSwitcher(c, th)
 				// The connection + sits on the chip's right: the pair is
 				// "where I am" and "somewhere else to be".
-				ui.Box(c).Width(2)
+				ui.Box(c).Width(4)
 				w.newConnButton(c, th)
-				ui.Box(c).Width(6)
+				ui.Box(c).Width(8)
 			}
 			// The arrows mount always and animate their width: mounting them
 			// only when the strip overflows would shift every tab's position
@@ -613,6 +652,14 @@ func (w *Workspace) tabBar(c *ui.Context, th *theme.Theme) {
 				}
 			})
 			for k := w.tabScroll; k < w.tabScroll+fit && k < n; k++ {
+				if k > w.tabScroll {
+					// Mount unconditionally so tab activation/drag never shifts sibling IDs.
+					sepCol := theme.ChromeDivider(t)
+					if vis[k] == w.Active || vis[k-1] == w.Active {
+						sepCol = ui.Transparent
+					}
+					ui.Box(c).Size(1, 13).Background(sepCol).Shrink(0)
+				}
 				w.tabItem(c, th, vis[k], width)
 			}
 			w.tabScrollArrow(c, th, false, scrolling, w.tabScroll+fit < n, func() {
@@ -629,10 +676,19 @@ func (w *Workspace) tabBar(c *ui.Context, th *theme.Theme) {
 			ui.Box(c).Width(6).Shrink(0)
 			w.updateBadge(c, th)
 			w.menuButton(c, th)
-			ui.Box(c).Width(6).Shrink(0)
-			// TitleBarHidden's native min/max/close buttons sit over the
-			// bar's right end; the engine says how much room they take.
-			ui.Box(c).Width(c.TitleBar().Right).Height(capH).Shrink(0)
+			// TitleBarHidden's native min/max/close buttons sit at the window's
+			// right edge; offset by cardOuterEdge so menuButton stays exactly
+			// 6 DIPs left of the native caption strip at every zoom level.
+			capRight := c.TitleBar().Right
+			if capRight > 0 {
+				pad := capRight + 6 - cardOuterEdge
+				if pad < 0 {
+					pad = 0
+				}
+				ui.Box(c).Width(pad).Height(capH).Shrink(0)
+			} else {
+				ui.Box(c).Width(4).Shrink(0)
+			}
 		})
 	})
 }
@@ -646,13 +702,13 @@ const tabScrollArrowW = 18.0
 // mounting it never shifts the tabs' ids.
 func (w *Workspace) tabScrollArrow(c *ui.Context, th *theme.Theme, start, shown, live bool, on func()) {
 	t := c.Theme()
-	ar := ui.Row(c).Height(tabBarHeight(c)).Shrink(0).Justify(ui.Center).AlignItems(ui.Center).Clip()
+	ar := ui.Row(c).Height(28).Radius(6).Shrink(0).Justify(ui.Center).AlignItems(ui.Center).Clip()
 	ar = ar.Width(ar.AnimateTo("aw", arrowWidth(shown), easeIn))
 	ar = ar.Opacity(ar.AnimateTo("ao", arrowOpacity(shown, live), easeIn))
 	if live && shown {
 		ar = ar.Cursor(ui.CursorPointer)
 		if ar.Hovered() {
-			ar = ar.Background(ui.Hex("#1e1e22"))
+			ar = ar.Background(theme.PillHover(t))
 		}
 	}
 	ar.Children(func() {
@@ -697,33 +753,37 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 	tab := w.Tabs[i]
 	active := i == w.Active
 
-	if tab.Pinned {
-		width = TabBarHeight // icon-only, square pinned tab
+	if tab.Pinned && !tab.editing {
+		width = 36 // compact square pill pinned tab
 	}
-	el := ui.Row(c).Height(tabBarHeight(c)).Padding(0, 4, 0, 8).Gap(6).AlignItems(ui.Center).Clip()
+	pillW := width - 4
+	if pillW < 28 {
+		pillW = 28
+	}
+	el := ui.Row(c).Height(28).Margin(0, 2).Padding(0, 8, 0, 10).Gap(6).Radius(7).AlignItems(ui.Center).Clip()
 	if !tab.entered {
 		el.Jump("in", 0.35)
-		el.Jump("w", width)
+		el.Jump("w", pillW)
 		tab.entered = true
 		tab.lastZoom = c.Zoom()
 	} else if tab.lastZoom != c.Zoom() {
-		el.Jump("w", width)
+		el.Jump("w", pillW)
 		tab.lastZoom = c.Zoom()
 	}
-	wAnim := el.AnimateTo("w", width, easeIn)
+	wAnim := el.AnimateTo("w", pillW, easeIn)
 	el = el.Opacity(el.AnimateTo("in", 1, easeIn)).Width(wAnim)
-	if tab.Pinned {
-		el = el.Justify(ui.Center)
+	if tab.Pinned && !tab.editing {
+		el = el.Justify(ui.Center).Padding(0, 0)
 	}
 	tab.stripBounds = el.Bounds() // pane-drag tab-switch hit rect
 	if d := w.paneDrag; d != nil && !d.pending && i != w.Active &&
 		d.x >= tab.stripBounds.X && d.x < tab.stripBounds.X+tab.stripBounds.W &&
 		d.y >= tab.stripBounds.Y && d.y < tab.stripBounds.Y+tab.stripBounds.H {
-		el = el.Background(t.Accent.Alpha(0.20))
+		el = el.Background(t.Accent.Alpha(0.24))
 	}
 	hov := el.Hovered()
 	el.Children(func() {
-		if tab.Pinned {
+		if tab.Pinned && !tab.editing {
 			if tab.Color != "" {
 				ui.Box(c).Size(8, 8).Radius(4).Background(w.colorFor(tab.Color))
 			} else if title := tab.Title(); title != "" {
@@ -748,38 +808,73 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 			case hu.blocked > 0:
 				mark = ui.Hex("#e05561")
 			}
-			ui.Icon(c, icons.Terminal).Size(11, 11).TextColor(mark).Tooltip(tip)
+			ui.Icon(c, icons.Terminal).Size(12, 12).TextColor(mark).Tooltip(tip)
+		} else if tab.Color == "" {
+			ic := icons.Terminal
+			icCol := t.TextMuted
+			if active {
+				icCol = t.Accent
+			}
+			if tab.Focused != nil {
+				switch tab.Focused.Leaf.(type) {
+				case *editorpane.Pane:
+					ic = icons.File
+				case *SettingsPane:
+					ic = icons.Settings
+				}
+			}
+			ui.Icon(c, ic).Size(13, 13).TextColor(icCol)
 		}
 		if tab.editing {
-			ui.TextInput(c, &tab.editBuf).Width(80).Focus().OnSubmit(func() {
-				tab.Rename = tab.editBuf
-				// A name the user typed is theirs: a client tab stops
-				// naming itself after its mode and machine.
-				tab.named = strings.TrimSpace(tab.editBuf) != ""
-				tab.editing = false
+			inpW := wAnim - 46
+			if inpW < 48 {
+				inpW = 48
+			}
+			inp := ui.TextInput(c, &tab.editBuf).Width(inpW).Height(22).
+				FontSize(fonts.SizeItem).Padding(0, 4).Radius(4).
+				Background(theme.InputBg(t)).Border(1, t.Accent).
+				Placeholder(tab.Title()).OnSubmit(func() {
+				w.commitTabName(tab)
+			})
+			if tab.editFocus {
+				inp.Focus()
+				tab.editFocus = false
+			} else if !inp.Focused() {
+				if tab.editBuf == tab.editOrig {
+					w.cancelTabName(tab)
+				} else {
+					w.commitTabName(tab)
+				}
+			}
+			inp.HandleInput(func(ev ui.InputEvent) bool {
+				if ev.Kind == ui.InputKeyDown && ev.Key == ui.KeyEscape {
+					w.cancelTabName(tab)
+					return true
+				}
+				return false
 			})
 		} else {
-			mw := wAnim - 44
+			mw := wAnim - 50
 			if mw < 30 { // two CJK characters and an ellipsis
 				mw = 30
 			}
 			titleColor := t.Text
+			weight := 500
 			if !active {
 				titleColor = t.TextMuted
+				weight = 400
 			}
-			ui.Text(c, tab.Title()).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(titleColor).SingleLine().Ellipsis("…").MaxWidth(mw)
+			ui.Text(c, tab.Title()).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(weight).TextColor(titleColor).SingleLine().Ellipsis("…").MaxWidth(mw)
 		}
 		ui.Spacer(c)
-		// The close x shows on the active or hovered tab, as Warp's tabs
-		// do; Absolute keeps it from taking layout space in a narrow tab.
-		// It fills the tab's height so it's a generous hit target.
-		if active || hov {
-			x := ui.Row(c).Absolute().Top(0).Bottom(0).Right(0).Width(26).Justify(ui.Center).AlignItems(ui.Center)
+		// The close x shows on the active or hovered tab as a subtle pill chip.
+		if (active || hov) && !tab.editing {
+			x := ui.Row(c).Absolute().Top(4).Bottom(4).Right(4).Width(22).Radius(5).Justify(ui.Center).AlignItems(ui.Center)
 			if x.Hovered() {
-				x = x.Background(ui.Hex("#3a3a3f"))
+				x = x.Background(theme.PillHover(t))
 			}
 			x.Children(func() {
-				ui.Icon(c, icons.Close).Size(12, 12).TextColor(t.TextMuted)
+				ui.Icon(c, icons.Close).Size(11, 11).TextColor(t.TextMuted)
 			})
 			x.Cursor(ui.CursorPointer).HandleInput(func(ev ui.InputEvent) bool {
 				if ev.Kind == ui.InputPointerDown {
@@ -790,20 +885,13 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 			})
 		}
 	})
-	// A tab holding a machine's panes says which machine on hover: the
-	// strip is the space's, and the space already names its machine, so
-	// a marker in the title's tail only added a red-looking dot to every
-	// tab of a herdr space — and, on a narrow tab, sat under the close
-	// button.
 	if name := w.tabSourceName(tab); name != "" {
 		el = el.Tooltip(i18n.T("gotta.outline.from_machine", name))
 	}
 	if active {
-		el = el.Background(t.Background)
+		el = el.Background(theme.PillActive(t))
 	} else if hov {
-		el = el.Background(ui.Hex("#1e1e22"))
-	} else {
-		el = el.BorderEndWidth(1).BorderColor(theme.ChromeDivider(t))
+		el = el.Background(theme.PillHover(t))
 	}
 	el.Drag(i)
 	if _, over := ui.DragOver[int](el); over {
@@ -820,6 +908,9 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 		d.ended = true
 	}
 	el.HandleInput(func(ev ui.InputEvent) bool {
+		if tab.editing {
+			return false
+		}
 		if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
 			px, py := tab.stripBounds.X+ev.X, tab.stripBounds.Y+ev.Y
 			w.tabDrag = &tabDrag{tab: tab, x: px, y: py, pressX: px, pressY: py, t0: time.Now(), pending: true, over: true}
@@ -950,12 +1041,12 @@ func (w *Workspace) tabTerm(t *Tab) *termview.Pane {
 func (w *Workspace) newTabButtons(c *ui.Context, th *theme.Theme) {
 	t := c.Theme()
 
-	plusEl := ui.Row(c).Height(tabBarHeight(c)).Shrink(0).Padding(0, 6).AlignItems(ui.Center)
+	plusEl := ui.Row(c).Size(28, 28).Radius(6).Margin(0, 2).Shrink(0).Justify(ui.Center).AlignItems(ui.Center)
 	if plusEl.Hovered() {
-		plusEl = plusEl.Background(ui.Hex("#1e1e22"))
+		plusEl = plusEl.Background(theme.PillHover(t))
 	}
 	plusEl.Children(func() {
-		ui.Icon(c, icons.Plus).Size(12, 12).TextColor(t.Text)
+		ui.Icon(c, icons.Plus).Size(13, 13).TextColor(t.TextMuted)
 	}).Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.outline.new_tab")).HandleInput(func(ev ui.InputEvent) bool {
 		if ev.Kind == ui.InputPointerDown {
 			var n *PaneNode
@@ -974,17 +1065,23 @@ func (w *Workspace) newTabButtons(c *ui.Context, th *theme.Theme) {
 // here, as Warp's app menu does.
 func (w *Workspace) menuButton(c *ui.Context, th *theme.Theme) {
 	t := c.Theme()
-	el := ui.Row(c).Height(captionBarHeight(c)).AlignSelf(ui.Start).Shrink(0).Padding(0, 8, 0, 8).AlignItems(ui.Center)
-	if el.Hovered() {
-		el = el.Background(ui.Hex("#1e1e22"))
-	}
+	capIn := captionInnerHeight(c)
+	btnH := min(float32(26), capIn)
+	el := ui.Row(c).Height(capIn).AlignSelf(ui.Start).Shrink(0).Padding(0, 4).AlignItems(ui.Center)
+	hov := el.Hovered()
 	el.Children(func() {
-		ui.Icon(c, icons.Menu).Size(16, 16).TextColor(t.TextMuted)
+		btn := ui.Row(c).Size(28, btnH).Radius(6).Justify(ui.Center).AlignItems(ui.Center)
+		if hov || btn.Hovered() {
+			btn = btn.Background(theme.PillHover(t))
+		}
+		btn.Children(func() {
+			ui.Icon(c, icons.Menu).Size(15, 15).TextColor(t.TextMuted)
+		})
 	}).Label(i18n.T("gotta.menu.main_menu")).Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.menu.main_menu")).PopoverMenuButton(w.appMenu)
 }
 
 // newSessionMenu lists the shells a new tab can start, SSH hosts from
-// ~/.ssh/config, plus reopening the last closed session: the + chevron
+// ~/.ssh/config, plus reopening the last closed session. The connection +
 // and the app menu share it. Herdr connections get their own submenu:
 // this machine, the saved ones, and what this machine offers without
 // asking — every WSL distro and every ssh config host.

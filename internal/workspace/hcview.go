@@ -219,11 +219,6 @@ type hcUI struct {
 	// terminal that cannot be attached must not spawn an attach per
 	// event: it waits for an explicit click or a fresh connection.
 	nomount map[string]bool
-	// names are the labels the user gave a pane, by terminal address. A
-	// pane object is remade whenever its terminal is remounted, dropped
-	// or dragged to another tab; the name is the terminal's, so it lives
-	// beside the connection rather than on the node.
-	names map[string]string
 	// offline is set when the core connection ended: the tree keeps
 	// what it last knew, and a retry button replaces the panes.
 	offline bool
@@ -361,9 +356,6 @@ func (hu *hcUI) ensure() {
 	}
 	if hu.nomount == nil {
 		hu.nomount = map[string]bool{}
-	}
-	if hu.names == nil {
-		hu.names = map[string]string{}
 	}
 	if hu.seen == nil {
 		hu.seen = map[string]bool{}
@@ -533,17 +525,14 @@ func (w *Workspace) openMachineTerminals(src *herdrSource) {
 	}
 }
 
-// hcWireSource follows the machine's events: a terminal that appears is
-// a tab in a machine without an arrangement, and on either kind the
-// layout refreshes so the sidebar says what the machine says.
+// hcWireSource follows the machine's events: when a terminal appears or leaves,
+// it refreshes layout metadata and agent state without auto-opening unasked tabs.
 func (w *Workspace) hcWireSource(src *herdrSource) {
 	src.Watch(func(ev SourceEvent) {
 		w.post(func() {
 			switch ev.Kind {
 			case SourceAdded:
-				if len(src.layoutOf().Spaces) == 0 {
-					w.openMachineTerminals(src)
-				} else {
+				if len(src.layoutOf().Spaces) > 0 {
 					w.hcSourceRefresh(src)
 				}
 				w.triggerAgentPoll()
@@ -1218,11 +1207,11 @@ func hcSplitNode(t *Tab, dir int, second bool, pane PaneContent) *PaneNode {
 	leaf := &PaneNode{Leaf: pane}
 	*t.Focused = PaneNode{Dir: dir, Percent: 50}
 	if second {
-		t.Focused.Ch[0] = &PaneNode{Leaf: old.Leaf, Name: old.Name}
+		t.Focused.Ch[0] = &PaneNode{Leaf: old.Leaf}
 		t.Focused.Ch[1] = leaf
 	} else {
 		t.Focused.Ch[0] = leaf
-		t.Focused.Ch[1] = &PaneNode{Leaf: old.Leaf, Name: old.Name}
+		t.Focused.Ch[1] = &PaneNode{Leaf: old.Leaf}
 	}
 	t.Focused = leaf
 	t.bounds = map[*PaneNode]ui.Rect{}

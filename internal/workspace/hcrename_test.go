@@ -41,7 +41,7 @@ func TestHCTerminalMenuSplitsOnTheCore(t *testing.T) {
 	tt.RightClickAt(900, 400)
 	tt.Frame()
 	menuHas(t, tt, "terminal.menu.split_pane_right", "terminal.menu.split_pane_down",
-		"terminal.menu.rename_pane", "terminal.menu.close_pane")
+		"terminal.menu.close_pane")
 	if err := tt.Click(i18n.T("terminal.menu.split_pane_right")); err != nil {
 		t.Fatalf("split: %v", err)
 	}
@@ -58,45 +58,6 @@ func TestHCTerminalMenuSplitsOnTheCore(t *testing.T) {
 	}
 }
 
-// A local pane's name is the window's own: the terminal's title belongs
-// to the program inside it, so the name lives on the node and follows
-// the layout — a split keeps it.
-func TestLocalPaneRename(t *testing.T) {
-	w := newWS(t)
-	tb := w.ActiveTab()
-	n := tb.Focused
-	leaf := n.Leaf
-	n.Leaf.(*fakePane).title = "shell"
-
-	w.renamePane(tb, n)
-	if w.askText == nil || !w.askText.open {
-		t.Fatal("rename opened no dialog")
-	}
-	w.askText.open = false
-	w.askText.onYes("build")
-	if n.Name != "build" {
-		t.Fatalf("name = %q", n.Name)
-	}
-	if tb.Title() != "build" {
-		t.Fatalf("tab title = %q, want the pane's name", tb.Title())
-	}
-	if err := tb.Split(w, DirH, true); err != nil {
-		t.Fatal(err)
-	}
-	var kept *PaneNode
-	for _, l := range tb.Leaves() {
-		if l.Leaf == leaf {
-			kept = l
-		}
-	}
-	if kept == nil || kept.Name != "build" {
-		t.Fatalf("the split lost the name: %+v", kept)
-	}
-	w.setPaneName(tb, kept, "")
-	if got := kept.paneLabel(); got != "shell" {
-		t.Fatalf("after reset = %q, want the terminal's own title", got)
-	}
-}
 func TestHCTabRenameAndReset(t *testing.T) {
 	w, hu, tb := newHCFixture(t)
 	w.hcSelect(hu, "t1")

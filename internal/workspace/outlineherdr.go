@@ -112,14 +112,9 @@ func (hu *hcUI) paneLabels() map[string]string {
 	return out
 }
 
-// paneName is a terminal's label in this client: the name the user gave
-// its pane, else what the terminal says it is. The tree, the pane chips
-// and the agents list all ask here, so a rename shows up everywhere the
-// terminal does.
+// paneName is a terminal's label in this client: what the terminal says
+// it is.
 func (hu *hcUI) paneName(t hc.Terminal) string {
-	if n := hu.names[t.Address]; n != "" {
-		return n
-	}
 	return hcRowName(t)
 }
 

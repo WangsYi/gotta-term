@@ -105,11 +105,30 @@ func (w *Workspace) restoreSource(ss SourceState) {
 				}
 				src := w.hcSourceUp(dial, c, sub)
 				// A restored machine is a connected one: its document is
-				// what the spaces and tabs come from, so it is read now
-				// rather than at the first click on a space.
+				// what the spaces come from, so read it and heal/bind the
+				// restored tabs without auto-opening unsaved ones.
 				w.hcLoadLayout(src)
+				w.healTabSpaces()
+				w.bindRestoredTabs(src)
 				w.hcWireSource(src)
-				w.hcSourceRefresh(src)
+				if key := w.restoreSpace; key != "" {
+					switch {
+					case w.spaceOf(key) != nil:
+						w.restoreSpace = ""
+						if w.restoreLegacyHC && len(w.spaceTabs(key)) == 0 {
+							w.enterSpace(key)
+						} else {
+							w.useSpace(key)
+						}
+					case machineOfSpace(key) == src.key:
+						w.restoreSpace = ""
+						if w.curSpace().Source != src.key {
+							if sps := w.sourceSpaces(src); len(sps) > 0 {
+								w.useSpace(sps[0].Key)
+							}
+						}
+					}
+				}
 				w.changed()
 			})
 		}()

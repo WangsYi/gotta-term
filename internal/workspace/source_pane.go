@@ -220,7 +220,6 @@ func (w *Workspace) splitSourcePane(t *Tab, dir int, second bool) error {
 			leaf := insertPaneBeside(t, node, dir, second)
 			leaf.Leaf = pane.Leaf
 			leaf.Source = pane.Source
-			leaf.Name = pane.Name
 			w.watchSourcePane(t, leaf, pane.Leaf)
 			t.Focused = leaf
 			// The arrangement grew a pane: the machine's document is

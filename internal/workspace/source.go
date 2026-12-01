@@ -115,7 +115,6 @@ type PaneSpec struct {
 	Term    string
 	Cwd     string
 	Shell   string
-	Name    string
 	Dir     int
 	Percent float32
 	Kids    [2]*PaneSpec

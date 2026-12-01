@@ -108,7 +108,7 @@ func TestGoldenGUI(t *testing.T) {
 		}
 		out2 := blocks[2].Output()
 		t.Logf("chunked=%v b2=%q", chunked, out2[:min(200, len(out2))])
-		if !strings.Contains(out2, "Mode") || !strings.Contains(out2, "gotta.exe") {
+		if !strings.Contains(out2, "Mode") || !strings.Contains(out2, ".exe") {
 			t.Fatalf("chunked=%v: dir missing rows: %q", chunked, out2)
 		}
 		if strings.Contains(out2, "PS D:") {

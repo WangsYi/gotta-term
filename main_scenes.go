@@ -328,6 +328,14 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 			f, _ := strconv.ParseFloat(strings.TrimPrefix(a, "scrolly:"), 32)
 			p.ScrollY(float32(f))
 		}
+	case a == "pasting":
+		if p := focusedTerm(ws); p != nil {
+			p.SetPastePreview("pasted.png", 1480*1024, "/tmp", false)
+		}
+	case a == "pasting:dup":
+		if p := focusedTerm(ws); p != nil {
+			p.SetPastePreview("pasted.png", 1480*1024, "/tmp", true)
+		}
 	case a == "sessclose":
 		if p := focusedTerm(ws); p != nil {
 			p.Sess.Close()

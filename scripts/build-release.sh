@@ -1,8 +1,8 @@
 #!/bin/sh
 # Builds both gotta installers: one without herdr core, one with it
-# bundled. The bundled one carries two cores: the Windows one this app
-# runs on, and the linux x86_64 one it can install into a WSL distro or
-# onto a machine reached over ssh.
+# bundled. The bundled one carries the Windows core this app runs on and
+# linux x86_64/aarch64 cores it can install into a WSL distro or onto a
+# machine reached over ssh.
 #
 #   scripts/build-release.sh [path-to-hc.exe] [path-to-linux-herdr-core]
 #
@@ -125,7 +125,10 @@ names = [n for n in z.namelist() if n.endswith(("hc.exe", "herdr-core.exe"))]
 # Extract under build/, not /tmp: this python is a Windows one, and its
 # "/tmp" is another drive's tmp than the shell's.
 z.extract(names[0], "build/.core-win")
-print("extracted", names[0])
+for n in z.namelist():
+    if n == "LICENSE" or n.startswith("THIRD-PARTY-NOTICES/"):
+        z.extract(n, "build/.core-win")
+print("extracted", names[0], "and its license notices")
 EOF
 	hc_src=$(find build/.core-win -name "*.exe" | head -1)
 fi
@@ -166,6 +169,7 @@ mkdir -p build/release
 # The cores are third-party (Apache-2.0): their license and notices ship
 # beside them, in the install as well. The Windows installer's notices
 # live next to the installed hc.exe; the linux tarball carries its own.
+win_license="$(dirname "$hc_src")/LICENSE"
 win_notices="$(dirname "$hc_src")/THIRD-PARTY-NOTICES"
 if [ ! -d "$win_notices" ] && [ -d "${LOCALAPPDATA:-}/Programs/herdr-core/THIRD-PARTY-NOTICES" ]; then
 	win_notices="${LOCALAPPDATA:-}/Programs/herdr-core/THIRD-PARTY-NOTICES"
@@ -213,6 +217,9 @@ mkdir -p resources/windows-amd64 resources/herdr-core
 cp "$hc_src" resources/windows-amd64/hc.exe
 cp "$linux_src" resources/herdr-core/linux-x86_64
 cp "$linux_arm_src" resources/herdr-core/linux-aarch64
+if [ -f "$win_license" ]; then
+	cp "$win_license" resources/windows-amd64/herdr-core-LICENSE
+fi
 if [ -d "$win_notices" ]; then
 	cp -r "$win_notices" resources/windows-amd64/THIRD-PARTY-NOTICES
 else

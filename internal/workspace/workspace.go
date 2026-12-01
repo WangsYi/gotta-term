@@ -54,10 +54,6 @@ const (
 // two children with the first taking Percent of the space.
 type PaneNode struct {
 	Leaf PaneContent
-	// Name is the label a person gave the pane; empty means the pane's
-	// own title stands. A shell's title is the program's, so it changes
-	// under the user's feet — a name stays.
-	Name string
 	// Source is where this leaf's stream comes from: "" for a pane the
 	// window runs itself, a source key for one streaming a machine's
 	// terminal. It travels with the leaf so a pane knows where it lives
@@ -74,9 +70,9 @@ type PaneNode struct {
 	menuOpen bool
 	split    splitState
 	hnd      ui.Handle // the leaf's element, for bounds/focus
-	dragH   ui.Handle // the pane-move strip's element
-	confKey string    // applied settings signature, for lazy re-apply
-	entered bool      // entrance fade's Jump ran; the pane fades in once
+	dragH    ui.Handle // the pane-move strip's element
+	confKey  string    // applied settings signature, for lazy re-apply
+	entered  bool      // entrance fade's Jump ran; the pane fades in once
 }
 
 // Tab is one tab: a user rename/color over a pane tree.
@@ -89,14 +85,16 @@ type Tab struct {
 	// HCOpts is the core a client tab came from. It travels with the
 	// tab so another window can dial the same core and adopt the
 	// streams this tab's panes are already running.
-	HCOpts  *hc.Options
-	Color   string // "", or one of TabColors' IDs
-	Pinned  bool   // pinned tabs shrink to an icon and stay leftmost
-	Root    *PaneNode
-	Focused *PaneNode // always a leaf
-	Maxed   bool      // the focused pane fills the tab
-	editing bool
-	editBuf string
+	HCOpts    *hc.Options
+	Color     string // "", or one of TabColors' IDs
+	Pinned    bool   // pinned tabs shrink to an icon and stay leftmost
+	Root      *PaneNode
+	Focused   *PaneNode // always a leaf
+	Maxed     bool      // the focused pane fills the tab
+	editing   bool
+	editFocus bool
+	editBuf   string
+	editOrig  string
 	// named marks a title the user gave: a client tab otherwise names
 	// itself after its mode and machine on every change.
 	named       bool
@@ -119,9 +117,10 @@ type Workspace struct {
 	// restoreSpace is the space a restored window showed when no space
 	// answers to it yet: a machine's space is only known once its
 	// document arrives, so the strip lands there after that read.
-	restoreSpace string
-	Shell        string // new sessions' shell ("" = default), the menu's choice
-	NewPane      NewPaneFunc
+	restoreSpace    string
+	restoreLegacyHC bool
+	Shell           string // new sessions' shell ("" = default), the menu's choice
+	NewPane         NewPaneFunc
 
 	// OnLastTabClosed fires when the last tab closes (Warp closes the
 	// window); OnNewWindow opens another window; OnTearOff gives a tab
@@ -150,7 +149,7 @@ type Workspace struct {
 	hcCoreModalOpen bool
 	hcCoreUI        hcCoreUIState
 	paletteOpen     bool
-	pal         paletteState
+	pal             paletteState
 	// Win is the window holding this workspace; the window-buttons theme
 	// and the close confirmation need it.
 	Win        *mygo.Window
@@ -229,13 +228,15 @@ type Workspace struct {
 	outlineCollapsed map[*Tab]bool
 	// outlineQuery filters the navigator; outlineFold remembers which
 	// blocks, machines and spaces are folded.
-	outlineQuery string
-	outlineFold  map[string]bool
+	outlineQuery     string
+	sideInputFocused bool
+	outlineFold      map[string]bool
 	// treePct is the share of the navigator the tree takes under its
 	// draggable divider; 0 until the outline first shows. Dragging the
 	// divider up grows the agent list beneath it.
-	treePct  float32
-	navSplit splitState
+	treePct      float32
+	navSplit     splitState
+	agentsScroll ui.ScrollState
 	// mux* track the navigator's multiplexer probes per leaf: what the
 	// pane's terminal is attached to and its sub-tree. paneRule is the
 	// same poll's answer for every pane from herdr's published agent
@@ -813,15 +814,11 @@ func (w *Workspace) blankPaneMenu(m *ui.Menu) {
 	// their own above put one there, and the pane controls (⋯) start
 	// with the splits rather than with a line across nothing.
 	w.localPaneSplitItems(m, t)
-	m.Separator()
-	if m.Item(i18n.T("terminal.menu.rename_pane")).Chosen() {
-		w.renamePane(t, t.Focused)
-	}
-	if n := t.Focused; n != nil && n.Name != "" && m.Item(i18n.T("terminal.menu.reset_pane_name")).Chosen() {
-		w.setPaneName(t, n, "")
-	}
-	if tp := w.focusedTerm(); tp != nil && m.Item(i18n.T("terminal.menu.reset_terminal")).Chosen() {
-		tp.ResetInput()
+	if tp := w.focusedTerm(); tp != nil {
+		m.Separator()
+		if m.Item(i18n.T("terminal.menu.reset_terminal")).Chosen() {
+			tp.ResetInput()
+		}
 	}
 	m.Separator()
 	if m.Item(i18n.T("menu.synchronize_inputs")).Checked(w.syncInputs).Chosen() {
@@ -872,13 +869,6 @@ func (w *Workspace) editorPaneMenu(m *ui.Menu, t *Tab, n *PaneNode, ep *editorpa
 		w.localPaneSplitItems(m, t)
 		m.Separator()
 	}
-	if m.Item(i18n.T("terminal.menu.rename_pane")).Chosen() {
-		w.renamePane(t, n)
-	}
-	if n.Name != "" && m.Item(i18n.T("terminal.menu.reset_pane_name")).Chosen() {
-		w.setPaneName(t, n, "")
-	}
-	m.Separator()
 	if m.Item(i18n.T("gotta.editor.move_to_window")).Chosen() {
 		w.DetachEditor(ep)
 	}
@@ -1208,39 +1198,50 @@ func tabTitle(title string) string {
 	return title
 }
 
-// paneLabel is the pane's shown label: the name a person gave it, else
-// its content's own title.
+// paneLabel is the pane's shown label: its content's own title.
 func (n *PaneNode) paneLabel() string {
-	if n == nil {
-		return ""
-	}
-	if n.Name != "" {
-		return n.Name
-	}
-	if n.Leaf != nil {
+	if n != nil && n.Leaf != nil {
 		return n.Leaf.Title()
 	}
 	return ""
 }
 
-// renamePane asks for a pane's name and stores it on the node. A
-// terminal's title belongs to the program inside it; the pane's name is
-// the person's, and it is what the outline and the pane itself show.
-func (w *Workspace) renamePane(t *Tab, n *PaneNode) {
-	if t == nil || n == nil {
-		return
+// editingTab returns the tab currently editing its title, if any.
+func (w *Workspace) editingTab() *Tab {
+	for _, t := range w.Tabs {
+		if t.editing {
+			return t
+		}
 	}
-	w.promptTextValue(i18n.T("terminal.menu.rename_pane"), n.paneLabel(), n.paneLabel(), i18n.T("gotta.outline.rename"), func(name string) {
-		w.setPaneName(t, n, name)
-	})
+	return nil
 }
 
-func (w *Workspace) setPaneName(t *Tab, n *PaneNode, name string) {
-	if t == nil || n == nil {
-		return
+// focusCaptured reports whether a modal dialog, overlay, context menu,
+// or non-pane text input currently owns keyboard focus, so the active
+// terminal pane must not steal focus back on View.
+func (w *Workspace) focusCaptured() bool {
+	for _, t := range w.Tabs {
+		for _, n := range t.Leaves() {
+			if n.menuOpen {
+				return true
+			}
+		}
 	}
-	n.Name = strings.TrimSpace(name)
-	w.changed()
+	return w.paletteOpen ||
+		w.editingTab() != nil ||
+		w.sideInputFocused ||
+		(w.explorer != nil && w.explorer.rename != nil) ||
+		(w.git != nil && w.git.pickOpen) ||
+		(w.ask != nil && w.ask.open) ||
+		(w.sshAsk != nil && w.sshAsk.open) ||
+		(w.sshAuthAsk != nil && w.sshAuthAsk.open) ||
+		(w.herdrAsk != nil && w.herdrAsk.open) ||
+		(w.machineAsk != nil && w.machineAsk.open) ||
+		(w.connAsk != nil && w.connAsk.open) ||
+		(w.verAsk != nil && w.verAsk.open) ||
+		(w.noBinAsk != nil && w.noBinAsk.open) ||
+		(w.deployAsk != nil && w.deployAsk.open) ||
+		(w.askText != nil && w.askText.open)
 }
 
 // editTabName puts the tab strip's editor on the tab's name. A client
@@ -1251,11 +1252,58 @@ func (w *Workspace) editTabName(t *Tab) {
 	if t == nil {
 		return
 	}
-	t.editing = true
-	t.editBuf = t.Rename
-	if hu := w.hcTabState(t); hu != nil && !t.named {
-		t.editBuf = ""
+	for _, other := range w.Tabs {
+		if other != t && other.editing {
+			other.editing = false
+			other.editFocus = false
+		}
 	}
+	if sp := w.tabSpace(t); sp != "" && sp != w.curSpaceKey() {
+		w.useSpace(sp)
+	}
+	t.editing = true
+	t.editFocus = true
+	switch {
+	case w.hcTabState(t) != nil && !t.named:
+		t.editBuf = ""
+	case t.Rename != "":
+		t.editBuf = t.Rename
+	default:
+		t.editBuf = t.Title()
+	}
+	t.editOrig = t.editBuf
+	w.changed()
+}
+
+// commitTabName applies the inline tab rename buffer and closes edit mode.
+func (w *Workspace) commitTabName(t *Tab) {
+	if t == nil {
+		return
+	}
+	t.editing = false
+	t.editFocus = false
+	if t.editBuf == t.editOrig && t.Rename == "" && !t.named {
+		w.changed()
+		return
+	}
+	v := strings.TrimSpace(t.editBuf)
+	t.Rename = v
+	t.named = v != ""
+	if v == "" {
+		if hu := w.hcTabState(t); hu != nil {
+			t.Rename = hu.title()
+		}
+	}
+	w.changed()
+}
+
+// cancelTabName discards any inline tab rename edits and exits edit mode.
+func (w *Workspace) cancelTabName(t *Tab) {
+	if t == nil {
+		return
+	}
+	t.editing = false
+	t.editFocus = false
 	w.changed()
 }
 
@@ -1356,9 +1404,16 @@ func (t *Tab) Split(w *Workspace, dir int, second bool) error {
 	return nil
 }
 
-// ToggleExplorer shows or hides the left file panel (Alt+1).
+// ToggleExplorer shows the left file panel (Alt+1), switching to it
+// when another sidebar page is active and hiding the sidebar when it is
+// already showing the file explorer.
 func (w *Workspace) ToggleExplorer() {
-	w.explorerOpen = !w.explorerOpen
+	if w.explorerOpen && w.sideView == sideExplorer {
+		w.explorerOpen = false
+	} else {
+		w.sideView = sideExplorer
+		w.explorerOpen = true
+	}
 	w.changed()
 }
 

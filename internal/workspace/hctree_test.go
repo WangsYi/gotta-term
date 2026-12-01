@@ -277,21 +277,39 @@ func TestNavigatorListsPanesUnderTheirTab(t *testing.T) {
 		t.Fatal(err)
 	}
 	leaves := tb.Leaves()
-	leaves[0].Name = "left"
-	leaves[1].Name = "right"
+	leaves[0].Leaf.(*fakePane).title = "left"
+	leaves[1].Leaf.(*fakePane).title = "right"
 	tt := frameOutline(w)
 	tt.Frame()
+	countText := func(want string) int {
+		n := 0
+		for _, s := range tt.Texts() {
+			if s == want {
+				n++
+			}
+		}
+		return n
+	}
 	for _, want := range []string{i18n.T("gotta.nav.local"), w.navTabTitle(tb, 0), "left", "right"} {
 		if !tt.HasText(want) {
 			t.Fatalf("the tree is missing %q: %v", want, tt.Texts())
 		}
 	}
+	if countText("left") != 2 {
+		t.Fatalf("expected left in both tree and pane before fold: %v", tt.Texts())
+	}
+	if r, ok := tt.Find("left"); !ok || r.X >= 260 {
+		t.Fatalf("first left match %+v should sit in the navigator sidebar", r)
+	}
 	// Fold the space and the tabs go with it: the fold a person sets is
 	// the tree they see.
 	w.setFold("space:"+w.tabSpace(tb), false)
 	tt.Frame()
-	if tt.HasText("left") {
+	if countText("left") != 1 {
 		t.Fatalf("a folded space still lists its panes: %v", tt.Texts())
+	}
+	if r, ok := tt.Find("left"); !ok || r.X <= 260 {
+		t.Fatalf("remaining left match %+v should only be the main pane", r)
 	}
 }
 

@@ -2,9 +2,13 @@ package termview
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,8 +21,6 @@ import (
 	"gotta/internal/settings"
 	"gotta/internal/theme"
 	"gotta/internal/vfs"
-
-	"path/filepath"
 )
 
 func transferData(descriptor []byte) transfer.Data {
@@ -99,7 +101,8 @@ func TestQuotePathFor(t *testing.T) {
 	}
 }
 
-// The input editor's context menu: MyGo edit items plus the pane extra hook.
+// The input editor's context menu has its edit items and pane section;
+// Insert into input belongs to the block menu.
 func TestInputMenu(t *testing.T) {
 	s := &settings.Store{}
 	old := settings.Current()
@@ -112,12 +115,8 @@ func TestInputMenu(t *testing.T) {
 		settings.SetCurrent(old)
 	})
 	p, _ := newPane(t)
-	p.OnBlank = func(m *ui.Menu) {
-		m.Item("Pane extra")
-	}
 	tt := ui.NewTester(func(c *ui.Context) { p.View(c) }, 1100, 720)
 	waitPrompt(t, p, tt)
-
 	p.ed.Buffer.Set("echo abc")
 	p.ed.Select(0, 4)
 	tt.Frame()
@@ -125,7 +124,7 @@ func TestInputMenu(t *testing.T) {
 		t.Fatalf("right click input: %v", err)
 	}
 	tt.Frame()
-	for _, want := range []string{"Cut", "Copy", "Paste", "Select All", "Pane extra"} {
+	for _, want := range []string{"Cut", "Copy", "Paste"} {
 		if !tt.HasText(want) {
 			t.Fatalf("input menu missing %q: %v", want, tt.Texts())
 		}
@@ -190,6 +189,52 @@ func TestPasteHookImage(t *testing.T) {
 	}
 	if string(found) != "\x89PNG-img" {
 		t.Fatalf("remote wrote %q", found)
+	}
+}
+
+type recPosixFS struct {
+	vfs.PosixFS
+	dir  string
+	path string
+}
+
+func (r *recPosixFS) MkdirAll(p string) error {
+	r.dir = p
+	return nil
+}
+
+func (r *recPosixFS) Write(p string, _ []byte) error {
+	r.path = p
+	return nil
+}
+
+// WSL UNC paste destinations keep the leading // through vfs.Posix.Join
+// so putPaste strips dest.Dir cleanly and pastes /tmp/gotta-paste/...
+func TestPasteHookWSLUNCShowsUnixTmp(t *testing.T) {
+	p := newBarePane(t)
+	rec := &recPosixFS{}
+	p.Sess.PasteDest = &session.PasteDest{
+		FS:     rec,
+		Dir:    "//wsl.localhost/archlinux/tmp",
+		Show:   "/tmp",
+		Upload: true,
+	}
+	d := transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, []byte("\x89PNG-img"))))
+	var got string
+	if !p.onPaste(d, func(s string) { got = s }) {
+		t.Fatal("paste not taken")
+	}
+	if rec.dir != "//wsl.localhost/archlinux/tmp/gotta-paste" {
+		t.Fatalf("MkdirAll got %q, want //wsl.localhost/archlinux/tmp/gotta-paste", rec.dir)
+	}
+	if !strings.HasPrefix(rec.path, "//wsl.localhost/archlinux/tmp/gotta-paste/") {
+		t.Fatalf("Write got %q, want //wsl.localhost/archlinux/tmp/gotta-paste/...", rec.path)
+	}
+	if !strings.HasPrefix(got, "'/tmp/gotta-paste/") || !strings.HasSuffix(got, "-pasted.png'") {
+		t.Fatalf("pasted %q, want '/tmp/gotta-paste/...-pasted.png'", got)
+	}
+	if strings.Contains(got, "wsl.localhost") {
+		t.Fatalf("pasted path leaked UNC prefix: %q", got)
 	}
 }
 
@@ -300,5 +345,234 @@ func TestDescriptorName(t *testing.T) {
 	}
 	if got := descriptorName(transferData(nil)); got != "pasted.bin" {
 		t.Fatalf("empty descriptor %q", got)
+	}
+}
+
+type testBareStream struct {
+	pr     *io.PipeReader
+	pw     *io.PipeWriter
+	exited chan struct{}
+	once   sync.Once
+}
+
+func newTestBareStream() *testBareStream {
+	pr, pw := io.Pipe()
+	return &testBareStream{pr: pr, pw: pw, exited: make(chan struct{})}
+}
+
+func (s *testBareStream) Read(b []byte) (int, error)                 { return s.pr.Read(b) }
+func (s *testBareStream) Write(b []byte) (int, error)                { return len(b), nil }
+func (s *testBareStream) Resize(cols, rows, width, height int) error { return nil }
+func (s *testBareStream) Exited() <-chan struct{}                    { return s.exited }
+func (s *testBareStream) Pid() int                                   { return 0 }
+func (s *testBareStream) Close() error {
+	s.once.Do(func() {
+		close(s.exited)
+		_ = s.pw.Close()
+		_ = s.pr.Close()
+	})
+	return nil
+}
+
+func newRealBarePane(t *testing.T) *Pane {
+	t.Helper()
+	sess, err := session.NewStream(newTestBareStream(), 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sess.Close() })
+	p, err := NewOn(sess, theme.Dark)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+type blockingFS struct {
+	*vfs.MemFS
+	started chan struct{}
+	release chan struct{}
+	writes  atomic.Int32
+}
+
+func (b *blockingFS) Write(path string, data []byte) error {
+	if b.writes.Add(1) == 1 {
+		close(b.started)
+	}
+	<-b.release
+	return b.MemFS.Write(path, data)
+}
+
+type failingFS struct {
+	*vfs.MemFS
+	err  error
+	done chan struct{}
+}
+
+func (f *failingFS) Write(path string, data []byte) error {
+	defer close(f.done)
+	return f.err
+}
+
+// Clipboard entries carrying both FileList and PNG must upload/paste only once,
+// preferring FileList rather than uploading two copies from one Ctrl+V.
+func TestPasteHookPrefersFilesOverPNG(t *testing.T) {
+	p := newBarePane(t)
+	fs := vfs.NewMemFS()
+	p.Sess.PasteDest = &session.PasteDest{FS: fs, Dir: "/tmp", Show: "/tmp", Upload: true}
+	local := filepath.Join(t.TempDir(), "shot.png")
+	if err := os.WriteFile(local, []byte("file-bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	u := "file:///" + strings.ReplaceAll(filepath.ToSlash(local), " ", "%20")
+	d := transfer.New(transfer.NewItem(
+		transfer.Bytes(transfer.FileList, []byte(u)),
+		transfer.Bytes(transfer.PNG, []byte("png-bytes")),
+	))
+	var got string
+	if !p.onPaste(d, func(s string) { got = s }) {
+		t.Fatal("paste not taken")
+	}
+	if len(fs.Files) != 1 {
+		t.Fatalf("uploaded %d files, want 1: %v", len(fs.Files), fs.Files)
+	}
+	if !strings.HasSuffix(got, "-shot.png'") || strings.Contains(got, "pasted.png") {
+		t.Fatalf("pasted %q, want single -shot.png path", got)
+	}
+	for _, b := range fs.Files {
+		if string(b) != "file-bytes" {
+			t.Fatalf("uploaded content = %q, want file-bytes", b)
+		}
+	}
+}
+
+// An active async paste shows a prominent overlay, ignores duplicate presses
+// while warning the user, and executes the paste callback exactly once.
+func TestPasteHookAsyncInFlightDropsDuplicate(t *testing.T) {
+	p := newRealBarePane(t)
+	bfs := &blockingFS{
+		MemFS:   vfs.NewMemFS(),
+		started: make(chan struct{}),
+		release: make(chan struct{}),
+	}
+	p.Sess.PasteDest = &session.PasteDest{FS: bfs, Dir: "/tmp", Show: "/tmp", Upload: true, Async: true}
+	tt := ui.NewTester(func(c *ui.Context) { p.View(c) }, 800, 400)
+	tt.Frame()
+
+	d := transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, []byte("\x89PNG-img"))))
+	var mu sync.Mutex
+	var pasted []string
+	pasteFn := func(s string) {
+		mu.Lock()
+		pasted = append(pasted, s)
+		mu.Unlock()
+	}
+
+	if !p.onPaste(d, pasteFn) {
+		t.Fatal("first paste not taken")
+	}
+	select {
+	case <-bfs.started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for async upload to start")
+	}
+	tt.Frame()
+	if !tt.HasText(i18n.T("gotta.paste.uploading_image")) {
+		t.Fatalf("missing uploading banner: %v", tt.Texts())
+	}
+
+	// Duplicate presses during upload must not launch extra uploads and must show warning.
+	if !p.onPaste(d, pasteFn) || !p.onPaste(d, pasteFn) {
+		t.Fatal("duplicate paste fell through")
+	}
+	tt.Frame()
+	if !tt.HasText(i18n.T("gotta.paste.already_active")) {
+		t.Fatalf("missing duplicate-press warning: %v", tt.Texts())
+	}
+	if got := bfs.writes.Load(); got != 1 {
+		t.Fatalf("writes during in-flight paste = %d, want 1", got)
+	}
+
+	close(bfs.release)
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		mu.Lock()
+		n := len(pasted)
+		mu.Unlock()
+		if n > 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	mu.Lock()
+	gotPasted := append([]string(nil), pasted...)
+	mu.Unlock()
+	if len(gotPasted) != 1 {
+		t.Fatalf("pasted %d times (%v), want 1", len(gotPasted), gotPasted)
+	}
+	if !strings.HasPrefix(gotPasted[0], "'/tmp/gotta-paste/") || !strings.HasSuffix(gotPasted[0], "pasted.png'") {
+		t.Fatalf("pasted %q, want /tmp path", gotPasted[0])
+	}
+	if !tt.HasText(i18n.T("gotta.paste.done_image")) {
+		t.Fatalf("missing completion pill: %v", tt.Texts())
+	}
+
+	// Subsequent paste works normally once the first completes.
+	p.Sess.PasteDest = &session.PasteDest{FS: vfs.NewMemFS(), Dir: "/tmp", Show: "/tmp", Upload: true}
+	if !p.onPaste(d, pasteFn) {
+		t.Fatal("follow-up paste not taken")
+	}
+	mu.Lock()
+	total := len(pasted)
+	mu.Unlock()
+	if total != 2 {
+		t.Fatalf("total pastes = %d, want 2", total)
+	}
+}
+
+func TestPasteHookAsyncErrorShowsOverlay(t *testing.T) {
+	p := newRealBarePane(t)
+	ffs := &failingFS{
+		MemFS: vfs.NewMemFS(),
+		err:   errors.New("ssh upload failed"),
+		done:  make(chan struct{}),
+	}
+	p.Sess.PasteDest = &session.PasteDest{FS: ffs, Dir: "/tmp", Show: "/tmp", Upload: true, Async: true}
+	tt := ui.NewTester(func(c *ui.Context) { p.View(c) }, 800, 400)
+	tt.Frame()
+
+	d := transfer.New(transfer.NewItem(transfer.Bytes(transfer.PNG, []byte("\x89PNG-img"))))
+	called := atomic.Bool{}
+	if !p.onPaste(d, func(string) { called.Store(true) }) {
+		t.Fatal("paste not taken")
+	}
+	select {
+	case <-ffs.done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for failing upload")
+	}
+	// Wait briefly for goroutine state update before rendering frame.
+	deadline := time.Now().Add(2 * time.Second)
+	wantErr := i18n.T("gotta.paste.failed", "ssh upload failed")
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText(wantErr) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !tt.HasText(wantErr) {
+		t.Fatalf("missing error overlay %q in %v", wantErr, tt.Texts())
+	}
+	if called.Load() {
+		t.Fatal("paste callback invoked on failed upload")
+	}
+
+	// Retrying after error succeeds immediately.
+	p.Sess.PasteDest = &session.PasteDest{FS: vfs.NewMemFS(), Dir: "/tmp", Show: "/tmp", Upload: true}
+	var retried string
+	if !p.onPaste(d, func(s string) { retried = s }) || retried == "" {
+		t.Fatalf("retry after error failed: retried=%q", retried)
 	}
 }

@@ -46,9 +46,28 @@ func posixClean(p string) string {
 
 func (PosixFS) Abs(p string) (string, error) { return posixClean(p), nil }
 func (PosixFS) Clean(p string) string        { return posixClean(p) }
-func (PosixFS) Join(e ...string) string      { return posixClean(pathpkg.Join(e...)) }
-func (PosixFS) Base(p string) string         { return pathpkg.Base(p) }
-func (PosixFS) Dir(p string) string          { return posixClean(pathpkg.Dir(p)) }
+func (PosixFS) Join(e ...string) string {
+	unc := false
+	for _, s := range e {
+		if s != "" {
+			unc = strings.HasPrefix(s, "//")
+			break
+		}
+	}
+	p := pathpkg.Join(e...)
+	if unc && strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//") {
+		return "/" + p
+	}
+	return p
+}
+func (PosixFS) Base(p string) string { return pathpkg.Base(p) }
+func (PosixFS) Dir(p string) string {
+	d := pathpkg.Dir(p)
+	if strings.HasPrefix(p, "//") && strings.HasPrefix(d, "/") && !strings.HasPrefix(d, "//") {
+		return "/" + d
+	}
+	return d
+}
 func (PosixFS) IsAbs(p string) bool          { return strings.HasPrefix(p, "/") }
 func (PosixFS) Rel(root, p string) (string, error) {
 	if p == root {
