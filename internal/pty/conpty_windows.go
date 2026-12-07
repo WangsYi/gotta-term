@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"sync"
 	"syscall"
 )
@@ -92,27 +93,74 @@ func conptyDir() string {
 	return filepath.Join(cache, "gotta", fmt.Sprintf("conpty-%x", sum[:6]))
 }
 
+// EnsureConPTYLayout ensures dir holds Windows Terminal's ConPTY binaries in
+// the layout herdr-core (x64) expects beside hc.exe:
+// <dir>/conpty/conpty.dll and <dir>/conpty/x64/OpenConsole.exe.
+// Existing non-empty files are left untouched.
+func EnsureConPTYLayout(dir string) error {
+	if strings.TrimSpace(dir) == "" {
+		return fmt.Errorf("pty: conpty target directory is empty")
+	}
+	files := []struct {
+		src string
+		dst string
+	}{
+		{"conpty/x64/conpty.dll", filepath.Join(dir, "conpty", "conpty.dll")},
+		{"conpty/x64/OpenConsole.exe", filepath.Join(dir, "conpty", "x64", "OpenConsole.exe")},
+	}
+	for _, f := range files {
+		if err := extractEmbeddedFile(f.src, f.dst); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func extractConpty(dir, goarch string) error {
 	arch := goarch
 	if arch == "amd64" {
 		arch = "x64"
 	}
 	for _, name := range []string{"conpty.dll", "OpenConsole.exe"} {
-		src := "conpty/" + arch + "/" + name
-		dst := filepath.Join(dir, name)
-		if st, err := os.Stat(dst); err == nil && st.Size() > 0 {
-			continue
-		}
-		data, err := conptyFS.ReadFile(src)
-		if err != nil {
+		if err := extractEmbeddedFile("conpty/"+arch+"/"+name, filepath.Join(dir, name)); err != nil {
 			return err
 		}
-		if err := os.MkdirAll(dir, 0o755); err != nil {
-			return err
+	}
+	return nil
+}
+
+func extractEmbeddedFile(src, dst string) error {
+	if st, err := os.Stat(dst); err == nil && !st.IsDir() && st.Size() > 0 {
+		return nil
+	}
+	data, err := conptyFS.ReadFile(src)
+	if err != nil {
+		return err
+	}
+	parent := filepath.Dir(dst)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(parent, ".conpty-*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return err
+	}
+	if err := os.Rename(tmpPath, dst); err != nil {
+		_ = os.Remove(tmpPath)
+		if st, serr := os.Stat(dst); serr == nil && !st.IsDir() && st.Size() > 0 {
+			return nil
 		}
-		if err := os.WriteFile(dst, data, 0o644); err != nil {
-			return err
-		}
+		return err
 	}
 	return nil
 }

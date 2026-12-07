@@ -18,26 +18,43 @@
 ; these macros still protects against overwriting or deleting an existing
 ; bundled hc.exe when updating with a baseline installer.
 
-Var gottaMovedFrom
 Var gottaMovedCore
+Var gottaMovedConptyDll
+Var gottaMovedOpenConsole
 
 !macro gottaFreeCore
-  StrCpy $gottaMovedFrom ""
   StrCpy $gottaMovedCore ""
+  StrCpy $gottaMovedConptyDll ""
+  StrCpy $gottaMovedOpenConsole ""
   ; $INSTDIR is the folder being installed into. An update has it already
   ; (the app is running from there); a first install has nothing to free.
-  StrCpy $0 "$INSTDIR\hc.exe"
-  IfFileExists "$0" 0 gottaFreeDone
   ; Older copies are past their use when nothing holds them; a core that
   ; has not restarted since an earlier update is still running from one,
   ; and Windows will not rename onto a name that is in use. So the name
   ; moved to is fresh every time, never the same one twice.
+  System::Call 'kernel32::GetTickCount() i .r1'
+
+  StrCpy $0 "$INSTDIR\hc.exe"
+  IfFileExists "$0" 0 gottaFreeDll
   Delete "$INSTDIR\hc.exe.old"
   Delete "$INSTDIR\hc.exe.old-*"
-  System::Call 'kernel32::GetTickCount() i .r1'
-  StrCpy $gottaMovedFrom "$0"
   StrCpy $gottaMovedCore "$INSTDIR\hc.exe.old-$1"
   Rename "$0" "$gottaMovedCore"
+
+  gottaFreeDll:
+  StrCpy $0 "$INSTDIR\conpty\conpty.dll"
+  IfFileExists "$0" 0 gottaFreeOpenConsole
+  Delete "$INSTDIR\conpty\conpty.dll.old-*"
+  StrCpy $gottaMovedConptyDll "$INSTDIR\conpty\conpty.dll.old-$1"
+  Rename "$0" "$gottaMovedConptyDll"
+
+  gottaFreeOpenConsole:
+  StrCpy $0 "$INSTDIR\conpty\x64\OpenConsole.exe"
+  IfFileExists "$0" 0 gottaFreeDone
+  Delete "$INSTDIR\conpty\x64\OpenConsole.exe.old-*"
+  StrCpy $gottaMovedOpenConsole "$INSTDIR\conpty\x64\OpenConsole.exe.old-$1"
+  Rename "$0" "$gottaMovedOpenConsole"
+
   gottaFreeDone:
 !macroend
 
@@ -75,17 +92,32 @@ Var gottaMovedCore
 !macroend
 
 !macro customInstall
-  ; If this installer did not bundle hc.exe (e.g. a baseline build) or
-  ; installed elsewhere, restore the previous hc.exe moved aside in
-  ; customInit so updating never deletes an existing bundled core.
-  StrCmp $gottaMovedFrom "" gottaCleanOld 0
-  IfFileExists "$gottaMovedFrom" gottaCleanOld 0
-  IfFileExists "$gottaMovedCore" 0 gottaCleanOld
-  Rename "$gottaMovedCore" "$gottaMovedFrom"
+  ; If this installer did not bundle hc.exe/conpty (e.g. a baseline build) or
+  ; installed elsewhere, restore any files moved aside in customInit so
+  ; updating never deletes an existing bundled core.
+  StrCmp $gottaMovedCore "" gottaRestoreDll 0
+  IfFileExists "$INSTDIR\hc.exe" gottaRestoreDll 0
+  IfFileExists "$gottaMovedCore" 0 gottaRestoreDll
+  Rename "$gottaMovedCore" "$INSTDIR\hc.exe"
+
+  gottaRestoreDll:
+  StrCmp $gottaMovedConptyDll "" gottaRestoreOpenConsole 0
+  IfFileExists "$INSTDIR\conpty\conpty.dll" gottaRestoreOpenConsole 0
+  IfFileExists "$gottaMovedConptyDll" 0 gottaRestoreOpenConsole
+  Rename "$gottaMovedConptyDll" "$INSTDIR\conpty\conpty.dll"
+
+  gottaRestoreOpenConsole:
+  StrCmp $gottaMovedOpenConsole "" gottaCleanOld 0
+  IfFileExists "$INSTDIR\conpty\x64\OpenConsole.exe" gottaCleanOld 0
+  IfFileExists "$gottaMovedOpenConsole" 0 gottaCleanOld
+  Rename "$gottaMovedOpenConsole" "$INSTDIR\conpty\x64\OpenConsole.exe"
+
   gottaCleanOld:
   ; And once the new files are there, the old ones go if the core has let
   ; them go. A file still in use stays until the next update, which is
   ; cheaper than stopping a core that is running terminals.
   Delete "$INSTDIR\hc.exe.old"
   Delete "$INSTDIR\hc.exe.old-*"
+  Delete "$INSTDIR\conpty\conpty.dll.old-*"
+  Delete "$INSTDIR\conpty\x64\OpenConsole.exe.old-*"
 !macroend

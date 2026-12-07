@@ -355,3 +355,66 @@ func waitCoreStatus(t *testing.T, mgr *CoreManager, want CoreStatus) ManagerSnap
 	t.Fatalf("timed out waiting for status %q (got %q, err=%q)", want, s.Status, s.Err)
 	return s
 }
+
+func TestDownloadAndInstallZipExtractsConPTYAndRejectsTraversal(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows zip layout test")
+	}
+	makeZip := func(ver string) []byte {
+		return buildTestZip(t, map[string][]byte{
+			"herdr-core.exe":             []byte("hc-" + ver),
+			"conpty/conpty.dll":          []byte("conpty-dll-" + ver),
+			"conpty/x64/OpenConsole.exe": []byte("openconsole-" + ver),
+			"conpty/../../escape.dll":    []byte("evil"),
+			"LICENSE":                    []byte("Apache-2.0"),
+		})
+	}
+	z1 := makeZip("0.1.23")
+	z2 := makeZip("0.1.24")
+	var currentZip []byte = z1
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(currentZip)
+	}))
+	defer srv.Close()
+
+	cl := &ReleaseClient{HTTP: srv.Client(), AllowInsecureTestURLs: true}
+	parent := t.TempDir()
+	destDir := filepath.Join(parent, "hc-managed")
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	install := func(ver string, z []byte) {
+		t.Helper()
+		currentZip = z
+		manifest := &ReleaseManifest{
+			Version: ver,
+			Targets: map[string]ReleaseTarget{
+				"windows-x86_64": {URL: srv.URL + "/hc.zip", SHA256: sha256Hex(z)},
+			},
+		}
+		gotBin, err := cl.DownloadAndInstall(context.Background(), manifest, "windows-x86_64", destDir, nil, nil)
+		if err != nil {
+			t.Fatalf("DownloadAndInstall(%s): %v", ver, err)
+		}
+		checks := map[string]string{
+			gotBin: "hc-" + ver,
+			filepath.Join(destDir, "conpty", "conpty.dll"):          "conpty-dll-" + ver,
+			filepath.Join(destDir, "conpty", "x64", "OpenConsole.exe"): "openconsole-" + ver,
+			filepath.Join(destDir, "LICENSE"):                        "Apache-2.0",
+		}
+		for p, want := range checks {
+			b, err := os.ReadFile(p)
+			if err != nil || string(b) != want {
+				t.Fatalf("%s = %q (err=%v), want %q", p, string(b), err, want)
+			}
+		}
+	}
+
+	install("0.1.23", z1)
+	if _, err := os.Stat(filepath.Join(parent, "escape.dll")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("traversal entry escape.dll was written outside destDir: err=%v", err)
+	}
+	install("0.1.24", z2)
+}

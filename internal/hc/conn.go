@@ -225,6 +225,7 @@ func hcConnectCmd(opts Options, args []string) *exec.Cmd {
 	if bin == "" {
 		bin = DefaultBin()
 	}
+	ensureLocalConPTY(bin)
 	cmd := exec.Command(bin, args...)
 	hideWindow(cmd)
 	// A core this connection has to start inherits our folder; starting
@@ -313,6 +314,7 @@ func ensureLocalServer(ctx context.Context, opts Options) bool {
 	if bin == "" {
 		bin = DefaultBin()
 	}
+	ensureLocalConPTY(bin)
 	run := func(sub ...string) error {
 		if opts.Session != "" {
 			sub = append(sub, "--session", opts.Session)

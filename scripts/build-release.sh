@@ -119,18 +119,25 @@ if [ ! -f "$hc_src" ]; then
 	mv "$hc_zip.tmp" "$hc_zip"
 	rm -rf build/.core-win
 	python3 - "$hc_zip" <<'EOF'
-import sys, zipfile
+import os, posixpath, sys, zipfile
 z = zipfile.ZipFile(sys.argv[1])
 names = [n for n in z.namelist() if n.endswith(("hc.exe", "herdr-core.exe"))]
 # Extract under build/, not /tmp: this python is a Windows one, and its
 # "/tmp" is another drive's tmp than the shell's.
 z.extract(names[0], "build/.core-win")
 for n in z.namelist():
-    if n == "LICENSE" or n.startswith("THIRD-PARTY-NOTICES/"):
+    norm = n.replace("\\", "/")
+    if norm.endswith("/") or os.path.isabs(norm) or ":" in norm:
+        continue
+    parts = [p for p in norm.split("/") if p]
+    if ".." in parts or "." in parts:
+        continue
+    is_conpty = len(parts) >= 2 and (parts[0].lower() == "conpty" or (len(parts) >= 3 and parts[1].lower() == "conpty"))
+    if n == "LICENSE" or n.startswith("THIRD-PARTY-NOTICES/") or is_conpty:
         z.extract(n, "build/.core-win")
-print("extracted", names[0], "and its license notices")
+print("extracted", names[0], "and its conpty/license notices")
 EOF
-	hc_src=$(find build/.core-win -name "*.exe" | head -1)
+	hc_src=$(find build/.core-win -maxdepth 2 \( -name "hc.exe" -o -name "herdr-core.exe" \) | head -1)
 fi
 
 linux_src="${2:-/tmp/herdr-core-linux/herdr-core}"
@@ -174,6 +181,10 @@ win_notices="$(dirname "$hc_src")/THIRD-PARTY-NOTICES"
 if [ ! -d "$win_notices" ] && [ -d "${LOCALAPPDATA:-}/Programs/herdr-core/THIRD-PARTY-NOTICES" ]; then
 	win_notices="${LOCALAPPDATA:-}/Programs/herdr-core/THIRD-PARTY-NOTICES"
 fi
+win_conpty="$(dirname "$hc_src")/conpty"
+if [ ! -f "$win_conpty/conpty.dll" ] && [ -d "${LOCALAPPDATA:-}/Programs/herdr-core/conpty" ]; then
+	win_conpty="${LOCALAPPDATA:-}/Programs/herdr-core/conpty"
+fi
 linux_dir="$(dirname "$linux_src")"
 
 # Stage both cores outside resources/: the baseline build clears
@@ -181,6 +192,13 @@ linux_dir="$(dirname "$linux_src")"
 rm -rf build/.core-stage
 mkdir -p build/.core-stage
 cp "$hc_src" build/.core-stage/hc.exe
+if [ -f "$win_conpty/conpty.dll" ] && [ -f "$win_conpty/x64/OpenConsole.exe" ]; then
+	cp -r "$win_conpty" build/.core-stage/conpty
+else
+	mkdir -p build/.core-stage/conpty/x64
+	cp internal/pty/conpty/x64/conpty.dll build/.core-stage/conpty/conpty.dll
+	cp internal/pty/conpty/x64/OpenConsole.exe build/.core-stage/conpty/x64/OpenConsole.exe
+fi
 cp "$linux_src" build/.core-stage/herdr-core
 cp "$linux_arm_src" build/.core-stage/herdr-core-arm64
 hc_src=build/.core-stage/hc.exe
@@ -215,6 +233,11 @@ cp "build/.tmp-base/windows-amd64/gotta-setup-$VERSION-amd64.exe" \
 echo "== bundled (windows hc $(sha256sum "$hc_src" | cut -c1-12)…, linux x86_64 $(sha256sum "$linux_src" | cut -c1-12)…, linux arm64 $(sha256sum "$linux_arm_src" | cut -c1-12)…)"
 mkdir -p resources/windows-amd64 resources/herdr-core
 cp "$hc_src" resources/windows-amd64/hc.exe
+cp -r build/.core-stage/conpty resources/windows-amd64/conpty
+if [ ! -f resources/windows-amd64/conpty/conpty.dll ] || [ ! -f resources/windows-amd64/conpty/x64/OpenConsole.exe ]; then
+	echo "ERROR: -with-hc installer is missing resources/windows-amd64/conpty/{conpty.dll,x64/OpenConsole.exe}" >&2
+	exit 1
+fi
 cp "$linux_src" resources/herdr-core/linux-x86_64
 cp "$linux_arm_src" resources/herdr-core/linux-aarch64
 if [ -f "$win_license" ]; then

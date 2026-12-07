@@ -44,12 +44,23 @@ func replaceBinary(dstPath, stagedPath string) error {
 	return nil
 }
 
-// CleanupManagedLeftovers removes stale backup or temporary files in ManagedDir.
+// CleanupManagedLeftovers removes stale backup or temporary files in ManagedDir
+// and its ConPTY subdirectories.
 func CleanupManagedLeftovers() {
 	dir := ManagedDir()
 	if dir == "" {
 		return
 	}
+	for _, sub := range []string{
+		dir,
+		filepath.Join(dir, "conpty"),
+		filepath.Join(dir, "conpty", "x64"),
+	} {
+		cleanupLeftoversInDir(sub)
+	}
+}
+
+func cleanupLeftoversInDir(dir string) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return
@@ -60,6 +71,10 @@ func CleanupManagedLeftovers() {
 			strings.HasPrefix(name, ".hc.exe.new-") ||
 			strings.HasPrefix(name, ".hc.old-") ||
 			strings.HasPrefix(name, ".hc.new-") ||
+			strings.HasPrefix(name, ".conpty.dll.old-") ||
+			strings.HasPrefix(name, ".conpty.dll.new-") ||
+			strings.HasPrefix(name, ".OpenConsole.exe.old-") ||
+			strings.HasPrefix(name, ".OpenConsole.exe.new-") ||
 			strings.HasPrefix(name, ".dl-") ||
 			strings.HasPrefix(name, ".stage-") {
 			_ = os.Remove(filepath.Join(dir, name))

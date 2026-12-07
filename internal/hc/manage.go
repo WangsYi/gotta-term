@@ -527,21 +527,47 @@ func (c *ReleaseClient) DownloadAndInstall(
 	if onStage != nil {
 		onStage(CoreStatusInstalling)
 	}
-	stagedPath, notices, err := extractArchive(archPath, target.URL, destDir)
+	staged, err := extractArchive(archPath, target.URL, destDir)
 	if err != nil {
 		return "", err
 	}
+	cleanupStaged := func() {
+		if staged.stagedBin != "" {
+			_ = os.Remove(staged.stagedBin)
+		}
+		for _, p := range staged.sidecars {
+			_ = os.Remove(p)
+		}
+	}
 	dstPath := filepath.Join(destDir, binName())
-	if err := replaceBinary(dstPath, stagedPath); err != nil {
+	if err := replaceBinary(dstPath, staged.stagedBin); err != nil {
+		staged.stagedBin = ""
+		cleanupStaged()
 		return "", err
 	}
-	for name, content := range notices {
+	staged.stagedBin = ""
+	for relPath, stagedSidecar := range staged.sidecars {
+		dstSidecar := filepath.Join(destDir, filepath.FromSlash(relPath))
+		if err := replaceBinary(dstSidecar, stagedSidecar); err != nil {
+			delete(staged.sidecars, relPath)
+			cleanupStaged()
+			return "", fmt.Errorf("install %s: %w", relPath, err)
+		}
+		delete(staged.sidecars, relPath)
+	}
+	for name, content := range staged.notices {
 		_ = os.WriteFile(filepath.Join(destDir, name), content, 0o644)
 	}
 	return dstPath, nil
 }
 
-func extractArchive(archPath, rawURL, destDir string) (stagedBin string, notices map[string][]byte, err error) {
+type extractedArchive struct {
+	stagedBin string
+	sidecars  map[string]string
+	notices   map[string][]byte
+}
+
+func extractArchive(archPath, rawURL, destDir string) (extractedArchive, error) {
 	urlPath := rawURL
 	if u, perr := url.Parse(rawURL); perr == nil {
 		urlPath = u.Path
@@ -552,7 +578,7 @@ func extractArchive(archPath, rawURL, destDir string) (stagedBin string, notices
 	if !isZip && !isTarGz {
 		f, ferr := os.Open(archPath)
 		if ferr != nil {
-			return "", nil, ferr
+			return extractedArchive{}, ferr
 		}
 		var hdr [4]byte
 		_, _ = io.ReadFull(f, hdr[:])
@@ -570,7 +596,7 @@ func extractArchive(archPath, rawURL, destDir string) (stagedBin string, notices
 	case isTarGz:
 		return extractTarGzBinary(archPath, destDir)
 	default:
-		return "", nil, fmt.Errorf("hc: unsupported archive format for %q", rawURL)
+		return extractedArchive{}, fmt.Errorf("hc: unsupported archive format for %q", rawURL)
 	}
 }
 
@@ -637,16 +663,60 @@ func writeStagedFile(r io.Reader, destDir string) (string, error) {
 	return p, nil
 }
 
-func extractZipBinary(archPath, destDir string) (string, map[string][]byte, error) {
+// conptyRelPath validates an archive entry under conpty/ and returns its
+// normalized slash-separated path relative to destDir, rejecting traversal or
+// drive-letter segments.
+func conptyRelPath(entryName string) (string, bool) {
+	clean := strings.TrimPrefix(strings.ReplaceAll(entryName, `\`, "/"), "/")
+	if clean == "" {
+		return "", false
+	}
+	parts := strings.Split(clean, "/")
+	for _, seg := range parts {
+		if seg == "" || seg == "." || seg == ".." || strings.Contains(seg, ":") {
+			return "", false
+		}
+	}
+	switch {
+	case len(parts) >= 2 && strings.EqualFold(parts[0], "conpty"):
+		parts[0] = "conpty"
+		return path.Join(parts...), true
+	case len(parts) >= 3 && strings.EqualFold(parts[1], "conpty"):
+		parts[1] = "conpty"
+		return path.Join(parts[1:]...), true
+	default:
+		return "", false
+	}
+}
+
+func extractZipEntryFile(f *zip.File, stageDir string) (string, error) {
+	if err := os.MkdirAll(stageDir, 0o755); err != nil {
+		return "", err
+	}
+	rc, err := f.Open()
+	if err != nil {
+		return "", err
+	}
+	defer rc.Close()
+	return writeStagedFile(rc, stageDir)
+}
+
+func extractZipBinary(archPath, destDir string) (extractedArchive, error) {
 	zr, err := zip.OpenReader(archPath)
 	if err != nil {
-		return "", nil, fmt.Errorf("hc: open zip archive: %w", err)
+		return extractedArchive{}, fmt.Errorf("hc: open zip archive: %w", err)
 	}
 	defer zr.Close()
 
 	var best *zip.File
 	bestPrio := 0
 	notices := map[string][]byte{}
+	sidecars := map[string]string{}
+	cleanupSidecars := func() {
+		for _, p := range sidecars {
+			_ = os.Remove(p)
+		}
+	}
 	for _, f := range zr.File {
 		if f.FileInfo().IsDir() {
 			continue
@@ -654,6 +724,17 @@ func extractZipBinary(archPath, destDir string) (string, map[string][]byte, erro
 		if p := archiveEntryPriority(f.Name); p > bestPrio {
 			best = f
 			bestPrio = p
+		} else if rel, ok := conptyRelPath(f.Name); ok && f.UncompressedSize64 <= maxBinarySize {
+			dst := filepath.Join(destDir, filepath.FromSlash(rel))
+			stagedSidecar, serr := extractZipEntryFile(f, filepath.Dir(dst))
+			if serr != nil {
+				cleanupSidecars()
+				return extractedArchive{}, fmt.Errorf("extract %s: %w", rel, serr)
+			}
+			if prev, exists := sidecars[rel]; exists {
+				_ = os.Remove(prev)
+			}
+			sidecars[rel] = stagedSidecar
 		} else if nName, ok := isNoticeEntry(f.Name); ok && f.UncompressedSize64 <= maxNoticeSize {
 			if rc, oerr := f.Open(); oerr == nil {
 				if data, rerr := io.ReadAll(io.LimitReader(rc, maxNoticeSize)); rerr == nil && len(data) > 0 {
@@ -664,30 +745,27 @@ func extractZipBinary(archPath, destDir string) (string, map[string][]byte, erro
 		}
 	}
 	if best == nil {
-		return "", nil, errors.New("hc: executable not found inside zip archive")
+		cleanupSidecars()
+		return extractedArchive{}, errors.New("hc: executable not found inside zip archive")
 	}
-	rc, err := best.Open()
+	staged, err := extractZipEntryFile(best, destDir)
 	if err != nil {
-		return "", nil, err
+		cleanupSidecars()
+		return extractedArchive{}, err
 	}
-	defer rc.Close()
-	staged, err := writeStagedFile(rc, destDir)
-	if err != nil {
-		return "", nil, err
-	}
-	return staged, notices, nil
+	return extractedArchive{stagedBin: staged, sidecars: sidecars, notices: notices}, nil
 }
 
-func extractTarGzBinary(archPath, destDir string) (string, map[string][]byte, error) {
+func extractTarGzBinary(archPath, destDir string) (extractedArchive, error) {
 	f, err := os.Open(archPath)
 	if err != nil {
-		return "", nil, err
+		return extractedArchive{}, err
 	}
 	defer f.Close()
 
 	gz, err := gzip.NewReader(f)
 	if err != nil {
-		return "", nil, fmt.Errorf("hc: open tar.gz archive: %w", err)
+		return extractedArchive{}, fmt.Errorf("hc: open tar.gz archive: %w", err)
 	}
 	defer gz.Close()
 
@@ -695,11 +773,6 @@ func extractTarGzBinary(archPath, destDir string) (string, map[string][]byte, er
 	staged := ""
 	bestPrio := 0
 	notices := map[string][]byte{}
-	defer func() {
-		if staged != "" {
-			// caller takes ownership on nil error; cleared below
-		}
-	}()
 	for {
 		hdr, err := tr.Next()
 		if err == io.EOF {
@@ -709,7 +782,7 @@ func extractTarGzBinary(archPath, destDir string) (string, map[string][]byte, er
 			if staged != "" {
 				_ = os.Remove(staged)
 			}
-			return "", nil, fmt.Errorf("hc: read tar.gz entry: %w", err)
+			return extractedArchive{}, fmt.Errorf("hc: read tar.gz entry: %w", err)
 		}
 		if hdr.Typeflag != tar.TypeReg {
 			continue
@@ -720,7 +793,7 @@ func extractTarGzBinary(archPath, destDir string) (string, map[string][]byte, er
 				if staged != "" {
 					_ = os.Remove(staged)
 				}
-				return "", nil, werr
+				return extractedArchive{}, werr
 			}
 			if staged != "" {
 				_ = os.Remove(staged)
@@ -734,9 +807,9 @@ func extractTarGzBinary(archPath, destDir string) (string, map[string][]byte, er
 		}
 	}
 	if staged == "" {
-		return "", nil, errors.New("hc: executable not found inside tar.gz archive")
+		return extractedArchive{}, errors.New("hc: executable not found inside tar.gz archive")
 	}
-	return staged, notices, nil
+	return extractedArchive{stagedBin: staged, notices: notices}, nil
 }
 
 // CoreManagerConfig configures a CoreManager instance.
