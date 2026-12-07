@@ -13,41 +13,32 @@ import (
 	"gotta/internal/hc"
 )
 
-// A tab started in a machine's space is the machine's arrangement too:
-// the document is what the next launch and herdr-app there read, so the
-// tab is written to it as it opens — a window-only tab would be gone the
-// moment the window closes, while its terminal lives on.
+// Under Plan A, starting a new terminal on a herdr source opens a window tab
+// in the active Workspace-First space without writing a remote DocNameHerdr
+// layout document.
 func TestANewTabInAMachinesSpaceJoinsItsDocument(t *testing.T) {
 	w, src, core, _ := machineReady(t)
-	// The terminal the core starts for the new tab, and the listing the
-	// client reads it from: a terminal the core has not reported yet is
-	// a repair card, not a stream.
 	src.c.RunFunc = func(context.Context, hc.RunParams) (hc.RunResult, error) {
 		return hc.RunResult{Terminal: hc.Terminal{Address: "box-01/t7", State: "live", CreatedMS: 7}}, nil
 	}
 	sub := src.sub.(*fakeHC)
 	sub.terms = append(sub.terms, hc.Terminal{Address: "box-01/t7", State: "live", CreatedMS: 7})
 
-	w.newTerminalInSpace(WSpace{Key: spaceKey("box-01", "sp1"), Source: "box-01", ID: "sp1"})
+	wantSpace := w.curSpaceKey()
+	before := len(w.spaceTabs(wantSpace))
+	w.newHerdrTabInCurrentSpace(src.Key(), "")
 
-	tabs := w.spaceTabs(spaceKey("box-01", "sp1"))
-	if len(tabs) != 2 {
-		t.Fatalf("the space holds %d tabs, want the document's and the new one", len(tabs))
-	}
-	fresh := w.Tabs[tabs[1]]
-	untilReal(t, "the new tab to land in the document", func() bool {
-		sp := core.lastDoc().SpaceOf("sp1")
-		return sp != nil && len(sp.Tabs) == 2
+	untilReal(t, "the new herdr tab to land on the workspace strip", func() bool {
+		w.drainWork()
+		return len(w.spaceTabs(wantSpace)) == before+1
 	})
-	doc := core.lastDoc().Spaces[0].Tabs[1]
-	if got := boxLeaves(doc.Root); len(got) != 1 || got[0] != "t7" {
-		t.Fatalf("the document's new tab holds %v, want the new terminal", got)
+	tabs := w.spaceTabs(wantSpace)
+	fresh := w.Tabs[tabs[len(tabs)-1]]
+	if leaves := fresh.Leaves(); len(leaves) != 1 || leaves[0].Source != src.Key() || hcPaneAddr(leaves[0].Leaf) != "box-01/t7" {
+		t.Fatalf("unexpected fresh herdr tab leaves: %+v", leaves)
 	}
-	if doc.Root.ID != doc.ID {
-		t.Fatalf("the tab's root is named %q, want the tab's own id %q", doc.Root.ID, doc.ID)
-	}
-	if ref, ok := src.refOf(fresh); !ok || ref.Entry != doc.ID {
-		t.Fatalf("the new tab's document entry = %+v (found %v), want %q", ref, ok, doc.ID)
+	if core.docCount() != 0 {
+		t.Fatalf("Plan A new herdr tab wrote %d remote docs, want 0", core.docCount())
 	}
 }
 
@@ -90,10 +81,8 @@ func TestAReconnectOpensTheTabsWaitingForTheMachine(t *testing.T) {
 	}
 }
 
-// The document and the window's own save describe the same tab: a
-// restart rebuilds the tab from the save before the document is read,
-// and opening the entry again would be a second window onto the same
-// screens.
+// Reconciling / connecting a source with panes already restored must not
+// duplicate those streaming terminals.
 func TestADocumentEntryDoesNotDuplicateARestoredTab(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
@@ -102,68 +91,52 @@ func TestADocumentEntryDoesNotDuplicateARestoredTab(t *testing.T) {
 		{Address: "box-01/t2", State: "live", CreatedMS: 2},
 	}}
 	src := newHerdrSource(hc.Options{Machine: "box-01"}, core.conn(), &fakeHC{terms: core.terms})
-	l := docLayout()
-	qualifyLayoutTerminals(&l, "box-01")
-	src.layout = l
-	src.lver = 1
 	w.srcs.add(src)
 
-	// What rebuild makes of the saved tab: the document's two panes, no
-	// entry in the source yet.
-	root := &PaneNode{Dir: DirH, Percent: 50, Source: "box-01", Ch: [2]*PaneNode{
+	root := &PaneNode{Dir: DirH, Percent: 50, Ch: [2]*PaneNode{
 		{Leaf: &fakePane{title: "one", hc: "box-01/t1"}, Source: "box-01"},
 		{Leaf: &fakePane{title: "two", hc: "box-01/t2"}, Source: "box-01"},
 	}}
 	restored := &Tab{Root: root, Focused: firstLeaf(root), bounds: map[*PaneNode]ui.Rect{},
-		Space: spaceKey("box-01", "sp1")}
-	w.Tabs = append(w.Tabs, restored)
+		Space: w.curSpaceKey()}
+	w.Tabs = append(w.Tabs[:0], restored)
+	w.Activate(0)
 
-	w.enterSpace(spaceKey("box-01", "sp1"))
+	w.reconcileSourcePanes(src)
+	w.hcAdoptOnConnect(src, false)
 
-	if n := len(w.spaceTabs(spaceKey("box-01", "sp1"))); n != 1 {
-		t.Fatalf("the space holds %d tabs, want the one the save restored", n)
+	if n := len(w.Tabs); n != 1 {
+		t.Fatalf("tabs duplicated on reconnect: got %d, want 1", n)
 	}
-	ref := Ref{Source: "box-01", Group: "sp1", Entry: "tb1"}
-	if got := src.openTab(ref); got != restored {
-		t.Fatalf("the document's entry opened as %v, want the restored tab", got)
+	if !w.paneStreaming("box-01", "box-01/t1") || !w.paneStreaming("box-01", "box-01/t2") {
+		t.Fatal("restored source panes stopped streaming")
 	}
 }
 
-// A restored window showed a machine's space, but that space is only
-// known once the document is read: the strip lands there then, instead
-// of staying on this machine's default.
+// A restored workspace group and its saved herdr pane stay in that local
+// space when the source reconnects under Plan A.
 func TestARestoredSpaceLandsWhenTheDocumentArrives(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
+	sp := w.addOwnSpace("", "checkout")
+	w.setOwnSpaceColour("", sp.ID, "blue")
 	core := &realcloseCore{terms: []hc.Terminal{{Address: "box-01/t1", State: "live", CreatedMS: 1}}}
 	src := newHerdrSource(hc.Options{Machine: "box-01"}, core.conn(), &fakeHC{terms: core.terms})
-	l := docLayout()
-	qualifyLayoutTerminals(&l, "box-01")
-	src.layout = l
-	src.lver = 1
 	w.srcs.add(src)
-
-	// Apply could not resolve the space when it ran: the machine's
-	// document had not been read yet.
-	w.restoreSpace = spaceKey("box-01", "sp1")
-	w.useSpace(spaceKey("", localSpaceID))
-
-	oldBridge := hcBridgePane
-	t.Cleanup(func() { hcBridgePane = oldBridge })
-	hcBridgePane = func(ws *Workspace, opts hc.Options, addr string, cols, rows int) (PaneContent, error) {
-		return &fakePane{title: addr, hc: addr}, nil
-	}
-	w.hcSourceRefresh(src)
-
-	untilReal(t, "the strip to land in the restored space", func() bool {
-		w.drainWork()
-		return w.curSpaceKey() == spaceKey("box-01", "sp1")
+	w.Tabs = append(w.Tabs, &Tab{
+		Root:   &PaneNode{Leaf: &fakePane{title: "box-01/t1", hc: "box-01/t1"}, Source: "box-01"},
+		bounds: map[*PaneNode]ui.Rect{},
+		Space:  sp.Key,
 	})
-	if w.restoreSpace != "" {
-		t.Fatalf("the restored space is still pending: %q", w.restoreSpace)
+	w.useSpace(sp.Key)
+
+	w.hcSourceRefresh(src)
+	w.drainWork()
+	if w.curSpace().Name != "checkout" {
+		t.Fatalf("curSpace = %q, want checkout", w.curSpace().Name)
 	}
-	if n := len(w.spaceTabs(spaceKey("box-01", "sp1"))); n != 1 {
-		t.Fatalf("the restored space holds %d tabs, want the document's", n)
+	if n := len(w.spaceTabs(sp.Key)); n != 1 {
+		t.Fatalf("restored space holds %d tabs, want 1", n)
 	}
 }
 
@@ -275,15 +248,11 @@ func TestRestoreDoesNotOpenExtraDocTabs(t *testing.T) {
 	if len(w.Tabs) != 1 {
 		t.Fatalf("restored %d tabs, want ONLY 1 saved tab (extra doc tabs opened on restart)", len(w.Tabs))
 	}
-	if w.curSpaceKey() != spaceKey("box-01", "sp1") {
-		t.Fatalf("curSpaceKey = %q, want box-01/sp1", w.curSpaceKey())
+	if w.curSpaceKey() != spaceKey("", localSpaceID) {
+		t.Fatalf("curSpaceKey = %q, want default /main after legacy space migration", w.curSpaceKey())
 	}
 	if got := hcPaneAddr(w.Tabs[0].Focused.Leaf); got != "box-01/t1" {
 		t.Fatalf("restored pane = %q, want box-01/t1", got)
-	}
-	src := w.srcs.get("box-01").(*herdrSource)
-	if got := src.openTab(Ref{Source: "box-01", Group: "sp1", Entry: "tb1"}); got != w.Tabs[0] {
-		t.Fatalf("restored tab not bound in src.open: got=%v want=%v", got, w.Tabs[0])
 	}
 }
 

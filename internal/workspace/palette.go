@@ -13,6 +13,8 @@ import (
 	"gotta/internal/icons"
 	"gotta/internal/keymap"
 	"gotta/internal/settings"
+	"gotta/internal/shell"
+	"gotta/internal/sshconfig"
 	"gotta/internal/theme"
 )
 
@@ -406,6 +408,44 @@ func paletteItems(w *Workspace) []paletteItem {
 				settings.Current().Set(func(v *settings.Values) { tog.set(v, !tog.get(v)) })
 				w.paletteOpen = false
 			},
+		})
+	}
+	for _, sh := range shell.Available() {
+		sh := sh
+		items = append(items, paletteItem{
+			ID: "split-right:" + sh.ID, Title: i18n.T("gotta.palette.split_right_env", sh.Name),
+			run: func(w *Workspace) { _ = w.SplitShell(DirH, sh.ID); w.paletteOpen = false },
+		})
+		items = append(items, paletteItem{
+			ID: "split-down:" + sh.ID, Title: i18n.T("gotta.palette.split_down_env", sh.Name),
+			run: func(w *Workspace) { _ = w.SplitShell(DirV, sh.ID); w.paletteOpen = false },
+		})
+	}
+	for _, h := range sshconfig.Hosts(sshconfig.ConfigFile()) {
+		h := h
+		lbl := "ssh:" + h.Alias
+		items = append(items, paletteItem{
+			ID: "split-right:" + lbl, Title: i18n.T("gotta.palette.split_right_env", lbl),
+			run: func(w *Workspace) { _ = w.SplitSSH(DirH, h.Alias); w.paletteOpen = false },
+		})
+		items = append(items, paletteItem{
+			ID: "split-down:" + lbl, Title: i18n.T("gotta.palette.split_down_env", lbl),
+			run: func(w *Workspace) { _ = w.SplitSSH(DirV, h.Alias); w.paletteOpen = false },
+		})
+	}
+	for _, hs := range w.herdrSources() {
+		if hs.Status() != SourceOnline {
+			continue
+		}
+		hs := hs
+		lbl := i18n.T("gotta.split.herdr_item", hs.Name())
+		items = append(items, paletteItem{
+			ID: "split-right:hc:" + hs.Key(), Title: i18n.T("gotta.palette.split_right_env", lbl),
+			run: func(w *Workspace) { _ = w.SplitHerdrNew(DirH, hs.Key()); w.paletteOpen = false },
+		})
+		items = append(items, paletteItem{
+			ID: "split-down:hc:" + hs.Key(), Title: i18n.T("gotta.palette.split_down_env", lbl),
+			run: func(w *Workspace) { _ = w.SplitHerdrNew(DirV, hs.Key()); w.paletteOpen = false },
 		})
 	}
 	_ = v

@@ -16,7 +16,7 @@ func TestAGroupWearsItsOwnColour(t *testing.T) {
 	if sp.Color != "" {
 		t.Fatalf("a new group starts coloured: %q", sp.Color)
 	}
-	block := navTint(w.CurrentTheme().UI(), navLocal)
+	block := navDefaultTint()
 	if got := w.navGroupTint(block, *w.spaceOf(sp.Key)); got != block {
 		t.Fatalf("an uncoloured group = %v, want the block's %v", got, block)
 	}

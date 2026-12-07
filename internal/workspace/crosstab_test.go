@@ -50,10 +50,8 @@ func machineTwoTabs(t *testing.T) (*Workspace, *herdrSource, *realcloseCore, *Ta
 	return w, src, core, tb1, tb2
 }
 
-// A pane dragged from one of a machine's tabs onto a leaf of another
-// lands there: the drop is a move on that machine, so both tab
-// arrangements — the one that lost the pane and the one that gained it
-// — are what the document must carry afterwards.
+// A pane dragged from one tab onto a leaf of another moves cleanly without
+// killing its terminal or writing a remote DocNameHerdr document.
 func TestAPaneDraggedToAnotherTabOfTheMachine(t *testing.T) {
 	w, _, core, tb1, tb2 := machineTwoTabs(t)
 
@@ -67,30 +65,19 @@ func TestAPaneDraggedToAnotherTabOfTheMachine(t *testing.T) {
 	if len(got) != 2 || got[0] != "box-01/t2" || got[1] != "box-01/t3" {
 		t.Fatalf("the destination tab holds %v, want the moved pane beside t3", got)
 	}
-
-	untilReal(t, "both tab documents to carry the move", func() bool {
-		sp := core.lastDoc().SpaceOf("sp1")
-		if sp == nil || len(sp.Tabs) != 2 {
-			return false
-		}
-		a, b := sp.TabOf("tb1"), sp.TabOf("tb2")
-		return a != nil && b != nil && len(boxLeaves(a.Root)) == 1 && len(boxLeaves(b.Root)) == 2
-	})
-	sp := core.lastDoc().SpaceOf("sp1")
-	if got := boxLeaves(sp.TabOf("tb1").Root); len(got) != 1 || got[0] != "t1" {
-		t.Fatalf("the machine's tb1 holds %v, want t1", got)
+	if tb2.Root.Source != "" {
+		t.Fatalf("internal split node retained Source=%q, want empty", tb2.Root.Source)
 	}
-	if got := boxLeaves(sp.TabOf("tb2").Root); len(got) != 2 || got[0] != "t2" || got[1] != "t3" {
-		t.Fatalf("the machine's tb2 holds %v, want t2 beside t3", got)
+	if core.docCount() != 0 {
+		t.Fatalf("Plan A cross-tab drop wrote %d docs, want 0", core.docCount())
 	}
 	if k := core.kills(); len(k) != 0 {
 		t.Fatalf("a move killed %v; the pane changed tabs, it did not close", k)
 	}
 }
 
-// Releasing a pane on another of the machine's tab rows merges it
-// beside that tab's focused pane — the lone-pane gesture — and both
-// documents follow, so the merge survives the window.
+// Releasing a pane on another tab row merges it beside that tab's focused
+// pane without killing the terminal or writing DocNameHerdr.
 func TestAPaneDroppedOnAnotherTabRowJoinsIt(t *testing.T) {
 	w, _, core, tb1, tb2 := machineTwoTabs(t)
 
@@ -102,63 +89,68 @@ func TestAPaneDroppedOnAnotherTabRowJoinsIt(t *testing.T) {
 	if got := leafTitles(tb2); len(got) != 2 {
 		t.Fatalf("the tab it was dropped on holds %v, want both panes", got)
 	}
-	untilReal(t, "the joined arrangement to land in the document", func() bool {
-		sp := core.lastDoc().SpaceOf("sp1")
-		if sp == nil || len(sp.Tabs) != 2 {
-			return false
-		}
-		return len(boxLeaves(sp.TabOf("tb1").Root)) == 1 && len(boxLeaves(sp.TabOf("tb2").Root)) == 2
-	})
+	if tb2.Root.Source != "" {
+		t.Fatalf("internal split node retained Source=%q, want empty", tb2.Root.Source)
+	}
+	if core.docCount() != 0 {
+		t.Fatalf("Plan A movePaneToTab wrote %d docs, want 0", core.docCount())
+	}
 	if k := core.kills(); len(k) != 0 {
 		t.Fatalf("joining a tab killed %v", k)
 	}
 }
 
-// A pane of a machine does not join an ordinary tab: that tab writes
-// no document, so the pane would leave the arrangement that keeps it
-// and land where nothing records it — the next launch would not know
-// it moved.
+// Under Workspace-First, a herdr pane can join a local tab to form a mixed split.
 func TestAMachinesPaneDoesNotJoinALocalTab(t *testing.T) {
 	w, _, core, tb1, _ := machineTwoTabs(t)
-	local := &Tab{bounds: map[*PaneNode]ui.Rect{}}
+	local := &Tab{Root: &PaneNode{Leaf: &fakePane{title: "pwsh"}}, bounds: map[*PaneNode]ui.Rect{}}
+	local.Focused = local.Root
 	w.Tabs = append(w.Tabs, local)
 
 	w.movePaneToTab(tb1.Leaves()[1], local)
 
-	if got := leafTitles(tb1); len(got) != 2 {
-		t.Fatalf("the machine's tab lost a pane to a local one: %v", got)
+	if got := leafTitles(tb1); len(got) != 1 || got[0] != "box-01/t1" {
+		t.Fatalf("source tab holds %v, want t1 alone", got)
 	}
-	if n := len(local.Leaves()); n != 0 {
-		t.Fatalf("a local tab took %d of the machine's panes", n)
+	if got := leafTitles(local); len(got) != 2 || got[0] != "pwsh" || got[1] != "box-01/t2" {
+		t.Fatalf("local tab holds %v, want [pwsh box-01/t2]", got)
 	}
-	if core.docCount() != 0 {
-		t.Fatal("a refused drag still wrote the machine's document")
+	if local.Root.Source != "" {
+		t.Fatalf("mixed split parent retained Source=%q", local.Root.Source)
+	}
+	if k := core.kills(); len(k) != 0 || core.docCount() != 0 {
+		t.Fatalf("kills=%v docs=%d", k, core.docCount())
 	}
 }
 
-// Nor does it join a tab of another machine: that tab's document would
-// then name a terminal its core does not have.
+// Under Workspace-First, a pane from one herdr core can join a pane from
+// another core in the same tab.
 func TestAMachinesPaneDoesNotJoinAnotherMachine(t *testing.T) {
 	w, _, core, tb1, _ := machineTwoTabs(t)
-	other := &Tab{bounds: map[*PaneNode]ui.Rect{}, Space: spaceKey("box-02", "sp1")}
+	other := &Tab{
+		Root:   &PaneNode{Source: "box-02", Leaf: &fakePane{title: "box-02/t1", hc: "box-02/t1"}},
+		bounds: map[*PaneNode]ui.Rect{},
+	}
+	other.Focused = other.Root
 	w.Tabs = append(w.Tabs, other)
 
 	w.movePaneToTab(tb1.Leaves()[1], other)
 
-	if got := leafTitles(tb1); len(got) != 2 {
-		t.Fatalf("the machine's tab lost a pane to another machine: %v", got)
+	if got := leafTitles(tb1); len(got) != 1 || got[0] != "box-01/t1" {
+		t.Fatalf("source tab holds %v, want [box-01/t1]", got)
 	}
-	if n := len(other.Leaves()); n != 0 {
-		t.Fatalf("another machine's tab took %d panes", n)
+	if got := leafTitles(other); len(got) != 2 || got[0] != "box-02/t1" || got[1] != "box-01/t2" {
+		t.Fatalf("other tab holds %v, want [box-02/t1 box-01/t2]", got)
 	}
-	if core.docCount() != 0 {
-		t.Fatal("a refused drag still wrote a document")
+	if other.Root.Source != "" {
+		t.Fatalf("cross-core split parent retained Source=%q", other.Root.Source)
+	}
+	if k := core.kills(); len(k) != 0 || core.docCount() != 0 {
+		t.Fatalf("kills=%v docs=%d", k, core.docCount())
 	}
 }
 
-// And a local shell does not join a machine's tab: the arrangement
-// cannot record a pane the machine's document has no terminal for, so
-// the tab would silently drop it on the next write.
+// Under Workspace-First, a local shell pane can join a herdr tab to form a mixed split.
 func TestALocalPaneDoesNotJoinAMachinesTab(t *testing.T) {
 	w, _, _, _, tb2 := machineTwoTabs(t)
 	local := &Tab{bounds: map[*PaneNode]ui.Rect{}, Root: &PaneNode{Leaf: &fakePane{title: "pwsh"}}}
@@ -167,23 +159,20 @@ func TestALocalPaneDoesNotJoinAMachinesTab(t *testing.T) {
 
 	w.movePaneToTab(local.Root, tb2)
 
-	if got := leafTitles(tb2); len(got) != 1 || got[0] != "box-01/t3" {
-		t.Fatalf("the machine's tab holds %v, want its own pane alone", got)
+	if got := leafTitles(tb2); len(got) != 2 || got[0] != "box-01/t3" || got[1] != "pwsh" {
+		t.Fatalf("herdr tab holds %v, want [box-01/t3 pwsh]", got)
 	}
-	if local.Root == nil || len(local.Leaves()) != 1 {
-		t.Fatal("the local pane left its tab")
+	if tb2.Root.Source != "" {
+		t.Fatalf("mixed split parent retained Source=%q", tb2.Root.Source)
 	}
 }
 
-// A pane dropped on one of the machine's tabs that the document has
-// not arranged yet — one started in this window — gets both written:
-// the tab gains the entry it was missing, so the pane that joined it
-// has somewhere to come back from.
+// A pane dropped on another pane tab merges smoothly without DocNameHerdr writes.
 func TestJoiningAHandMadeTabGivesItADocumentEntry(t *testing.T) {
-	w, src, core, tb1, _ := machineTwoTabs(t)
+	w, _, core, tb1, _ := machineTwoTabs(t)
 	hand := &Tab{
 		Root:   &PaneNode{Source: "box-01", Leaf: &fakePane{title: "box-01/t9", hc: "box-01/t9"}},
-		Space:  spaceKey("box-01", "sp1"),
+		Space:  w.curSpaceKey(),
 		bounds: map[*PaneNode]ui.Rect{},
 	}
 	hand.Focused = hand.Root
@@ -191,34 +180,22 @@ func TestJoiningAHandMadeTabGivesItADocumentEntry(t *testing.T) {
 
 	w.movePaneToTab(tb1.Leaves()[1], hand)
 
-	if _, ok := src.refOf(hand); !ok {
-		t.Fatal("the tab the pane joined still has no document entry")
+	if got := leafTitles(hand); len(got) != 2 || got[0] != "box-01/t9" || got[1] != "box-01/t2" {
+		t.Fatalf("joined tab holds %v, want [box-01/t9 box-01/t2]", got)
 	}
-	untilReal(t, "the joined tab to land in the document", func() bool {
-		sp := core.lastDoc().SpaceOf("sp1")
-		if sp == nil {
-			return false
-		}
-		for _, tb := range sp.Tabs {
-			got := boxLeaves(tb.Root)
-			if len(got) == 2 && got[0] == "t9" && got[1] == "t2" {
-				return true
-			}
-		}
-		return false
-	})
+	if hand.Root.Source != "" || core.docCount() != 0 {
+		t.Fatalf("root.Source=%q docs=%d, want clean local split", hand.Root.Source, core.docCount())
+	}
 	if k := core.kills(); len(k) != 0 {
 		t.Fatalf("a move killed %v", k)
 	}
 }
 
-// A pane dropped on another of the machine's space rows becomes a tab
-// of that space — and, since the machine's spaces are its document,
-// the pane's new tab is an entry there: the space it landed in holds
-// the terminal, the tab it left no longer does, and nothing was ended.
+// Dragging a pane onto another workspace group promotes it into a tab of that
+// group without killing its terminal or writing a remote document.
 func TestAPaneDraggedToAnotherSpaceGetsItsTabInTheDocument(t *testing.T) {
-	w, src, core, tb1, _ := machineTwoTabs(t)
-	sp := WSpace{Key: spaceKey("box-01", "sp2"), Source: "box-01", ID: "sp2", Name: "review"}
+	w, _, core, tb1, _ := machineTwoTabs(t)
+	sp := w.addOwnSpace("", "review")
 
 	w.movePaneToSpace(tb1.Leaves()[1], sp)
 
@@ -231,25 +208,11 @@ func TestAPaneDraggedToAnotherSpaceGetsItsTabInTheDocument(t *testing.T) {
 			moved = t2
 		}
 	}
-	if moved == nil || len(moved.Leaves()) != 1 {
-		t.Fatalf("the space holds %v, want the dragged pane in a tab of it", moved)
+	if moved == nil || len(moved.Leaves()) != 1 || hcPaneAddr(moved.Leaves()[0].Leaf) != "box-01/t2" {
+		t.Fatalf("the space holds %v, want box-01/t2 in a tab of it", moved)
 	}
-	if _, ok := src.refOf(moved); !ok {
-		t.Fatal("the new tab has no entry in the document")
-	}
-
-	untilReal(t, "the new tab to land in the document", func() bool {
-		l := core.lastDoc()
-		s1, s2 := l.SpaceOf("sp1"), l.SpaceOf("sp2")
-		return s1 != nil && s2 != nil && len(s2.Tabs) == 1 &&
-			s1.TabOf("tb1") != nil && len(boxLeaves(s1.TabOf("tb1").Root)) == 1
-	})
-	l := core.lastDoc()
-	if got := boxLeaves(l.SpaceOf("sp1").TabOf("tb1").Root); len(got) != 1 || got[0] != "t1" {
-		t.Fatalf("the machine's tb1 holds %v, want t1", got)
-	}
-	if got := boxLeaves(l.SpaceOf("sp2").Tabs[0].Root); len(got) != 1 || got[0] != "t2" {
-		t.Fatalf("the machine's new tab holds %v, want t2", got)
+	if core.docCount() != 0 {
+		t.Fatalf("Plan A movePaneToSpace wrote %d docs, want 0", core.docCount())
 	}
 	if k := core.kills(); len(k) != 0 {
 		t.Fatalf("a move killed %v", k)

@@ -378,19 +378,17 @@ func (s *herdrSource) flushPendingWith(c *hc.Conn) {
 	}
 }
 
-// loadAndFlushWith reads the layout document off the UI thread using c and
-// flushes any queued closes right after a successful read.
+// loadAndFlushWith flushes any queued remote closes off the UI thread when
+// a connection comes up (Plan A leaves layout state in Gotta's workspace.json).
 func (s *herdrSource) loadAndFlushWith(ctx context.Context, c *hc.Conn) error {
 	if s == nil || c == nil {
 		return nil
 	}
-	lctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-	defer cancel()
-	err := s.refreshWithConn(lctx, c)
-	if err == nil {
-		s.flushPendingWith(c)
-	}
-	return err
+	s.flushPendingWith(c)
+	s.mu.Lock()
+	s.loaded = true
+	s.mu.Unlock()
+	return nil
 }
 
 // RemoveTabDoc takes a tab out of the machine's document. A close is
@@ -1692,67 +1690,88 @@ func (w *Workspace) hcSourceUp(opts hc.Options, c *hc.Conn, sub hcSource) *herdr
 	return src
 }
 
-// hcLoadLayout reads a machine's layout now, so the client opens the
-// arrangement herdr keeps rather than guessing one from the terminals.
-// The read is one small document; waiting for it here is what makes the
-// machine's spaces and panes show up as herdr-app shows them.
+// hcLoadLayout flushes any pending kills queued while offline; under Plan A
+// Gotta's own workspace state is the single layout truth.
 func (w *Workspace) hcLoadLayout(src *herdrSource) {
 	if src == nil {
 		return
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
-	defer cancel()
-	if err := src.Refresh(ctx); err == nil {
-		// The document just landed: now is the one point where the
-		// version in hand is current, so closes a lost link queued get
-		// performed before any space opens the tabs they forgot.
-		src.flushPending()
-	}
+	src.flushPending()
 }
 
-// hcSourceRefresh reads a machine's layout in the background and lets the
-// sidebar know: a space list that arrives a moment after the connection
-// is better than a window that waits for it.
+// hcSourceRefresh reconciles source-backed panes and agent state after a
+// link update without reading a remote layout document.
 func (w *Workspace) hcSourceRefresh(src *herdrSource) {
 	if src == nil {
 		return
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		err := src.Refresh(ctx)
-		if err == nil {
-			// A reconnect is where closes queued while the link was
-			// down finally reach the machine, before the post below
-			// opens tabs from the fresh document.
-			src.flushPending()
+	w.healTabSpaces()
+	w.bindRestoredTabs(src)
+	w.reconcileSourcePanes(src)
+	w.triggerAgentPoll()
+	w.changed()
+}
+
+// herdrSources returns every herdr source known to this window (online,
+// connecting, or offline) in registry order.
+func (w *Workspace) herdrSources() []*herdrSource {
+	var out []*herdrSource
+	for _, s := range w.srcs.all() {
+		if hs, ok := s.(*herdrSource); ok && hs != nil {
+			out = append(out, hs)
 		}
-		w.post(func() {
-			if err != nil {
-				w.srcErr = err.Error()
-			} else if w.srcErr != "" {
-				w.srcErr = ""
+	}
+	return out
+}
+
+// hasPaneForSource reports whether any leaf across w.Tabs streams from sourceKey.
+func (w *Workspace) hasPaneForSource(sourceKey string) bool {
+	if sourceKey == "" {
+		return false
+	}
+	for _, t := range w.Tabs {
+		if t == nil {
+			continue
+		}
+		for _, n := range t.Leaves() {
+			if n.Source == sourceKey {
+				return true
 			}
-			w.healTabSpaces()
-			w.bindRestoredTabs(src)
-			// A restored window's own space was unknown until this read:
-			// it lands there now.
-			if key := w.restoreSpace; key != "" {
-				switch {
-				case w.spaceOf(key) != nil:
-					w.restoreSpace = ""
-					if len(w.spaceTabs(key)) > 0 {
-						w.useSpace(key)
-					} else {
-						w.enterSpace(key)
-					}
-				case err == nil && machineOfSpace(key) == src.key:
-					// This machine's document answered and no longer has
-					// the space: there is nowhere to land.
-					w.restoreSpace = ""
-				}
-			}
-			w.changed()
-		})
-	}()
+		}
+	}
+	return false
+}
+
+// unmountedSourceTerms lists live terminals reported by src that are not
+// currently mounted in any leaf of this workspace.
+func (w *Workspace) unmountedSourceTerms(src *herdrSource) []hc.Terminal {
+	if src == nil {
+		return nil
+	}
+	var out []hc.Terminal
+	for _, term := range src.terms() {
+		if term.State != "live" || w.paneStreaming(src.Key(), term.Address) {
+			continue
+		}
+		out = append(out, term)
+	}
+	return out
+}
+
+// disconnectSource drops src from this workspace and closes its link without
+// killing any terminals running on the remote core.
+func (w *Workspace) disconnectSource(src *herdrSource) {
+	if src == nil {
+		return
+	}
+	key, name := src.Key(), src.Name()
+	w.srcs.drop(key)
+	_ = src.Close()
+	if w.outlineFold != nil {
+		delete(w.outlineFold, "tray-orphans:"+key)
+	}
+	if strings.HasPrefix(w.srcErr, name+":") || strings.HasPrefix(w.srcErr, key+":") {
+		w.srcErr = ""
+	}
+	w.changed()
 }

@@ -62,8 +62,11 @@ func tabSourceKeys(n *NodeState) []string {
 	if n == nil {
 		return nil
 	}
-	if n.Source != "" {
-		return []string{n.Source}
+	if n.Ch[0] == nil && n.Ch[1] == nil {
+		if n.Source != "" {
+			return []string{n.Source}
+		}
+		return nil
 	}
 	var out []string
 	for _, ch := range n.Ch {
@@ -154,30 +157,10 @@ func (w *Workspace) restoreSource(ss SourceState) {
 				}
 				src.endDial()
 				src = w.hcSourceUp(dial, c, sub)
-				if c == nil {
-					w.hcLoadLayout(src)
-				}
-				w.healTabSpaces()
-				w.bindRestoredTabs(src)
 				w.hcWireSource(src)
 				w.reconcileSourcePanes(src)
-				if key := w.restoreSpace; key != "" {
-					switch {
-					case w.spaceOf(key) != nil:
-						w.restoreSpace = ""
-						if w.restoreLegacyHC && len(w.spaceTabs(key)) == 0 {
-							w.enterSpace(key)
-						} else {
-							w.useSpace(key)
-						}
-					case machineOfSpace(key) == src.key:
-						w.restoreSpace = ""
-						if w.curSpace().Source != src.key {
-							if sps := w.sourceSpaces(src); len(sps) > 0 {
-								w.useSpace(sps[0].Key)
-							}
-						}
-					}
+				if w.restoreLegacyHC && !w.hasPaneForSource(src.Key()) {
+					w.hcAdoptOnConnect(src, false)
 				}
 				w.changed()
 			})
@@ -242,5 +225,8 @@ func (w *Workspace) openHeld() {
 		w.Tabs = append(w.Tabs, t)
 	}
 	w.fixActive()
+	if w.Active == -1 && len(w.Tabs) > 0 {
+		w.Activate(len(w.Tabs) - 1)
+	}
 	w.changed()
 }

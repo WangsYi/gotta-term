@@ -3,7 +3,6 @@ package workspace
 import (
 	"context"
 	"fmt"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -134,20 +133,16 @@ func machineReady(t *testing.T) (*Workspace, *herdrSource, *realcloseCore, *Tab)
 	return w, src, core, tb
 }
 
-// Closing a tab of a machine's space is a real close: the terminals
-// end on the machine, and the document forgets the tab — otherwise the
-// killed terminals would come back as repair panes at the next open.
+// Closing a tab containing herdr leaves ends their terminals cleanly under
+// Plan A without writing DocNameHerdr.
 func TestClosingAMachinesTabEndsItsTerminals(t *testing.T) {
-	w, src, core, tb := machineReady(t)
+	w, _, core, tb := machineReady(t)
 
 	w.CloseTab(indexOfTab(w.Tabs, tb))
 
-	untilReal(t, "the terminals to end and the document to drop the tab", func() bool {
-		k := core.kills()
-		return len(k) == 2 && len(core.lastDoc().Spaces) == 1 && len(core.lastDoc().Spaces[0].Tabs) == 0
+	untilReal(t, "the terminals to end", func() bool {
+		return len(core.kills()) == 2
 	})
-	// The two kills run beside the UI loop, so the order they land in
-	// is the scheduler's; the set is what the close owes.
 	got := core.kills()
 	if len(got) != 2 {
 		t.Fatalf("killed %v, want both of the tab's terminals", got)
@@ -156,28 +151,23 @@ func TestClosingAMachinesTabEndsItsTerminals(t *testing.T) {
 	if !killed["box-01/t1"] || !killed["box-01/t2"] {
 		t.Fatalf("killed %v, want both of the tab's terminals", got)
 	}
-	if _, ok := src.refOf(tb); ok {
-		t.Fatal("the source still remembers the tab the document dropped")
-	}
-	if sp := src.layoutOf().SpaceOf("sp1"); sp == nil || len(sp.Tabs) != 0 {
-		t.Fatalf("the in-memory layout kept the tab: %+v", src.layoutOf())
+	if core.docCount() != 0 {
+		t.Fatalf("Plan A close wrote %d docs, want 0", core.docCount())
 	}
 }
 
-// Closing one pane of a machine's tab ends that one terminal and
-// writes the arrangement that lost the leaf back to the document; the
-// pane that stays keeps streaming.
+// Closing one pane ends only that pane's herdr terminal while keeping the
+// remaining pane streaming, without remote DocNameHerdr writes.
 func TestClosingOnePaneKeepsTheRestAndWritesTheDoc(t *testing.T) {
-	w, src, core, tb := machineReady(t)
+	w, _, core, tb := machineReady(t)
 
 	closing := tb.Leaves()[0]
 	staying := tb.Leaves()[1]
 	stayAddr := hcPaneAddr(staying.Leaf)
 	w.requestClosePane(tb, closing)
 
-	untilReal(t, "the terminal to end and the doc to lose a leaf", func() bool {
-		return len(core.kills()) == 1 && strings.Contains(fmt.Sprint(core.docCount() > 0), "true") &&
-			len(core.lastDoc().Spaces[0].Tabs) == 1
+	untilReal(t, "the terminal to end", func() bool {
+		return len(core.kills()) == 1
 	})
 	if got := core.kills(); len(got) != 1 || got[0] != "box-01/t1" {
 		t.Fatalf("killed %v, want the closed pane's terminal alone", got)
@@ -185,38 +175,31 @@ func TestClosingOnePaneKeepsTheRestAndWritesTheDoc(t *testing.T) {
 	if len(tb.Leaves()) != 1 || hcPaneAddr(tb.Leaves()[0].Leaf) != stayAddr {
 		t.Fatalf("the tab holds %v, want the pane that stayed", leafTitles(tb))
 	}
-	root := core.lastDoc().Spaces[0].Tabs[0].Root
-	if root == nil || root.Type != "block" || root.Content.Terminal != "t2" {
-		t.Fatalf("the document's tab is now %+v, want one block on t2", root)
+	if core.docCount() != 0 {
+		t.Fatalf("Plan A pane close wrote %d docs, want 0", core.docCount())
 	}
-	_ = src
 }
 
-// A drag that rearranges a machine's tab is a change on that machine:
-// the document must carry it, or the next launch restores the old
-// shape and the drag never happened.
+// Moving a pane rearranges the local split tree cleanly with zero kills and
+// zero remote document writes.
 func TestADraggedPaneRewritesTheArrangement(t *testing.T) {
-	w, src, core, tb := machineReady(t)
+	w, _, core, tb := machineReady(t)
 
-	// The second pane moves left of the first, as a vertical split:
-	// the row the document wrote becomes a column.
 	one, two := tb.Leaves()[0], tb.Leaves()[1]
 	tb.MovePaneTo(w, two, one, DirV, false)
 
-	untilReal(t, "the arrangement to land in the document", func() bool {
-		sp := core.lastDoc().SpaceOf("sp1")
-		return sp != nil && len(sp.Tabs) == 1 && sp.Tabs[0].Root != nil && sp.Tabs[0].Root.Type == "column"
-	})
-	root := core.lastDoc().Spaces[0].Tabs[0].Root
-	got := boxLeaves(root)
-	if len(got) != 2 || got[0] != "t2" || got[1] != "t1" {
-		t.Fatalf("the document's tab holds %v, want t2 over t1", got)
+	if tb.Root.Dir != DirV || tb.Root.Source != "" {
+		t.Fatalf("root = {dir:%d source:%q}, want DirV and empty Source", tb.Root.Dir, tb.Root.Source)
+	}
+	got := leafTitles(tb)
+	if len(got) != 2 || got[0] != "box-01/t2" || got[1] != "box-01/t1" {
+		t.Fatalf("the tab holds %v, want t2 over t1", got)
 	}
 	if k := core.kills(); len(k) != 0 {
 		t.Fatalf("a drag killed %v; a moved pane is not a closed one", k)
 	}
-	if sp := src.layoutOf().SpaceOf("sp1"); sp == nil || len(sp.Tabs) != 1 || sp.Tabs[0].Root.Type != "column" {
-		t.Fatal("the in-memory layout did not follow the write")
+	if core.docCount() != 0 {
+		t.Fatalf("Plan A pane drag wrote %d docs, want 0", core.docCount())
 	}
 }
 
@@ -236,20 +219,26 @@ func TestAPaneExitAfterTheTabClosedDoesNotKillAgain(t *testing.T) {
 	}
 }
 
-// Closing a machine's space closes its tabs for real and the document
-// drops the space with them.
+// Closing a user workspace group closes its tabs for real and kills every
+// herdr terminal held by its leaves without touching DocNameHerdr.
 func TestClosingAMachinesSpaceDropsItFromTheDocument(t *testing.T) {
-	w, _, core, _ := machineReady(t)
+	w, _, core, tb := machineReady(t)
+	sp := w.addOwnSpace("", "checkout")
+	tb.Space = sp.Key
+	w.useSpace(sp.Key)
 
-	w.closeSourceSpace(WSpace{Key: spaceKey("box-01", "sp1"), Source: "box-01", ID: "sp1", Name: "checkout"})
+	w.closeOwnSpace(sp)
 
-	for i := 0; i < 400 && (len(core.kills()) < 2 || core.docCount() < 1); i++ {
+	for i := 0; i < 400 && len(core.kills()) < 2; i++ {
 		time.Sleep(5 * time.Millisecond)
 	}
 	if k := core.kills(); len(k) != 2 {
 		t.Fatalf("killed %v, want both terminals of the space's tab", k)
 	}
-	if n := len(w.spaceTabs(spaceKey("box-01", "sp1"))); n != 0 {
+	if docs := core.docCount(); docs != 0 {
+		t.Fatalf("Plan A close wrote %d DocNameHerdr docs, want 0", docs)
+	}
+	if n := len(w.spaceTabs(sp.Key)); n != 0 {
 		t.Fatalf("the space still holds %d tabs, want them closed", n)
 	}
 }

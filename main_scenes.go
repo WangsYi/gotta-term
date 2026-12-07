@@ -150,6 +150,21 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 				fmt.Printf("  Split: %v\n", err)
 			}
 		}
+	case strings.HasPrefix(a, "splitshell:"):
+		dir, sh := sceneSplitArg(strings.TrimPrefix(a, "splitshell:"))
+		if err := ws.SplitShell(dir, sh); err != nil {
+			fmt.Printf("  SplitShell: %v\n", err)
+		}
+	case strings.HasPrefix(a, "splitssh:"):
+		dir, host := sceneSplitArg(strings.TrimPrefix(a, "splitssh:"))
+		if err := ws.SplitSSH(dir, host); err != nil {
+			fmt.Printf("  SplitSSH: %v\n", err)
+		}
+	case strings.HasPrefix(a, "splitherdr:"):
+		dir, key := sceneSplitArg(strings.TrimPrefix(a, "splitherdr:"))
+		if err := ws.SplitHerdrNew(dir, key); err != nil {
+			fmt.Printf("  SplitHerdrNew: %v\n", err)
+		}
 	case strings.HasPrefix(a, "group:"):
 		// A coloured group with the active tab in it: group:<name>[:<colour>].
 		// The navigator's Edge-style drawers, put on screen without a
@@ -384,4 +399,18 @@ func applySceneKV(v *settings.Values, k, val string) {
 	case "language":
 		v.Language = val
 	}
+}
+
+func sceneSplitArg(rest string) (int, string) {
+	switch {
+	case strings.HasPrefix(rest, "v:"):
+		return workspace.DirV, strings.TrimPrefix(rest, "v:")
+	case strings.HasPrefix(rest, "down:"):
+		return workspace.DirV, strings.TrimPrefix(rest, "down:")
+	case strings.HasPrefix(rest, "h:"):
+		return workspace.DirH, strings.TrimPrefix(rest, "h:")
+	case strings.HasPrefix(rest, "right:"):
+		return workspace.DirH, strings.TrimPrefix(rest, "right:")
+	}
+	return workspace.DirH, rest
 }

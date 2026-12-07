@@ -1,7 +1,6 @@
 package workspace
 
 import (
-	"strings"
 	"testing"
 
 	"gotta/internal/hc"
@@ -30,19 +29,20 @@ func TestDropTabJoinsAnotherSpace(t *testing.T) {
 	}
 }
 
-// A tab of one machine refuses a space of another: a local shell has no
-// place in a remote space, and the sidebar says so instead of moving it.
+// Under Workspace-First, dropping a local tab onto any user-made space moves
+// it there cleanly without cross-machine errors.
 func TestDropTabRefusesAnotherMachine(t *testing.T) {
 	w := newWS(t)
-	foreign := WSpace{Key: "ssh:box/main", Source: "ssh:box", ID: "main", Name: "box"}
+	box := w.addOwnSpace("", "box")
+	w.useSpace(spaceKey("", localSpaceID))
 
-	w.dropTabOnSpace(0, foreign)
+	w.dropTabOnSpace(0, box)
 
-	if w.srcErr == "" {
-		t.Fatal("the cross-machine drop kept quiet")
+	if w.srcErr != "" {
+		t.Fatalf("unexpected drop error: %s", w.srcErr)
 	}
-	if w.tabSpace(w.Tabs[0]) == foreign.Key {
-		t.Fatal("the tab moved onto another machine's space")
+	if w.tabSpace(w.Tabs[0]) != box.Key {
+		t.Fatalf("tab space = %q, want %q", w.tabSpace(w.Tabs[0]), box.Key)
 	}
 }
 
@@ -110,36 +110,30 @@ func TestTabMachineReadsTheSpaceKey(t *testing.T) {
 	}
 }
 
-// A machine shows its spaces only while the window holds tabs of it:
-// the ssh list on file is a phone book, not a presence list.
+// Spaces are unbound from machines: setting legacy space keys or adding a
+// herdr source creates no per-machine WSpace copies.
 func TestSpacesListOnlyMachinesInUse(t *testing.T) {
 	w := newWS(t)
 	w.Tabs[0].Space = "ssh:box/main"
 
 	machines := spaceMachines(w.allSpaces())
-	if len(machines) != 2 || machines[0] != "" || machines[1] != "ssh:box" {
-		t.Fatalf("spaces list machines %v, want this machine and ssh:box", machines)
-	}
-
-	// The tab (and with it the session) gone, the machine goes too.
-	w.Tabs[0].Space = ""
-	machines = spaceMachines(w.allSpaces())
 	if len(machines) != 1 || machines[0] != "" {
-		t.Fatalf("spaces list machines %v, want only this machine", machines)
+		t.Fatalf("spaces list machines %v, want single unbound workspace", machines)
+	}
+	_ = w.addOwnSpace("", "work")
+	if got := len(w.allSpaces()); got != 2 {
+		t.Fatalf("allSpaces = %d, want default + work", got)
 	}
 }
 
-// A herdr connection through a hop (its key reads wsl:… or ssh:…)
-// answers for its machine: the tabs it opened do not list the machine
-// a second time as an ordinary one.
 func TestSpacesSkipMachinesAHerdrConnectionAnswers(t *testing.T) {
 	w := newWS(t)
 	w.srcs.add(newHerdrSource(hc.Options{Wsl: "Ubuntu"}, nil, nil))
-	w.Tabs[0].Space = "wsl:Ubuntu/ab12" // a tab the herdr source opened
+	w.Tabs[0].Space = "wsl:Ubuntu/ab12"
 
 	machines := spaceMachines(w.allSpaces())
-	if n := strings.Count(strings.Join(machines, ","), "wsl:Ubuntu"); n != 1 {
-		t.Fatalf("wsl:Ubuntu listed %d times (%v), want once as the herdr connection", n, machines)
+	if len(machines) != 1 || machines[0] != "" {
+		t.Fatalf("spaces list machines %v, want unbound local spaces only", machines)
 	}
 }
 

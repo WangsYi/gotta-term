@@ -6,107 +6,45 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"gotta/internal/editorpane"
 	"gotta/internal/fonts"
 	"gotta/internal/hc"
 	"gotta/internal/i18n"
+	"gotta/internal/icons"
 	"gotta/internal/termview"
 )
 
-// The navigator is four blocks, one per kind of machine a window talks
-// to, and the block's own colour is what says which: 本机 for this
-// machine's own shells, WSL for WSL distros, HERDR for the machines
-// reached through a herdr core, SSH for the hosts a plain ssh process
-// serves.
-//
-// Inside a block the tree is always the same three levels — 空间, tab,
-// pane — and nothing is drawn with icons any more. A row's background
-// carries the block's colour at a weight that says how deep the row
-// sits, the row on screen takes a heavier wash of the same colour, and a
-// pane whose program is an agent is washed with its state's colour
-// instead. Colour, not glyphs, is what a person reads here.
+// Weights and step geometry for the Workspace-First 1–2 level navigator tree
+// and Connections tray.
 const (
-	navLocal = iota
-	navWSL
-	navHerdr
-	navSSH
-)
+	navWBlock  = 0.015
+	navWBorder = 0.045
+	navWHead   = 0.04
+	navWSpace  = 0.015
+	navWTab    = 0.0
+	navWPane   = 0.0
+	navWActive = 0.14
+	navWHover  = 0.045
+	navWAgent  = 0.09
 
-var navBlockOrder = []int{navLocal, navWSL, navHerdr, navSSH}
-
-// The weights a row's background takes: strictly decreasing from block
-// head → machine → space → tab → pane so depth reads cleanly, while a
-// tinted border wraps the block card so the four environments stay
-// distinct at a glance. navWActive is added to a level's weight for the
-// row the window is showing, and navWHover for the one under the
-// pointer.
-const (
-	navWBlock   = 0.015
-	navWBorder  = 0.045
-	navWHead    = 0.04
-	navWMachine = 0.025
-	navWSpace   = 0.015
-	navWTab     = 0.0
-	navWPane    = 0.0
-	navWActive  = 0.14
-	navWHover   = 0.045
-	navWAgent   = 0.09
-)
-
-// Indentation per level, in DIP. With icons gone the indent is one of
-// the few things left saying "this pane belongs to that tab", so the
-// steps are wider than the old icon columns asked for.
-const (
 	navIndentSpace = 6.0
 	navStepMux     = 12.0
 
-	navRowHHead    = 28.0
-	navRowHMachine = 28.0
-	navRowHSpace   = 28.0
-	navRowHTab     = 26.0
-	navRowHPane    = 26.0
-	navRowHMux     = 24.0
+	navRowHHead  = 28.0
+	navRowHSpace = 28.0
+	navRowHTab   = 26.0
+	navRowHPane  = 26.0
+	navRowHMux   = 24.0
 )
 
-// The steps between levels are all navStepMux, so a pane's multiplexer
-// children advance the same distance as a tab advances from its space.
+func navDefaultTint() ui.Color { return ui.Hex("#8a94a2") }
+func navTrayTint() ui.Color    { return ui.Hex("#9b7ee0") }
 
-// navTint is a block's colour. Four hues far apart, and none of them a
-// colour an agent uses for its state (amber working, red blocked/error,
-// green done), so a row's tint says which world it lives in before its
-// text says anything about the program in it.
-func navTint(u *ui.Theme, kind int) ui.Color {
-	switch kind {
-	case navWSL:
-		return ui.Hex("#5b93e6") // cobalt blue: WSL distros
-	case navHerdr:
-		return ui.Hex("#9b7ee0") // violet: herdr core
-	case navSSH:
-		return ui.Hex("#43aba0") // teal-cyan: plain ssh hosts
-	}
-	return ui.Hex("#8a94a2") // cool slate: this machine
-}
-
-// navTitle is a block's name.
-func navTitle(kind int) string {
-	switch kind {
-	case navWSL:
-		return i18n.T("gotta.nav.wsl")
-	case navHerdr:
-		return i18n.T("gotta.nav.herdr")
-	case navSSH:
-		return i18n.T("gotta.nav.ssh")
-	}
-	return i18n.T("gotta.nav.local")
-}
-
-// navMachine is one machine's place in a block: what to call it, the
-// source behind it when it is a connection, and the spaces the navigator
-// lists under it.
-type navMachine struct {
-	key    string
-	name   string
-	src    Source
-	spaces []WSpace
+// navBadge is the compact environment capsule rendered on the right of a
+// tab or pane row.
+type navBadge struct {
+	label string
+	col   ui.Color
 }
 
 // navRowState is what a row's background is chosen from: the pointer over
@@ -117,10 +55,7 @@ type navRowState struct {
 }
 
 // navRowSpec is one tree row: the colour it wears, how far in it sits,
-// and what it does. prep gets the row before its children are built —
-// that is where a drop target goes, since a hit target must mount
-// whether or not anything is being dragged — and bg is asked after, with
-// what prep learned.
+// and what it does.
 type navRowSpec struct {
 	bg     func(st navRowState) ui.Color
 	indent float32
@@ -131,33 +66,18 @@ type navRowSpec struct {
 	tip    string
 	prep   func(row ui.Element, st *navRowState)
 	build  func(st navRowState)
-	// active marks the row the window is looking at; canActive says the
-	// row takes part in that highlight, and it keeps the bar mounted
-	// either way — element ids are positional, so a child that appeared
-	// only on focus would reshuffle its siblings' ids mid-gesture.
+	// active marks the row the window is looking at; canActive keeps the
+	// bar mounted even when inactive so positional element IDs stay stable.
 	active    bool
 	canActive bool
 	accent    ui.Color
 }
 
-// navActiveWash is how much harder the row a person is looking at is
-// tinted than its neighbours. The bar alone was too quiet at the sidebar's
-// width: with three levels of rows at low alpha, "which one is mine" came
-// back as "probably the middle one".
 const navActiveWash = 0.05
 
-// navRow draws one row of the tree: the row is the click target and
-// carries the background, and the fold glyph, the text and the hover
-// actions are its children. Hover is read before the children exist
-// because the actions take their room from the name — a row that asks
-// whether it is hovered after they appear answers "no", then "yes", for
-// as long as the pointer sits there.
+// navRow draws one row of the navigator tree, keeping trailing padding clear of
+// the scrollbar and measuring hover before building child controls.
 func navRow(c *ui.Context, s navRowSpec) {
-	// The panel's own scrollbar and the divider beside it both ride over
-	// the rows' right edge, so the last thing on a row keeps that much
-	// clear of it. Rows stay square because navBlock's Radius(7).Clip()
-	// rounds the card's outer corners; per-row radii pinch inward at
-	// every seam between adjacent rows.
 	row := ui.Row(c).FillWidth().Height(s.height).Padding(0, 6).PaddingEnd(18).Gap(6).
 		PaddingStart(s.indent).AlignItems(ui.Center)
 	if s.click != nil || s.dbl != nil {
@@ -171,8 +91,6 @@ func navRow(c *ui.Context, s navRowSpec) {
 		s.prep(row, &st)
 	}
 	st.hover = row.Hovered()
-	// mygo counts the presses: a double click renames, and the single
-	// click under it still selects.
 	dbl := s.dbl != nil && row.DoubleClicked()
 	row = row.Background(s.bg(st))
 	if s.click != nil {
@@ -186,9 +104,6 @@ func navRow(c *ui.Context, s navRowSpec) {
 	}
 	row.Children(func() {
 		if s.canActive {
-			// The bar is the unambiguous one: background weights can only
-			// be felt in comparison, a 3-DIP rule of the theme's own
-			// colour is read at a glance.
 			col := ui.Transparent
 			if s.active {
 				col = s.accent
@@ -203,286 +118,368 @@ func navRow(c *ui.Context, s navRowSpec) {
 	})
 }
 
-// navBlocks draws the whole tree. A block is skipped only when it has
-// nothing to be: no WSL distro, no herdr core connected and no ssh host
-// with a tab leaves no block, because an empty band would say less than
-// its absence. The one honest hint — the filter matched nothing anywhere
-// — goes at the bottom, once, rather than in every block.
+// navBlocks draws the top Connections tray (when herdr sources exist) followed
+// by the Workspaces section head and either a 1-level flat tab list or 2-level
+// Edge-style colored space groups.
 func (w *Workspace) navBlocks(c *ui.Context, u *ui.Theme) {
 	q := w.outlineQ()
-	filled := 0
-	for _, kind := range navBlockOrder {
-		if w.navBlock(c, u, kind, q) {
-			filled++
+	trayShown := w.navConnectionsTray(c, u, q)
+	vis := w.navVisibleSpaces(q)
+	tint := navDefaultTint()
+	flat := len(vis) == 1 && vis[0].ID == localSpaceID && vis[0].Color == ""
+	if len(vis) > 0 || q == "" {
+		wsKey := "section:workspaces"
+		wsOpen := w.foldOpen(wsKey, true)
+		totalTabs, totalPanes := 0, 0
+		for _, sp := range vis {
+			for _, idx := range w.spaceTabs(sp.Key) {
+				totalTabs++
+				if t := w.Tabs[idx]; t != nil {
+					totalPanes += len(t.Leaves())
+				}
+			}
+		}
+		chipCount := len(vis)
+		if flat {
+			chipCount = totalTabs
+		}
+		tip := ""
+		if len(vis) > 0 {
+			tip = i18n.T("gotta.nav.counts", len(vis), totalTabs, totalPanes)
+		}
+		ui.Box(c).FillWidth().Padding(4, 6, 0, 6).Children(func() {
+			ui.Box(c).FillWidth().Radius(6).Clip().Children(func() {
+				navRow(c, navRowSpec{
+					height: navRowHHead,
+					indent: 1,
+					tip:    tip,
+					bg: func(st navRowState) ui.Color {
+						if st.hover {
+							return tint.Alpha(navWHover)
+						}
+						return ui.Transparent
+					},
+					click: func() { w.toggleOutlineFold(wsKey, true) },
+					menu:  func(m *ui.Menu) { w.newSpaceOn(m, "", false) },
+					build: func(st navRowState) {
+						navCaret(c, u, wsOpen, func() { w.toggleOutlineFold(wsKey, true) })
+						ui.Text(c, i18n.T("gotta.nav.workspaces")).FontSize(fonts.Scale(fonts.SizeCaption)).
+							FontWeight(700).LetterSpacing(.4).TextColor(tint).SingleLine().Width(136)
+						ui.Spacer(c)
+						if st.hover {
+							navAction(c, u, "+", i18n.T("gotta.space.new_space"), func() {
+								w.promptNewSpace("")
+							})
+						} else if chipCount > 0 {
+							navCountChip(c, u, tint, chipCount, false, "")
+						}
+					},
+				})
+			})
+		})
+		if wsOpen && len(vis) > 0 {
+			if flat {
+				sp := vis[0]
+				spMatch := q == "" || outlineHit(q, sp.Name, sp.Folder)
+				ui.Box(c).FillWidth().Padding(3, 6).Children(func() {
+					ui.Column(c).FillWidth().Radius(7).Clip().
+						Background(tint.Alpha(navWBlock)).
+						Border(1, tint.Alpha(navWBorder)).
+						Children(func() {
+							for _, idx := range w.spaceTabs(sp.Key) {
+								if !spMatch && !w.navTabHit(idx, w.Tabs[idx], q) {
+									continue
+								}
+								subQ := q
+								if spMatch {
+									subQ = ""
+								}
+								w.navTab(c, u, tint, idx, subQ, navIndentSpace)
+							}
+						})
+				})
+			} else {
+				for _, sp := range vis {
+					spTint := w.navGroupTint(tint, sp)
+					ui.Box(c).FillWidth().Padding(3, 6).Children(func() {
+						ui.Column(c).FillWidth().Radius(7).Clip().
+							Background(spTint.Alpha(navWBlock)).
+							Border(1, spTint.Alpha(navWBorder)).
+							Children(func() {
+								w.navSpace(c, u, spTint, sp, navIndentSpace)
+							})
+					})
+				}
+			}
 		}
 	}
 	if w.srcErr != "" {
 		w.outlineHint(c, u, w.srcErr)
 		return
 	}
-	if q != "" && (filled == 0 || !w.navAnyHit(q)) {
+	if q != "" && !trayShown && !w.navAnyHit(q) {
 		w.outlineHint(c, u, i18n.T("gotta.outline.no_match"))
 	}
 }
 
-// navAnyHit reports whether the filter reaches anything at all.
-func (w *Workspace) navAnyHit(q string) bool {
-	for _, kind := range navBlockOrder {
-		for _, m := range w.navMachines(kind, "") {
-			if outlineHit(q, m.name) {
-				return true
-			}
-			for _, sp := range m.spaces {
-				if w.navSpaceHit(q, sp) {
-					return true
+// navConnectionsTray renders the collapsible top card for herdr cores (online,
+// connecting, or offline) plus expandable unmounted background terminals.
+func (w *Workspace) navConnectionsTray(c *ui.Context, u *ui.Theme, q string) bool {
+	srcs := w.herdrSources()
+	if len(srcs) == 0 {
+		return false
+	}
+	var show []*herdrSource
+	for _, src := range srcs {
+		hit := q == "" || outlineHit(q, src.Name(), src.Key())
+		if !hit {
+			for _, term := range w.unmountedSourceTerms(src) {
+				if outlineHit(q, term.DisplayName(), term.AgentName(), term.StatusMsg()) {
+					hit = true
+					break
 				}
+			}
+		}
+		if hit {
+			show = append(show, src)
+		}
+	}
+	if len(show) == 0 {
+		return false
+	}
+	tint := navTrayTint()
+	trayKey := "tray:connections"
+	folded := !w.foldOpen(trayKey, true)
+	ui.Box(c).FillWidth().Padding(3, 6).Children(func() {
+		ui.Column(c).FillWidth().Radius(7).Clip().
+			Background(tint.Alpha(navWBlock)).
+			Border(1, tint.Alpha(navWBorder)).
+			Children(func() {
+				navRow(c, navRowSpec{
+					height: navRowHHead,
+					bg:     func(navRowState) ui.Color { return tint.Alpha(navWHead) },
+					click:  func() { w.toggleOutlineFold(trayKey, true) },
+					build: func(navRowState) {
+						navCaret(c, u, !folded, func() { w.toggleOutlineFold(trayKey, true) })
+						ui.Text(c, i18n.T("gotta.nav.connections")).FontSize(fonts.Scale(fonts.SizeCaption)).
+							FontWeight(700).LetterSpacing(.4).TextColor(tint).SingleLine().Width(136)
+						ui.Spacer(c)
+						navCountChip(c, u, tint, len(srcs), false, "")
+					},
+				})
+				if folded {
+					return
+				}
+				for _, src := range show {
+					w.navConnectionRow(c, u, tint, src, q)
+				}
+			})
+	})
+	return true
+}
+
+func (w *Workspace) navConnectionRow(c *ui.Context, u *ui.Theme, tint ui.Color, src *herdrSource, q string) {
+	if src == nil {
+		return
+	}
+	status := src.Status()
+	orphans := w.unmountedSourceTerms(src)
+	orphKey := "tray-orphans:" + src.Key()
+	srcMatch := q == "" || outlineHit(q, src.Name(), src.Key())
+	orphOpen := w.foldOpen(orphKey, false)
+	if !srcMatch && len(orphans) > 0 {
+		orphOpen = true
+	}
+	dotCol := ui.Hex("#e05561")
+	nameCol := ui.Hex("#e05561")
+	switch status {
+	case SourceOnline:
+		dotCol = ui.Hex("#52b788")
+		nameCol = u.Text.Alpha(0.92)
+	case SourceConnecting:
+		dotCol = ui.Hex("#e5c07b")
+		nameCol = u.Text.Alpha(0.85)
+	}
+	navRow(c, navRowSpec{
+		height: navRowHTab,
+		indent: navIndentSpace,
+		bg: func(s navRowState) ui.Color {
+			if s.hover {
+				return tint.Alpha(navWHover)
+			}
+			return tint.Alpha(navWTab)
+		},
+		click: func() {
+			switch status {
+			case SourceOffline:
+				w.hcDialSourceWith(src.opts, src.Name(), "", false)
+			case SourceOnline:
+				if !w.focusFirstSourcePane(src) && len(orphans) > 0 {
+					w.toggleOutlineFold(orphKey, false)
+				}
+			}
+		},
+		menu: func(m *ui.Menu) { w.navConnectionMenu(m, src, orphans) },
+		build: func(st navRowState) {
+			ui.Box(c).Size(7, 7).Radius(4).Background(dotCol).Shrink(0)
+			ui.Text(c, src.Name()).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
+				TextColor(nameCol).SingleLine().Ellipsis("…").Grow(1).Shrink(0.2).MinWidth(64)
+			if stText := w.navLinkState(src.Key()); stText != "" {
+				ui.Text(c, stText).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted.Alpha(0.75)).
+					SingleLine().Shrink(3)
+			} else if len(orphans) > 0 {
+				pill := ui.Row(c).Height(18).Padding(0, 6).Radius(4).
+					Justify(ui.Center).AlignItems(ui.Center).
+					Background(tint.Alpha(0.16)).Border(1, tint.Alpha(0.32)).
+					Cursor(ui.CursorPointer).Shrink(3).
+					Label(i18n.T("gotta.conn.orphans_chip", len(orphans)))
+				pill.HandleInput(func(ev ui.InputEvent) bool {
+					switch ev.Kind {
+					case ui.InputPointerDown:
+						return true
+					case ui.InputPointerUp:
+						w.toggleOutlineFold(orphKey, false)
+						return true
+					}
+					return false
+				}).Children(func() {
+					ui.Text(c, i18n.T("gotta.conn.orphans_chip", len(orphans))).
+						FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).
+						TextColor(tint).SingleLine()
+				})
+			}
+			if st.hover && status == SourceOnline {
+				navAction(c, u, "+", i18n.T("gotta.conn.new_remote_tab", src.Name()), func() {
+					w.newHerdrTab(src)
+				})
+				navActionIcon(c, u, icons.PanelRight, i18n.T("gotta.conn.split_remote", src.Name()), func() {
+					_ = w.SplitHerdrNew(DirH, src.Key())
+				})
+			}
+		},
+	})
+	if !orphOpen || status != SourceOnline {
+		return
+	}
+	for _, term := range orphans {
+		if !srcMatch && !outlineHit(q, term.DisplayName(), term.AgentName(), term.StatusMsg()) {
+			continue
+		}
+		term := term
+		name, state, msg, hasAg := reportedAgent(&term)
+		title := term.DisplayName()
+		rowCol := u.Text.Alpha(0.86)
+		dot := u.TextMuted.Alpha(0.55)
+		tip := ""
+		if hasAg {
+			title = navAgentTitle(msg, term.DisplayName(), name)
+			dot = navAgentColor(state)
+			rowCol = dot
+			tip = navAgentTooltip(name, state, "", msg)
+		}
+		navRow(c, navRowSpec{
+			height: navRowHPane,
+			indent: navIndentSpace + navStepMux,
+			tip:    tip,
+			bg: func(s navRowState) ui.Color {
+				if s.hover {
+					return tint.Alpha(navWHover)
+				}
+				return tint.Alpha(navWPane)
+			},
+			click: func() {
+				w.openSpecAsTab(src, &PaneSpec{Source: src.Key(), Term: term.Address}, term.DisplayName())
+			},
+			menu: func(m *ui.Menu) {
+				if m.Item(i18n.T("gotta.conn.open_in_space")).Chosen() {
+					w.openSpecAsTab(src, &PaneSpec{Source: src.Key(), Term: term.Address}, term.DisplayName())
+				}
+				if m.Item(i18n.T("gotta.conn.split_remote", term.DisplayName())).Chosen() {
+					_ = w.SplitHerdrTerm(DirH, src.Key(), term.Address)
+				}
+				if m.Item(i18n.T("gotta.conn.split_remote_down", term.DisplayName())).Chosen() {
+					_ = w.SplitHerdrTerm(DirV, src.Key(), term.Address)
+				}
+				m.Separator()
+				if m.Item(i18n.T("gotta.outline.close_pane")).Chosen() {
+					go func() {
+						_ = src.KillTerm(term.Address)
+						w.post(func() { w.changed() })
+					}()
+				}
+			},
+			build: func(st navRowState) {
+				ui.Box(c).Size(6, 6).Radius(3).Background(dot).Shrink(0)
+				ui.Text(c, title).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(rowCol).
+					SingleLine().Ellipsis("…").Grow(1).Shrink(0.2).MinWidth(64)
+				if st.hover {
+					navActionIcon(c, u, icons.PanelRight, i18n.T("gotta.conn.split_remote", term.DisplayName()), func() {
+						_ = w.SplitHerdrTerm(DirH, src.Key(), term.Address)
+					})
+					navAction(c, u, "×", i18n.T("gotta.outline.close_pane"), func() {
+						go func() {
+							_ = src.KillTerm(term.Address)
+							w.post(func() { w.changed() })
+						}()
+					})
+				}
+			},
+		})
+	}
+}
+
+func (w *Workspace) navConnectionMenu(m *ui.Menu, src *herdrSource, orphans []hc.Terminal) {
+	status := src.Status()
+	if status == SourceOnline {
+		if m.Item(i18n.T("gotta.conn.new_remote_tab", src.Name())).Chosen() {
+			w.newHerdrTab(src)
+		}
+		if m.Item(i18n.T("gotta.conn.split_remote", src.Name())).Chosen() {
+			_ = w.SplitHerdrNew(DirH, src.Key())
+		}
+		if m.Item(i18n.T("gotta.conn.split_remote_down", src.Name())).Chosen() {
+			_ = w.SplitHerdrNew(DirV, src.Key())
+		}
+		if len(orphans) > 0 {
+			if m.Item(i18n.T("gotta.conn.adopt_all")).Chosen() {
+				w.hcAdoptOnConnect(src, false)
+			}
+		}
+	} else if status == SourceOffline {
+		if m.Item(i18n.T("gotta.outline.reconnect")).Chosen() {
+			w.hcDialSourceWith(src.opts, src.Name(), "", false)
+		}
+	}
+	m.Separator()
+	if m.Item(i18n.T("gotta.conn.disconnect")).Chosen() {
+		w.disconnectSource(src)
+	}
+}
+
+// navAnyHit reports whether the filter matches any visible space, tab, pane, or
+// connection entry.
+func (w *Workspace) navAnyHit(q string) bool {
+	if len(w.navVisibleSpaces(q)) > 0 {
+		return true
+	}
+	for _, src := range w.herdrSources() {
+		if outlineHit(q, src.Name(), src.Key()) {
+			return true
+		}
+		for _, term := range w.unmountedSourceTerms(src) {
+			if outlineHit(q, term.DisplayName(), term.AgentName(), term.StatusMsg()) {
+				return true
 			}
 		}
 	}
 	return false
 }
 
-// navBlock draws one block and reports whether it showed anything. The
-// block is a bordered card of its own colour: the head carries the name,
-// and every row below takes the colour at its level's weight.
-func (w *Workspace) navBlock(c *ui.Context, u *ui.Theme, kind int, q string) bool {
-	machines := w.navMachines(kind, q)
-	if len(machines) == 0 {
-		return false
-	}
-	tint := navTint(u, kind)
-	folded := !w.foldOpen("block:"+navTitle(kind), true)
-	ui.Box(c).FillWidth().Padding(3, 6).Children(func() {
-		col := ui.Column(c).FillWidth().Radius(7).Clip().
-			Background(tint.Alpha(navWBlock)).
-			Border(1, tint.Alpha(navWBorder))
-		col.Children(func() {
-			w.navBlockHead(c, u, tint, kind, machines, folded)
-			if folded {
-				return
-			}
-			// This machine's own spaces hang straight under the head:
-			// the head is its row, and naming the machine again under a
-			// band that already says 本机 would print the word twice.
-			for _, m := range machines {
-				if kind == navLocal && m.key == "" {
-					w.navSpaces(c, u, tint, m, navIndentSpace)
-					continue
-				}
-				w.navMachine(c, u, tint, m)
-			}
-		})
-	})
-	return true
-}
-
-// navMachines are a block's machines with the spaces they list, narrowed
-// by the filter. This machine belongs to 本机, plain WSL distros to WSL,
-// herdr cores to HERDR, and plain ssh hosts to SSH — the four blocks
-// are a partition, so each kind keeps its own colour and card.
-func (w *Workspace) navMachines(kind int, q string) []navMachine {
-	var out []navMachine
-	add := func(machine, name string, src Source) {
-		raw := w.normalSpaces(machine)
-		if src != nil {
-			raw = w.sourceSpaces(src)
-		}
-		var sps []WSpace
-		for _, sp := range raw {
-			if w.navSpaceVisible(sp) {
-				sps = append(sps, sp)
-			}
-		}
-		if src == nil && len(sps) == 0 {
-			return
-		}
-		if q != "" && !outlineHit(q, name) {
-			var hit []WSpace
-			for _, sp := range sps {
-				if w.navSpaceHit(q, sp) {
-					hit = append(hit, sp)
-				}
-			}
-			if len(hit) == 0 {
-				return
-			}
-			sps = hit
-		}
-		out = append(out, navMachine{key: machine, name: name, src: src, spaces: sps})
-	}
-	switch kind {
-	case navLocal:
-		add("", localSourceName(), nil)
-	case navWSL:
-		for _, m := range w.plainMachinesInUse("wsl:") {
-			add(m, strings.TrimPrefix(m, "wsl:"), nil)
-		}
-	case navSSH:
-		for _, m := range w.plainMachinesInUse("ssh:") {
-			add(m, strings.TrimPrefix(m, "ssh:"), nil)
-		}
-	case navHerdr:
-		for _, src := range w.srcs.all() {
-			if _, isLocal := src.(*localSource); isLocal {
-				continue
-			}
-			add(src.Key(), src.Name(), src)
-		}
-	}
-	return out
-}
-
-// navBlockHead is the band that names a block: its colour, its name, how
-// much hangs under it, and the fold. For 本机 the head is also this
-// machine's row — clicking it enters the machine's first space, its ＋
-// makes another space, and its menu is the machine's. Multi-machine
-// blocks (WSL, HERDR, SSH) fold on head click and leave per-machine
-// status and ＋ actions on each machine row below.
-func (w *Workspace) navBlockHead(c *ui.Context, u *ui.Theme, tint ui.Color, kind int, ms []navMachine, folded bool) {
-	spaces, tabs, panes := 0, 0, 0
-	for _, m := range ms {
-		spaces += len(m.spaces)
-		for _, sp := range m.spaces {
-			for _, i := range w.spaceTabs(sp.Key) {
-				tabs++
-				if t := w.Tabs[i]; t != nil {
-					panes += len(t.Leaves())
-				}
-			}
-		}
-	}
-	tip := ""
-	if spaces > 0 {
-		// The tally lives in the tooltip: as a row it competed with the
-		// block's name for room, and three numbers say less than the
-		// word for each of them.
-		tip = i18n.T("gotta.nav.counts", spaces, tabs, panes)
-	}
-	var menu func(*ui.Menu)
-	if kind == navLocal {
-		menu = func(m *ui.Menu) { w.newSpaceOn(m, "", false) }
-	}
-	navRow(c, navRowSpec{
-		height: navRowHHead,
-		tip:    tip,
-		bg:     func(navRowState) ui.Color { return tint.Alpha(navWHead) },
-		click: func() {
-			// This machine's head lands in its first space, the way the
-			// old machine row did; multi-machine block heads fold, since
-			// their machines are the rows below.
-			if kind == navLocal && len(ms) > 0 && len(ms[0].spaces) > 0 {
-				w.restoreSpace = ""
-				w.enterSpace(ms[0].spaces[0].Key)
-				return
-			}
-			w.toggleOutlineFold("block:"+navTitle(kind), true)
-		},
-		menu: menu,
-		build: func(st navRowState) {
-			navCaret(c, u, !folded, func() { w.toggleOutlineFold("block:"+navTitle(kind), true) })
-			// A name gives way last and the numbers beside it first:
-			// CJK glyphs measure wide in mygo's fallback font, and a row
-			// that has to choose between cutting "本机" and cutting
-			// "3 · 1 · 2" should cut the numbers.
-			// The block's name is one of four short words in every
-			// language, so it gets a box wide enough for the longest and
-			// no ellipsis: mygo measures a CJK glyph by its fallback
-			// font's box, several times what it draws into, and an
-			// ellipsis set on such a text cuts 本机 to 本… for room
-			// that was there.
-			ui.Text(c, navTitle(kind)).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(700).LetterSpacing(.4).
-				TextColor(tint).SingleLine().Width(136)
-			ui.Spacer(c)
-			if kind == navLocal && st.hover {
-				navAction(c, u, "+", i18n.T("gotta.space.new_space"), func() {
-					w.promptNewSpace("")
-				})
-			}
-		},
-	})
-}
-
-// navMachine is a machine's caption inside a block that holds machines:
-// its name, the link's state while it cannot take work, how many tabs
-// live on it, and the ＋ that gives it another space. Clicking it enters
-// its first space.
-func (w *Workspace) navMachine(c *ui.Context, u *ui.Theme, tint ui.Color, m navMachine) {
-	open := w.foldOpen("machine:"+m.key, true)
-	total := 0
-	for _, sp := range m.spaces {
-		total += len(w.spaceTabs(sp.Key))
-	}
-	navRow(c, navRowSpec{
-		height: navRowHMachine,
-		indent: navIndentSpace,
-		bg: func(s navRowState) ui.Color {
-			a := float32(navWMachine)
-			if s.hover {
-				a += navWHover
-			}
-			return tint.Alpha(a)
-		},
-		click: func() {
-			if len(m.spaces) > 0 {
-				w.restoreSpace = ""
-				w.enterSpace(m.spaces[0].Key)
-			}
-		},
-		menu: func(menu *ui.Menu) { w.machineRowMenu(menu, m) },
-		build: func(st navRowState) {
-			hover := st.hover
-			navCaret(c, u, open, func() { w.toggleOutlineFold("machine:"+m.key, true) })
-			col := u.Text.Alpha(0.92)
-			if m.src != nil && m.src.Status() == SourceOffline {
-				col = ui.Hex("#e05561")
-			}
-			ui.Text(c, m.name).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).TextColor(col).SingleLine().
-				Ellipsis("…").Grow(1).Shrink(0.2).MinWidth(64)
-			if m.src != nil {
-				if st := w.navLinkState(m.key); st != "" {
-					ui.Text(c, st).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted.Alpha(0.7)).SingleLine().
-						Shrink(3)
-				}
-			}
-			if !open && total > 0 {
-				w.outlineSpaceCount(c, u, tint, total, false)
-			}
-			if hover && (m.src == nil || m.src.Status() == SourceOnline) {
-				navAction(c, u, "+", i18n.T("gotta.space.new_space"), func() {
-					if m.src != nil {
-						w.promptNewSourceSpace(m.src)
-						return
-					}
-					w.promptNewSpace(m.key)
-				})
-			}
-		},
-	})
-	if !open {
-		return
-	}
-	w.navSpaces(c, u, tint, m, navIndentSpace+navStepMux)
-}
-
-// navSpaces lists a machine's spaces, and each space its tabs and the
-// tabs their panes — the three levels every block is made of.
-func (w *Workspace) navSpaces(c *ui.Context, u *ui.Theme, tint ui.Color, m navMachine, indent float32) {
-	for _, sp := range m.spaces {
-		w.navSpace(c, u, tint, sp, indent)
-	}
-}
-
-// navSpace is one work area: its name, how many tabs it holds, and, open,
-// its tabs. The space the strip is showing wears the block's colour
-// heaviest, so the room a person is standing in is the strongest row in
-// the block. A tab or a pane dragged onto the row joins the space.
+// navSpace renders one workspace group header and its tabs.
 func (w *Workspace) navSpace(c *ui.Context, u *ui.Theme, tint ui.Color, sp WSpace, indent float32) {
 	cur := sp.Key == w.curSpaceKey()
 	open := w.foldOpen("space:"+sp.Key, cur)
 	tabs := w.spaceTabs(sp.Key)
-	// A group with a colour of its own runs its own colour all the way
-	// down — the space row, its tabs, their panes — which is what makes
-	// a drawer read as one object instead of a list with a heading.
 	tint = w.navGroupTint(tint, sp)
 	tabOK, paneOK := w.spaceDropOK(sp)
 	q := w.outlineQ()
@@ -498,10 +495,7 @@ func (w *Workspace) navSpace(c *ui.Context, u *ui.Theme, tint ui.Color, sp WSpac
 			w.restoreSpace = ""
 			w.enterSpace(sp.Key)
 		},
-		menu:   func(m *ui.Menu) { w.spaceRowMenu(m, sp) },
-		// The colour answers three questions at once: is this the space
-		// on screen, is a drag about to land here, is the pointer simply
-		// on it.
+		menu: func(m *ui.Menu) { w.spaceRowMenu(m, sp) },
 		bg: func(s navRowState) ui.Color {
 			a := float32(navWSpace)
 			switch {
@@ -528,8 +522,6 @@ func (w *Workspace) navSpace(c *ui.Context, u *ui.Theme, tint ui.Color, sp WSpac
 		build: func(st navRowState) {
 			hover := st.hover
 			if sp.Color != "" {
-				// The one mark a group gets: three DIP of its colour at
-				// the row's left, where a tab strip would show its dot.
 				ui.Box(c).Size(3, 14).Radius(2).Background(tint)
 			}
 			navCaret(c, u, open, func() { w.toggleOutlineFold("space:"+sp.Key, cur) })
@@ -541,35 +533,39 @@ func (w *Workspace) navSpace(c *ui.Context, u *ui.Theme, tint ui.Color, sp WSpac
 				name = name.TextColor(u.Text.Alpha(0.92))
 			}
 			w.outlineSpaceCount(c, u, tint, len(tabs), cur)
-			if hover && !w.spaceOffline(sp) {
-				navAction(c, u, "+", i18n.T("gotta.space.new_tab"), func() { w.newTabInSpace(sp) })
-			}
 			if hover {
-				navAction(c, u, "×", i18n.T("gotta.space.close"), func() { w.confirmCloseSpace(sp) })
+				navAction(c, u, "+", i18n.T("gotta.space.new_tab"), func() { w.newTabInSpace(sp) })
+				if sp.ID != localSpaceID {
+					navAction(c, u, "×", i18n.T("gotta.space.close"), func() { w.confirmCloseSpace(sp) })
+				}
 			}
 		},
 	})
 	if !open {
 		return
 	}
+	spMatch := q == "" || outlineHit(q, sp.Name, sp.Folder)
+	subQ := q
+	if spMatch {
+		subQ = ""
+	}
 	for _, i := range tabs {
-		w.navTab(c, u, tint, i, q, indent+navStepMux)
+		if !spMatch && !w.navTabHit(i, w.Tabs[i], q) {
+			continue
+		}
+		w.navTab(c, u, tint, i, subQ, indent+navStepMux)
 	}
 }
 
-// navGroupTint is a space's colour: its own when it wears one, the
-// block's otherwise. A group takes its colour from the tab palette, so a
-// coloured drawer matches a coloured tab in the strip above it.
-func (w *Workspace) navGroupTint(block ui.Color, sp WSpace) ui.Color {
+// navGroupTint is a space's colour: its own when it wears one, else the fallback tint.
+func (w *Workspace) navGroupTint(fallback ui.Color, sp WSpace) ui.Color {
 	if sp.Color == "" {
-		return block
+		return fallback
 	}
 	return w.colorFor(sp.Color)
 }
 
-// navLinkState is a machine's link in one word while it cannot take
-// work: a core still dialling, or one that stopped answering. A machine
-// that is fine says nothing — silence is the normal state.
+// navLinkState is a machine's link state in one word while connecting or offline.
 func (w *Workspace) navLinkState(machine string) string {
 	src := w.srcs.get(machine)
 	if src == nil {
@@ -584,16 +580,119 @@ func (w *Workspace) navLinkState(machine string) string {
 	return ""
 }
 
-func (w *Workspace) maybeRedialTabSpace(t *Tab) {
-	if t == nil || !w.isHerdrSpaceKey(w.tabSpace(t)) {
+func (w *Workspace) maybeRedialLeafSource(n *PaneNode) {
+	if n == nil || n.Source == "" {
 		return
 	}
-	if hs, ok := w.srcs.get(w.tabMachine(t)).(*herdrSource); ok && hs.Status() == SourceOffline {
-		w.hcDialSourceWith(hs.opts, hs.Name(), w.tabSpace(t), true)
+	if hs, ok := w.srcs.get(n.Source).(*herdrSource); ok && hs.Status() == SourceOffline {
+		w.hcDialSourceWith(hs.opts, hs.Name(), "", true)
 	}
 }
 
-// navTab is one tab of a space and, open, the panes it holds.
+func (w *Workspace) maybeRedialTabSources(t *Tab) {
+	if t == nil {
+		return
+	}
+	seen := map[string]bool{}
+	for _, n := range t.Leaves() {
+		if n.Source != "" && !seen[n.Source] {
+			seen[n.Source] = true
+			w.maybeRedialLeafSource(n)
+		}
+	}
+}
+
+// tabSingleLeaf returns the sole leaf when t holds one pane with no mux children.
+func (w *Workspace) tabSingleLeaf(t *Tab) *PaneNode {
+	if t == nil {
+		return nil
+	}
+	leaves := t.Leaves()
+	if len(leaves) != 1 {
+		return nil
+	}
+	sole := leaves[0]
+	if st := w.muxStates[sole]; st != nil && len(st.Children) > 0 {
+		return nil
+	}
+	return sole
+}
+
+// tabIsMixed reports whether a multi-pane tab mixes environments so local
+// leaves receive an explicit "local" badge beside remote leaves.
+func (w *Workspace) tabIsMixed(u *ui.Theme, t *Tab) bool {
+	if t == nil {
+		return false
+	}
+	leaves := t.Leaves()
+	if len(leaves) < 2 {
+		return false
+	}
+	for _, n := range leaves {
+		if w.paneEnvBadge(u, n, false).label != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *Workspace) paneEnvBadge(u *ui.Theme, n *PaneNode, showLocal bool) navBadge {
+	if n == nil || n.Leaf == nil {
+		return navBadge{}
+	}
+	if n.Source != "" {
+		name := n.Source
+		if src := w.srcs.get(n.Source); src != nil && src.Name() != "" {
+			name = src.Name()
+		} else {
+			name = strings.TrimPrefix(strings.TrimPrefix(name, "wsl:"), "ssh:")
+		}
+		return navBadge{label: "hc:" + name, col: ui.Hex("#9b7ee0")}
+	}
+	if _, ok := n.Leaf.(*editorpane.Pane); ok {
+		return navBadge{label: i18n.T("gotta.nav.badge_editor"), col: ui.Hex("#d19a66")}
+	}
+	if tp, ok := n.Leaf.(*termview.Pane); ok && tp.Sess != nil {
+		if tp.Sess.SSHHost != "" {
+			return navBadge{label: "ssh:" + tp.Sess.SSHHost, col: ui.Hex("#43aba0")}
+		}
+		if sh := tp.Sess.ShellID(); strings.HasPrefix(sh, "wsl:") {
+			distro := strings.TrimPrefix(sh, "wsl:")
+			if distro == "" {
+				return navBadge{label: "WSL", col: ui.Hex("#5b93e6")}
+			}
+			return navBadge{label: "WSL:" + distro, col: ui.Hex("#5b93e6")}
+		}
+	}
+	if showLocal {
+		return navBadge{label: i18n.T("gotta.nav.badge_local"), col: u.TextMuted}
+	}
+	return navBadge{}
+}
+
+func navEnvBadge(c *ui.Context, b navBadge) {
+	if b.label == "" {
+		return
+	}
+	shrink := float32(0)
+	long := len([]rune(b.label)) > 8
+	if long {
+		shrink = 3
+	}
+	ui.Row(c).Height(18).Padding(0, 5).Radius(4).
+		Justify(ui.Center).AlignItems(ui.Center).
+		Background(b.col.Alpha(0.14)).Border(1, b.col.Alpha(0.28)).
+		Shrink(shrink).Children(func() {
+		lbl := ui.Text(c, b.label).FontSize(fonts.Scale(fonts.SizeBadge)).
+			FontWeight(500).TextColor(b.col).SingleLine()
+		if long {
+			lbl.MaxWidth(84).Ellipsis("…")
+		}
+	})
+}
+
+// navTab draws a merged single-pane row when sole != nil, or an expandable split
+// tab row with its child pane rows below.
 func (w *Workspace) navTab(c *ui.Context, u *ui.Theme, tint ui.Color, i int, q string, indent float32) {
 	if i < 0 || i >= len(w.Tabs) {
 		return
@@ -603,19 +702,114 @@ func (w *Workspace) navTab(c *ui.Context, u *ui.Theme, tint ui.Color, i int, q s
 		return
 	}
 	active := i == w.Active
-	open := !w.outlineCollapsed[t]
 	title := w.navTabTitle(t, i)
+
+	if sole := w.tabSingleLeaf(t); sole != nil {
+		focused := active && sole == t.Focused
+		a := w.navAgentFor(t, sole)
+		badge := w.paneEnvBadge(u, sole, false)
+		tip := ""
+		if a != nil {
+			tip = navAgentTooltip(a.name, a.state, "", a.msg)
+		}
+		navRow(c, navRowSpec{
+			height: navRowHTab,
+			indent: indent,
+			tip:    tip,
+			click: func() {
+				w.restoreSpace = ""
+				w.Activate(i)
+				t.Focused = sole
+				sole.hnd.Focus(c)
+				w.changed()
+				w.maybeRedialLeafSource(sole)
+			},
+			dbl:       func() { w.editTabName(t) },
+			menu:      func(m *ui.Menu) { w.outlineTabMenu(m, i, t) },
+			active:    focused,
+			canActive: true,
+			accent:    u.Text.Alpha(0.85),
+			bg: func(s navRowState) ui.Color {
+				if a != nil {
+					col := navAgentColor(a.state)
+					switch {
+					case active && s.hover:
+						return col.Alpha(navWAgent + navActiveWash + navWHover*0.4)
+					case active:
+						return col.Alpha(navWAgent + navActiveWash)
+					case s.hover:
+						return col.Alpha(navWAgent + navWHover*0.5)
+					}
+					return col.Alpha(navWAgent)
+				}
+				al := float32(navWTab)
+				if active {
+					al += navWActive + navActiveWash
+				} else if s.hover {
+					al += navWHover
+				}
+				return tint.Alpha(al)
+			},
+			build: func(st navRowState) {
+				col := u.Text.Alpha(0.9)
+				if active {
+					col = u.Text
+				}
+				if a != nil {
+					agCol := navAgentColor(a.state)
+					if !active {
+						agCol = agCol.Alpha(0.75)
+					}
+					rowTitle := navAgentTitle(a.msg, title, a.name)
+					navAgentIcon(c, a.name, rowTitle, 14, agCol)
+					ui.Text(c, rowTitle).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
+						TextColor(agCol).SingleLine().Ellipsis("…").Grow(1).Shrink(0.2).MinWidth(64)
+				} else {
+					if _, isEd := sole.Leaf.(*editorpane.Pane); isEd {
+						ui.Icon(c, icons.File).Size(13, 13).TextColor(badge.col)
+					} else if sole.Leaf != nil {
+						ui.Icon(c, icons.Terminal).Size(13, 13).TextColor(col.Alpha(0.72))
+					}
+					ui.Text(c, title).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).TextColor(col).
+						SingleLine().Ellipsis("…").Grow(1).Shrink(0.2).MinWidth(64)
+				}
+				if a != nil && a.state != "" {
+					ui.Text(c, a.state).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(navAgentColor(a.state)).
+						SingleLine().Shrink(3)
+				}
+				navEnvBadge(c, badge)
+				if st.hover {
+					navAction(c, u, "+", i18n.T("gotta.outline.new_terminal"), func() {
+						w.Activate(i)
+						t.Focused = sole
+						if sole.Source != "" {
+							_ = w.SplitHerdrNew(DirH, sole.Source)
+							return
+						}
+						_ = t.Split(w, DirH, true)
+					})
+					navAction(c, u, "×", i18n.T("gotta.outline.close_tab"), func() {
+						w.RequestCloseTab(i)
+					})
+				}
+			},
+		})
+		return
+	}
+
+	open := !w.outlineCollapsed[t]
 	leaves := t.Leaves()
+	mixed := w.tabIsMixed(u, t)
 	navRow(c, navRowSpec{
 		height: navRowHTab,
 		indent: indent,
 		click: func() {
 			w.restoreSpace = ""
 			w.Activate(i)
-			w.maybeRedialTabSpace(t)
+			w.maybeRedialTabSources(t)
 		},
-		dbl:    func() { w.editTabName(t) },
-		menu:   func(m *ui.Menu) { w.outlineTabMenu(m, i, t) },
+		dbl:  func() { w.editTabName(t) },
+		menu: func(m *ui.Menu) { w.outlineTabMenu(m, i, t) },
 		bg: func(s navRowState) ui.Color {
 			a := float32(navWTab)
 			if active {
@@ -643,8 +837,6 @@ func (w *Workspace) navTab(c *ui.Context, u *ui.Theme, tint ui.Color, i int, q s
 			if n := len(leaves); n > 1 {
 				navCountChip(c, u, tint, n, active, i18n.T("gotta.outline.tab_panes", n))
 			}
-			// An agent anywhere in the tab shows its state here, in its
-			// own colour: the folded row still says whether to open it.
 			if word := w.navTabState(t); word != "" {
 				ui.Text(c, word).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(navAgentColor(word)).SingleLine().
 					Shrink(3)
@@ -652,8 +844,8 @@ func (w *Workspace) navTab(c *ui.Context, u *ui.Theme, tint ui.Color, i int, q s
 			if hover {
 				navAction(c, u, "+", i18n.T("gotta.outline.new_terminal"), func() {
 					w.Activate(i)
-					if hu := w.hcTabState(t); hu != nil {
-						w.hcNewTab(hu)
+					if t.Focused != nil && t.Focused.Source != "" {
+						_ = w.SplitHerdrNew(DirH, t.Focused.Source)
 						return
 					}
 					_ = t.Split(w, DirH, true)
@@ -668,18 +860,32 @@ func (w *Workspace) navTab(c *ui.Context, u *ui.Theme, tint ui.Color, i int, q s
 		return
 	}
 	if q != "" && outlineHit(q, title) {
-		q = "" // a hit on the tab itself shows the whole tab, panes and all
+		q = ""
 	}
 	for _, n := range leaves {
 		if q != "" && !w.navPaneHit(t, n, q) {
 			continue
 		}
-		w.navPane(c, u, tint, i, t, n, indent+navStepMux)
+		w.navPane(c, u, tint, i, t, n, mixed, indent+navStepMux)
 	}
 }
 
-// navTabTitle is a tab's name in the tree: its own title, or its place in
-// the space while it has none.
+func (w *Workspace) navTabHit(i int, t *Tab, q string) bool {
+	if q == "" {
+		return true
+	}
+	if outlineHit(q, w.navTabTitle(t, i)) {
+		return true
+	}
+	for _, n := range t.Leaves() {
+		if w.navPaneHit(t, n, q) {
+			return true
+		}
+	}
+	return false
+}
+
+// navTabTitle is a tab's name in the tree: its own title, or its index label.
 func (w *Workspace) navTabTitle(t *Tab, i int) string {
 	if t != nil {
 		if title := t.Title(); title != "" {
@@ -689,21 +895,18 @@ func (w *Workspace) navTabTitle(t *Tab, i int) string {
 	return i18n.T("gotta.outline.tab_n", i+1)
 }
 
-// navPaneHit reports whether the filter reaches a pane: its own label, or
-// the agent running in it and what that agent says.
+// navPaneHit reports whether the filter reaches a pane: its label, its env
+// badge, or the agent running in it and what that agent says.
 func (w *Workspace) navPaneHit(t *Tab, n *PaneNode, q string) bool {
-	if outlineHit(q, n.paneLabel()) {
+	if outlineHit(q, n.paneLabel(), w.paneEnvBadge(&ui.Theme{}, n, false).label) {
 		return true
 	}
 	a := w.navAgentFor(t, n)
 	return a != nil && outlineHit(q, a.name, a.state, a.msg)
 }
 
-// navPane is one leaf: the pane's own name and the one word saying where
-// its shell lives — or, when an agent has taken the pane over, a single
-// compact line showing the agent's icon and title, both tinted with its
-// state color.
-func (w *Workspace) navPane(c *ui.Context, u *ui.Theme, tint ui.Color, ti int, t *Tab, n *PaneNode, indent float32) {
+// navPane renders one leaf row inside an expanded split or mux tab.
+func (w *Workspace) navPane(c *ui.Context, u *ui.Theme, tint ui.Color, ti int, t *Tab, n *PaneNode, mixed bool, indent float32) {
 	focused := ti == w.Active && n == t.Focused
 	a := w.navAgentFor(t, n)
 	st := w.muxStates[n]
@@ -713,6 +916,7 @@ func (w *Workspace) navPane(c *ui.Context, u *ui.Theme, tint ui.Color, ti int, t
 	if a != nil {
 		tip = navAgentTooltip(a.name, a.state, "", a.msg)
 	}
+	badge := w.paneEnvBadge(u, n, mixed)
 	navRow(c, navRowSpec{
 		height: navRowHPane,
 		indent: indent,
@@ -723,15 +927,12 @@ func (w *Workspace) navPane(c *ui.Context, u *ui.Theme, tint ui.Color, ti int, t
 			t.Focused = n
 			n.hnd.Focus(c)
 			w.changed()
-			w.maybeRedialTabSpace(t)
+			w.maybeRedialLeafSource(n)
 		},
-		menu: func(m *ui.Menu) { w.navPaneMenu(m, ti, t, n) },
-		// One bar in the whole tree, on the pane the keyboard is in — and
-		// in ink, not the accent: the accent in several built-in themes is
-		// a red, and a red rule beside every row the person is looking at
-		// reads as a fault, not as focus.
-		active: focused, canActive: true, accent: u.Text.Alpha(0.85),
-		// An agent's row is washed with its state's colour.
+		menu:      func(m *ui.Menu) { w.navPaneMenu(m, ti, t, n) },
+		active:    focused,
+		canActive: true,
+		accent:    u.Text.Alpha(0.85),
 		bg: func(s navRowState) ui.Color {
 			if a != nil && !dim {
 				col := navAgentColor(a.state)
@@ -779,6 +980,11 @@ func (w *Workspace) navPane(c *ui.Context, u *ui.Theme, tint ui.Color, ti int, t
 				ui.Text(c, title).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(500).
 					TextColor(col).SingleLine().Ellipsis("…").Grow(1).
 					Shrink(0.2).MinWidth(48)
+				if a != nil && a.state != "" {
+					ui.Text(c, a.state).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(navAgentColor(a.state)).
+						SingleLine().Shrink(3)
+				}
+				navEnvBadge(c, badge)
 				if hover {
 					navAction(c, u, "×", i18n.T("gotta.outline.close_pane"), func() {
 						w.requestClosePane(t, n)
@@ -788,10 +994,7 @@ func (w *Workspace) navPane(c *ui.Context, u *ui.Theme, tint ui.Color, ti int, t
 			}
 			ui.Text(c, n.paneLabel()).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(titleCol).SingleLine().
 				Ellipsis("…").Grow(1).Shrink(0.2).MinWidth(64)
-			if word := w.navShellWord(n); word != "" {
-				ui.Text(c, word).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(tint).SingleLine().
-					MaxWidth(56).Ellipsis("…")
-			}
+			navEnvBadge(c, badge)
 			if hover {
 				navAction(c, u, "×", i18n.T("gotta.outline.close_pane"), func() {
 					w.requestClosePane(t, n)
@@ -807,26 +1010,18 @@ func (w *Workspace) navPane(c *ui.Context, u *ui.Theme, tint ui.Color, ti int, t
 	}
 }
 
-// navShellWord is the one word a plain pane wears at its right: ssh or
-// wsl, so a list of panes says which of them are elsewhere without a
-// column of icons doing it.
-func (w *Workspace) navShellWord(n *PaneNode) string {
-	tp, ok := n.Leaf.(*termview.Pane)
-	if !ok || tp.Sess == nil {
-		return ""
+func navActionIcon(c *ui.Context, u *ui.Theme, icon *ui.SVG, tip string, on func()) {
+	b := ui.Row(c).Size(20, 20).Justify(ui.Center).AlignItems(ui.Center).Radius(3).
+		Cursor(ui.CursorPointer).Tooltip(tip).Label(tip)
+	if b.Hovered() {
+		b = b.Background(u.Background.Alpha(0.5))
 	}
-	switch {
-	case tp.Sess.SSHHost != "":
-		return "ssh"
-	case strings.HasPrefix(tp.Sess.ShellID(), "wsl:"):
-		return "wsl"
-	}
-	return ""
+	b.OnClick(on).Children(func() {
+		ui.Icon(c, icon).Size(12, 12).TextColor(u.TextMuted)
+	})
 }
 
-// navPaneMenu is a pane's menu: the splits and the close — the
-// same actions the pane's own chip carries, so the navigator is not a
-// read-only picture of the window.
+// navPaneMenu is a pane's context menu in the sidebar.
 func (w *Workspace) navPaneMenu(m *ui.Menu, ti int, t *Tab, n *PaneNode) {
 	if m.Item(i18n.T("terminal.menu.split_pane_right")).Chosen() {
 		w.Activate(ti)
@@ -838,6 +1033,7 @@ func (w *Workspace) navPaneMenu(m *ui.Menu, ti int, t *Tab, n *PaneNode) {
 		t.Focused = n
 		_ = t.Split(w, DirV, true)
 	}
+	w.splitEnvMenu(m, t, n)
 	m.Separator()
 	if m.Item(i18n.T("gotta.outline.close_pane")).Chosen() {
 		w.requestClosePane(t, n)

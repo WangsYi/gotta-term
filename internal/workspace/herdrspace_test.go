@@ -50,58 +50,48 @@ func TestUnnamedSpacesAreNamedByTheirFirstTerminal(t *testing.T) {
 	}
 }
 
-// A space made on a herdr machine is written into that machine's
-// document, where herdr-app reads it too, and the window switches to it.
+// Under Workspace-First + Plan A, spaces live locally without writing a
+// remote herdr-app document, and tabs from any core live inside them.
 func TestANewSpaceLandsInTheMachinesDocument(t *testing.T) {
-	w, src, core, _ := machineReady(t)
+	w, _, core, _ := machineReady(t)
 
-	w.addSourceSpace(src, "scratch")
+	sp := w.addOwnSpace("", "scratch")
 
-	doc := core.lastDoc()
-	if len(doc.Spaces) != 2 {
-		t.Fatalf("document holds %d spaces, want the old one and the new", len(doc.Spaces))
-	}
-	sp := doc.Spaces[1]
-	if sp.Name != "scratch" || sp.ID == "" {
-		t.Fatalf("new space = %+v, want a named one", sp)
-	}
-	if n := len(sp.Tabs); n != 0 {
-		t.Fatalf("new space holds %d tabs, want none", n)
-	}
-	if got, want := w.curSpaceKey(), spaceKey("box-01", sp.ID); got != want {
+	if got, want := w.curSpaceKey(), sp.Key; got != want {
 		t.Fatalf("strip shows %q, want the new space %q", got, want)
 	}
-	if got := len(src.layoutOf().Spaces); got != 2 {
-		t.Fatalf("in-memory layout holds %d spaces, want both", got)
+	if sp.Source != "" || sp.Herdr {
+		t.Fatalf("Workspace-First space must not lock to machine: %+v", sp)
 	}
-	if g := src.Groups()[1]; g.Name != "scratch" {
-		t.Fatalf("the outline reads %q, want the document's name", g.Name)
+	if core.docCount() != 0 {
+		t.Fatalf("Plan A created %d doc writes, want 0", core.docCount())
 	}
 }
 
-// Renaming a herdr space is a write to its machine, not a window
-// setting: herdr-app shows the same name.
+// Renaming a space updates Gotta's local workspace state cleanly without
+// mutating a remote herdr-app document.
 func TestRenamingAHerdrSpaceWritesTheDocument(t *testing.T) {
-	w, src, core, _ := machineReady(t)
+	w, _, core, _ := machineReady(t)
+	sp := w.addOwnSpace("", "checkout")
 
-	w.renameSourceSpace(WSpace{Key: spaceKey("box-01", "sp1"), Source: "box-01", ID: "sp1", Name: "checkout"}, "deploy")
+	w.renameOwnSpace("", sp.ID, "deploy")
 
-	if sp := core.lastDoc().SpaceOf("sp1"); sp == nil || sp.Name != "deploy" {
-		t.Fatalf("document space = %+v, want the new name", sp)
+	got := w.spaceOf(sp.Key)
+	if got == nil || got.Name != "deploy" {
+		t.Fatalf("renamed space = %+v, want deploy", got)
 	}
-	if g := src.Groups()[0]; g.Name != "deploy" {
-		t.Fatalf("the outline reads %q, want the document's name", g.Name)
-	}
-	if w.srcErr != "" {
-		t.Fatalf("rename reported %q", w.srcErr)
+	if core.docCount() != 0 || w.srcErr != "" {
+		t.Fatalf("unexpected docCount=%d srcErr=%q", core.docCount(), w.srcErr)
 	}
 }
 
-// Closing a space is not undoable — its tabs end and a herdr space
-// leaves the machine's document — so it asks before anything closes.
+// Closing a user group confirms first, then closes its tabs and ends every
+// herdr terminal held by its leaves without touching DocNameHerdr.
 func TestClosingASpaceAsksFirst(t *testing.T) {
-	w, _, core, _ := machineReady(t)
-	sp := WSpace{Key: spaceKey("box-01", "sp1"), Source: "box-01", ID: "sp1", Name: "checkout"}
+	w, _, core, tb := machineReady(t)
+	sp := w.addOwnSpace("", "checkout")
+	tb.Space = sp.Key
+	w.useSpace(sp.Key)
 
 	w.confirmCloseSpace(sp)
 
@@ -124,6 +114,9 @@ func TestClosingASpaceAsksFirst(t *testing.T) {
 	untilReal(t, "the space's tab to end", func() bool { return len(core.kills()) == 2 })
 	if n := len(w.spaceTabs(sp.Key)); n != 0 {
 		t.Fatalf("the space holds %d tabs after closing, want none", n)
+	}
+	if core.docCount() != 0 {
+		t.Fatalf("Plan A close wrote %d remote docs, want 0", core.docCount())
 	}
 	if w.curSpaceKey() != spaceKey("", localSpaceID) {
 		t.Fatalf("strip shows %q, want this machine's default space", w.curSpaceKey())

@@ -161,7 +161,7 @@ func TestAFoldedAgentListKeepsItsHead(t *testing.T) {
 	if tt.HasText("approve?") {
 		t.Fatal("a folded list still shows its agents")
 	}
-	if !tt.HasText(i18n.T("gotta.nav.local")) {
+	if !tt.HasText(i18n.T("gotta.nav.connections")) {
 		t.Fatalf("folding the list took the tree with it: %v", tt.Texts())
 	}
 }
@@ -332,9 +332,9 @@ func TestAHCAgentCarriesItsTerminalTitleAndKind(t *testing.T) {
 	src := newHerdrSource(hc.Options{Machine: ""}, nil, &fakeHC{terms: terms})
 	w.srcs.add(src)
 	leaf := &PaneNode{Leaf: &fakePane{title: "t1", hc: "t1"}, Source: src.Key()}
-	tab := &Tab{Root: leaf, Focused: leaf, bounds: map[*PaneNode]ui.Rect{}, Space: spaceKey(src.Key(), "_")}
+	tab := &Tab{Root: leaf, Focused: leaf, bounds: map[*PaneNode]ui.Rect{}, Space: w.curSpaceKey()}
 	w.Tabs = append(w.Tabs, tab)
-	w.useSpace(tab.Space)
+	w.Activate(len(w.Tabs) - 1)
 
 	a := w.navAgentFor(tab, leaf)
 	if a == nil || a.name != "codex" || a.state != "done" || a.msg != "Ping | wangs" {
@@ -496,9 +496,9 @@ func TestAHCAgentPrefersCurrentWorkOverFirstTurnTitle(t *testing.T) {
 	src := newHerdrSource(hc.Options{Machine: ""}, nil, sub)
 	w.srcs.add(src)
 	leaf := &PaneNode{Leaf: &fakePane{title: "t1", hc: "t1"}, Source: src.Key()}
-	tab := &Tab{Root: leaf, Focused: leaf, bounds: map[*PaneNode]ui.Rect{}, Space: spaceKey(src.Key(), "_")}
+	tab := &Tab{Root: leaf, Focused: leaf, bounds: map[*PaneNode]ui.Rect{}, Space: w.curSpaceKey()}
 	w.Tabs = append(w.Tabs, tab)
-	w.useSpace(tab.Space)
+	w.Activate(len(w.Tabs) - 1)
 
 	pollOnce := func() {
 		w.muxPollAt = time.Time{}

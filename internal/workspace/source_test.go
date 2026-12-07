@@ -306,27 +306,20 @@ func (s *stubSource) Open(ref Ref) (*PaneSpec, error) {
 	return &PaneSpec{Source: KeyLocal}, nil
 }
 
-// A source's spaces are listed in the navigator under their machine,
-// inside the herdr block: what can be opened is visible without a menu.
+// Herdr sources render inside the top Connections tray beside Workspace-First
+// user space groups without a legacy HERDR protocol box.
 func TestOutlineListsSourceSpaces(t *testing.T) {
 	w, _ := newWSView(t)
-	w.srcs.add(&stubSource{
-		key:  "box-01",
-		name: "box-01",
-		groups: []Group{{
-			ID:   "sp1",
-			Name: "checkout-service",
-			Entries: []Entry{
-				{ID: "tb1", Name: "fix login", Kind: EntryTab},
-				{ID: "tb2", Name: "review pr", Kind: EntryTab},
-			},
-		}},
-	})
+	src := newHerdrSource(hc.Options{Machine: "box-01"}, &hc.Conn{}, nil)
+	src.name = "box-01"
+	w.srcs.add(src)
+	sp := w.addOwnSpace("", "checkout-service")
+	w.pushTabIn(&fakePane{title: "fix login"}, "fix login", sp.Key)
 	w.changed()
 	tt := frameOutline(w)
-	for _, want := range []string{i18n.T("gotta.nav.herdr"), "box-01", "checkout-service"} {
+	for _, want := range []string{i18n.T("gotta.nav.connections"), "box-01", "checkout-service", "fix login"} {
 		if !tt.HasText(want) {
-			t.Fatalf("the sources list is missing %q: %v", want, tt.Texts())
+			t.Fatalf("the navigator is missing %q: %v", want, tt.Texts())
 		}
 	}
 }

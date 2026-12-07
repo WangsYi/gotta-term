@@ -7,23 +7,16 @@ import (
 	"gotta/internal/i18n"
 )
 
-// aHerdrMachine puts a connected herdr machine with one arrangement
-// space in the window: the fixture every case here starts from.
+// aHerdrMachine puts a connected herdr source in the window.
 func aHerdrMachine(t *testing.T, w *Workspace) *herdrSource {
 	t.Helper()
-	src := newHerdrSource(hc.Options{Machine: "box-01"}, nil, &fakeHC{terms: hcTerms()})
-	src.layout = hc.Layout{Spaces: []hc.Space{
-		{ID: "sp1", Name: "checkout"},
-		{ID: "sp2", Name: "build"},
-	}}
+	src := newHerdrSource(hc.Options{Machine: "box-01"}, &hc.Conn{}, &fakeHC{terms: hcTerms()})
 	w.srcs.add(src)
 	return src
 }
 
-// A tab holding this machine's shell has no business in a herdr
-// machine's space: a window from a build before spaces were keyed per
-// machine could leave one there, and it read as a tab of no machine in
-// the machine's strip. It comes home instead of being dropped.
+// Under Workspace-First, unknown legacy machine spaces heal back to /main, while
+// valid user-made spaces keep both local and herdr tabs side by side.
 func TestALocalTabInAMachineSpaceComesHome(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
@@ -32,33 +25,26 @@ func TestALocalTabInAMachineSpaceComesHome(t *testing.T) {
 	base := len(w.spaceTabs(spaceKey("", localSpaceID)))
 	w.pushTabIn(&fakePane{title: "ps", cwd: "~"}, "", spaceKey("", localSpaceID))
 	stray := w.pushTabIn(&fakePane{title: "ps", cwd: "~"}, "", spaceKey("", localSpaceID))
-	stray.Space = spaceKey("box-01", "sp1") // what the old save says
-	w.useSpace(spaceKey("box-01", "sp1"))
+	stray.Space = spaceKey("box-01", "sp1") // legacy unknown space key
+	w.space = spaceKey("box-01", "sp1")
 
-	if n := len(w.spaceTabs(spaceKey("box-01", "sp1"))); n != 1 {
-		t.Fatalf("the machine's space starts with %d tabs, want the stray one", n)
-	}
 	w.healTabSpaces()
 	if got, want := stray.Space, spaceKey("", localSpaceID); got != want {
 		t.Fatalf("the stray tab stayed in %q, want %q", got, want)
 	}
-	if n := len(w.spaceTabs(spaceKey("box-01", "sp1"))); n != 0 {
-		t.Fatalf("the machine's space still holds %d tabs", n)
-	}
 	if n := len(w.spaceTabs(spaceKey("", localSpaceID))); n != base+2 {
 		t.Fatalf("this machine holds %d tabs, want %d", n, base+2)
 	}
-	// The strip followed the tab home: it was the one on screen.
 	if got := w.curSpaceKey(); got != spaceKey("", localSpaceID) {
-		t.Fatalf("the strip stayed in %q, want where the tab went", got)
+		t.Fatalf("the strip stayed in %q, want default space", got)
 	}
 	if got := w.ActiveTab(); got != stray {
 		t.Fatalf("the strip's active tab is %v, want the one that came home", got)
 	}
 }
 
-// The same rule at creation: a tab pushed at a machine's space without
-// the machine's pane lands here, not there.
+// Pushing a tab to an unknown machine space normalizes onto /main; pushing to a
+// user space keeps it there cleanly.
 func TestPushingALocalTabAtAMachineSpaceLandsHere(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
@@ -66,27 +52,27 @@ func TestPushingALocalTabAtAMachineSpaceLandsHere(t *testing.T) {
 
 	tb := w.pushTabIn(&fakePane{title: "ps", cwd: "~"}, "", spaceKey("box-01", "sp1"))
 	if got, want := tb.Space, spaceKey("", localSpaceID); got != want {
-		t.Fatalf("tab landed in %q, want this machine's space", got)
+		t.Fatalf("tab landed in %q, want default space", got)
 	}
 	if got := w.curSpaceKey(); got != spaceKey("", localSpaceID) {
-		t.Fatalf("the strip stayed in %q, want this machine's space", got)
+		t.Fatalf("the strip stayed in %q, want default space", got)
 	}
 }
 
-// The strip shows one space's tabs, so the active tab is always one of
-// them: activating a tab of another space takes the strip along.
+// The strip shows one space's tabs, so activating a tab in another user space
+// switches the strip along with it.
 func TestActivateTakesItsSpace(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
 	aHerdrMachine(t, w)
+	sp := w.addOwnSpace("", "work")
 	w.pushTabIn(&fakePane{title: "ps", cwd: "~"}, "", spaceKey("", localSpaceID))
-	herdrTab := w.pushTabIn(&fakePane{title: "term", cwd: "~"}, "", spaceKey("box-01", "sp1"))
-	herdrTab.Space = spaceKey("box-01", "sp1")
+	herdrTab := w.pushTabIn(&fakePane{title: "term", cwd: "~"}, "", sp.Key)
 	w.useSpace(spaceKey("", localSpaceID))
 
 	i := indexOfTab(w.Tabs, herdrTab)
 	w.Activate(i)
-	if got, want := w.curSpaceKey(), spaceKey("box-01", "sp1"); got != want {
+	if got, want := w.curSpaceKey(), sp.Key; got != want {
 		t.Fatalf("activating the tab left the strip in %q, want %q", got, want)
 	}
 	if w.Active != i {
@@ -97,8 +83,7 @@ func TestActivateTakesItsSpace(t *testing.T) {
 	}
 }
 
-// The navigator says which rows are herdr connections: a name alone
-// ("box-01") could be an ssh host just as well.
+// The top Connections tray lists each herdr core without extra per-protocol blocks.
 func TestHerdrMachineRowIsMarked(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
@@ -107,99 +92,91 @@ func TestHerdrMachineRowIsMarked(t *testing.T) {
 	tt.Frame()
 
 	if !tt.HasText("box-01") {
-		t.Fatalf("no machine row: %v", tt.Texts())
+		t.Fatalf("no connection row: %v", tt.Texts())
 	}
-	if !tt.HasText("HERDR") {
-		t.Fatalf("the machine row does not say herdr: %v", tt.Texts())
+	if !tt.HasText(i18n.T("gotta.nav.connections")) {
+		t.Fatalf("missing Connections tray header: %v", tt.Texts())
 	}
 }
 
-// A herdr machine with no arrangement of its own is one machine row: its
-// floor space hangs under it when that space is on screen, so the row
-// has to wear the machine's own marks — the HERDR pill, and the link's
-// state in place of a count while it cannot take tabs.
+// Connections tray rows show connecting / orphan count / offline states.
 func TestMergedHerdrMachineRowWearsTheMachineMarks(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
-	src := newHerdrSource(hc.Options{Machine: "box-01"}, nil, &fakeHC{terms: hcTerms()})
+	boxTerms := []hc.Terminal{
+		{Address: "box-01/t1", State: "live", CreatedMS: 1},
+		{Address: "box-01/t2", State: "live", CreatedMS: 2},
+		{Address: "box-01/t3", State: "live", CreatedMS: 3},
+	}
+	src := newHerdrSource(hc.Options{Machine: "box-01"}, nil, &fakeHC{terms: boxTerms})
 	w.srcs.add(src)
-	w.useSpace(spaceKey("box-01", "_"))
 
 	tt := frameOutline(w)
 	tt.Frame()
-	if !tt.HasText("box-01") || !tt.HasText("HERDR") {
-		t.Fatalf("the merged row does not say what machine it is: %v", tt.Texts())
+	if !tt.HasText("box-01") || !tt.HasText(i18n.T("gotta.nav.connections")) {
+		t.Fatalf("the Connections tray does not list box-01: %v", tt.Texts())
 	}
 	if !tt.HasText(i18n.T("gotta.outline.connecting")) {
 		t.Fatalf("a connecting row does not say so: %v", tt.Texts())
 	}
 
-	src.setLink(nil, &fakeHC{terms: hcTerms()})
+	src.setLink(&hc.Conn{}, &fakeHC{terms: boxTerms})
 	tt.Frame()
-	if !tt.HasText("HERDR") {
-		t.Fatalf("an online row lost the pill: %v", tt.Texts())
-	}
 	if tt.HasText(i18n.T("gotta.outline.connecting")) {
 		t.Fatalf("an online row still says connecting: %v", tt.Texts())
+	}
+	if !tt.HasText(i18n.T("gotta.conn.orphans_chip", 3)) {
+		t.Fatalf("online tray row should show 3 background orphans: %v", tt.Texts())
 	}
 
 	src.offline()
 	tt.Frame()
-	if !tt.HasText("HERDR") || !tt.HasText(i18n.T("gotta.space.offline_short")) {
-		t.Fatalf("an offline row lost the machine's marks: %v", tt.Texts())
+	if !tt.HasText("box-01") || !tt.HasText(i18n.T("gotta.space.offline_short")) {
+		t.Fatalf("an offline row lost its offline state: %v", tt.Texts())
 	}
 }
 
-// A plain machine's row wears no herdr pill: the pill is what says a row
-// is a connection, not just a machine the window has tabs of.
+// Without any herdr source registered, the Connections tray stays hidden.
 func TestAPlainMachineRowHasNoMachineMarks(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
 	tt := frameOutline(w)
 	tt.Frame()
-	if tt.HasText("HERDR") {
-		t.Fatalf("this machine's row wears a herdr pill: %v", tt.Texts())
+	if tt.HasText(i18n.T("gotta.nav.connections")) {
+		t.Fatalf("window with no herdr core renders Connections tray: %v", tt.Texts())
 	}
 }
 
-// A remote machine lists its spaces under its row: the machine row with
-// its total, then the floor space — however it is named — and the space's
-// tabs below that.
+// Single default space lists tabs directly in 1-level flat mode.
 func TestRemoteMachineListsItsFloorSpace(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
-	w.pushTabIn(&fakePane{title: "ps", cwd: "~"}, "", "wsl:arch/"+localSpaceID)
+	w.pushTabIn(&fakePane{title: "ps", cwd: "~"}, "ps-remote", w.curSpaceKey())
 	tt := frameOutline(w)
 	tt.Frame()
-	if !tt.HasText("arch") {
-		t.Fatalf("no machine row: %v", tt.Texts())
-	}
-	if !tt.HasText(i18n.T("gotta.space.default")) {
-		t.Fatalf("the machine's floor space is not listed: %v", tt.Texts())
-	}
-	if !tt.HasText("ps") {
-		t.Fatalf("the space's tabs are not listed: %v", tt.Texts())
+	if !tt.HasText("ps-remote") {
+		t.Fatalf("the tab is not listed in flat mode: %v", tt.Texts())
 	}
 }
 
-// A terminal asked for on one of a machine's spaces lands in that space,
-// not in the machine's first one: a + acts on the row it is on.
+// Opening a source terminal places it directly into the currently active space.
 func TestANewTerminalLandsInTheSpaceItWasAskedFrom(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
 	src := aHerdrMachine(t, w)
+	sp := w.addOwnSpace("", "review")
 
 	oldBridge := hcBridgePane
 	t.Cleanup(func() { hcBridgePane = oldBridge })
 	hcBridgePane = func(ws *Workspace, opts hc.Options, addr string, cols, rows int) (PaneContent, error) {
 		return &fakePane{title: addr}, nil
 	}
-	w.useSpace(spaceKey("box-01", "sp2"))
+	w.useSpace(sp.Key)
 	tb := w.openSpecAsTab(src, &PaneSpec{Source: src.Key(), Term: "t1"}, "")
 	if tb == nil {
 		t.Fatal("no tab opened")
 	}
-	if got, want := tb.Space, spaceKey("box-01", "sp2"); got != want {
-		t.Fatalf("the terminal landed in %q, want the space it was asked from", got)
+	if got, want := tb.Space, sp.Key; got != want {
+		t.Fatalf("the terminal landed in %q, want %q", got, want)
 	}
 }

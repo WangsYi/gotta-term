@@ -74,22 +74,18 @@ func TestSpaceChipShowsOnlyWithoutTheSidebar(t *testing.T) {
 func TestNavigatorFilterReachesSpaces(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
-	src := newHerdrSource(hc.Options{Machine: "box-01"}, nil, nil)
+	sp1 := w.addOwnSpace("", "checkout")
+	sp2 := w.addOwnSpace("", "internal")
+	w.pushTabIn(&fakePane{title: "fix login"}, "fix login", sp1.Key)
+	w.pushTabIn(&fakePane{title: "write"}, "write", sp2.Key)
+	src := newHerdrSource(hc.Options{Machine: "box-01"}, &hc.Conn{}, nil)
 	src.name = "box-01"
-	src.layout = hc.Layout{Spaces: []hc.Space{
-		{ID: "sp1", Name: "checkout", Folder: `C:/src/checkout`, Tabs: []hc.LayoutTab{
-			{ID: "tb1", Name: "fix login", Root: box("t1")},
-		}},
-		{ID: "sp2", Name: "internal", Folder: `C:/src/internal`, Tabs: []hc.LayoutTab{
-			{ID: "tb2", Name: "write", Root: box("t2")},
-		}},
-	}}
 	w.srcs.add(src)
 	tt := frameOutline(w)
 
-	tt.Frame() // no query: both spaces of the machine are listed
-	if !tt.HasText("checkout") || !tt.HasText("internal") {
-		t.Fatalf("unfiltered list misses spaces: %v", tt.Texts())
+	tt.Frame() // no query: both spaces and Connections tray are listed
+	if !tt.HasText("checkout") || !tt.HasText("internal") || !tt.HasText("box-01") {
+		t.Fatalf("unfiltered list misses spaces or connection: %v", tt.Texts())
 	}
 
 	w.outlineQuery = "internal"
@@ -101,11 +97,10 @@ func TestNavigatorFilterReachesSpaces(t *testing.T) {
 		t.Fatalf("filter dropped the matching space: %v", tt.Texts())
 	}
 
-	// A machine whose own name matches keeps every space under it.
 	w.outlineQuery = "box"
 	tt.Frame()
-	if !tt.HasText("checkout") || !tt.HasText("internal") {
-		t.Fatalf("a machine hit should show all its spaces: %v", tt.Texts())
+	if !tt.HasText("box-01") {
+		t.Fatalf("connection query dropped matching connection: %v", tt.Texts())
 	}
 
 	// Nothing matches: one honest line, not a blank panel.

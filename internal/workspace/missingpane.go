@@ -1,8 +1,6 @@
 package workspace
 
 import (
-	"log"
-
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/fonts"
@@ -196,14 +194,6 @@ var hcStartTerminal = func(hs *herdrSource, cwd string) (*PaneSpec, error) {
 	return hs.Start(cwd)
 }
 
-// retargetTerm points the machine's document at a new terminal. A write
-// that fails is not the pane's problem — it is a document herdr-app will
-// fix the next time it arranges the space — so it is logged, not shown.
-func (w *Workspace) retargetTerm(hs *herdrSource, from, to string) {
-	if hs == nil || from == "" || to == "" || from == to {
-		return
-	}
-	if err := hs.ReplaceTerm(from, to); err != nil {
-		log.Printf("herdr-app layout: %s -> %s not written: %v", from, to, err)
-	}
-}
+// retargetTerm is a no-op under Plan A: Gotta's own workspace state holds
+// each pane's layout, so no remote herdr-app document needs rewriting.
+func (w *Workspace) retargetTerm(hs *herdrSource, from, to string) {}

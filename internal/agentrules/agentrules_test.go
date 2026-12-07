@@ -3,6 +3,7 @@ package agentrules
 import (
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -584,5 +585,72 @@ func TestKnownAgentAppliesRulesWithoutScreenBannerAndSkipsNegativeFallback(t *te
 	h, ok = Match(idleCline)
 	if !ok || h.Agent != "cline" || h.State != "" || h.RuleID != "known_process" {
 		t.Fatalf("known idle cline read as %+v ok=%v, want neutral known_process", h, ok)
+	}
+}
+
+func TestGoPatternHandlesVerboseFlag(t *testing.T) {
+	multi := "(?imx)^\n  foo   # literal comment with ) and #\n  [\\x20\\t]+bar\n$"
+	reMulti, err := regexp.Compile(goPattern(multi))
+	if err != nil {
+		t.Fatalf("compile multi: %v", err)
+	}
+	if !reMulti.MatchString("FOO\tbar") || reMulti.MatchString("foo\nbar") {
+		t.Fatalf("unexpected match behavior for multi: %q", reMulti.String())
+	}
+
+	toggled := "(?x)a b(?-x) c d"
+	reToggled, err := regexp.Compile(goPattern(toggled))
+	if err != nil {
+		t.Fatalf("compile toggled: %v", err)
+	}
+	if !reToggled.MatchString("ab c d") || reToggled.MatchString("abcd") {
+		t.Fatalf("unexpected match behavior for toggled: %q", reToggled.String())
+	}
+
+	scoped := "(?x:a b) c"
+	reScoped, err := regexp.Compile(goPattern(scoped))
+	if err != nil {
+		t.Fatalf("compile scoped: %v", err)
+	}
+	if !reScoped.MatchString("ab c") || reScoped.MatchString("abc") {
+		t.Fatalf("unexpected match behavior for scoped: %q", reScoped.String())
+	}
+
+	escaped := `(?x)a\ \#b`
+	reEscaped, err := regexp.Compile(goPattern(escaped))
+	if err != nil {
+		t.Fatalf("compile escaped: %v", err)
+	}
+	if !reEscaped.MatchString("a #b") || reEscaped.MatchString("a#b") {
+		t.Fatalf("unexpected match behavior for escaped: %q", reEscaped.String())
+	}
+}
+
+func TestCopilotSelectionBlockerMatchesWideAndWrappedFooters(t *testing.T) {
+	wide := Screen{
+		Title: "GitHub Copilot",
+		Text:  "  Enter to select · Esc to cancel\n",
+	}
+	h, ok := Match(wide)
+	if !ok || h.Agent != "copilot" || h.State != "blocked" || h.RuleID != "selection_blocker" {
+		t.Fatalf("wide copilot selection footer read as %+v ok=%v", h, ok)
+	}
+
+	wrapped := Screen{
+		Title: "GitHub Copilot",
+		Text:  "│ ↑/↓ navigate · Esc to cancel │\n│ Enter to confirm │\n",
+	}
+	h, ok = Match(wrapped)
+	if !ok || h.Agent != "copilot" || h.State != "blocked" || h.RuleID != "selection_blocker" {
+		t.Fatalf("wrapped copilot selection footer read as %+v ok=%v", h, ok)
+	}
+
+	midWrap := Screen{
+		Title: "GitHub Copilot",
+		Text:  "  Esc to cancel · e\nnter to select\n",
+	}
+	h, ok = Match(midWrap)
+	if !ok || h.Agent != "copilot" || h.State != "blocked" || h.RuleID != "selection_blocker" {
+		t.Fatalf("mid-word wrapped copilot selection footer read as %+v ok=%v", h, ok)
 	}
 }

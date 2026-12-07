@@ -1013,6 +1013,7 @@ func (w *Workspace) tabMenu(m *ui.Menu, i int) {
 	if m.Item(i18n.T("terminal.menu.split_pane_down")).Chosen() {
 		_ = t.Split(w, DirV, true)
 	}
+	w.splitEnvMenu(m, t, t.Focused)
 	m.Separator()
 	if m.Item(i18n.T("workspace.tab.copy_tab_title")).Chosen() {
 		w.writeClip(t.Title())
@@ -1153,11 +1154,6 @@ func (w *Workspace) newSessionMenu(m *ui.Menu) {
 	m.Separator()
 	for _, sh := range shell.Available() {
 		if m.Item(sh.Name).Chosen() {
-			// A distro already on screen is where it lives: land in its
-			// space instead of listing it a second time.
-			if strings.HasPrefix(sh.ID, "wsl:") && w.jumpToPlainMachine(sh.ID) {
-				continue
-			}
 			dir := ""
 			if at := w.ActiveTab(); at != nil {
 				dir = at.FocusedCWD()
@@ -1180,16 +1176,17 @@ func (w *Workspace) newSessionMenu(m *ui.Menu) {
 			for _, h := range hosts {
 				h := h
 				if sm.Item(h.Label()).Chosen() {
-					// A host this window is already talking to: show its
-					// space rather than open a second machine for it.
-					if w.jumpToPlainMachine("ssh:" + h.Alias) {
-						continue
-					}
 					w.AddTabSSH(h)
 				}
 			}
 		}
 	})
+	if at := w.ActiveTab(); at != nil {
+		m.Separator()
+		m.Submenu(i18n.T("gotta.split.current_pane"), func(sm *ui.Menu) {
+			w.splitEnvMenu(sm, at, at.Focused)
+		})
+	}
 	m.Separator()
 	if m.Item(i18n.T("workspace.new_session.reopen_closed_session")).Disabled(len(w.closed) == 0).Chosen() {
 		w.ReopenClosedSession()

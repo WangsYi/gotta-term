@@ -14,25 +14,22 @@ import (
 func TestNavigatorShot(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
-	// A WSL distro, an SSH host, plus a herdr machine with two spaces:
-	// what the navigator looks like once all four blocks have entries.
-	w.pushTabIn(&fakePane{title: "arch", cwd: "~"}, "archlinux", w.spaceForMachine("wsl:archlinux"))
-	w.pushTabIn(&fakePane{title: "box", cwd: "~"}, "ssh box", w.spaceForMachine("ssh:box"))
-	w.addOwnSpace("ssh:box", "build")
+	// Two user groups with mixed environments + a connected herdr core with
+	// an unmounted orphan terminal so the Connections tray, group colors, and
+	// environment capsules all appear together.
+	be := w.addOwnSpace("", "Backend")
+	w.setOwnSpaceColour("", be.ID, "blue")
+	ops := w.addOwnSpace("", "Ops")
+	w.setOwnSpaceColour("", ops.ID, "green")
+	w.pushTabIn(&fakePane{title: "arch", cwd: "~"}, "archlinux", be.Key)
 	src := newHerdrSource(hc.Options{Machine: "ubuntu-vm"}, nil, &fakeHC{terms: hcTerms()})
-	src.layout = hc.Layout{Spaces: []hc.Space{
-		{ID: "sp1", Name: "ubuntu-vm"},
-		{ID: "sp2", Name: "build", Folder: "/home/dev/build"},
-	}}
 	w.srcs.add(src)
-	// Two of the machine's own tabs in its first space: the strip a herdr
-	// space shows, which is where the machine dot used to sit.
 	for _, name := range []string{"dev@ubuntu: ~", "dev@ubuntu: ~/build"} {
 		n := &PaneNode{Leaf: &fakePane{title: name}, Source: src.Key()}
 		w.Tabs = append(w.Tabs, &Tab{Root: n, Focused: n, bounds: map[*PaneNode]ui.Rect{},
-			Rename: name, Space: spaceKey("ubuntu-vm", "sp1")})
+			Rename: name, Space: ops.Key})
 	}
-	w.useSpace(spaceKey("ubuntu-vm", "sp1"))
+	w.useSpace(ops.Key)
 
 	w.explorerFor().width = 30
 	tt := frameOutline(w)

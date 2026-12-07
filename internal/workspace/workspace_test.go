@@ -219,16 +219,16 @@ func TestClosingLastTabOfOneWorkspaceKeepsWindowOpenWhileOtherWorkspacesExist(t 
 		t.Fatalf("emptying herdr workspace quit while default workspace exists: closed=%d", closed2)
 	}
 
-	// 3. A remote WSL/SSH workspace tab closes while local/main has 0 tabs:
-	// falls back cleanly to local/main instead of quitting.
+	// 3. Closing the last tab of one Workspace-First group while another group
+	// still has tabs switches to the remaining group instead of quitting.
 	w3 := newWS(t)
 	closed3 := 0
 	w3.OnLastTabClosed = func() { closed3++ }
-	w3.pushTabIn(&fakePane{title: "wsl", cwd: "~"}, "", spaceKey("wsl:Ubuntu", localSpaceID))
-	w3.CloseTab(0) // close default tab
-	w3.CloseTab(0) // close wsl tab
+	work := w3.addOwnSpace("", "work")
+	w3.pushTabIn(&fakePane{title: "wsl", cwd: "~"}, "wsl", work.Key)
+	w3.CloseTab(1) // empty "work" group while default /main keeps tab 0
 	if closed3 != 0 {
-		t.Fatalf("emptying wsl workspace quit while default workspace exists: closed=%d", closed3)
+		t.Fatalf("emptying user group quit while another group exists: closed=%d", closed3)
 	}
 }
 

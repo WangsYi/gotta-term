@@ -86,15 +86,13 @@ func TestADocumentTabOpensAsOneTabWithItsSplit(t *testing.T) {
 			t.Fatalf("a pane of %q in the machine's tab", n.Source)
 		}
 	}
-	if got, want := tb.Space, spaceKey("box-01", "sp1"); got != want {
+	if got, want := tb.Space, w.curSpaceKey(); got != want {
 		t.Fatalf("the tab sits in %q, want %q", got, want)
 	}
 }
 
-// A machine whose arrangement could not be read fell back to a "_" space
-// and a tab per terminal. The arrangement reads now, so a tab parked in
-// the stand-in comes home to the machine's first real space — the
-// stand-in's row is gone the moment there is a real one to show.
+// Legacy stand-in space keys like "box-01/_" normalize back to "/main"
+// when spaces heal under Workspace-First.
 func TestATabInTheStandInSpaceComesHome(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
@@ -109,11 +107,11 @@ func TestATabInTheStandInSpaceComesHome(t *testing.T) {
 	if tb == nil {
 		t.Fatal("no tab opened")
 	}
-	tb.Space = spaceKey("box-01", "_") // what the stand-in saved
-	w.useSpace(tb.Space)
+	tb.Space = spaceKey("box-01", "_") // legacy stand-in
+	w.space = tb.Space
 
 	w.healTabSpaces()
-	if got, want := tb.Space, spaceKey("box-01", "sp1"); got != want {
-		t.Fatalf("the tab stayed in %q, want the machine's first space %q", got, want)
+	if got, want := tb.Space, spaceKey("", localSpaceID); got != want {
+		t.Fatalf("the tab stayed in %q, want default workspace %q", got, want)
 	}
 }

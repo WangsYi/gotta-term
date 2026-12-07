@@ -217,15 +217,6 @@ func (w *Workspace) navPaneWhere(t *Tab, n *PaneNode) string {
 			}
 		}
 	}
-	if t != nil && t.Space != "" {
-		if sp := w.spaceOf(t.Space); sp != nil && sp.Source != "" {
-			if src := w.srcs.get(sp.Source); src != nil {
-				if name := src.Name(); name != "" {
-					return name
-				}
-			}
-		}
-	}
 	return navAgentWhere(n)
 }
 

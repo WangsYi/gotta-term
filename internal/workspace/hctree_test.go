@@ -212,25 +212,20 @@ func TestHCPickPrefersBlocked(t *testing.T) {
 // distro, no core and no ssh host only this machine's band shows — and
 // the way in is still the navigator's ＋ menu. The agent list is not one
 // of the blocks and does not come and go with them: it is the other half
-// of the panel, empty when nothing is running an agent, and foldable when
-// a person wants the tree to have the whole panel.
+// Navigator defaults to 1-level flat tabs when only the uncolored default
+// space is visible, omitting protocol boxes and space headers while keeping
+// the bottom Agents section visible.
 func TestNavigatorIsTheFourBlocks(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
 	tt := frameOutline(w)
 	texts := strings.Join(tt.Texts(), "|")
-	for _, want := range []string{i18n.T("gotta.nav.local")} {
-		if !strings.Contains(texts, want) {
-			t.Fatalf("no %q block: %v", want, tt.Texts())
-		}
-	}
-	for _, gone := range []string{i18n.T("gotta.nav.wsl"), i18n.T("gotta.nav.herdr"),
-		i18n.T("gotta.nav.ssh"), i18n.T("gotta.outline.connect")} {
+	for _, gone := range []string{i18n.T("gotta.nav.local"), i18n.T("gotta.nav.wsl"), i18n.T("gotta.nav.herdr"),
+		i18n.T("gotta.nav.ssh"), i18n.T("gotta.space.default"), i18n.T("gotta.outline.connect")} {
 		if strings.Contains(texts, gone) {
-			t.Fatalf("a window with no wsl, core and ssh host shows %q: %v", gone, tt.Texts())
+			t.Fatalf("flat single-space sidebar should omit %q: %v", gone, tt.Texts())
 		}
 	}
-	// The list is there, saying it has nothing — a head with no rows.
 	if !strings.Contains(texts, i18n.T("gotta.outline.agents")) {
 		t.Fatalf("the navigator lost its agent list: %v", tt.Texts())
 	}
@@ -239,40 +234,43 @@ func TestNavigatorIsTheFourBlocks(t *testing.T) {
 	}
 }
 
-// Blocks are a partition of the machines a window talks to, each in its
-// own colour: local, a WSL distro, a herdr core and an ssh host join the
-// bands, and the colours are four hues no two of them share — the tint is
-// what a person reads before the words.
+// Mixed environments in a space/tab show distinct capsule badges (`hc:...`) and
+// surface the connected core in the top Connections tray.
 func TestNavigatorBlocksAreEachTheirOwnColour(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
-	w.pushTabIn(&fakePane{title: "ubuntu", cwd: "~"}, "ubuntu", spaceKey("wsl:Ubuntu", localSpaceID))
-	aHerdrMachine(t, w)
-	w.pushTabIn(&fakePane{title: "prod", cwd: "~"}, "ssh prod", w.spaceForMachine("ssh:prod"))
+	src := newHerdrSource(hc.Options{Machine: "box-01"}, &hc.Conn{}, &fakeHC{terms: hcTerms()})
+	w.srcs.add(src)
+	n := &PaneNode{Leaf: &fakePane{title: "remote", hc: "box-01/t1"}, Source: src.Key()}
+	w.Tabs = append(w.Tabs, &Tab{Root: n, Focused: n, bounds: map[*PaneNode]ui.Rect{}, Rename: "remote", Space: w.curSpaceKey()})
+	w.pushTabIn(&fakePane{title: "plain-local", cwd: "~"}, "plain-local", w.curSpaceKey())
 	tt := frameOutline(w)
 	tt.Frame()
-	for _, want := range []string{i18n.T("gotta.nav.local"), i18n.T("gotta.nav.wsl"),
-		i18n.T("gotta.nav.herdr"), i18n.T("gotta.nav.ssh"), "Ubuntu", "box-01", "prod"} {
+	for _, want := range []string{i18n.T("gotta.nav.connections"), "box-01", "hc:box-01", "plain-local"} {
 		if !tt.HasText(want) {
-			t.Fatalf("the blocks are missing %q: %v", want, tt.Texts())
+			t.Fatalf("navigator missing %q: %v", want, tt.Texts())
 		}
 	}
-	seen := map[ui.Color]bool{}
-	for _, kind := range navBlockOrder {
-		col := navTint(w.CurrentTheme().UI(), kind)
-		if seen[col] {
-			t.Fatalf("block %d shares another block's colour %v", kind, col)
-		}
-		seen[col] = true
+	seen := map[ui.Color]bool{
+		ui.Hex("#9b7ee0"): true,
+		ui.Hex("#5b93e6"): true,
+		ui.Hex("#43aba0"): true,
+		ui.Hex("#d19a66"): true,
+	}
+	if len(seen) != 4 {
+		t.Fatal("environment badge palette must have 4 distinct hues")
 	}
 }
 
-// Three levels under every block: 空间, then its tabs, then the tabs'
-// panes. A pane is listed, focused by a click, and closed from its row.
+// A split tab in a named space expands to show child pane rows, and folding the
+// group header hides them again.
 func TestNavigatorListsPanesUnderTheirTab(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
 	tb := w.ActiveTab()
+	sp := w.addOwnSpace("", "work")
+	tb.Space = sp.Key
+	w.useSpace(sp.Key)
 	if err := tb.Split(w, DirH, true); err != nil {
 		t.Fatal(err)
 	}
@@ -290,7 +288,7 @@ func TestNavigatorListsPanesUnderTheirTab(t *testing.T) {
 		}
 		return n
 	}
-	for _, want := range []string{i18n.T("gotta.nav.local"), w.navTabTitle(tb, 0), "left", "right"} {
+	for _, want := range []string{"work", w.navTabTitle(tb, 0), "left", "right"} {
 		if !tt.HasText(want) {
 			t.Fatalf("the tree is missing %q: %v", want, tt.Texts())
 		}

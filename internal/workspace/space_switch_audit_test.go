@@ -24,6 +24,7 @@ func TestNavPaneAndAgentClicksSyncSpace(t *testing.T) {
 	sp2 := w.addOwnSpace("", "work")
 	p2 := &fakePane{title: "work-pane", cwd: `C:\work`}
 	tb2 := w.pushTabIn(p2, "work-tab", sp2.Key)
+	_ = tb2.Split(w, DirH, true) // 2 panes so tab expands to list navPane rows
 	w.useSpace(spaceKey("", localSpaceID))
 	if w.curSpaceKey() != spaceKey("", localSpaceID) {
 		t.Fatalf("curSpace = %q", w.curSpaceKey())
@@ -80,10 +81,11 @@ func TestNavPaneAndAgentClicksSyncSpace(t *testing.T) {
 		t.Fatalf("after clicking navAgentRow, Active = %d, want 0", w.Active)
 	}
 
-	// openSourceEntry bringing an already-open tab forward also switches space.
+	// openSourceEntry bringing an already-open tab forward also switches to its user space.
 	_, src := newSourceFixture(t)
 	w2 := newWS(t)
 	w2.srcs.add(src)
+	spSrc := w2.addOwnSpace("", "sp1")
 	oldBridge := hcBridgePane
 	t.Cleanup(func() { hcBridgePane = oldBridge })
 	hcBridgePane = func(ws *Workspace, opts hc.Options, addr string, cols, rows int) (PaneContent, error) {
@@ -95,7 +97,7 @@ func TestNavPaneAndAgentClicksSyncSpace(t *testing.T) {
 	}
 	w2.useSpace(spaceKey("", localSpaceID))
 	w2.openSourceEntry(src, Ref{Group: "sp1", Entry: "tb1"}, "")
-	if got, want := w2.curSpaceKey(), spaceKey(src.Key(), "sp1"); got != want {
+	if got, want := w2.curSpaceKey(), spSrc.Key; got != want {
 		t.Fatalf("openSourceEntry reopen space = %q, want %q", got, want)
 	}
 	if w2.ActiveTab() != tbSrc {
@@ -147,63 +149,47 @@ func TestPlainWSLAndWSLHerdrNamespaceIsolation(t *testing.T) {
 
 	hs := newHerdrSource(hc.Options{Wsl: "Ubuntu"}, coreConn, sub)
 	hs.name = "Ubuntu core"
-	hs.layout = hc.Layout{Spaces: []hc.Space{{
-		ID:   "sp1",
-		Name: "herdr-work",
-		Tabs: []hc.LayoutTab{{ID: "tb1", Name: "server", Root: box("t1")}},
-	}}}
 	w.srcs.add(hs)
 
-	// Also create a plain WSL shell tab on the same distro "wsl:Ubuntu".
-	plainTab := w.pushTabIn(&fakePane{title: "bash", cwd: "~"}, "ubuntu shell", spaceKey("wsl:Ubuntu", localSpaceID))
-
-	// 1. Plain space must remain selectable in curSpace()/spaceOf() even while core exists.
-	if w.spaceOf(spaceKey("wsl:Ubuntu", localSpaceID)) == nil {
-		t.Fatal("plain wsl:Ubuntu/main missing from spaceOf while herdr core exists")
-	}
-	w.enterSpace(spaceKey("wsl:Ubuntu", localSpaceID))
-	if got := w.curSpaceKey(); got != spaceKey("wsl:Ubuntu", localSpaceID) {
-		t.Fatalf("curSpace snapped to %q, want wsl:Ubuntu/main", got)
-	}
+	// Plain WSL shell tab + herdr tab coexist cleanly inside the active workspace.
+	plainTab := w.pushTabIn(&fakePane{title: "bash", cwd: "~"}, "ubuntu shell", w.curSpaceKey())
 	if w.ActiveTab() != plainTab {
 		t.Fatal("active tab is not plain WSL tab")
 	}
 
-	// 2. Switching to the herdr space opens its doc tabs without creating a duplicate WSL row.
-	w.enterSpace(spaceKey("wsl:Ubuntu", "sp1"))
-	if got := w.curSpaceKey(); got != spaceKey("wsl:Ubuntu", "sp1") {
-		t.Fatalf("curSpace = %q, want wsl:Ubuntu/sp1", got)
+	// Opening a new herdr tab calls herdr Start() into the active space without writing DocNameHerdr.
+	w.newHerdrTabInCurrentSpace(hs.Key(), "")
+	for i := 0; i < 100; i++ {
+		w.drainWork()
+		mu.Lock()
+		st := started
+		mu.Unlock()
+		if st == 1 && len(w.Tabs) >= 3 {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
 	}
-	if got := w.plainMachinesInUse("wsl:"); len(got) != 1 || got[0] != "wsl:Ubuntu" {
-		t.Fatalf("plainMachinesInUse = %v, want [wsl:Ubuntu]", got)
-	}
-	if len(w.spaceTabs(spaceKey("wsl:Ubuntu", localSpaceID))) != 1 {
-		t.Fatalf("plain WSL floor tab count changed: %d", len(w.spaceTabs(spaceKey("wsl:Ubuntu", localSpaceID))))
-	}
-
-	// 3. New tab in the herdr WSL space must call herdr Start(), not plain WSL shell.
-	w.newTabInCurrentSpace()
+	w.drainWork()
 	if started != 1 {
-		t.Fatalf("newTabInCurrentSpace in wsl herdr space called herdr Start %d times, want 1", started)
+		t.Fatalf("newHerdrTabInCurrentSpace called herdr Start %d times, want 1", started)
 	}
 
-	// 4. Closing a tab in wsl:Ubuntu/sp1 performs real close (KillTerm/DocSet or pending),
-	// whereas closing plainTab must not touch herdr doc.
 	herdrTabIdx := -1
-	for _, idx := range w.spaceTabs(spaceKey("wsl:Ubuntu", "sp1")) {
-		if len(w.Tabs[idx].Leaves()) > 0 {
+	for idx, tb := range w.Tabs {
+		if len(tb.Leaves()) > 0 && tb.Leaves()[0].Source == hs.Key() {
 			herdrTabIdx = idx
 			break
 		}
 	}
 	if herdrTabIdx < 0 {
-		t.Fatal("no herdr tab opened in wsl:Ubuntu/sp1")
+		t.Fatal("no herdr tab opened in active workspace")
 	}
+	herdrPane := w.Tabs[herdrTabIdx].Leaves()[0]
 	w.CloseTab(herdrTabIdx)
 	deadline := time.Now().Add(time.Second)
 	for time.Now().Before(deadline) {
 		mu.Lock()
-		done := len(killed) > 0 && docWrites >= 2
+		done := len(killed) > 0
 		mu.Unlock()
 		if done {
 			break
@@ -214,11 +200,11 @@ func TestPlainWSLAndWSLHerdrNamespaceIsolation(t *testing.T) {
 	gotKilled := append([]string(nil), killed...)
 	gotWrites := docWrites
 	mu.Unlock()
-	if len(gotKilled) == 0 || gotWrites < 2 {
-		t.Fatalf("closing wsl herdr tab did not perform real close: killed=%v docWrites=%d", gotKilled, gotWrites)
+	if len(gotKilled) == 0 || gotWrites != 0 {
+		t.Fatalf("closing herdr tab under Plan A: killed=%v docWrites=%d (want kill & 0 docWrites)", gotKilled, gotWrites)
 	}
 
-	// 5. Offline herdr WSL space enters redial cleanly when selected.
+	// Offline herdr pane redials when selected/clicked via maybeRedialLeafSource.
 	hs.offline()
 	oldResolve, oldDial := hcResolve, hcDial
 	t.Cleanup(func() { hcResolve, hcDial = oldResolve, oldDial })
@@ -228,14 +214,14 @@ func TestPlainWSLAndWSLHerdrNamespaceIsolation(t *testing.T) {
 		dialed++
 		return nil, nil, errors.New("offline")
 	}
-	w.enterSpace(spaceKey("wsl:Ubuntu", "sp1"))
+	w.maybeRedialLeafSource(herdrPane)
 	for i := 0; i < 100 && dialed == 0; i++ {
 		w.drainWork()
 		time.Sleep(5 * time.Millisecond)
 	}
 	w.drainWork()
 	if dialed != 1 {
-		t.Fatalf("enterSpace on offline wsl herdr space dialed %d times, want 1", dialed)
+		t.Fatalf("maybeRedialLeafSource on offline herdr leaf dialed %d times, want 1", dialed)
 	}
 }
 
@@ -359,15 +345,15 @@ func TestHCTakesMatchesSourceMachineNamespace(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
 
-	// Local core (src.machine == "")
+	// Under Workspace-First, hcTakes allows mixed-machine splits everywhere.
 	localSrc := newHerdrSource(hc.Options{}, nil, &fakeHC{})
 	w.srcs.add(localSrc)
-	localTarget := &Tab{Space: spaceKey(localSrc.Key(), "sp1")}
+	localTarget := &Tab{Space: w.curSpaceKey()}
 	if !w.hcTakes(localTarget, &fakePane{hc: "t5"}) {
-		t.Fatal("hcTakes rejected local core bare terminal into local core space")
+		t.Fatal("hcTakes rejected local core terminal")
 	}
-	if w.hcTakes(localTarget, &fakePane{hc: "other/t5"}) {
-		t.Fatal("hcTakes accepted foreign machine terminal into local core space")
+	if !w.hcTakes(localTarget, &fakePane{hc: "other/t5"}) {
+		t.Fatal("hcTakes rejected foreign machine terminal in Workspace-First mode")
 	}
 
 	// WSL core (src.machine == "", key == "wsl:Ubuntu")
@@ -397,14 +383,14 @@ func TestJumpToTermEntersActualSpace(t *testing.T) {
 	}
 
 	src := newHerdrSource(hc.Options{Machine: "box-01"}, nil, &fakeHC{terms: hcTerms()})
-	src.layout = hc.Layout{Spaces: []hc.Space{
-		{ID: "sp1", Name: "first", Tabs: []hc.LayoutTab{{ID: "tb1", Name: "t1", Root: box("t1")}}},
-		{ID: "sp2", Name: "second", Tabs: []hc.LayoutTab{{ID: "tb2", Name: "t3", Root: box("t3")}}},
-	}}
 	w.srcs.add(src)
+	sp2 := w.addOwnSpace("", "second")
+	tb2 := w.openSpecAsTab(src, &PaneSpec{Source: src.Key(), Term: "t3"}, "t3")
+	tb2.Space = sp2.Key
+	w.useSpace(spaceKey("", localSpaceID))
 
 	w.jumpToTerm(src, "t3")
-	if got, want := w.curSpaceKey(), spaceKey("box-01", "sp2"); got != want {
+	if got, want := w.curSpaceKey(), sp2.Key; got != want {
 		t.Fatalf("jumpToTerm landed on %q, want %q", got, want)
 	}
 	if got := hcPaneAddr(w.ActiveTab().Focused.Leaf); got != "t3" {
@@ -571,7 +557,7 @@ func TestRestoreSourceFailureKeepsOfflineAndPreservesHeldTabs(t *testing.T) {
 	}
 	foundHeld := false
 	for _, ts := range saved.Tabs {
-		if ts.Space == "me@box/sp1" && ts.Root != nil && ts.Root.Term == "t1" {
+		if ts.Space == spaceKey("", localSpaceID) && ts.Root != nil && ts.Root.Source == "me@box" && ts.Root.Term == "t1" {
 			foundHeld = true
 		}
 	}
@@ -685,18 +671,23 @@ func TestEmptyNormalSpacesDisappearFromSidebarAndSwitchOnClose(t *testing.T) {
 		t.Fatalf("empty /main remained visible in sidebar: %v", tt.Texts())
 	}
 
-	// If local block has 0 tabs total (only an SSH tab remains), the entire local block hides.
-	w.pushTabIn(&fakePane{title: "ssh-shell", cwd: "~"}, "prod", spaceKey("ssh:prod", localSpaceID))
+	// With another custom space "extra", closing the last staging tab switches to extra and prunes staging.
+	extra := w.addOwnSpace("", "extra")
+	extraTab := w.pushTabIn(&fakePane{title: "extra-shell", cwd: "~"}, "extra-shell", extra.Key)
+	w.useSpace(ops.Key)
 	w.CloseTab(indexOfTab(w.Tabs, opsTab))
-	if got, want := w.curSpaceKey(), spaceKey("ssh:prod", localSpaceID); got != want {
+	if got, want := w.curSpaceKey(), extra.Key; got != want {
 		t.Fatalf("after closing last staging tab, space = %q, want %q", got, want)
+	}
+	if w.ActiveTab() != extraTab {
+		t.Fatal("active tab did not land in extra")
 	}
 	if _, ok := w.findOwnSpace(ops.Key); ok {
 		t.Fatal("empty custom space staging was not pruned from w.own after closing its last tab")
 	}
 	tt.Frame()
-	if tt.HasText(i18n.T("gotta.nav.local")) || tt.HasText("staging") {
-		t.Fatalf("empty local block / staging still visible in sidebar: %v", tt.Texts())
+	if tt.HasText("staging") {
+		t.Fatalf("empty staging still visible in sidebar: %v", tt.Texts())
 	}
 
 	// Ctrl+Shift+T restores both the pruned custom space "staging" and its tab.
@@ -728,43 +719,29 @@ func TestHerdrEmptySpaceHidesWhileRemoteDocTabsStayVisible(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
 
-	// 1. Online herdr source with sp1 (has a remote doc tab) and sp2 (0 doc tabs, 0 window tabs).
+	// Under Plan A, the Connections tray shows all registered herdr sources
+	// (online or offline) and surfaces unmounted live terminals as background orphans.
 	sub := &fakeHC{terms: []hc.Terminal{{Address: "box-01/t1", State: "live"}}}
-	conn := &hc.Conn{}
-	src := newHerdrSource(hc.Options{Machine: "box-01"}, conn, sub)
-	src.layout = hc.Layout{Spaces: []hc.Space{
-		{ID: "sp1", Name: "checkout", Tabs: []hc.LayoutTab{{ID: "tb1", Name: "t1", Root: box("box-01/t1")}}},
-		{ID: "sp2", Name: "empty-herdr"},
-	}}
+	src := newHerdrSource(hc.Options{Machine: "box-01"}, &hc.Conn{}, sub)
 	w.srcs.add(src)
 
-	tt := frameOutline(w)
-	tt.Frame()
-	if !tt.HasText("checkout") {
-		t.Fatalf("herdr space with doc tabs should stay visible: %v", tt.Texts())
-	}
-	if tt.HasText("empty-herdr") {
-		t.Fatalf("empty herdr space should be hidden from sidebar: %v", tt.Texts())
-	}
-
-	// 2. Layout-less online herdr source with 0 live terminals hides "_", while offline "_" stays visible.
 	sub2 := &fakeHC{}
 	src2 := newHerdrSource(hc.Options{Via: "me@box"}, &hc.Conn{}, sub2)
 	src2.name = "empty-box"
 	w.srcs.add(src2)
+
+	tt := frameOutline(w)
 	tt.Frame()
-	ms := w.navMachines(navHerdr, "")
-	for _, m := range ms {
-		if m.key == "me@box" && len(m.spaces) != 0 {
-			t.Fatalf("layoutless online source with 0 live terms kept spaces visible: %+v", m.spaces)
-		}
+	if !tt.HasText("box-01") || !tt.HasText("empty-box") {
+		t.Fatalf("Connections tray should list both sources: %v", tt.Texts())
+	}
+	if len(w.unmountedSourceTerms(src)) != 1 {
+		t.Fatalf("unmountedSourceTerms = %d, want 1 orphan", len(w.unmountedSourceTerms(src)))
 	}
 	src2.offline()
-	ms = w.navMachines(navHerdr, "")
-	for _, m := range ms {
-		if m.key == "me@box" && len(m.spaces) == 0 {
-			t.Fatal("offline layoutless source lost its fallback space visibility")
-		}
+	tt.Frame()
+	if !tt.HasText("empty-box") {
+		t.Fatalf("offline source disappeared from Connections tray: %v", tt.Texts())
 	}
 }
 
@@ -772,7 +749,7 @@ func TestCreateUserSpaceOpensDefaultTab(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
 
-	// Normal space creation opens a default tab inside the new space immediately.
+	// Space creation opens a default tab inside the new Workspace-First group immediately.
 	w.createUserSpace("", false, "dev")
 	if w.curSpace().Name != "dev" {
 		t.Fatalf("curSpace = %+v, want dev", w.curSpace())
@@ -787,7 +764,7 @@ func TestCreateUserSpaceOpensDefaultTab(t *testing.T) {
 		t.Fatalf("newly created space dev missing from sidebar: %v", tt.Texts())
 	}
 
-	// Herdr space creation writes the space to doc and opens a default terminal tab in it.
+	// Mixing a herdr split directly inside the user-created space keeps sp.Source == "".
 	oldBridge := hcBridgePane
 	t.Cleanup(func() { hcBridgePane = oldBridge })
 	hcBridgePane = func(ws *Workspace, opts hc.Options, addr string, cols, rows int) (PaneContent, error) {
@@ -802,21 +779,21 @@ func TestCreateUserSpaceOpensDefaultTab(t *testing.T) {
 			sub.terms = append(sub.terms, term)
 			return hc.RunResult{Terminal: term}, nil
 		},
-		DocSetFunc: func(ctx context.Context, name, on string, val any, ver uint64) (uint64, error) {
-			return ver + 1, nil
-		},
 	}
 	hs := newHerdrSource(hc.Options{Via: "me@box"}, conn, sub)
 	w.srcs.add(hs)
 
-	w.createUserSpace(hs.Key(), true, "remote-dev")
+	if err := w.SplitHerdrNew(DirH, hs.Key()); err != nil {
+		t.Fatalf("SplitHerdrNew failed: %v", err)
+	}
+	untilReal(t, "herdr split leaf to land in dev tab", func() bool {
+		w.drainWork()
+		return w.ActiveTab().LeafCount() == 2
+	})
 	if started != 1 {
-		t.Fatalf("createUserSpace on herdr called Start %d times, want 1", started)
+		t.Fatalf("SplitHerdrNew called Start %d times, want 1", started)
 	}
-	if w.curSpace().Source != hs.Key() || w.curSpace().Name != "remote-dev" {
-		t.Fatalf("curSpace = %+v, want remote-dev on %q", w.curSpace(), hs.Key())
-	}
-	if got := len(w.spaceTabs(w.curSpaceKey())); got != 1 {
-		t.Fatalf("herdr createUserSpace opened %d tabs, want 1", got)
+	if w.curSpace().Source != "" || w.curSpace().Name != "dev" {
+		t.Fatalf("curSpace = %+v, want unbound Workspace-First space dev", w.curSpace())
 	}
 }

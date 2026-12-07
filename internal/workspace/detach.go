@@ -273,14 +273,6 @@ func (w *Workspace) movePaneToTab(src *PaneNode, dest *Tab) {
 	if src == nil || src.Leaf == nil || dest == nil {
 		return
 	}
-	if !w.hcTakes(dest, src.Leaf) {
-		// A machine's tab holds that machine's terminals alone — and a
-		// plain tab holds none of a machine's, since it writes nothing
-		// the pane's arrangement could be recorded in.
-		w.srcErr = i18n.T("gotta.tab.drop_machine")
-		w.changed()
-		return
-	}
 	if w.paneDrag != nil {
 		w.paneDrag.ended = true
 	}
@@ -320,8 +312,10 @@ func (w *Workspace) movePaneToTab(src *PaneNode, dest *Tab) {
 		srcNode = src
 		focused := *dst
 		focused.hnd, focused.dragH, focused.confKey = ui.Handle{}, ui.Handle{}, ""
-		*dst = PaneNode{Dir: DirH, Percent: 50, Source: focused.Source}
+		*dst = PaneNode{Dir: DirH, Percent: 50}
 		dst.Ch[0], dst.Ch[1] = &focused, srcNode
+		w.swapNodeMeta(dst, &focused)
+		w.wireLeaf(dest, &focused)
 		dest.Focused = srcNode
 	}
 	// The pane's hooks now name its new home: its exit closes that tab.
@@ -349,13 +343,6 @@ func (w *Workspace) movePaneToTab(src *PaneNode, dest *Tab) {
 	if len(w.Tabs) == 0 {
 		_ = w.addTabLike(nil)
 	}
-	// The pane left one arrangement and joined another: both trees
-	// changed, and the machine's document is where the change counts.
-	// A tab the document has not arranged yet gets its entry first, so
-	// the joined pane has somewhere to be read back from.
-	w.ensureSourceTabDoc(dest)
-	w.syncSourceTab(home)
-	w.syncSourceTab(dest)
 	w.changed()
 }
 
@@ -398,9 +385,6 @@ func (w *Workspace) DropTabAt(i int, sx, sy int32) bool {
 func (w *Workspace) isHerdrTab(t *Tab) bool {
 	if t == nil {
 		return false
-	}
-	if w.isHerdrSpaceKey(w.tabSpace(t)) {
-		return true
 	}
 	for _, n := range t.Leaves() {
 		if n.Source != "" {

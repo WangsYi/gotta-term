@@ -480,10 +480,10 @@ func (w *Workspace) hcShown() *hcUI {
 // OpenHC opens a herdr client tab on a core's machine, or brings the tab
 // already showing it forward: one machine, one tab.
 func (w *Workspace) OpenHC(opts hc.Options) error {
-	// A machine already linked comes forward through its space: its
-	// tabs are window tabs now, not a view of their own.
 	if src, ok := w.srcs.get(sourceKey(opts)).(*herdrSource); ok && src.Status() == SourceOnline {
-		w.enterSpace(w.machineSpace(src))
+		if !w.focusFirstSourcePane(src) {
+			w.hcAdoptOnConnect(src, true)
+		}
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -495,41 +495,59 @@ func (w *Workspace) OpenHC(opts hc.Options) error {
 	return w.hcAttach(c, sub, opts)
 }
 
-// hcAttach wires a connection already in hand into the window. The
-// machine becomes a source; its spaces are its document's, and their
-// tabs are window tabs — a herdr tab is a window tab, fully
-// corresponding, with no machine view of its own any more. A machine
-// herdr has not arranged keeps the old shape: one tab per terminal in
-// a space of its own.
+// hcAttach wires a connection already in hand into the window under Plan A:
+// existing source panes reconcile against the core, and if none are open yet
+// any live unmounted terminals are adopted into the current space.
 func (w *Workspace) hcAttach(c *hc.Conn, sub *hc.Subscription, opts hc.Options) error {
 	src := w.hcSourceUp(opts, c, sub)
 	w.hcLoadLayout(src)
-	w.hcSourceRefresh(src)
 	w.hcWireSource(src)
-	w.hcEnterMachine(src)
+	w.reconcileSourcePanes(src)
+	if w.hasPaneForSource(src.Key()) {
+		w.focusFirstSourcePane(src)
+	} else {
+		w.hcAdoptOnConnect(src, true)
+	}
 	return nil
 }
 
-// hcEnterMachine moves the strip to the machine: its first space comes
-// up, tabs and all — or, for a machine with no arrangement, its
-// terminals as tabs of a default space.
-func (w *Workspace) hcEnterMachine(src *herdrSource) {
-	if s := w.sourceSpaces(src); len(s) > 0 {
-		w.enterSpace(s[0].Key)
-		return
+// focusFirstSourcePane brings the first tab/leaf streaming src forward.
+func (w *Workspace) focusFirstSourcePane(src *herdrSource) bool {
+	if src == nil {
+		return false
 	}
-	w.openMachineTerminals(src)
-}
-
-// openMachineTerminals gives a machine that keeps no arrangement the
-// old shape: a tab per live terminal that has no pane yet, in the
-// machine's default space.
-func (w *Workspace) openMachineTerminals(src *herdrSource) {
-	for _, term := range src.terms() {
-		if term.State != "live" || w.paneStreaming(src.Key(), term.Address) {
+	for i, t := range w.Tabs {
+		if t == nil {
 			continue
 		}
+		for _, n := range t.Leaves() {
+			if n.Source == src.Key() {
+				if sp := w.tabSpace(t); sp != w.curSpaceKey() {
+					w.useSpace(sp)
+				}
+				w.Activate(i)
+				t.Focused = n
+				w.changed()
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// hcAdoptOnConnect mounts any unmounted live terminals on src as tabs in the
+// current space; when startIfEmpty is true and none are running yet, it starts
+// one fresh terminal on src.
+func (w *Workspace) hcAdoptOnConnect(src *herdrSource, startIfEmpty bool) {
+	if src == nil {
+		return
+	}
+	unmounted := w.unmountedSourceTerms(src)
+	for _, term := range unmounted {
 		w.openSpecAsTab(src, &PaneSpec{Source: src.Key(), Term: term.Address}, term.DisplayName())
+	}
+	if len(unmounted) == 0 && startIfEmpty && !w.hasPaneForSource(src.Key()) && src.conn() != nil {
+		w.newHerdrTab(src)
 	}
 }
 
@@ -543,13 +561,9 @@ func (w *Workspace) hcWireSource(src *herdrSource) {
 	src.Watch(func(ev SourceEvent) {
 		w.post(func() {
 			switch ev.Kind {
-			case SourceAdded:
-				if len(src.layoutOf().Spaces) > 0 {
-					w.hcSourceRefresh(src)
-				}
+			case SourceAdded, SourceRemoved:
+				w.reconcileSourcePanes(src)
 				w.triggerAgentPoll()
-			case SourceRemoved:
-				w.hcSourceRefresh(src)
 			case SourceChanged:
 				w.triggerAgentPoll()
 			}
@@ -677,50 +691,22 @@ func (w *Workspace) paneStreaming(source, addr string) bool {
 // it comes up and the pane takes focus. A terminal with no pane opens
 // as a tab of its machine's space first.
 func (w *Workspace) jumpToTerm(src *herdrSource, addr string) {
+	if src == nil || addr == "" {
+		return
+	}
 	for i, t := range w.Tabs {
+		if t == nil {
+			continue
+		}
 		for _, n := range t.Leaves() {
 			if n.Source == src.Key() && sameTermAddr(src, hcPaneAddr(n.Leaf), addr) {
+				if sp := w.tabSpace(t); sp != w.curSpaceKey() {
+					w.useSpace(sp)
+				}
 				w.Activate(i)
 				if n != t.Focused {
 					t.Focused = n
 				}
-				w.changed()
-				return
-			}
-		}
-	}
-	targetSpace := w.machineSpace(src)
-	layout := src.layoutOf()
-	for _, sp := range layout.Spaces {
-		if sp.Recent {
-			continue
-		}
-		found := false
-		for _, tb := range sp.Tabs {
-			if tb.Settled || tb.Root == nil {
-				continue
-			}
-			for _, leaf := range boxLeaves(tb.Root) {
-				if sameTermAddr(src, leaf, addr) {
-					targetSpace = spaceKey(src.Key(), sp.ID)
-					found = true
-					break
-				}
-			}
-			if found {
-				break
-			}
-		}
-		if found {
-			break
-		}
-	}
-	w.enterSpace(targetSpace)
-	for i, t := range w.Tabs {
-		for _, n := range t.Leaves() {
-			if n.Source == src.Key() && sameTermAddr(src, hcPaneAddr(n.Leaf), addr) {
-				w.Activate(i)
-				t.Focused = n
 				w.changed()
 				return
 			}
@@ -1139,7 +1125,7 @@ func (w *Workspace) hcMountTree(t *Tab, hu *hcUI, source string, box *hc.PaneBox
 		if pct > 95 {
 			pct = 95
 		}
-		node = &PaneNode{Dir: dir, Percent: pct, Source: source, Ch: [2]*PaneNode{node, child}}
+		node = &PaneNode{Dir: dir, Percent: pct, Ch: [2]*PaneNode{node, child}}
 		prev += cur
 	}
 	return node, nil
@@ -2046,23 +2032,10 @@ func termCWD(t *hc.Terminal) string {
 // client: a tab its machine's document opened has no hcUI of its own.
 // A tab that does have one answers from that client — it knows the
 // core it streams from even when the space key is not set yet.
+// hcTakes reports true under Workspace-First: any tab accepts panes from
+// any environment or machine for mixed splits and swaps.
 func (w *Workspace) hcTakes(t *Tab, p PaneContent) bool {
-	if p == nil {
-		return true
-	}
-	addr := hcPaneAddr(p)
-	if hu := w.hcs[t]; hu != nil {
-		return addr != "" && hu.onMachine(addr)
-	}
-	if !w.isHerdrSpaceKey(w.tabSpace(t)) {
-		return addr == ""
-	}
-	src, ok := w.srcs.get(w.tabMachine(t)).(*herdrSource)
-	if !ok {
-		return false
-	}
-	pm, _ := hc.MachineOf(addr)
-	return addr != "" && pm == src.machine
+	return true
 }
 
 // openHCClient opens this machine's herdr core, or switches to the
@@ -2103,7 +2076,9 @@ func (hu *hcUI) sameConn(opts hc.Options) bool {
 func (w *Workspace) hcOpen(opts hc.Options, label string) {
 	if src, ok := w.srcs.get(sourceKey(opts)).(*herdrSource); ok {
 		if src.Status() == SourceOnline {
-			w.enterSpace(w.machineSpace(src))
+			if !w.focusFirstSourcePane(src) {
+				w.hcAdoptOnConnect(src, true)
+			}
 			return
 		}
 		if label == "" {
@@ -2208,33 +2183,30 @@ func (w *Workspace) hcDialSourceWith(opts hc.Options, label, targetSpace string,
 					src.setLabel(label)
 				}
 				w.srcErr = ""
-				if c == nil {
-					w.hcSourceRefresh(src)
-				} else {
-					w.healTabSpaces()
-					w.bindRestoredTabs(src)
-					if rkey := w.restoreSpace; rkey != "" && w.spaceOf(rkey) != nil {
-						w.restoreSpace = ""
-						if len(w.spaceTabs(rkey)) > 0 {
-							w.useSpace(rkey)
-						} else {
-							w.enterSpace(rkey)
-						}
+				w.healTabSpaces()
+				w.bindRestoredTabs(src)
+				if rkey := w.restoreSpace; rkey != "" && w.spaceOf(rkey) != nil {
+					w.restoreSpace = ""
+					if len(w.spaceTabs(rkey)) > 0 {
+						w.useSpace(rkey)
+					} else {
+						w.enterSpace(rkey)
 					}
 				}
 				w.hcWireSource(src)
 				w.reconcileSourcePanes(src)
 				autoSaveHCConn(dial, label)
 				want := src.takeTargetSpace()
+				if want != "" && w.spaceOf(want) != nil {
+					w.useSpace(want)
+				}
 				switch {
-				case want != "" && w.spaceOf(want) != nil:
-					w.enterSpace(want)
-				case !auto:
-					w.hcEnterMachine(src)
-				default:
-					if curSp := w.curSpace(); curSp.Source == src.Key() && len(w.spaceTabs(curSp.Key)) == 0 {
-						w.enterSpace(curSp.Key)
+				case w.hasPaneForSource(src.Key()):
+					if !auto {
+						w.focusFirstSourcePane(src)
 					}
+				case !auto || w.restoreLegacyHC:
+					w.hcAdoptOnConnect(src, !auto)
 				}
 				w.changed()
 			})

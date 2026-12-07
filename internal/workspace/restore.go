@@ -198,7 +198,7 @@ func SaveWindows(closed []TabState, wss []*Workspace) error {
 			out.Cur = first.curSpaceKey()
 			for _, sp := range first.ownSpacesForAll() {
 				out.Spaces = append(out.Spaces, SpaceState{
-					Machine: sp.Source, ID: sp.ID, Name: sp.Name, Color: sp.Color})
+					Machine: "", ID: sp.ID, Name: sp.Name, Color: sp.Color})
 			}
 		}
 	}
@@ -329,9 +329,30 @@ func packNode(n *PaneNode) *NodeState {
 // tab next to it; when nothing restores, the startup tab stays.
 func (w *Workspace) Apply(s *WinState) {
 	keep := len(w.Tabs)
-	// The user's normal spaces come back before the tabs that name them.
+	// Legacy workspace.json migration: fold per-machine spaces (<wsl:d>/main,
+	// <ssh:h>/main, <herdr>/sp..., <herdr>/_) into Workspace-First local
+	// groups or the default "/main" space.
+	spaceMap := map[string]string{}
 	for _, sp := range s.Spaces {
-		w.addOwnSpaceSaved(sp.Machine, sp.ID, sp.Name, sp.Color)
+		oldKey := spaceKey(sp.Machine, sp.ID)
+		if sp.ID == "" || sp.ID == localSpaceID {
+			spaceMap[oldKey] = spaceKey("", localSpaceID)
+			continue
+		}
+		migrated := w.addOwnSpaceMigrated(sp.ID, sp.Name, sp.Color)
+		spaceMap[oldKey] = migrated.Key
+	}
+	migrateSpace := func(raw string) string {
+		if raw == "" {
+			return spaceKey("", localSpaceID)
+		}
+		if mapped, ok := spaceMap[raw]; ok {
+			return mapped
+		}
+		if w.spaceOf(raw) != nil {
+			return raw
+		}
+		return spaceKey("", localSpaceID)
 	}
 	// The machines come first: a tab of their panes cannot be rebuilt
 	// until there is something to attach to.
@@ -342,15 +363,13 @@ func (w *Workspace) Apply(s *WinState) {
 	}
 	for _, ts := range s.Tabs {
 		if ts.HC != nil {
-			// A saved machine view needs no tab of its own any more: the
-			// machine is in Sources, its document decides its spaces,
-			// and the strip lands there once the layout arrives.
 			w.restoreLegacyHC = true
 			continue
 		}
 		if ts.Root == nil {
 			continue
 		}
+		ts.Space = migrateSpace(ts.Space)
 		// A tab whose machine is not up yet waits for it: rebuilding it
 		// now would make local shells of its panes.
 		held := false
@@ -387,14 +406,10 @@ func (w *Workspace) Apply(s *WinState) {
 		// an empty window in the meantime.
 		w.startupTabs = keep
 	}
-	// The strip lands in the space it showed when the window closed. A
-	// machine's space is not known until its document has been read, so
-	// the intent waits for the source's first refresh instead.
 	if s.Cur != "" {
-		if w.spaceOf(s.Cur) != nil {
-			w.useSpace(s.Cur)
-		} else {
-			w.restoreSpace = s.Cur
+		cur := migrateSpace(s.Cur)
+		if w.spaceOf(cur) != nil {
+			w.useSpace(cur)
 		}
 	}
 	// The navigator is where a window starts: its spaces drive the strip,
@@ -488,13 +503,18 @@ func (w *Workspace) rebuild(n *NodeState) (*PaneNode, error) {
 		}
 		return &PaneNode{Leaf: pane}, nil
 	}
-	a, err := w.rebuild(n.Ch[0])
-	if err != nil {
-		return nil, err
-	}
-	b, err := w.rebuild(n.Ch[1])
-	if err != nil {
-		return nil, err
+	a, aerr := w.rebuild(n.Ch[0])
+	b, berr := w.rebuild(n.Ch[1])
+	switch {
+	case a == nil && b == nil:
+		if aerr != nil {
+			return nil, aerr
+		}
+		return nil, berr
+	case a == nil:
+		return b, nil
+	case b == nil:
+		return a, nil
 	}
 	pct := n.Percent
 	if pct <= 0 || pct >= 100 {

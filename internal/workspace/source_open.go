@@ -45,7 +45,7 @@ func (w *Workspace) openSourceEntry(src Source, ref Ref, name string) *Tab {
 		return nil
 	}
 	w.srcErr = ""
-	t := &Tab{Root: root, Focused: firstLeaf(root), bounds: map[*PaneNode]ui.Rect{}, Space: spaceKey(src.Key(), ref.Group)}
+	t := &Tab{Root: root, Focused: firstLeaf(root), bounds: map[*PaneNode]ui.Rect{}, Space: w.curSpaceKey()}
 	if name != "" {
 		t.Rename, t.named = name, true
 	}
@@ -220,7 +220,7 @@ func (w *Workspace) nodeForSpec(s *PaneSpec) (*PaneNode, error) {
 	}
 	// A split is the machine's when either half is: the pane's source is
 	// what the outline shows, so it is taken from the leaves below.
-	return &PaneNode{Dir: s.Dir, Percent: pct, Source: specSource(s), Ch: [2]*PaneNode{a, b}}, nil
+	return &PaneNode{Dir: s.Dir, Percent: pct, Ch: [2]*PaneNode{a, b}}, nil
 }
 
 // specSource is where a spec's panes come from: the first leaf that has

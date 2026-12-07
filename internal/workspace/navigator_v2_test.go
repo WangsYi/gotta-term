@@ -9,31 +9,29 @@ import (
 	"gotta/internal/i18n"
 )
 
-// This machine's band is its machine row: it lands in the machine's
-// first space and never makes one. Making spaces is the band's ＋ and
-// menu's job, and a machine holds as many as the person needs.
+// Clicking a space group row activates that space and never creates another.
 func TestMachineRowEntersItsFirstSpace(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
-	w.addOwnSpace("", "second")
+	sp := w.addOwnSpace("", "second")
+	w.pushTabIn(&fakePane{title: "tab-2"}, "tab-2", sp.Key)
 	first := w.normalSpaces("")[0].Key
 	before := len(w.normalSpaces(""))
-	// Somewhere else first, so the click has to move.
-	w.useSpace(spaceKey("", localSpaceID+"-1"))
+	w.useSpace(sp.Key)
 
 	tt := frameOutline(w)
-	row, ok := tt.Find(i18n.T("gotta.nav.local"))
+	row, ok := tt.Find(w.normalSpaces("")[0].Name)
 	if !ok {
-		t.Fatalf("no block for this machine: %v", tt.Texts())
+		t.Fatalf("no group row for default space: %v", tt.Texts())
 	}
 	tt.ClickAt(row.X+row.W/2, row.Y+row.H/2)
 	tt.Frame()
 
 	if got := w.curSpaceKey(); got != first {
-		t.Fatalf("machine row landed in %q, want its first space %q", got, first)
+		t.Fatalf("space row landed in %q, want %q", got, first)
 	}
 	if got := len(w.normalSpaces("")); got != before {
-		t.Fatalf("clicking a machine made a space: %d spaces, want %d", got, before)
+		t.Fatalf("clicking a space created another: %d spaces, want %d", got, before)
 	}
 }
 
@@ -56,61 +54,48 @@ func TestNavigatorHeadCarriesTheConnectionButton(t *testing.T) {
 	}
 }
 
-// Connecting to a target that is already there lands where it lives:
-// one machine, one listing, whatever the menu was clicked twice.
+// Connecting to an already-online herdr source focuses its existing pane rather
+// than dialing a duplicate connection or duplicating tabs.
 func TestConnectingAgainLandsOnTheMachine(t *testing.T) {
 	testStore(t)
 
-	t.Run("ssh", func(t *testing.T) {
-		w := newWS(t)
-		w.pushTabIn(&fakePane{title: "box", cwd: "~"}, "ssh box", w.spaceForMachine("ssh:box"))
-		w.useSpace(spaceKey("", localSpaceID))
+	w := newWS(t)
+	src := newHerdrSource(hc.Options{Machine: "box-01"}, &hc.Conn{}, &fakeHC{terms: hcTerms()})
+	w.srcs.add(src)
+	n := &PaneNode{Leaf: &fakePane{title: "remote", hc: "box-01/t1"}, Source: src.Key()}
+	tb := &Tab{Root: n, Focused: n, bounds: map[*PaneNode]ui.Rect{}, Space: spaceKey("", localSpaceID)}
+	w.Tabs = append(w.Tabs, tb)
+	w.Activate(0)
 
-		if !w.jumpToMachine("ssh:box") {
-			t.Fatal("a machine with an open tab was not found")
-		}
-		if got, want := w.curSpaceKey(), spaceKey("ssh:box", localSpaceID); got != want {
-			t.Fatalf("landed in %q, want %q", got, want)
-		}
-		if got := len(w.remoteMachinesInUse()); got != 1 {
-			t.Fatalf("the machine listed %d times, want once", got)
-		}
-	})
-
-	t.Run("herdr", func(t *testing.T) {
-		w := newWS(t)
-		src := newHerdrSource(hc.Options{Machine: "box-01"}, nil, &fakeHC{terms: hcTerms()})
-		src.layout = hc.Layout{Spaces: []hc.Space{{ID: "sp1", Name: "checkout"}, {ID: "sp2", Name: "build"}}}
-		w.srcs.add(src)
-
-		if !w.jumpToMachine("box-01") {
-			t.Fatal("a connected herdr machine was not found")
-		}
-		if got, want := w.curSpaceKey(), spaceKey("box-01", "sp1"); got != want {
-			t.Fatalf("landed in %q, want the machine's first space %q", got, want)
-		}
-	})
+	beforeTabs := len(w.Tabs)
+	w.hcOpen(hc.Options{Machine: "box-01"}, "")
+	if len(w.Tabs) != beforeTabs {
+		t.Fatalf("hcOpen duplicated tabs: got %d, want %d", len(w.Tabs), beforeTabs)
+	}
+	if w.ActiveTab() != tb || tb.Focused != n {
+		t.Fatal("hcOpen did not focus existing source pane")
+	}
 }
 
-// A machine with no space is not a row: closing the last space a machine
-// had takes the machine out of the navigator with it.
+// Closing a user group removes it and its tabs from the navigator.
 func TestClosingTheLastSpaceDropsTheMachine(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
-	sp := w.addOwnSpace("ssh:box", "only")
+	sp := w.addOwnSpace("", "only")
+	w.pushTabIn(&fakePane{title: "box", cwd: "~"}, "only-tab", sp.Key)
 	w.useSpace(spaceKey("", localSpaceID))
 
-	if !w.machineInUse("ssh:box") {
-		t.Fatal("the machine is not listed with a space of its own")
+	if w.spaceOf(sp.Key) == nil {
+		t.Fatal("the space is missing before close")
 	}
 	w.closeOwnSpace(sp)
-	if w.machineInUse("ssh:box") {
-		t.Fatalf("the machine outlived its last space: %v", w.allSpaces())
+	if w.spaceOf(sp.Key) != nil {
+		t.Fatalf("the space outlived closeOwnSpace: %v", w.allSpaces())
 	}
 	tt := frameOutline(w)
 	tt.Frame()
-	if tt.HasText("ssh:box") {
-		t.Fatalf("the empty machine still has a row: %v", tt.Texts())
+	if tt.HasText("only-tab") {
+		t.Fatalf("the closed space's tab still renders: %v", tt.Texts())
 	}
 }
 
@@ -162,23 +147,23 @@ func TestSpaceChipShowsWheneverTheSidebarIsAway(t *testing.T) {
 	}
 }
 
-// An expanded machine row leaves space tallies to the space rows below it
-// rather than stacking duplicate badges; folding it surfaces the total.
+// Each visible group row shows its tab count chip whether expanded or collapsed.
 func TestMachineCountShowsOnlyWhenFolded(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
-	w.pushTabIn(&fakePane{title: "box", cwd: "~"}, "ssh box", w.spaceForMachine("ssh:box"))
+	sp := w.addOwnSpace("", "remote")
+	w.pushTabIn(&fakePane{title: "box", cwd: "~"}, "ssh box", sp.Key)
 	w.useSpace(spaceKey("", localSpaceID))
 
 	tt := frameOutline(w)
 	tt.Frame()
 	if got := countText(tt.Texts(), "1"); got != 2 {
-		t.Fatalf("expanded machine stacked counts: count(\"1\") = %d in %v, want 2 (local default + ssh default)", got, tt.Texts())
+		t.Fatalf("group counts: count(\"1\") = %d in %v, want 2 (default + remote)", got, tt.Texts())
 	}
 
-	w.setFold("machine:ssh:box", false)
+	w.setFold("space:"+sp.Key, false)
 	tt.Frame()
 	if got := countText(tt.Texts(), "1"); got != 2 {
-		t.Fatalf("folded machine lost its summary count: count(\"1\") = %d in %v, want 2", got, tt.Texts())
+		t.Fatalf("folded group lost its summary count: count(\"1\") = %d in %v, want 2", got, tt.Texts())
 	}
 }

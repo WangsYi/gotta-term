@@ -36,6 +36,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"gotta/internal/config"
 )
@@ -443,6 +445,7 @@ var uEscape = regexp.MustCompile(`\\u\{?([0-9A-Fa-f]{4,6})\}?`)
 
 // goPattern spells upstream's escapes the way Go's regexp reads them.
 func goPattern(s string) string {
+	s = stripVerboseFlag(s)
 	s = uEscape.ReplaceAllString(s, `\x{$1}`)
 	return propAlias.ReplaceAllStringFunc(s, func(m string) string {
 		g := propAlias.FindStringSubmatch(m)
@@ -451,6 +454,204 @@ func goPattern(s string) string {
 		}
 		return m // unknown: leave it, and let the compile drop just this rule
 	})
+}
+
+// stripVerboseFlag removes Rust regex's inline x (ignore-whitespace and #
+// comment) flag, which Go's RE2 regexp engine rejects, while normalizing the
+// pattern so literal whitespace and comments under x are stripped and escaped
+// spaces stay valid in RE2.
+func stripVerboseFlag(s string) string {
+	if !strings.Contains(s, "(?") {
+		return s
+	}
+	var out strings.Builder
+	out.Grow(len(s))
+	xStack := []bool{false}
+	inClass := false
+	classStart := false
+
+	for i := 0; i < len(s); {
+		xOn := xStack[len(xStack)-1]
+		if inClass {
+			switch {
+			case s[i] == '\\':
+				if i+1 < len(s) {
+					if xOn && s[i+1] == ' ' {
+						out.WriteString(`\x20`)
+						i += 2
+					} else {
+						r, sz := utf8.DecodeRuneInString(s[i+1:])
+						out.WriteByte('\\')
+						out.WriteRune(r)
+						i += 1 + sz
+					}
+					classStart = false
+				} else {
+					out.WriteByte('\\')
+					i++
+				}
+			case xOn && s[i] == '#':
+				nl := strings.IndexByte(s[i:], '\n')
+				if nl < 0 {
+					i = len(s)
+				} else {
+					i += nl + 1
+				}
+			case xOn && func() bool {
+				r, _ := utf8.DecodeRuneInString(s[i:])
+				return unicode.IsSpace(r)
+			}():
+				_, sz := utf8.DecodeRuneInString(s[i:])
+				i += sz
+			case s[i] == '[' && i+1 < len(s) && s[i+1] == ':':
+				if end := strings.Index(s[i+2:], ":]"); end >= 0 {
+					out.WriteString(s[i : i+2+end+2])
+					i += 2 + end + 2
+					classStart = false
+				} else {
+					out.WriteByte('[')
+					i++
+					classStart = false
+				}
+			case s[i] == '^' && classStart:
+				out.WriteByte('^')
+				i++
+			case s[i] == ']' && !classStart:
+				out.WriteByte(']')
+				inClass = false
+				i++
+			default:
+				r, sz := utf8.DecodeRuneInString(s[i:])
+				out.WriteRune(r)
+				i += sz
+				classStart = false
+			}
+			continue
+		}
+
+		switch s[i] {
+		case '\\':
+			if i+1 < len(s) {
+				if xOn && s[i+1] == ' ' {
+					out.WriteString(`\x20`)
+					i += 2
+				} else {
+					r, sz := utf8.DecodeRuneInString(s[i+1:])
+					out.WriteByte('\\')
+					out.WriteRune(r)
+					i += 1 + sz
+				}
+			} else {
+				out.WriteByte('\\')
+				i++
+			}
+		case '#':
+			if xOn {
+				nl := strings.IndexByte(s[i:], '\n')
+				if nl < 0 {
+					i = len(s)
+				} else {
+					i += nl + 1
+				}
+			} else {
+				out.WriteByte('#')
+				i++
+			}
+		case '(':
+			if i+1 < len(s) && s[i+1] == '?' {
+				j := i + 2
+				for j < len(s) && isRegexFlagByte(s[j]) {
+					j++
+				}
+				if j > i+2 && j < len(s) && (s[j] == ')' || s[j] == ':') {
+					if rebuilt, newX, ok := splitVerboseFlags(s[i+2:j], xOn); ok {
+						if s[j] == ')' {
+							xStack[len(xStack)-1] = newX
+							if rebuilt != "" {
+								out.WriteString("(?")
+								out.WriteString(rebuilt)
+								out.WriteByte(')')
+							}
+						} else {
+							xStack = append(xStack, newX)
+							if rebuilt != "" {
+								out.WriteString("(?")
+								out.WriteString(rebuilt)
+								out.WriteByte(':')
+							} else {
+								out.WriteString("(?:")
+							}
+						}
+						i = j + 1
+						continue
+					}
+				}
+			}
+			xStack = append(xStack, xOn)
+			out.WriteByte('(')
+			i++
+		case ')':
+			if len(xStack) > 1 {
+				xStack = xStack[:len(xStack)-1]
+			}
+			out.WriteByte(')')
+			i++
+		case '[':
+			inClass = true
+			classStart = true
+			out.WriteByte('[')
+			i++
+		default:
+			r, sz := utf8.DecodeRuneInString(s[i:])
+			if xOn && unicode.IsSpace(r) {
+				i += sz
+				continue
+			}
+			out.WriteRune(r)
+			i += sz
+		}
+	}
+	return out.String()
+}
+
+func isRegexFlagByte(b byte) bool {
+	switch b {
+	case 'i', 'm', 's', 'U', 'u', 'x', 'R', '-':
+		return true
+	default:
+		return false
+	}
+}
+
+func splitVerboseFlags(spec string, curX bool) (rebuilt string, newX bool, ok bool) {
+	if strings.Count(spec, "-") > 1 {
+		return "", curX, false
+	}
+	pos, neg, hasNeg := strings.Cut(spec, "-")
+	newX = curX
+	var keptPos strings.Builder
+	for i := 0; i < len(pos); i++ {
+		if pos[i] == 'x' {
+			newX = true
+		} else {
+			keptPos.WriteByte(pos[i])
+		}
+	}
+	var keptNeg strings.Builder
+	if hasNeg {
+		for i := 0; i < len(neg); i++ {
+			if neg[i] == 'x' {
+				newX = false
+			} else {
+				keptNeg.WriteByte(neg[i])
+			}
+		}
+	}
+	rebuilt = keptPos.String()
+	if keptNeg.Len() > 0 {
+		rebuilt += "-" + keptNeg.String()
+	}
+	return rebuilt, newX, true
 }
 
 // unicodeProps are the property names Go's regexp does not take — it knows

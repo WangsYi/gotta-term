@@ -47,11 +47,11 @@ func (w *Workspace) spaceSwitcher(c *ui.Context, th *theme.Theme) {
 		el = el.Background(theme.PillHover(u))
 	}
 	el.Children(func() {
-		if !w.isHerdrSpace(sp) {
-			ui.Icon(c, icons.Folder).Size(13, 13).TextColor(theme.BadgeTeal(u))
-		} else {
-			ui.Icon(c, icons.Terminal).Size(13, 13).TextColor(u.Accent)
+		col := theme.BadgeTeal(u)
+		if sp.Color != "" {
+			col = w.colorFor(sp.Color)
 		}
+		ui.Icon(c, icons.Folder).Size(13, 13).TextColor(col)
 		ui.Text(c, sp.Name).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(u.Text).SingleLine().
 			Ellipsis("…").MaxWidth(spaceChip - 64)
 		ui.Icon(c, icons.ChevDown).Size(11, 11).TextColor(u.TextMuted)
@@ -59,13 +59,9 @@ func (w *Workspace) spaceSwitcher(c *ui.Context, th *theme.Theme) {
 	el.Cursor(ui.CursorPointer).Tooltip(w.spaceTooltip(sp)).PopoverMenuButton(w.spaceMenu)
 }
 
-// spaceTooltip names the machine a space sits on: a space's name alone
-// is not enough to say where it lives once the sidebar is out of sight.
+// spaceTooltip returns the workspace group's name.
 func (w *Workspace) spaceTooltip(sp WSpace) string {
-	if sp.Source == "" || sp.Source == KeyLocal {
-		return sp.Name
-	}
-	return sp.Name + " · " + w.machineLabel(sp.Source)
+	return sp.Name
 }
 
 // newConnButton is the + right of the space chip: with the navigator
@@ -82,8 +78,7 @@ func (w *Workspace) newConnButton(c *ui.Context, th *theme.Theme) {
 	})
 }
 
-// machineLabel is what a machine is called in the strip: a herdr source
-// its own name, an ordinary remote the host, this machine its own name.
+// machineLabel formats a machine/source key into a human label.
 func (w *Workspace) machineLabel(source string) string {
 	if source == "" || source == KeyLocal {
 		return localSourceName()
@@ -94,70 +89,21 @@ func (w *Workspace) machineLabel(source string) string {
 	return strings.TrimPrefix(strings.TrimPrefix(source, "wsl:"), "ssh:")
 }
 
-// spaceMenu lists every space the window knows, grouped the way the
-// outline groups them — this machine, the ordinary remotes in use, then
-// each herdr machine — and switches to the one chosen. A window with a
-// single machine has one group, so its spaces list flat.
+// spaceMenu lists every visible workspace group as a flat radio menu and
+// switches to the chosen space.
 func (w *Workspace) spaceMenu(m *ui.Menu) {
-	type group struct {
-		name   string
-		spaces []WSpace
-	}
-	filterVisible := func(sps []WSpace) []WSpace {
-		var out []WSpace
-		for _, sp := range sps {
-			if w.navSpaceVisible(sp) {
-				out = append(out, sp)
-			}
-		}
-		return out
-	}
 	cur := w.curSpaceKey()
-	groups := []group{{localSourceName(), filterVisible(w.normalSpaces(""))}}
-	for _, m := range w.plainMachinesInUse("wsl:") {
-		groups = append(groups, group{strings.TrimPrefix(m, "wsl:"), filterVisible(w.normalSpaces(m))})
-	}
-	for _, m := range w.plainMachinesInUse("ssh:") {
-		groups = append(groups, group{strings.TrimPrefix(m, "ssh:"), filterVisible(w.normalSpaces(m))})
-	}
-	for _, src := range w.srcs.all() {
-		if _, local := src.(*localSource); local {
-			continue
-		}
-		groups = append(groups, group{src.Name(), filterVisible(w.sourceSpaces(src))})
-	}
-	// One machine's spaces are the whole list: a submenu for the only
-	// machine would be a click spent on nothing.
-	many := 0
-	for _, g := range groups {
-		if len(g.spaces) > 0 {
-			many++
-		}
-	}
-	add := func(mm *ui.Menu, sp WSpace) {
-		if mm.Item(sp.Name).Radio(sp.Key == cur).Chosen() {
+	for _, sp := range w.navVisibleSpaces("") {
+		sp := sp
+		if m.Item(sp.Name).Radio(sp.Key == cur).Chosen() {
 			w.restoreSpace = ""
 			w.enterSpace(sp.Key)
 		}
 	}
-	for _, g := range groups {
-		if len(g.spaces) == 0 {
-			continue
-		}
-		if many <= 1 {
-			for _, sp := range g.spaces {
-				add(m, sp)
-			}
-			continue
-		}
-		g := g
-		m.Submenu(g.name, func(sm *ui.Menu) {
-			for _, sp := range g.spaces {
-				add(sm, sp)
-			}
-		})
-	}
 	m.Separator()
+	if m.Item(i18n.T("gotta.space.new_space")).Chosen() {
+		w.promptNewSpace("")
+	}
 	if m.Item(i18n.T("gotta.space.show_sidebar")).Chosen() {
 		w.OutlineOpen()
 	}

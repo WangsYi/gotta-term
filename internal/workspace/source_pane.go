@@ -231,9 +231,6 @@ func (w *Workspace) splitSourcePane(t *Tab, dir int, second bool) error {
 			leaf.Source = pane.Source
 			w.watchSourcePane(t, leaf, pane.Leaf)
 			t.Focused = leaf
-			// The arrangement grew a pane: the machine's document is
-			// the only thing that carries it past this window.
-			w.syncSourceTab(t)
 			w.changed()
 		})
 	}()
@@ -249,13 +246,16 @@ func insertPaneBeside(t *Tab, n *PaneNode, dir int, second bool) *PaneNode {
 	old.dragH = ui.Handle{}
 	old.confKey = ""
 	leaf := &PaneNode{}
-	*n = PaneNode{Dir: dir, Percent: 50, Source: old.Source}
+	*n = PaneNode{Dir: dir, Percent: 50}
 	if second {
 		n.Ch[0] = &old
 		n.Ch[1] = leaf
 	} else {
 		n.Ch[0] = leaf
 		n.Ch[1] = &old
+	}
+	if mp, ok := old.Leaf.(*missingPane); ok && mp != nil {
+		mp.node = &old
 	}
 	return leaf
 }

@@ -333,7 +333,10 @@ func TestReopeningAFailedConnectionDialsAgain(t *testing.T) {
 	if src.Status() != SourceOnline {
 		t.Fatalf("the machine is %d, want online", src.Status())
 	}
-	if got := w.curSpace().Source; got != "me@box" {
-		t.Fatalf("the strip landed on %q, want the machine's space", got)
+	if got := w.curSpace().Source; got != "" {
+		t.Fatalf("Workspace-First space must not lock to machine: %q", got)
+	}
+	if !w.hasPaneForSource("me@box") {
+		t.Fatal("live terminals on me@box were not adopted into active workspace")
 	}
 }

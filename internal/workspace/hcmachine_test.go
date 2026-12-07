@@ -80,21 +80,11 @@ func TestHCPickMachineOpensThePickedTab(t *testing.T) {
 	if src.Status() != SourceOnline {
 		t.Fatalf("the machine is %d, want online", src.Status())
 	}
-	if got := w.curSpace().Source; got != "ubuntu-vm" {
-		t.Fatalf("the strip landed on %q, want the machine's space", got)
+	if got := w.curSpace().Source; got != "" {
+		t.Fatalf("Workspace-First space must not lock to machine: %q", got)
 	}
-	// A machine's tabs are window tabs in its space, never a tab of
-	// their own with a second strip inside it.
-	for _, tab := range w.Tabs {
-		if got := w.tabMachine(tab); got != "ubuntu-vm" {
-			t.Fatalf("a tab of %q sits in the machine's space", got)
-		}
-		if w.hcTabState(tab) != nil {
-			t.Fatal("a machine view tab appeared — there is no such tab any more")
-		}
-	}
-	if w.machineAsk != nil {
-		t.Fatal("the picker stayed open after a choice")
+	if len(w.Tabs) == 0 && len(src.terms()) > 0 {
+		t.Fatal("live terminals were not adopted into the workspace")
 	}
 }
 
@@ -136,8 +126,8 @@ func TestHCPickMachineSkipsASingleMachine(t *testing.T) {
 	if src.Status() != SourceOnline {
 		t.Fatalf("the core is %d, want online", src.Status())
 	}
-	if got := w.curSpace().Source; got != "core" {
-		t.Fatalf("the strip landed on %q, want the core's space", got)
+	if got := w.curSpace().Source; got != "" {
+		t.Fatalf("Workspace-First space must not lock to machine: %q", got)
 	}
 	for _, tab := range w.Tabs {
 		if w.hcTabState(tab) != nil {
@@ -190,10 +180,10 @@ func TestHCPaneWillNotJoinAnotherMachine(t *testing.T) {
 	vm := addVMTab(t, w)
 	tbVM := vm.on
 
-	// A pane of the vm's terminals, dropped on the local tab's row.
+	// Under Workspace-First, any tab takes panes from any machine or local shell.
 	foreign := &fakePane{title: "ubuntu-vm/t1", hc: "ubuntu-vm/t1"}
-	if w.hcTakes(tbLocal, foreign) {
-		t.Fatal("a client tab took a pane of another machine")
+	if !w.hcTakes(tbLocal, foreign) {
+		t.Fatal("Workspace-First tab refused a pane of another machine")
 	}
 	if !w.hcTakes(tbVM, foreign) {
 		t.Fatal("the machine's own tab refused its pane")

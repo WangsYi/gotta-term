@@ -213,16 +213,9 @@ func TestAReopenedPaneStreamsTheRepairItAlreadyMade(t *testing.T) {
 
 	// The tab goes; the entry is opened again, still naming t404.
 	w.CloseTab(indexOfTab(w.Tabs, first))
-	w.openSourceEntry(src, Ref{Group: "sp1", Entry: "tb1"}, "")
-
-	var second *Tab
-	for _, tab := range w.Tabs {
-		if w.tabSpace(tab) == spaceKey(src.Key(), "sp1") {
-			second = tab
-		}
-	}
+	second := w.openSourceEntry(src, Ref{Group: "sp1", Entry: "tb1"}, "")
 	if second == nil {
-		t.Fatal("the space did not open again")
+		t.Fatal("the entry did not open again")
 	}
 	awaitCondition(t, "the same repair", func() bool {
 		w.drainWork()

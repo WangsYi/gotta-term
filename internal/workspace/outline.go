@@ -133,6 +133,16 @@ func (w *Workspace) outlineView(c *ui.Context, u *ui.Theme) {
 func (w *Workspace) outlineHead(c *ui.Context, u *ui.Theme) {
 	ui.Row(c).Height(34).FillWidth().Shrink(0).Padding(0, 10, 0, 12).Gap(4).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, i18n.T("gotta.outline.title")).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).Grow(1)
+		spBtn := ui.Row(c).Size(24, 24).Justify(ui.Center).AlignItems(ui.Center).Radius(6).
+			Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.space.new_space")).Label(i18n.T("gotta.space.new_space"))
+		if spBtn.Hovered() {
+			spBtn = spBtn.Background(theme.PillHover(u))
+		}
+		spBtn.OnClick(func() {
+			w.promptNewSpace("")
+		}).Children(func() {
+			ui.Icon(c, icons.FolderOpen).Size(14, 14).TextColor(u.TextMuted)
+		})
 		b := ui.Row(c).Size(24, 24).Justify(ui.Center).AlignItems(ui.Center).Radius(6).
 			Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.conn.new")).Label(i18n.T("gotta.conn.new"))
 		if b.Hovered() {
@@ -294,6 +304,8 @@ func (w *Workspace) outlineTabMenu(m *ui.Menu, i int, t *Tab) {
 			w.PinTab(i)
 		}
 	}
+	m.Separator()
+	w.splitEnvMenu(m, t, t.Focused)
 	m.Separator()
 	if m.Item(i18n.T("gotta.outline.close_tab")).Chosen() {
 		// Deferred past the build: the close shrinks w.Tabs, and this

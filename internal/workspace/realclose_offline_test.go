@@ -39,11 +39,12 @@ func TestClosingASessionTabsEndsItsTerminals(t *testing.T) {
 
 	w.CloseTab(indexOfTab(w.Tabs, tb))
 
-	untilReal(t, "the terminals to end and the document to drop the tab", func() bool {
-		k := core.kills()
-		sp := core.lastDoc().SpaceOf("sp1")
-		return len(k) == 2 && sp != nil && len(sp.Tabs) == 0
+	untilReal(t, "the terminals to end on close", func() bool {
+		return len(core.kills()) == 2
 	})
+	if core.docCount() != 0 {
+		t.Fatalf("Plan A wrote %d remote docs, want 0", core.docCount())
+	}
 }
 
 // A close that lands while the machine's link is down used to vanish:
@@ -62,7 +63,7 @@ func TestCloseWhileOfflineKillsOnReconnect(t *testing.T) {
 	untilReal(t, "the failed close to queue", func() bool {
 		src.mu.Lock()
 		defer src.mu.Unlock()
-		return len(src.pendKills) == 2 && len(src.pendRemoves) == 1
+		return len(src.pendKills) == 2
 	})
 	if k := core.kills(); len(k) != 0 {
 		t.Fatalf("the machine heard %v kills while the link was down", k)
@@ -71,19 +72,19 @@ func TestCloseWhileOfflineKillsOnReconnect(t *testing.T) {
 		t.Fatalf("the machine heard %d document writes while the link was down", n)
 	}
 
-	// A fresh link: the queued close is performed before any space opens
-	// the tabs the document forgot.
+	// A fresh link flushes the queued kills without touching remote docs.
 	src.setLink(core.conn(), &fakeHC{terms: core.terms})
 	src.flushPending()
 
 	untilReal(t, "the queued close to land", func() bool {
 		k := core.kills()
-		sp := core.lastDoc().SpaceOf("sp1")
 		src.mu.Lock()
 		defer src.mu.Unlock()
-		return len(k) == 2 && sp != nil && len(sp.Tabs) == 0 &&
-			len(src.pendKills) == 0 && len(src.pendRemoves) == 0
+		return len(k) == 2 && len(src.pendKills) == 0
 	})
+	if n := core.docCount(); n != 0 {
+		t.Fatalf("Plan A flush wrote %d docs, want 0", n)
+	}
 }
 
 // KillTerm used to swear the terminal ended no matter what: a failed kill

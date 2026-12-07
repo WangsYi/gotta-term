@@ -227,7 +227,7 @@ func (w *Workspace) paneTools(c *ui.Context, t *Tab, n *PaneNode, dragging, menu
 				}
 				_ = t.Split(w, dir, true)
 			}
-			toolBtn := func(key string, ic *ui.SVG, label string, danger bool, onClick func()) {
+			toolBtn := func(key string, ic *ui.SVG, label string, danger bool, onClick func(), menu func(*ui.Menu)) {
 				btn := ui.Box(c).Key(key).Padding(4).Radius(4).Cursor(ui.CursorPointer).
 					Label(label).Tooltip(label)
 				icCol := th.TextMuted
@@ -240,13 +240,18 @@ func (w *Workspace) paneTools(c *ui.Context, t *Tab, n *PaneNode, dragging, menu
 						icCol = th.Text
 					}
 				}
+				if menu != nil {
+					btn.ContextMenu(menu)
+				}
 				btn.Children(func() {
 					ui.Icon(c, ic).Size(14, 14).TextColor(icCol)
 				}).OnClick(onClick)
 			}
 			if expanded {
-				toolBtn("pane-split-right", icons.PanelRight, i18n.T("terminal.menu.split_pane_right"), false, func() { split(DirH) })
-				toolBtn("pane-split-down", icons.PanelBottom, i18n.T("terminal.menu.split_pane_down"), false, func() { split(DirV) })
+				toolBtn("pane-split-right", icons.PanelRight, i18n.T("terminal.menu.split_pane_right"), false,
+					func() { split(DirH) }, func(m *ui.Menu) { w.splitEnvTargetsMenu(m, t, n, DirH) })
+				toolBtn("pane-split-down", icons.PanelBottom, i18n.T("terminal.menu.split_pane_down"), false,
+					func() { split(DirV) }, func(m *ui.Menu) { w.splitEnvTargetsMenu(m, t, n, DirV) })
 				ui.Box(c).Key("pane-div-l").Size(1, 12).Margin(0, 1).Background(th.Border)
 			}
 			gripCursor := ui.CursorGrab
@@ -335,7 +340,7 @@ func (w *Workspace) paneTools(c *ui.Context, t *Tab, n *PaneNode, dragging, menu
 					// kind of tab holds it.
 					t.Focused = n
 					w.closePaneAction(t)
-				})
+				}, nil)
 			}
 		})
 	})
@@ -413,9 +418,11 @@ func (w *Workspace) dropPane(src, target *PaneNode, zone int) {
 	}
 	if zone == dropCenter {
 		src.Leaf, target.Leaf = target.Leaf, src.Leaf
-		// The swap traded two terminals' places in the arrangement: the
-		// machine's document says where each pane sits.
-		w.syncSourceTab(t)
+		src.Source, target.Source = target.Source, src.Source
+		src.healed, target.healed = target.healed, src.healed
+		w.swapNodeMeta(src, target)
+		w.wireLeaf(t, src)
+		w.wireLeaf(t, target)
 		w.changed()
 		return
 	}
@@ -529,6 +536,10 @@ func (w *Workspace) detachLeafWindow(src *PaneNode, sx, sy int32) {
 	} else if parent, which := home.parentOf(src); parent != nil {
 		sib := parent.Ch[1-which]
 		*parent = *sib
+		w.swapNodeMeta(sib, parent)
+		if parent.Leaf != nil {
+			w.wireLeaf(home, parent)
+		}
 		if home.Focused == sib {
 			home.Focused = parent
 		}
@@ -558,10 +569,6 @@ func (w *Workspace) detachLeafWindow(src *PaneNode, sx, sy int32) {
 	}
 	t := &Tab{Root: &n, Focused: &n, bounds: map[*PaneNode]ui.Rect{}, HCOpts: opts}
 	w.closeIfEmpty(home)
-	// The pane left home's arrangement alive — its terminal streams on
-	// in the window it went to — but home's tree lost a leaf, and that
-	// change belongs in the machine's document.
-	w.syncSourceTab(home)
 	w.changed()
 	if w.OnDropTab != nil && w.OnDropTab(t, sx, sy) {
 		return // another window took it, as a tab of its own
@@ -578,17 +585,15 @@ func (w *Workspace) dropPaneCross(src, target *PaneNode, zone int) {
 	if home == nil || dest == nil || home == dest || src.Leaf == nil || target.Leaf == nil {
 		return
 	}
-	if !w.hcTakes(dest, src.Leaf) {
-		// The same rule a tab row keeps: one machine per tab.
-		w.srcErr = i18n.T("gotta.tab.drop_machine")
-		w.changed()
-		return
-	}
 	if src == home.Root {
 		home.Root = nil
 	} else if parent, which := home.parentOf(src); parent != nil {
 		sib := parent.Ch[1-which]
 		*parent = *sib
+		w.swapNodeMeta(sib, parent)
+		if parent.Leaf != nil {
+			w.wireLeaf(home, parent)
+		}
 		if home.Focused == sib {
 			home.Focused = parent
 		}
@@ -602,28 +607,47 @@ func (w *Workspace) dropPaneCross(src, target *PaneNode, zone int) {
 	case dropBottom:
 		dir, second = DirV, true
 	}
-	// Both nodes keep what they were: the dragged pane its machine, the
-	// one it lands beside its own.
 	srcNode := src
 	mine := *target
 	mine.hnd, mine.dragH, mine.confKey = ui.Handle{}, ui.Handle{}, ""
-	*target = PaneNode{Dir: dir, Percent: 50, Source: mine.Source}
+	*target = PaneNode{Dir: dir, Percent: 50}
 	if second {
 		target.Ch[0], target.Ch[1] = &mine, srcNode
 	} else {
 		target.Ch[0], target.Ch[1] = srcNode, &mine
 	}
+	w.swapNodeMeta(target, &mine)
+	w.wireLeaf(dest, &mine)
 	dest.Focused = srcNode
 	w.wireLeaf(dest, srcNode) // its exit now closes the tab it joined
 	w.closeIfEmpty(home)
-	// The pane left one arrangement and joined another: both are the
-	// machine's when the tabs are its, and the document is the only
-	// thing that remembers either past this window. (home may be gone
-	// from the strip by now — refOf still knows it.)
-	w.ensureSourceTabDoc(dest)
-	w.syncSourceTab(home)
-	w.syncSourceTab(dest)
 	w.changed()
+}
+
+func swapNodeMap[V any](m map[*PaneNode]V, a, b *PaneNode) {
+	if m == nil || a == b {
+		return
+	}
+	va, oka := m[a]
+	vb, okb := m[b]
+	delete(m, a)
+	delete(m, b)
+	if oka {
+		m[b] = va
+	}
+	if okb {
+		m[a] = vb
+	}
+}
+
+func (w *Workspace) swapNodeMeta(a, b *PaneNode) {
+	swapNodeMap(w.paneRule, a, b)
+	swapNodeMap(w.paneRuleMiss, a, b)
+	swapNodeMap(w.paneTold, a, b)
+	swapNodeMap(w.paneTask, a, b)
+	swapNodeMap(w.muxStates, a, b)
+	swapNodeMap(w.muxCollapsed, a, b)
+	swapNodeMap(w.muxMiss, a, b)
 }
 
 // closeIfEmpty removes a tab whose tree lost its last leaf — it owns

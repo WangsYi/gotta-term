@@ -90,8 +90,8 @@ func TestSourceSplitKeepsItsMachine(t *testing.T) {
 	if tb.Root.Ch[0] == nil || tb.Root.Ch[1] == nil {
 		t.Fatalf("the layout was flattened: %+v", tb.Root)
 	}
-	if tb.Root.Source != "box-01" {
-		t.Fatalf("the split says %q, want box-01", tb.Root.Source)
+	if tb.Root.Source != "" {
+		t.Fatalf("internal split node retained Source=%q, want empty", tb.Root.Source)
 	}
 	for _, n := range tb.Leaves() {
 		if n.Source != "box-01" {
@@ -108,11 +108,11 @@ func TestOpenSourceTabJoinsItsSpace(t *testing.T) {
 	if tb == nil {
 		t.Fatal("the space did not open")
 	}
-	if got := w.tabSpace(tb); got != spaceKey(src.Key(), "sp1") {
-		t.Fatalf("the tab landed in %q, want its space", got)
+	if got := w.tabSpace(tb); got != w.curSpaceKey() {
+		t.Fatalf("the tab landed in %q, want active space %q", got, w.curSpaceKey())
 	}
-	if w.curSpaceKey() != spaceKey(src.Key(), "sp1") {
-		t.Fatalf("the strip stayed on %q, want the space it opened into", w.curSpaceKey())
+	if w.curSpaceKey() != spaceKey("", localSpaceID) {
+		t.Fatalf("the strip shifted unexpectedly to %q", w.curSpaceKey())
 	}
 }
 
@@ -400,11 +400,8 @@ func TestSourceTabWaitsForItsMachine(t *testing.T) {
 	}
 }
 
-// A machine's pane does not land in an ordinary tab, and the refusal
-// leaves it whole: the node stays in the tab it came from with its
-// source and its stream. An ordinary tab writes no arrangement, so a
-// pane put there would leave the document that keeps it and join
-// nothing the next launch reads back.
+// Moving a source pane into a local tab mixes both environments cleanly
+// while preserving the moved leaf's own Source and empty internal split Source.
 func TestDraggedSourcePaneKeepsItsMachine(t *testing.T) {
 	w, src := newSourceFixture(t)
 	from := w.openSourceEntry(src, Ref{Group: "sp1", Entry: "tb1"}, "fix login")
@@ -417,15 +414,15 @@ func TestDraggedSourcePaneKeepsItsMachine(t *testing.T) {
 
 	w.movePaneToTab(from.Root, to)
 
-	if n := len(to.Leaves()); n != 1 {
-		t.Fatalf("the ordinary tab holds %d panes, want its own alone", n)
+	leaves := to.Leaves()
+	if len(leaves) != 2 {
+		t.Fatalf("the target tab holds %d panes, want 2 (mixed split)", len(leaves))
 	}
-	leaves := from.Leaves()
-	if len(leaves) != 1 || leaves[0].Source != "box-01" {
-		t.Fatalf("the machine's tab holds %+v, want its pane still there", leaves)
+	if to.Root.Source != "" {
+		t.Fatalf("mixed split parent retained Source=%q, want empty", to.Root.Source)
 	}
-	if got := hcPaneAddr(leaves[0].Leaf); got != "t1" {
-		t.Fatalf("the pane streams %q, want t1", got)
+	if leaves[1].Source != "box-01" || hcPaneAddr(leaves[1].Leaf) != "t1" {
+		t.Fatalf("moved leaf lost machine/addr: %+v (%q)", leaves[1], hcPaneAddr(leaves[1].Leaf))
 	}
 }
 

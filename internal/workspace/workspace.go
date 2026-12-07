@@ -306,11 +306,7 @@ func (w *Workspace) Adopt(t *Tab) {
 		return
 	}
 	if t.Space != "" && w.spaceOf(t.Space) == nil {
-		if m := machineOfSpace(t.Space); isNormalMachine(m) {
-			t.Space = spaceKey(m, localSpaceID)
-		} else {
-			t.Space = spaceKey("", localSpaceID)
-		}
+		t.Space = spaceKey("", localSpaceID)
 	}
 	t.entered = false // the tab bar fades this window in
 	w.Tabs = append(w.Tabs, t)
@@ -331,7 +327,14 @@ func (w *Workspace) Adopt(t *Tab) {
 // pane of a machine is not one this window runs: its exit asks the
 // machine, the way a source pane's always does.
 func (w *Workspace) wireLeaf(t *Tab, n *PaneNode) {
-	if n.Source != "" && n.Leaf != nil {
+	if n == nil || n.Leaf == nil {
+		return
+	}
+	if mp, ok := n.Leaf.(*missingPane); ok {
+		mp.tab, mp.node = t, n
+		return
+	}
+	if n.Source != "" {
 		w.watchSourcePane(t, n, n.Leaf)
 		return
 	}
@@ -343,6 +346,8 @@ func (w *Workspace) wireLeaf(t *Tab, n *PaneNode) {
 		w.wireEditorPane(p)
 	case *SettingsPane:
 		p.W = w
+	default:
+		p.OnExit(func() { w.post(func() { w.paneExited(t, p) }) })
 	}
 }
 
@@ -356,48 +361,32 @@ func (w *Workspace) ActiveTab() *Tab {
 
 // AddTab opens a tab in dir and activates it.
 func (w *Workspace) AddTab(dir string) error {
-	// The + means "a tab in this space": on this machine that is a
-	// shell, on a herdr machine a terminal of its own.
-	if sp := w.curSpace(); sp.Source != "" {
-		w.newTabInCurrentSpace()
-		return nil
-	}
 	return w.addTab(w.Shell, dir)
 }
 
-// AddTabShell opens a tab on an explicit shell, from the dropdown. A
-// wsl shell runs on that distro, so its tab joins the distro's space.
+// AddTabShell opens a tab on an explicit shell in the current workspace.
 func (w *Workspace) AddTabShell(sh, dir string) error {
-	if strings.HasPrefix(sh, "wsl:") {
-		pane, err := w.newPaneIn(sh, dir)
-		if err != nil {
-			return err
-		}
-		w.pushTabIn(pane, "", w.spaceForMachine(sh))
-		return nil
+	pane, err := w.newPaneIn(sh, dir)
+	if err != nil {
+		return err
 	}
-	// A local shell in a herdr space would be neither: it goes to this
-	// machine's default.
-	if sp := w.curSpace(); w.isHerdrSpace(sp) {
-		w.useSpace(spaceKey("", localSpaceID))
-	}
-	return w.addTab(sh, dir)
+	w.pushTabIn(pane, "", w.curSpaceKey())
+	return nil
 }
 
-// addTabLike opens a tab in the focused pane's context: an SSH pane
-// reconnects to the same host, a WSL or named-shell pane spawns the
-// same shell at its cwd — the behavior Split already has. Anything
-// else falls back to the default shell in dir.
+// addTabLike opens a tab in the focused pane's context within the current space.
 func (w *Workspace) addTabLike(n *PaneNode) error {
-	// A pane of a machine's space asks its machine for the next tab: a
-	// local shell dropped into a herdr space would be a tab of another
-	// machine sitting in it. The request lands in the pane's own space,
-	// which is not always the one the strip shows.
 	if n != nil && n.Source != "" {
-		if tab := w.tabOf(n); tab != nil && w.tabSpace(tab) != w.curSpaceKey() {
-			w.useSpace(w.tabSpace(tab))
+		cwd := ""
+		if n.Leaf != nil {
+			cwd = n.Leaf.CWD()
 		}
-		w.newTabInCurrentSpace()
+		if hs, ok := w.srcs.get(n.Source).(*herdrSource); ok {
+			if c := termCWD(hs.Terminal(hcPaneAddr(n.Leaf))); c != "" {
+				cwd = c
+			}
+		}
+		w.newHerdrTabInCurrentSpace(n.Source, cwd)
 		return nil
 	}
 	if tp, ok := leafTerm(n); ok && tp.Sess.SSHHost != "" {
@@ -437,7 +426,7 @@ func (w *Workspace) AddTabSSH(h sshconfig.Host) {
 	if err != nil {
 		return
 	}
-	w.pushTabIn(p, "ssh "+h.Alias, w.spaceForMachine("ssh:"+h.Alias))
+	w.pushTabIn(p, "ssh "+h.Alias, w.curSpaceKey())
 }
 
 // ConnectSSH opens an SSH tab on a typed target: spec is the single
@@ -451,7 +440,7 @@ func (w *Workspace) ConnectSSH(spec, port string) {
 	if err != nil {
 		return
 	}
-	w.pushTabIn(p, "ssh "+spec, w.spaceForMachine("ssh:"+spec))
+	w.pushTabIn(p, "ssh "+spec, w.curSpaceKey())
 }
 
 // pool returns this workspace's shared SSH connection pool.
@@ -683,9 +672,7 @@ func (w *Workspace) pushTabIn(pane PaneContent, rename, space string) *Tab {
 	t.Space = w.spaceForTab(t.Space, t)
 	w.Tabs = append(w.Tabs, t)
 	pane.OnExit(func() { w.post(func() { w.paneExited(t, pane) }) })
-	w.useSpace(t.Space) // where the tab actually landed, not where it was asked for
-	w.Active = indexOfTab(w.Tabs, t)
-	w.changed()
+	w.Activate(indexOfTab(w.Tabs, t))
 	return t
 }
 
@@ -822,6 +809,7 @@ func (w *Workspace) blankPaneMenu(m *ui.Menu) {
 	// their own above put one there, and the pane controls (⋯) start
 	// with the splits rather than with a line across nothing.
 	w.localPaneSplitItems(m, t)
+	w.splitEnvMenu(m, t, t.Focused)
 	if tp := w.focusedTerm(); tp != nil {
 		m.Separator()
 		if m.Item(i18n.T("terminal.menu.reset_terminal")).Chosen() {
@@ -875,6 +863,7 @@ func (w *Workspace) editorPaneMenu(m *ui.Menu, t *Tab, n *PaneNode, ep *editorpa
 		m.Separator()
 	} else if w.herdrTabState(t) == nil {
 		w.localPaneSplitItems(m, t)
+		w.splitEnvMenu(m, t, n)
 		m.Separator()
 	}
 	if m.Item(i18n.T("gotta.editor.move_to_window")).Chosen() {
@@ -1067,7 +1056,7 @@ func (w *Workspace) CloseTab(i int) {
 	if len(w.Tabs) > 0 {
 		wasCur := w.space == sp || (sp == spaceKey("", localSpaceID) && w.space == "")
 		empty := len(w.spaceTabs(sp)) == 0
-		if empty && !w.isHerdrSpaceKey(sp) {
+		if empty {
 			w.pruneOwnSpace(sp)
 		}
 		if w.Active == -1 || (wasCur && empty) || w.spaceOf(w.space) == nil {
@@ -1090,7 +1079,7 @@ func (w *Workspace) shouldCloseOnEmpty(closedSpace string) bool {
 	if closedSpace != "" && closedSpace != spaceKey("", localSpaceID) {
 		return false
 	}
-	return len(w.allSpaces()) <= 1
+	return len(w.allSpaces()) <= 1 && len(w.herdrSources()) == 0
 }
 
 // CloseOtherTabs closes every tab of i's space but i: the strip shows
@@ -1160,10 +1149,9 @@ func (w *Workspace) ReopenClosedSession() {
 	}
 	sp := ts.Space
 	if sp != "" && w.spaceOf(sp) == nil {
-		if m, id := splitSpaceKey(sp); isNormalMachine(m) && id != "" && id != localSpaceID && ts.SpaceName != "" {
-			w.addOwnSpaceSaved(m, id, ts.SpaceName, ts.SpaceColor)
-		} else if isNormalMachine(m) {
-			sp = spaceKey(m, localSpaceID)
+		if _, id := splitSpaceKey(sp); id != "" && id != localSpaceID && ts.SpaceName != "" {
+			w.addOwnSpaceSaved("", id, ts.SpaceName, ts.SpaceColor)
+			sp = spaceKey("", id)
 		} else {
 			sp = spaceKey("", localSpaceID)
 		}
@@ -1504,7 +1492,10 @@ func (t *Tab) Split(w *Workspace, dir int, second bool) error {
 	old.hnd = ui.Handle{}
 	old.dragH = ui.Handle{}
 	old.confKey = ""
-	*t.Focused = PaneNode{Dir: dir, Percent: 50, Source: old.Source}
+	if mp, ok := old.Leaf.(*missingPane); ok {
+		mp.node = &old
+	}
+	*t.Focused = PaneNode{Dir: dir, Percent: 50}
 	if second {
 		t.Focused.Ch[0] = &old
 		t.Focused.Ch[1] = newLeaf
@@ -1555,10 +1546,7 @@ func (t *Tab) ClosePane(w *Workspace, n *PaneNode) {
 		}
 	}
 	if n.Source != "" {
-		// A machine's pane closes for real: its terminal ends, and the
-		// arrangement that lost this leaf goes back to the document.
 		w.releaseSourceLeaf(n)
-		w.syncSourceTab(t)
 	}
 	t.Maxed = false
 	w.changed()
@@ -1587,7 +1575,12 @@ func (t *Tab) MovePaneTo(w *Workspace, src, target *PaneNode, dir int, second bo
 	// whose pane it is.
 	mine := *target
 	mine.hnd = ui.Handle{}
-	*target = PaneNode{Dir: dir, Percent: 50, Source: mine.Source}
+	mine.dragH = ui.Handle{}
+	mine.confKey = ""
+	if mp, ok := mine.Leaf.(*missingPane); ok {
+		mp.node = &mine
+	}
+	*target = PaneNode{Dir: dir, Percent: 50}
 	if second {
 		target.Ch[0], target.Ch[1] = &mine, src
 	} else {
@@ -1595,10 +1588,6 @@ func (t *Tab) MovePaneTo(w *Workspace, src, target *PaneNode, dir int, second bo
 	}
 	t.Focused = src
 	t.Maxed = false
-	// The arrangement changed shape — a drag is a change on the machine
-	// when the tab is one of its spaces, and only the document carries
-	// it to the next launch.
-	w.syncSourceTab(t)
 	w.changed()
 }
 

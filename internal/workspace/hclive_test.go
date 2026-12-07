@@ -123,17 +123,10 @@ func TestHCLiveOneMachinePerTab(t *testing.T) {
 	if !ok {
 		t.Fatal("no source for the machine")
 	}
-	// What the machine shows is what its document arranges — the same
-	// truth herdr-app shows. A machine with no arrangement puts every
-	// live terminal up as a tab of its own; one with an arrangement
-	// shows only the terminals the document names.
-	sps := w.sourceSpaces(src)
-	if len(sps) == 0 || (len(sps) == 1 && sps[0].ID == "_") {
-		for _, term := range src.terms() {
-			if term.State == "live" && !w.paneStreaming(src.Key(), term.Address) {
-				t.Fatalf("terminal %s has no pane", term.Address)
-			}
-		}
+	// Under Plan A, opening a herdr machine adopts its live terminals into
+	// the active space (or opens one fresh terminal if none exist yet).
+	if !w.hasPaneForSource(src.Key()) {
+		t.Fatalf("no pane mounted for %s", src.Key())
 	}
 
 	// Opening the machine again brings its space forward: a second copy
