@@ -10,13 +10,35 @@ import (
 	"gotta/internal/i18n"
 )
 
+// createUserSpace makes a new space from a UI action and immediately opens a
+// default tab in it so newly created spaces stay visible in the left navigator.
+func (w *Workspace) createUserSpace(source string, herdr bool, name string) {
+	if herdr {
+		if hs, ok := w.srcs.get(source).(*herdrSource); ok {
+			if w.addSourceSpace(hs, name) {
+				w.newTabInCurrentSpace()
+			}
+		}
+		return
+	}
+	prev := w.curSpaceKey()
+	sp := w.addOwnSpace(source, name)
+	w.newTabInCurrentSpace()
+	if len(w.spaceTabs(sp.Key)) == 0 {
+		w.pruneOwnSpace(sp.Key)
+		if prev != "" {
+			w.useSpace(prev)
+		}
+	}
+}
+
 // promptNewSpace asks for a name and makes a space on an ordinary
 // machine: the machine row's + and menu both land here.
 func (w *Workspace) promptNewSpace(machine string) {
 	w.promptText(i18n.T("gotta.space.new_space"), i18n.T("gotta.space.name"),
 		i18n.T("gotta.space.new_space"), func(n string) {
 			if n = trimSpace(n); n != "" {
-				w.addOwnSpace(machine, n)
+				w.createUserSpace(machine, false, n)
 			}
 		})
 }
@@ -27,7 +49,7 @@ func (w *Workspace) promptNewSourceSpace(src Source) {
 	w.promptText(i18n.T("gotta.space.new_space"), i18n.T("gotta.space.name"),
 		i18n.T("gotta.space.new_space"), func(n string) {
 			if n = trimSpace(n); n != "" {
-				w.addSourceSpace(src, n)
+				w.createUserSpace(src.Key(), true, n)
 			}
 		})
 }
@@ -36,23 +58,40 @@ func (w *Workspace) promptNewSourceSpace(src Source) {
 // written to the machine's own list, or to a herdr document when the
 // machine is a connection. A machine that is not answering has no
 // document to write, so the item is disabled there.
-func (w *Workspace) newSpaceOn(m *ui.Menu, source string) {
+func (w *Workspace) newSpaceOn(m *ui.Menu, source string, herdr bool) {
 	item := m.Item(i18n.T("gotta.space.new_space"))
-	if src := w.srcs.get(source); src != nil && src.Status() != SourceOnline {
-		item.Disabled(true)
+	if herdr {
+		if src := w.srcs.get(source); src != nil && src.Status() != SourceOnline {
+			item.Disabled(true)
+		}
 	}
 	if item.Chosen() {
 		w.promptText(i18n.T("gotta.space.new_space"), i18n.T("gotta.space.name"),
 			i18n.T("gotta.space.new_space"), func(n string) {
 				if n = trimSpace(n); n != "" {
-					if hs, ok := w.srcs.get(source).(*herdrSource); ok {
-						w.addSourceSpace(hs, n)
-					} else {
-						w.addOwnSpace(source, n)
-					}
+					w.createUserSpace(source, herdr, n)
 				}
 			})
 	}
+}
+
+func (w *Workspace) machineRowMenu(m *ui.Menu, mc navMachine) {
+	if mc.src != nil {
+		hs, _ := mc.src.(*herdrSource)
+		if hs != nil {
+			item := m.Item(i18n.T("gotta.outline.reconnect"))
+			if hs.Status() == SourceConnecting {
+				item.Disabled(true)
+			}
+			if item.Chosen() {
+				w.hcDialSourceWith(hs.opts, hs.Name(), "", false)
+			}
+			m.Separator()
+		}
+		w.newSpaceOn(m, mc.key, true)
+		return
+	}
+	w.newSpaceOn(m, mc.key, false)
 }
 
 // navCountChip draws a compact, row-tinted numeric tally pill (tab count on
@@ -91,7 +130,9 @@ func (w *Workspace) outlineSpaceCount(c *ui.Context, u *ui.Theme, tint ui.Color,
 // another space on the same machine, or a pane the space can stream.
 func (w *Workspace) spaceDropOK(sp WSpace) (tabOK, paneOK bool) {
 	tabOK = w.tabDrag != nil && w.tabDrag.tab != nil &&
-		w.tabMachine(w.tabDrag.tab) == sp.Source && w.tabSpace(w.tabDrag.tab) != sp.Key
+		w.tabMachine(w.tabDrag.tab) == sp.Source &&
+		w.isHerdrSpaceKey(w.tabSpace(w.tabDrag.tab)) == w.isHerdrSpace(sp) &&
+		w.tabSpace(w.tabDrag.tab) != sp.Key
 	paneOK = w.paneDrag != nil && w.paneDrag.src != nil && w.paneDrag.src.Leaf != nil &&
 		w.spaceTakes(sp, w.paneDrag.src.Leaf)
 	return tabOK, paneOK
@@ -122,13 +163,14 @@ func (w *Workspace) paneAgent(t *Tab, pn *PaneNode) *hc.Terminal {
 // spaceRowMenu is a space's own actions: everything here acts on this
 // space, whether or not the strip is showing it.
 func (w *Workspace) spaceRowMenu(m *ui.Menu, sp WSpace) {
+	isHerdr := w.isHerdrSpace(sp)
 	if m.Item(i18n.T("gotta.space.new_tab")).Chosen() {
 		w.newTabInSpace(sp)
 	}
 	m.Separator()
 	// A machine holds as many spaces as the person needs: the menu of
 	// any one of them can make another on the same machine.
-	w.newSpaceOn(m, sp.Source)
+	w.newSpaceOn(m, sp.Source, isHerdr)
 	m.Separator()
 	if m.Item(i18n.T("terminal.menu.split_pane_right")).Chosen() {
 		w.splitInSpace(sp, DirH)
@@ -142,8 +184,8 @@ func (w *Workspace) spaceRowMenu(m *ui.Menu, sp WSpace) {
 	// so it asks first. This machine's default space is the floor of
 	// the machine and has neither; a herdr machine with no document
 	// space yet has nothing to rename or close either.
-	own := isNormalMachine(sp.Source) && sp.ID != localSpaceID
-	herdr := !isNormalMachine(sp.Source) && sp.Source != "" && sp.ID != "_"
+	own := !isHerdr && sp.ID != localSpaceID
+	herdr := isHerdr && sp.Source != "" && sp.ID != "_"
 	if own {
 		// A group is told apart by its colour before its name, so the
 		// colour sits beside the name in the menu. Ungrouping empties
@@ -187,6 +229,9 @@ func (w *Workspace) spaceRowMenu(m *ui.Menu, sp WSpace) {
 // spaceOffline says whether a space sits on a machine that cannot take
 // a new tab right now: its + would ask a door that is not there.
 func (w *Workspace) spaceOffline(sp WSpace) bool {
+	if !w.isHerdrSpace(sp) {
+		return false
+	}
 	src := w.srcs.get(sp.Source)
 	return src != nil && src.Status() != SourceOnline
 }

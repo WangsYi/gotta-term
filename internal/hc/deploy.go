@@ -86,7 +86,7 @@ func (h Hop) sh(ctx context.Context, line string) *exec.Cmd {
 		hideWindow(cmd)
 		return cmd
 	}
-	cmd := exec.CommandContext(ctx, "ssh", h.Via, "sh -c '"+line+"'")
+	cmd := exec.CommandContext(ctx, SSHBin(), h.Via, SSHShCommand(line))
 	hideWindow(cmd)
 	return cmd
 }
@@ -97,7 +97,7 @@ func (h Hop) sh(ctx context.Context, line string) *exec.Cmd {
 func (h Hop) RemoteHasHC(ctx context.Context) bool {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	cmd := h.sh(ctx, `export PATH="$HOME/.local/bin:$PATH"; command -v hc >/dev/null 2>&1`)
+	cmd := h.sh(ctx, farPathExport()+`; command -v hc >/dev/null 2>&1`)
 	return cmd.Run() == nil
 }
 
@@ -107,7 +107,7 @@ func (h Hop) RemoteHasHC(ctx context.Context) bool {
 func (h Hop) RemoteVersion(ctx context.Context) string {
 	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	cmd := h.sh(ctx, `export PATH="$HOME/.local/bin:$PATH"; hc --version 2>/dev/null`)
+	cmd := h.sh(ctx, farPathExport()+`; hc --version 2>/dev/null`)
 	out, err := cmd.Output()
 	if err != nil {
 		return ""
@@ -127,7 +127,7 @@ func (h Hop) RemoteVersion(ctx context.Context) string {
 func (h Hop) RemoteRunning(ctx context.Context) bool {
 	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	cmd := h.sh(ctx, `export PATH="$HOME/.local/bin:$PATH"; hc server status >/dev/null 2>&1`)
+	cmd := h.sh(ctx, farPathExport()+`; hc server status </dev/null >/dev/null 2>&1`)
 	return cmd.Run() == nil
 }
 
@@ -137,13 +137,13 @@ func (h Hop) RemoteRunning(ctx context.Context) bool {
 func (h Hop) remoteStop(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	_ = h.sh(ctx, `export PATH="$HOME/.local/bin:$PATH"; hc server stop >/dev/null 2>&1`).Run()
+	_ = h.sh(ctx, farPathExport()+`; hc server stop </dev/null >/dev/null 2>&1`).Run()
 }
 
 func (h Hop) remoteStart(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	_ = h.sh(ctx, `export PATH="$HOME/.local/bin:$PATH"; hc server start >/dev/null 2>&1`).Run()
+	_ = h.sh(ctx, farPathExport()+`; hc server start </dev/null >/dev/null 2>&1`).Run()
 }
 
 // DeployLinux installs the bundled linux hc on the far machine, into

@@ -329,6 +329,7 @@ func (w *Workspace) movePaneToTab(src *PaneNode, dest *Tab) {
 	// An emptied home tab closes; the moved tab activates.
 	if home.Root == nil || (home.Root.Leaf == nil && len(home.Leaves()) == 0) {
 		home.Root = nil
+		w.forgetSpaceTab(home)
 		for i, x := range w.Tabs {
 			if x == home {
 				w.Tabs = append(w.Tabs[:i], w.Tabs[i+1:]...)
@@ -341,7 +342,7 @@ func (w *Workspace) movePaneToTab(src *PaneNode, dest *Tab) {
 	}
 	for i, x := range w.Tabs {
 		if x == dest {
-			w.Active = i
+			w.Activate(i)
 			break
 		}
 	}
@@ -398,7 +399,7 @@ func (w *Workspace) isHerdrTab(t *Tab) bool {
 	if t == nil {
 		return false
 	}
-	if _, ok := w.srcs.get(w.tabMachine(t)).(*herdrSource); ok {
+	if w.isHerdrSpaceKey(w.tabSpace(t)) {
 		return true
 	}
 	for _, n := range t.Leaves() {
@@ -438,6 +439,9 @@ func (w *Workspace) tearOffTab(i int, sx, sy int32, atPoint bool) bool {
 // closes, as Windows Terminal's does; a window that cannot close (no
 // hook) keeps a fresh tab instead of going blank.
 func (w *Workspace) removeTab(i int) {
+	if i >= 0 && i < len(w.Tabs) {
+		w.forgetSpaceTab(w.Tabs[i])
+	}
 	w.Tabs = append(w.Tabs[:i], w.Tabs[i+1:]...)
 	if w.Active >= len(w.Tabs) {
 		w.Active = len(w.Tabs) - 1

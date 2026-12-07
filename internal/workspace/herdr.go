@@ -215,7 +215,7 @@ func (w *Workspace) herdrApply(c *herdr.Client, snap *herdr.Snapshot) error {
 	hu.on = t
 	w.herdr = hu
 	w.Tabs = append(w.Tabs, t)
-	w.Active = len(w.Tabs) - 1
+	w.Activate(len(w.Tabs) - 1)
 	hu.stop = herdrWatch(c, herdrLiveEvery,
 		func(s *herdr.Snapshot) {
 			w.post(func() {

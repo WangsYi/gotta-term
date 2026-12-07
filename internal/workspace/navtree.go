@@ -220,7 +220,7 @@ func (w *Workspace) navBlocks(c *ui.Context, u *ui.Theme) {
 		w.outlineHint(c, u, w.srcErr)
 		return
 	}
-	if filled == 0 || (q != "" && !w.navAnyHit(q)) {
+	if q != "" && (filled == 0 || !w.navAnyHit(q)) {
 		w.outlineHint(c, u, i18n.T("gotta.outline.no_match"))
 	}
 }
@@ -247,7 +247,7 @@ func (w *Workspace) navAnyHit(q string) bool {
 // and every row below takes the colour at its level's weight.
 func (w *Workspace) navBlock(c *ui.Context, u *ui.Theme, kind int, q string) bool {
 	machines := w.navMachines(kind, q)
-	if kind != navLocal && len(machines) == 0 {
+	if len(machines) == 0 {
 		return false
 	}
 	tint := navTint(u, kind)
@@ -283,9 +283,18 @@ func (w *Workspace) navBlock(c *ui.Context, u *ui.Theme, kind int, q string) boo
 func (w *Workspace) navMachines(kind int, q string) []navMachine {
 	var out []navMachine
 	add := func(machine, name string, src Source) {
-		sps := w.normalSpaces(machine)
+		raw := w.normalSpaces(machine)
 		if src != nil {
-			sps = w.sourceSpaces(src)
+			raw = w.sourceSpaces(src)
+		}
+		var sps []WSpace
+		for _, sp := range raw {
+			if w.navSpaceVisible(sp) {
+				sps = append(sps, sp)
+			}
+		}
+		if src == nil && len(sps) == 0 {
+			return
 		}
 		if q != "" && !outlineHit(q, name) {
 			var hit []WSpace
@@ -351,7 +360,7 @@ func (w *Workspace) navBlockHead(c *ui.Context, u *ui.Theme, tint ui.Color, kind
 	}
 	var menu func(*ui.Menu)
 	if kind == navLocal {
-		menu = func(m *ui.Menu) { w.newSpaceOn(m, "") }
+		menu = func(m *ui.Menu) { w.newSpaceOn(m, "", false) }
 	}
 	navRow(c, navRowSpec{
 		height: navRowHHead,
@@ -362,6 +371,7 @@ func (w *Workspace) navBlockHead(c *ui.Context, u *ui.Theme, tint ui.Color, kind
 			// old machine row did; multi-machine block heads fold, since
 			// their machines are the rows below.
 			if kind == navLocal && len(ms) > 0 && len(ms[0].spaces) > 0 {
+				w.restoreSpace = ""
 				w.enterSpace(ms[0].spaces[0].Key)
 				return
 			}
@@ -414,10 +424,11 @@ func (w *Workspace) navMachine(c *ui.Context, u *ui.Theme, tint ui.Color, m navM
 		},
 		click: func() {
 			if len(m.spaces) > 0 {
+				w.restoreSpace = ""
 				w.enterSpace(m.spaces[0].Key)
 			}
 		},
-		menu: func(menu *ui.Menu) { w.newSpaceOn(menu, m.key) },
+		menu: func(menu *ui.Menu) { w.machineRowMenu(menu, m) },
 		build: func(st navRowState) {
 			hover := st.hover
 			navCaret(c, u, open, func() { w.toggleOutlineFold("machine:"+m.key, true) })
@@ -427,17 +438,19 @@ func (w *Workspace) navMachine(c *ui.Context, u *ui.Theme, tint ui.Color, m navM
 			}
 			ui.Text(c, m.name).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).TextColor(col).SingleLine().
 				Ellipsis("…").Grow(1).Shrink(0.2).MinWidth(64)
-			if st := w.navLinkState(m.key); st != "" {
-				ui.Text(c, st).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted.Alpha(0.7)).SingleLine().
-					Shrink(3)
+			if m.src != nil {
+				if st := w.navLinkState(m.key); st != "" {
+					ui.Text(c, st).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted.Alpha(0.7)).SingleLine().
+						Shrink(3)
+				}
 			}
 			if !open && total > 0 {
 				w.outlineSpaceCount(c, u, tint, total, false)
 			}
-			if hover && !w.machineOffline(m.key) {
+			if hover && (m.src == nil || m.src.Status() == SourceOnline) {
 				navAction(c, u, "+", i18n.T("gotta.space.new_space"), func() {
-					if src := w.srcs.get(m.key); src != nil {
-						w.promptNewSourceSpace(src)
+					if m.src != nil {
+						w.promptNewSourceSpace(m.src)
 						return
 					}
 					w.promptNewSpace(m.key)
@@ -481,7 +494,10 @@ func (w *Workspace) navSpace(c *ui.Context, u *ui.Theme, tint ui.Color, sp WSpac
 		height: navRowHSpace,
 		indent: indent,
 		tip:    tip,
-		click:  func() { w.enterSpace(sp.Key) },
+		click: func() {
+			w.restoreSpace = ""
+			w.enterSpace(sp.Key)
+		},
 		menu:   func(m *ui.Menu) { w.spaceRowMenu(m, sp) },
 		// The colour answers three questions at once: is this the space
 		// on screen, is a drag about to land here, is the pointer simply
@@ -568,6 +584,15 @@ func (w *Workspace) navLinkState(machine string) string {
 	return ""
 }
 
+func (w *Workspace) maybeRedialTabSpace(t *Tab) {
+	if t == nil || !w.isHerdrSpaceKey(w.tabSpace(t)) {
+		return
+	}
+	if hs, ok := w.srcs.get(w.tabMachine(t)).(*herdrSource); ok && hs.Status() == SourceOffline {
+		w.hcDialSourceWith(hs.opts, hs.Name(), w.tabSpace(t), true)
+	}
+}
+
 // navTab is one tab of a space and, open, the panes it holds.
 func (w *Workspace) navTab(c *ui.Context, u *ui.Theme, tint ui.Color, i int, q string, indent float32) {
 	if i < 0 || i >= len(w.Tabs) {
@@ -584,7 +609,11 @@ func (w *Workspace) navTab(c *ui.Context, u *ui.Theme, tint ui.Color, i int, q s
 	navRow(c, navRowSpec{
 		height: navRowHTab,
 		indent: indent,
-		click:  func() { w.Activate(i) },
+		click: func() {
+			w.restoreSpace = ""
+			w.Activate(i)
+			w.maybeRedialTabSpace(t)
+		},
 		dbl:    func() { w.editTabName(t) },
 		menu:   func(m *ui.Menu) { w.outlineTabMenu(m, i, t) },
 		bg: func(s navRowState) ui.Color {
@@ -622,7 +651,7 @@ func (w *Workspace) navTab(c *ui.Context, u *ui.Theme, tint ui.Color, i int, q s
 			}
 			if hover {
 				navAction(c, u, "+", i18n.T("gotta.outline.new_terminal"), func() {
-					w.Active = i
+					w.Activate(i)
 					if hu := w.hcTabState(t); hu != nil {
 						w.hcNewTab(hu)
 						return
@@ -689,10 +718,12 @@ func (w *Workspace) navPane(c *ui.Context, u *ui.Theme, tint ui.Color, ti int, t
 		indent: indent,
 		tip:    tip,
 		click: func() {
-			w.Active = ti
+			w.restoreSpace = ""
+			w.Activate(ti)
 			t.Focused = n
 			n.hnd.Focus(c)
 			w.changed()
+			w.maybeRedialTabSpace(t)
 		},
 		menu: func(m *ui.Menu) { w.navPaneMenu(m, ti, t, n) },
 		// One bar in the whole tree, on the pane the keyboard is in — and
@@ -750,7 +781,6 @@ func (w *Workspace) navPane(c *ui.Context, u *ui.Theme, tint ui.Color, ti int, t
 					Shrink(0.2).MinWidth(48)
 				if hover {
 					navAction(c, u, "×", i18n.T("gotta.outline.close_pane"), func() {
-						w.Active = ti
 						w.requestClosePane(t, n)
 					})
 				}
@@ -764,7 +794,6 @@ func (w *Workspace) navPane(c *ui.Context, u *ui.Theme, tint ui.Color, ti int, t
 			}
 			if hover {
 				navAction(c, u, "×", i18n.T("gotta.outline.close_pane"), func() {
-					w.Active = ti
 					w.requestClosePane(t, n)
 				})
 			}
@@ -800,18 +829,17 @@ func (w *Workspace) navShellWord(n *PaneNode) string {
 // read-only picture of the window.
 func (w *Workspace) navPaneMenu(m *ui.Menu, ti int, t *Tab, n *PaneNode) {
 	if m.Item(i18n.T("terminal.menu.split_pane_right")).Chosen() {
-		w.Active = ti
+		w.Activate(ti)
 		t.Focused = n
 		_ = t.Split(w, DirH, true)
 	}
 	if m.Item(i18n.T("terminal.menu.split_pane_down")).Chosen() {
-		w.Active = ti
+		w.Activate(ti)
 		t.Focused = n
 		_ = t.Split(w, DirV, true)
 	}
 	m.Separator()
 	if m.Item(i18n.T("gotta.outline.close_pane")).Chosen() {
-		w.Active = ti
 		w.requestClosePane(t, n)
 	}
 }

@@ -72,6 +72,16 @@ func tabSourceKeys(n *NodeState) []string {
 	return out
 }
 
+func sourceReady(src Source) bool {
+	if src == nil {
+		return false
+	}
+	if hs, ok := src.(*herdrSource); ok {
+		return hs.Status() == SourceOnline || hs.hasSub()
+	}
+	return src.Status() == SourceOnline
+}
+
 // restoreSource dials a saved machine and puts it back in the registry.
 // The tabs waiting for it open as soon as it is up — a moment after the
 // window, the way a restored client tab already arrives.
@@ -83,17 +93,47 @@ func (w *Workspace) restoreSource(ss SourceState) {
 		Session: ss.Session,
 		Bin:     ss.Bin,
 	}
-	w.hcResolveThen(opts, func(bin string) {
+	src, _ := w.srcs.get(ss.Key).(*herdrSource)
+	if src == nil {
+		src = newHerdrSource(opts, nil, nil)
+		src.markEverConnected()
+		w.srcs.add(src)
+	}
+	if !src.beginDial("", true) {
+		return
+	}
+	onCancel := func() {
+		if w.srcs.get(ss.Key) == src {
+			src.endDial()
+			src.offline()
+			w.changed()
+		}
+	}
+	w.hcResolveThenOrCancel(opts, func(bin string) {
 		dial := opts
 		dial.Bin = bin
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
 			c, sub, err := hcDial(ctx, dial)
+			if err == nil && c != nil {
+				if src.isClosed() || w.sourcesClosed {
+					if ssub, ok := sub.(*hc.Subscription); ok && ssub != nil {
+						_ = ssub.Close()
+					}
+					_ = c.Close()
+					return
+				}
+				_ = src.loadAndFlushWith(ctx, c)
+			}
 			w.post(func() {
 				if err != nil {
 					if c != nil {
 						_ = c.Close()
+					}
+					if w.srcs.get(ss.Key) == src {
+						src.endDial()
+						src.offline()
 					}
 					// The machine did not come back. Its tabs stay
 					// held, and the sidebar still lists what it had:
@@ -103,14 +143,24 @@ func (w *Workspace) restoreSource(ss SourceState) {
 					w.changed()
 					return
 				}
-				src := w.hcSourceUp(dial, c, sub)
-				// A restored machine is a connected one: its document is
-				// what the spaces come from, so read it and heal/bind the
-				// restored tabs without auto-opening unsaved ones.
-				w.hcLoadLayout(src)
+				if w.srcs.get(ss.Key) != src || w.sourcesClosed || src.isClosed() {
+					if ssub, ok := sub.(*hc.Subscription); ok && ssub != nil {
+						_ = ssub.Close()
+					}
+					if c != nil {
+						_ = c.Close()
+					}
+					return
+				}
+				src.endDial()
+				src = w.hcSourceUp(dial, c, sub)
+				if c == nil {
+					w.hcLoadLayout(src)
+				}
 				w.healTabSpaces()
 				w.bindRestoredTabs(src)
 				w.hcWireSource(src)
+				w.reconcileSourcePanes(src)
 				if key := w.restoreSpace; key != "" {
 					switch {
 					case w.spaceOf(key) != nil:
@@ -132,7 +182,7 @@ func (w *Workspace) restoreSource(ss SourceState) {
 				w.changed()
 			})
 		}()
-	})
+	}, onCancel)
 }
 
 // holdTab parks a restored tab until the machine its panes stream from
@@ -153,7 +203,7 @@ func (w *Workspace) openHeld() {
 	for _, ts := range w.held {
 		ready := true
 		for _, key := range tabSourceKeys(ts.Root) {
-			if w.srcs.get(key) == nil {
+			if !sourceReady(w.srcs.get(key)) {
 				ready = false
 				break
 			}
@@ -191,5 +241,6 @@ func (w *Workspace) openHeld() {
 		w.wireSpecExit(t, t.Root)
 		w.Tabs = append(w.Tabs, t)
 	}
+	w.fixActive()
 	w.changed()
 }

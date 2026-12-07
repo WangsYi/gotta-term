@@ -70,6 +70,9 @@ var hcBridgePane func(w *Workspace, opts hc.Options, addr string, cols, rows int
 // would exit the moment it started.
 func hcAttachProc(opts hc.Options, addr string) (bin string, args []string) {
 	attach := []string{"attach", addr, "--history", "200"}
+	if opts.Session != "" {
+		attach = append(attach, "--session", opts.Session)
+	}
 	switch {
 	case opts.Wsl != "":
 		return "wsl.exe", []string{"wsl.exe", "-d", opts.Wsl, "sh", "-c", hc.FarHCLine(attach)}
@@ -78,13 +81,14 @@ func hcAttachProc(opts hc.Options, addr string) (bin string, args []string) {
 		// only gets one when ssh is told to ask for it. Without it the
 		// pane opens on a blank screen — the attach draws nothing into
 		// a pipe — and then exits, which reads as a stream that died.
-		return "ssh", []string{"ssh", "-tt", opts.Via, "sh -c '" + hc.FarHCLine(attach) + "'"}
+		sshBin := hc.SSHBin()
+		return sshBin, []string{sshBin, "-tt", opts.Via, hc.SSHShCommand(hc.FarHCLine(attach))}
 	}
 	bin = opts.Bin
 	if bin == "" {
 		bin = hc.DefaultBin()
 	}
-	return bin, []string{bin, "attach", addr, "--history", "200"}
+	return bin, append([]string{bin}, attach...)
 }
 
 // hcReadProc is the process behind a terminal that already ended:
@@ -92,17 +96,21 @@ func hcAttachProc(opts hc.Options, addr string) (bin string, args []string) {
 // the pane runs exactly that and shows the screen the program left.
 func hcReadProc(opts hc.Options, addr string) (bin string, args []string) {
 	read := []string{"read", addr}
+	if opts.Session != "" {
+		read = append(read, "--session", opts.Session)
+	}
 	switch {
 	case opts.Wsl != "":
 		return "wsl.exe", []string{"wsl.exe", "-d", opts.Wsl, "sh", "-c", hc.FarHCLine(read)}
 	case opts.Via != "":
-		return "ssh", []string{"ssh", opts.Via, "sh -c '" + hc.FarHCLine(read) + "'"}
+		sshBin := hc.SSHBin()
+		return sshBin, []string{sshBin, opts.Via, hc.SSHShCommand(hc.FarHCLine(read))}
 	}
 	bin = opts.Bin
 	if bin == "" {
 		bin = hc.DefaultBin()
 	}
-	return bin, []string{bin, "read", addr}
+	return bin, append([]string{bin}, read...)
 }
 
 // hcReadPane shows what a finished terminal left: its last screen, in
@@ -525,8 +533,12 @@ func (w *Workspace) openMachineTerminals(src *herdrSource) {
 	}
 }
 
-// hcWireSource follows the machine's events: when a terminal appears or leaves,
-// it refreshes layout metadata and agent state without auto-opening unasked tabs.
+var hcAutoReconnectDelays = []time.Duration{1500 * time.Millisecond, 4 * time.Second}
+
+// hcWireSource follows the machine's events and connection lifetime: when a
+// terminal appears or leaves, it refreshes layout metadata and agent state;
+// when the core connection drops, it marks the source offline and schedules
+// bounded background reconnection.
 func (w *Workspace) hcWireSource(src *herdrSource) {
 	src.Watch(func(ev SourceEvent) {
 		w.post(func() {
@@ -544,7 +556,105 @@ func (w *Workspace) hcWireSource(src *herdrSource) {
 			w.changed()
 		})
 	})
+	if c := src.conn(); c != nil {
+		c.SetOnClose(func(err error) {
+			if !src.offlineIf(c) {
+				return
+			}
+			w.post(func() {
+				if w.sourcesClosed || src.isClosed() || w.srcs.get(src.Key()) != src {
+					return
+				}
+				w.srcErr = src.Name() + ": " + i18n.T("gotta.outline.core_lost")
+				w.changed()
+				w.scheduleHCReconnect(src)
+			})
+		})
+	}
 	w.triggerAgentPoll()
+}
+
+func (w *Workspace) scheduleHCReconnect(src *herdrSource) {
+	if w.sourcesClosed || src == nil || src.isClosed() {
+		return
+	}
+	d, ok := src.nextAutoDelay(hcAutoReconnectDelays)
+	if !ok {
+		return
+	}
+	time.AfterFunc(d, func() {
+		w.post(func() {
+			if w.sourcesClosed || src.isClosed() || w.srcs.get(src.Key()) != src || src.Status() != SourceOffline {
+				return
+			}
+			w.hcDialSourceWith(src.opts, src.Name(), "", true)
+		})
+	})
+}
+
+// reconcileSourcePanes inspects dead panes belonging to src once the source
+// comes back online, reattaching live terminals or replacing vanished/finished ones.
+func (w *Workspace) reconcileSourcePanes(src *herdrSource) {
+	if src == nil || src.Status() != SourceOnline {
+		return
+	}
+	changed := false
+	for _, t := range w.Tabs {
+		if t == nil {
+			continue
+		}
+		for _, n := range t.Leaves() {
+			if n.Source != src.Key() || n.Leaf == nil {
+				continue
+			}
+			if !n.Leaf.Exited() {
+				continue
+			}
+			n.healed = false
+			addr := hcPaneAddr(n.Leaf)
+			if addr == "" {
+				continue
+			}
+			if term := src.Terminal(addr); term != nil && term.State == "live" {
+				p, err := hcBridgePane(w, src.opts, addr, 0, 0)
+				if err != nil {
+					w.srcErr = i18n.T("gotta.outline.reattach_failed", addr, err.Error())
+					changed = true
+					continue
+				}
+				old := n.Leaf
+				n.Leaf = p
+				old.Close()
+				w.watchSourcePane(t, n, p)
+				changed = true
+				continue
+			}
+			if src.Missing(addr) {
+				mp := w.newMissingPane(src, addr, "")
+				mp.auto = false
+				mp.bind(t, n)
+				old := n.Leaf
+				n.Leaf = mp
+				old.Close()
+				changed = true
+				continue
+			}
+			if term := src.Terminal(addr); term != nil && term.State != "live" {
+				p, err := hcReadPane(w, src.opts, addr)
+				if err != nil {
+					continue
+				}
+				old := n.Leaf
+				n.Leaf = p
+				old.Close()
+				p.OnExit(func() { w.post(func() { w.changed() }) })
+				changed = true
+			}
+		}
+	}
+	if changed {
+		w.changed()
+	}
 }
 
 // paneStreaming says whether a window pane already streams one
@@ -569,9 +679,8 @@ func (w *Workspace) paneStreaming(source, addr string) bool {
 func (w *Workspace) jumpToTerm(src *herdrSource, addr string) {
 	for i, t := range w.Tabs {
 		for _, n := range t.Leaves() {
-			if n.Source == src.Key() && hcPaneAddr(n.Leaf) == addr {
-				w.useSpace(w.tabSpace(t))
-				w.Active = i
+			if n.Source == src.Key() && sameTermAddr(src, hcPaneAddr(n.Leaf), addr) {
+				w.Activate(i)
 				if n != t.Focused {
 					t.Focused = n
 				}
@@ -580,11 +689,37 @@ func (w *Workspace) jumpToTerm(src *herdrSource, addr string) {
 			}
 		}
 	}
-	w.enterSpace(w.machineSpace(src))
+	targetSpace := w.machineSpace(src)
+	layout := src.layoutOf()
+	for _, sp := range layout.Spaces {
+		if sp.Recent {
+			continue
+		}
+		found := false
+		for _, tb := range sp.Tabs {
+			if tb.Settled || tb.Root == nil {
+				continue
+			}
+			for _, leaf := range boxLeaves(tb.Root) {
+				if sameTermAddr(src, leaf, addr) {
+					targetSpace = spaceKey(src.Key(), sp.ID)
+					found = true
+					break
+				}
+			}
+			if found {
+				break
+			}
+		}
+		if found {
+			break
+		}
+	}
+	w.enterSpace(targetSpace)
 	for i, t := range w.Tabs {
 		for _, n := range t.Leaves() {
-			if n.Source == src.Key() && hcPaneAddr(n.Leaf) == addr {
-				w.Active = i
+			if n.Source == src.Key() && sameTermAddr(src, hcPaneAddr(n.Leaf), addr) {
+				w.Activate(i)
 				t.Focused = n
 				w.changed()
 				return
@@ -599,6 +734,19 @@ func (w *Workspace) jumpToTerm(src *herdrSource, addr string) {
 // watch feeds event changes into the UI thread: the tree, the statuses
 // and the pane's own title all follow the core without a refresh button.
 func (hu *hcUI) watch(w *Workspace) {
+	if hu.c != nil {
+		c := hu.c
+		c.SetOnClose(func(error) {
+			w.post(func() {
+				if w.hcs[hu.on] != hu || hu.c != c {
+					return
+				}
+				hu.offline = true
+				hu.err = i18n.T("gotta.outline.core_lost")
+				w.changed()
+			})
+		})
+	}
 	sub, ok := hu.sub.(*hc.Subscription)
 	if !ok {
 		return
@@ -1906,12 +2054,15 @@ func (w *Workspace) hcTakes(t *Tab, p PaneContent) bool {
 	if hu := w.hcs[t]; hu != nil {
 		return addr != "" && hu.onMachine(addr)
 	}
-	m := w.tabMachine(t)
-	if isNormalMachine(m) {
+	if !w.isHerdrSpaceKey(w.tabSpace(t)) {
 		return addr == ""
 	}
+	src, ok := w.srcs.get(w.tabMachine(t)).(*herdrSource)
+	if !ok {
+		return false
+	}
 	pm, _ := hc.MachineOf(addr)
-	return addr != "" && pm == m
+	return addr != "" && pm == src.machine
 }
 
 // openHCClient opens this machine's herdr core, or switches to the
@@ -1950,9 +2101,14 @@ func (hu *hcUI) sameConn(opts hc.Options) bool {
 // them. A machine already connected comes forward through its space
 // instead of dialing again.
 func (w *Workspace) hcOpen(opts hc.Options, label string) {
-	if src, ok := w.srcs.get(sourceKey(opts)).(*herdrSource); ok && src.Status() == SourceOnline {
-		w.enterSpace(w.machineSpace(src))
-		return
+	if src, ok := w.srcs.get(sourceKey(opts)).(*herdrSource); ok {
+		if src.Status() == SourceOnline {
+			w.enterSpace(w.machineSpace(src))
+			return
+		}
+		if label == "" {
+			label = src.Name()
+		}
 	}
 	w.hcDialSource(opts, label)
 }
@@ -1970,57 +2126,120 @@ func (w *Workspace) ConnectHC(opts hc.Options, label string) {
 }
 
 func (w *Workspace) hcDialSource(opts hc.Options, label string) {
-	if w.srcs.get(sourceKey(opts)) == nil {
-		w.srcs.add(newHerdrSource(opts, nil, nil))
+	w.hcDialSourceWith(opts, label, "", false)
+}
+
+func (w *Workspace) hcDialSourceWith(opts hc.Options, label, targetSpace string, auto bool) {
+	key := sourceKey(opts)
+	src, _ := w.srcs.get(key).(*herdrSource)
+	if src == nil {
+		src = newHerdrSource(opts, nil, nil)
+		w.srcs.add(src)
+	}
+	if !src.beginDial(targetSpace, !auto) {
+		return
+	}
+	w.changed()
+	onCancel := func() {
+		src.endDial()
+		if w.srcs.get(key) == src {
+			if !src.isEverConnected() {
+				w.srcs.drop(key)
+			} else {
+				src.offline()
+			}
+		}
 		w.changed()
 	}
-	w.hcResolveThen(opts, func(bin string) {
+	w.hcResolveThenOrCancel(opts, func(bin string) {
 		dial := opts
 		dial.Bin = bin
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
 			c, sub, err := hcDial(ctx, dial)
+			if err == nil && c != nil {
+				if src.isClosed() || w.sourcesClosed {
+					if ssub, ok := sub.(*hc.Subscription); ok && ssub != nil {
+						_ = ssub.Close()
+					}
+					_ = c.Close()
+					return
+				}
+				_ = src.loadAndFlushWith(ctx, c)
+			}
 			w.post(func() {
-				src, ok := w.srcs.get(sourceKey(opts)).(*herdrSource)
-				if !ok {
+				cur, ok := w.srcs.get(key).(*herdrSource)
+				if !ok || cur != src || w.sourcesClosed || src.isClosed() {
+					if ssub, ok := sub.(*hc.Subscription); ok && ssub != nil {
+						_ = ssub.Close()
+					}
 					if c != nil {
 						_ = c.Close()
 					}
 					return
 				}
+				src.endDial()
 				if err != nil {
-					// A machine that never answered leaves the list it
-					// came to fill: an offline row with the reason beats
-					// a sidebar entry that says nothing.
-					if src.Status() != SourceOnline {
-						w.srcs.drop(sourceKey(opts))
+					if c != nil {
+						_ = c.Close()
+					}
+					if !src.isEverConnected() {
+						w.srcs.drop(key)
 					} else {
 						src.offline()
 					}
 					w.srcErr = src.key + ": " + err.Error()
 					w.changed()
-					if _, hop := hc.HopOf(opts); hop {
-						w.hcDeployOffer(hcConnOf(opts, label), err)
+					if !auto {
+						if _, hop := hc.HopOf(opts); hop {
+							w.hcDeployOffer(hcConnOf(opts, label), err)
+						}
+					} else {
+						w.scheduleHCReconnect(src)
 					}
 					return
 				}
 				w.hcSourceUp(dial, c, sub)
 				// The dialer's label is the name the person gave the
-				// connection (or the distro/host it reached); a source
-				// keyed by its way in would otherwise print the key.
-				if opts.Machine != "" || opts.Via != "" || opts.Wsl != "" {
+				// connection (or the distro/host it reached); keep any
+				// human label rather than overwriting it with the raw key.
+				if label != "" && label != src.key && (opts.Machine != "" || opts.Via != "" || opts.Wsl != "") {
 					src.setLabel(label)
 				}
-				w.hcLoadLayout(src)
+				w.srcErr = ""
+				if c == nil {
+					w.hcSourceRefresh(src)
+				} else {
+					w.healTabSpaces()
+					w.bindRestoredTabs(src)
+					if rkey := w.restoreSpace; rkey != "" && w.spaceOf(rkey) != nil {
+						w.restoreSpace = ""
+						if len(w.spaceTabs(rkey)) > 0 {
+							w.useSpace(rkey)
+						} else {
+							w.enterSpace(rkey)
+						}
+					}
+				}
 				w.hcWireSource(src)
+				w.reconcileSourcePanes(src)
 				autoSaveHCConn(dial, label)
-				w.hcSourceRefresh(src)
-				w.hcEnterMachine(src)
+				want := src.takeTargetSpace()
+				switch {
+				case want != "" && w.spaceOf(want) != nil:
+					w.enterSpace(want)
+				case !auto:
+					w.hcEnterMachine(src)
+				default:
+					if curSp := w.curSpace(); curSp.Source == src.Key() && len(w.spaceTabs(curSp.Key)) == 0 {
+						w.enterSpace(curSp.Key)
+					}
+				}
 				w.changed()
 			})
 		}()
-	})
+	}, onCancel)
 }
 
 func indexOfTab(tabs []*Tab, t *Tab) int {

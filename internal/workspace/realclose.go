@@ -41,10 +41,10 @@ func (w *Workspace) releaseSourceLeaf(n *PaneNode) {
 // the tab the window showed. Runs after the tab has left the strip, so
 // a pane this window still streams elsewhere stays alive.
 func (w *Workspace) closeSourceTab(t *Tab) {
-	m := machineOfSpace(w.tabSpace(t))
-	if m == "" || isNormalMachine(m) {
+	if t == nil || !w.isHerdrSpaceKey(w.tabSpace(t)) {
 		return
 	}
+	m := machineOfSpace(w.tabSpace(t))
 	hs, ok := w.srcs.get(m).(*herdrSource)
 	if !ok {
 		return
@@ -63,6 +63,7 @@ func (w *Workspace) closeSourceTab(t *Tab) {
 			// next read.
 			hs.pendRemove(ref.Group, ref.Entry)
 		}
+		w.post(func() { w.changed() })
 	}()
 }
 
@@ -76,10 +77,10 @@ func (w *Workspace) ensureSourceTabDoc(t *Tab) {
 	if t == nil {
 		return
 	}
-	m := machineOfSpace(w.tabSpace(t))
-	if m == "" || isNormalMachine(m) {
+	if !w.isHerdrSpaceKey(w.tabSpace(t)) {
 		return
 	}
+	m := machineOfSpace(w.tabSpace(t))
 	hs, ok := w.srcs.get(m).(*herdrSource)
 	if !ok {
 		return
@@ -112,10 +113,10 @@ func (w *Workspace) syncSourceTab(t *Tab) {
 	if t == nil {
 		return
 	}
-	m := machineOfSpace(w.tabSpace(t))
-	if m == "" || isNormalMachine(m) {
+	if !w.isHerdrSpaceKey(w.tabSpace(t)) {
 		return
 	}
+	m := machineOfSpace(w.tabSpace(t))
 	hs, ok := w.srcs.get(m).(*herdrSource)
 	if !ok {
 		return
@@ -134,7 +135,8 @@ func (w *Workspace) syncSourceTab(t *Tab) {
 // comes first.
 func (w *Workspace) confirmCloseSpace(sp WSpace) {
 	msg := i18n.T("gotta.space.close_own_msg", sp.Name)
-	if !isNormalMachine(sp.Source) {
+	herdr := w.isHerdrSpace(sp)
+	if herdr {
 		msg = i18n.T("gotta.space.close_msg", sp.Name)
 	}
 	w.ask = &confirmAsk{
@@ -144,10 +146,10 @@ func (w *Workspace) confirmCloseSpace(sp WSpace) {
 		confirm: i18n.T("gotta.space.close_confirm"),
 		danger:  true,
 		onYes: func() {
-			if isNormalMachine(sp.Source) {
-				w.closeOwnSpace(sp)
-			} else {
+			if herdr {
 				w.closeSourceSpace(sp)
+			} else {
+				w.closeOwnSpace(sp)
 			}
 		},
 	}
@@ -171,6 +173,7 @@ func (w *Workspace) closeSourceSpace(sp WSpace) {
 				// read.
 				hs.pendSpace(sp.ID)
 			}
+			w.post(func() { w.changed() })
 		}()
 	}
 	if w.space == sp.Key {

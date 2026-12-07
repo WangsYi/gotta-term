@@ -111,9 +111,11 @@ type Workspace struct {
 	// space is the work area the strip shows; own are this machine's
 	// spaces (a herdr machine's come from its source). spMu guards own:
 	// source events and the UI thread both write.
-	space string
-	own   []WSpace
-	spMu  sync.Mutex
+	space         string
+	own           []WSpace
+	spMu          sync.Mutex
+	spaceLastTab  map[string]*Tab
+	sourcesClosed bool
 	// restoreSpace is the space a restored window showed when no space
 	// answers to it yet: a machine's space is only known once its
 	// document arrives, so the strip lands there after that read.
@@ -303,9 +305,15 @@ func (w *Workspace) Adopt(t *Tab) {
 	if t == nil {
 		return
 	}
+	if t.Space != "" && w.spaceOf(t.Space) == nil {
+		if m := machineOfSpace(t.Space); isNormalMachine(m) {
+			t.Space = spaceKey(m, localSpaceID)
+		} else {
+			t.Space = spaceKey("", localSpaceID)
+		}
+	}
 	t.entered = false // the tab bar fades this window in
 	w.Tabs = append(w.Tabs, t)
-	w.Active = len(w.Tabs) - 1
 	for _, n := range t.Leaves() {
 		w.wireLeaf(t, n)
 	}
@@ -315,7 +323,7 @@ func (w *Workspace) Adopt(t *Tab) {
 	if t.HCOpts != nil {
 		w.hcAdopt(t, *t.HCOpts)
 	}
-	w.changed()
+	w.Activate(len(w.Tabs) - 1)
 }
 
 // wireLeaf points a leaf's hooks at this workspace — for panes that
@@ -370,7 +378,7 @@ func (w *Workspace) AddTabShell(sh, dir string) error {
 	}
 	// A local shell in a herdr space would be neither: it goes to this
 	// machine's default.
-	if sp := w.curSpace(); sp.Source != "" && !isNormalMachine(sp.Source) {
+	if sp := w.curSpace(); w.isHerdrSpace(sp) {
 		w.useSpace(spaceKey("", localSpaceID))
 	}
 	return w.addTab(sh, dir)
@@ -714,7 +722,7 @@ func (w *Workspace) paneMenuFor(p PaneContent, m *ui.Menu) {
 		return
 	}
 	if i := indexOfTab(w.Tabs, t); i >= 0 && i != w.Active {
-		w.Active = i
+		w.Activate(i)
 	}
 	if n != nil {
 		t.Focused = n
@@ -893,6 +901,27 @@ func (w *Workspace) syncSubmit(src *termview.Pane, cmd string) {
 	}
 }
 
+func (w *Workspace) rememberSpaceTab(t *Tab) {
+	if t == nil {
+		return
+	}
+	if w.spaceLastTab == nil {
+		w.spaceLastTab = map[string]*Tab{}
+	}
+	w.spaceLastTab[w.tabSpace(t)] = t
+}
+
+func (w *Workspace) forgetSpaceTab(t *Tab) {
+	if t == nil || len(w.spaceLastTab) == 0 {
+		return
+	}
+	for k, v := range w.spaceLastTab {
+		if v == t {
+			delete(w.spaceLastTab, k)
+		}
+	}
+}
+
 // Activate brings tab i to the front (clamped). The strip shows one
 // space, so a tab of another space takes the strip with it: an active
 // tab outside the strip's space would draw its panes under another
@@ -909,22 +938,53 @@ func (w *Workspace) Activate(i int) {
 	}
 	if sp := w.tabSpace(w.Tabs[i]); sp != w.curSpaceKey() {
 		w.space = sp
+		w.tabScroll = 0
 	}
 	w.Active = i
+	w.rememberSpaceTab(w.Tabs[i])
 	w.changed()
 }
 
-// ActivateDelta moves the selection n tabs over (no wrap, like Warp).
-func (w *Workspace) ActivateDelta(n int) { w.Activate(w.Active + n) }
+// ActivateDelta moves the selection n tabs over within the current space (no wrap).
+func (w *Workspace) ActivateDelta(n int) {
+	vis := w.spaceTabs(w.curSpaceKey())
+	if len(vis) == 0 {
+		return
+	}
+	pos := -1
+	for k, idx := range vis {
+		if idx == w.Active {
+			pos = k
+			break
+		}
+	}
+	if pos < 0 {
+		w.Activate(vis[0])
+		return
+	}
+	next := pos + n
+	if next < 0 {
+		next = 0
+	}
+	if next >= len(vis) {
+		next = len(vis) - 1
+	}
+	w.Activate(vis[next])
+}
 
-// ActivateLast selects the last tab.
-func (w *Workspace) ActivateLast() { w.Activate(len(w.Tabs) - 1) }
+// ActivateLast selects the last tab of the current space.
+func (w *Workspace) ActivateLast() {
+	if vis := w.spaceTabs(w.curSpaceKey()); len(vis) > 0 {
+		w.Activate(vis[len(vis)-1])
+	}
+}
 
 // CloseSources hangs up the window's machines, once, when the window
 // closes. The terminals stay on the core — a core outlives the clients
 // that watch it — but the bridge processes are this window's, and none
 // of them should outlive it.
 func (w *Workspace) CloseSources() {
+	w.sourcesClosed = true
 	w.srcs.closeAll()
 	if w.sshPool != nil {
 		w.sshPool.CloseAll()
@@ -946,12 +1006,17 @@ func (w *Workspace) CloseTab(i int) {
 		return
 	}
 	t := w.Tabs[i]
-	if st := (TabState{Rename: t.Rename, Color: t.Color, Pinned: t.Pinned, Root: packNode(t.Root)}); st.Root != nil {
+	st := TabState{Rename: t.Rename, Color: t.Color, Pinned: t.Pinned, Space: t.Space, Root: packNode(t.Root)}
+	if ownSp, ok := w.findOwnSpace(w.tabSpace(t)); ok {
+		st.SpaceName, st.SpaceColor = ownSp.Name, ownSp.Color
+	}
+	if st.Root != nil {
 		w.closed = append(w.closed, st)
 		if len(w.closed) > 10 {
 			w.closed = w.closed[1:]
 		}
 	}
+	w.forgetSpaceTab(t)
 	for _, l := range t.Leaves() {
 		l.Leaf.Close()
 	}
@@ -999,6 +1064,19 @@ func (w *Workspace) CloseTab(i int) {
 			}
 		}
 	}
+	if len(w.Tabs) > 0 {
+		wasCur := w.space == sp || (sp == spaceKey("", localSpaceID) && w.space == "")
+		empty := len(w.spaceTabs(sp)) == 0
+		if empty && !w.isHerdrSpaceKey(sp) {
+			w.pruneOwnSpace(sp)
+		}
+		if w.Active == -1 || (wasCur && empty) || w.spaceOf(w.space) == nil {
+			if next := w.nextSpaceWithTabs(sp, i); next != "" {
+				w.useSpace(next)
+				return
+			}
+		}
+	}
 	w.changed()
 }
 
@@ -1018,6 +1096,9 @@ func (w *Workspace) shouldCloseOnEmpty(closedSpace string) bool {
 // CloseOtherTabs closes every tab of i's space but i: the strip shows
 // one space, and "other" means the others the user can see.
 func (w *Workspace) CloseOtherTabs(i int) {
+	if i < 0 || i >= len(w.Tabs) {
+		return
+	}
 	sp := w.tabSpace(w.Tabs[i])
 	for j := len(w.Tabs) - 1; j >= 0; j-- {
 		if j != i && w.tabSpace(w.Tabs[j]) == sp {
@@ -1026,10 +1107,16 @@ func (w *Workspace) CloseOtherTabs(i int) {
 	}
 }
 
-// CloseTabsRight closes the tabs right of i.
+// CloseTabsRight closes the tabs of i's space to the right of i.
 func (w *Workspace) CloseTabsRight(i int) {
+	if i < 0 || i >= len(w.Tabs) {
+		return
+	}
+	sp := w.tabSpace(w.Tabs[i])
 	for j := len(w.Tabs) - 1; j > i; j-- {
-		w.CloseTab(j)
+		if w.tabSpace(w.Tabs[j]) == sp {
+			w.CloseTab(j)
+		}
 	}
 }
 
@@ -1047,8 +1134,7 @@ func (w *Workspace) PinTab(i int) {
 		ins++
 	}
 	w.Tabs = slices.Insert(w.Tabs, ins, t)
-	w.Active = indexOf(w.Tabs, t)
-	w.changed()
+	w.Activate(indexOf(w.Tabs, t))
 }
 
 // UnpinTab clears the pin; the tab keeps its position.
@@ -1072,14 +1158,23 @@ func (w *Workspace) ReopenClosedSession() {
 	if err != nil {
 		return
 	}
-	t := &Tab{Rename: ts.Rename, Color: ts.Color, Root: root, Focused: firstLeaf(root), bounds: map[*PaneNode]ui.Rect{}}
-	w.wireExit(t, root)
+	sp := ts.Space
+	if sp != "" && w.spaceOf(sp) == nil {
+		if m, id := splitSpaceKey(sp); isNormalMachine(m) && id != "" && id != localSpaceID && ts.SpaceName != "" {
+			w.addOwnSpaceSaved(m, id, ts.SpaceName, ts.SpaceColor)
+		} else if isNormalMachine(m) {
+			sp = spaceKey(m, localSpaceID)
+		} else {
+			sp = spaceKey("", localSpaceID)
+		}
+	}
+	t := &Tab{Rename: ts.Rename, Color: ts.Color, Space: sp, Root: root, Focused: firstLeaf(root), bounds: map[*PaneNode]ui.Rect{}}
+	w.wireSpecExit(t, root)
 	w.Tabs = append(w.Tabs, t)
 	if ts.Pinned {
 		w.PinTab(len(w.Tabs) - 1)
 	}
-	w.Active = indexOf(w.Tabs, t)
-	w.changed()
+	w.Activate(indexOf(w.Tabs, t))
 }
 
 // writeClip copies text through the window's clipboard service.
@@ -1107,12 +1202,31 @@ func (w *Workspace) MoveTab(i, j int) {
 	t := w.Tabs[i]
 	w.Tabs = append(w.Tabs[:i], w.Tabs[i+1:]...)
 	w.Tabs = append(w.Tabs[:j], append([]*Tab{t}, w.Tabs[j:]...)...)
-	w.Active = indexOf(w.Tabs, t)
-	w.changed()
+	w.Activate(indexOf(w.Tabs, t))
 }
 
-// MoveActive moves the active tab left (-1) or right (1).
-func (w *Workspace) MoveActive(d int) { w.MoveTab(w.Active, w.Active+d) }
+// MoveActive moves the active tab left (-1) or right (1) within the current space.
+func (w *Workspace) MoveActive(d int) {
+	vis := w.spaceTabs(w.curSpaceKey())
+	pos := -1
+	for k, idx := range vis {
+		if idx == w.Active {
+			pos = k
+			break
+		}
+	}
+	if pos < 0 {
+		return
+	}
+	target := pos + d
+	if target < 0 || target >= len(vis) {
+		return
+	}
+	if w.Tabs[vis[target]].Pinned != w.Tabs[w.Active].Pinned {
+		return
+	}
+	w.MoveTab(w.Active, vis[target])
+}
 
 func indexOf(ts []*Tab, t *Tab) int {
 	for i, x := range ts {
@@ -1258,8 +1372,8 @@ func (w *Workspace) editTabName(t *Tab) {
 			other.editFocus = false
 		}
 	}
-	if sp := w.tabSpace(t); sp != "" && sp != w.curSpaceKey() {
-		w.useSpace(sp)
+	if idx := indexOfTab(w.Tabs, t); idx >= 0 && (idx != w.Active || w.tabSpace(t) != w.curSpaceKey()) {
+		w.Activate(idx)
 	}
 	t.editing = true
 	t.editFocus = true

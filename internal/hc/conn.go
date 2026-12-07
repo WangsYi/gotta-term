@@ -2,6 +2,7 @@ package hc
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -96,6 +99,7 @@ type Conn struct {
 
 	// OnEvent sees every events.subscribe notification.
 	OnEvent func(Event)
+	onClose func(error)
 
 	// RunFunc and RmFunc stand in for socket calls when there is no
 	// core behind the connection: a test drives the pane layout this way
@@ -128,27 +132,74 @@ func shellQuote(s string) string {
 	return s
 }
 
+// SSHBin prefers Windows' native OpenSSH client when present: Git's MSYS ssh
+// exits under ConPTY and breaks attach panes.
+func SSHBin() string {
+	if runtime.GOOS == "windows" {
+		if root := os.Getenv("SystemRoot"); root != "" {
+			p := filepath.Join(root, "System32", "OpenSSH", "ssh.exe")
+			if st, err := os.Stat(p); err == nil && !st.IsDir() {
+				return p
+			}
+		}
+	}
+	return "ssh"
+}
+
+// SSHShCommand wraps a POSIX sh snippet for execution over ssh, escaping any
+// embedded single quotes so arguments such as `--session 'my work'` survive
+// the remote login shell intact.
+func SSHShCommand(line string) string {
+	return "sh -c " + shellQuote(line)
+}
+
+func farPathExport() string {
+	return `export PATH="$HOME/.local/bin:$HOME/.cargo/bin:/usr/local/bin:$PATH"`
+}
+
+func sessionArg(args []string) string {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == "--session" && args[i+1] != "" {
+			return args[i+1]
+		}
+	}
+	return ""
+}
+
 // FarHCLine is the far side's line for an hc subcommand. The PATH
 // prefix puts ~/.local/bin first — where DeployLinux installs — since
 // the non-interactive shells ssh and wsl run rarely have it. The server
-// guard starts the core when none is up: an attach to a core that is
-// not running exits at once, and a machine that just got hc installed
-// has no server yet — the official installer's own last step is
-// `server restart` for exactly this reason.
+// guard starts the core when none is up (redirecting stdin from /dev/null
+// so daemon startup never steals bytes like the hello request queued on
+// ssh stdin, falling back to `server restart` when a crashed core left a
+// stale socket, and waiting briefly until `server status` reports ready).
 func FarHCLine(args []string) string {
 	parts := []string{"hc"}
 	for _, a := range args {
 		parts = append(parts, shellQuote(a))
 	}
+	sessEnv := ""
+	sessFlag := ""
+	if s := sessionArg(args); s != "" {
+		qs := shellQuote(s)
+		sessEnv = `export HC_SESSION=` + qs + `; `
+		sessFlag = ` --session ` + qs
+	}
+	statusCmd := `hc server status` + sessFlag + ` </dev/null >/dev/null 2>&1`
+	startCmd := `(hc server start` + sessFlag + ` </dev/null >/dev/null 2>&1 || hc server restart` + sessFlag + ` </dev/null >/dev/null 2>&1)`
 	// cd first: a shell we start over wsl.exe inherits this app's folder,
 	// and a core started there opens every new terminal in it.
 	return `cd "$HOME" 2>/dev/null; ` +
-		`export PATH="$HOME/.local/bin:$PATH"; ` +
+		farPathExport() + `; ` +
+		sessEnv +
 		// The core hands this to the shells it runs; a shell whose update
 		// banner crashes it at startup (a 7.6.x zh-Hans layout bug) would
 		// die before its prompt in every terminal the core opens.
 		`export POWERSHELL_UPDATECHECK=Off; ` +
-		`hc server status >/dev/null 2>&1 || hc server start >/dev/null 2>&1; ` +
+		`if command -v hc >/dev/null 2>&1 && ! ` + statusCmd + `; then ` +
+		startCmd + `; ` +
+		`_i=0; while [ "$_i" -lt 25 ] && ! ` + statusCmd + `; do _i=$((_i+1)); sleep 0.2 2>/dev/null || sleep 1; done; ` +
+		`fi; ` +
 		`exec ` + strings.Join(parts, " ")
 }
 
@@ -163,7 +214,10 @@ func hcConnectCmd(opts Options, args []string) *exec.Cmd {
 		hideWindow(cmd)
 		return cmd
 	case opts.Via != "":
-		cmd := exec.Command("ssh", opts.Via, "sh -c '"+line+"'")
+		cmd := exec.Command(SSHBin(),
+			"-o", "ServerAliveInterval=15",
+			"-o", "ServerAliveCountMax=3",
+			opts.Via, SSHShCommand(line))
 		hideWindow(cmd)
 		return cmd
 	}
@@ -186,6 +240,9 @@ func hcConnectCmd(opts Options, args []string) *exec.Cmd {
 	if opts.Machine != "" {
 		env = append(env, "HC_MACHINE="+opts.Machine)
 	}
+	if opts.Session != "" {
+		env = append(env, "HC_SESSION="+opts.Session)
+	}
 	cmd.Env = env
 	return cmd
 }
@@ -202,7 +259,7 @@ func farHome(opts Options) string {
 	case opts.Wsl != "":
 		cmd = exec.CommandContext(ctx, "wsl.exe", "-d", opts.Wsl, "sh", "-c", `printf %s "$HOME"`)
 	case opts.Via != "":
-		cmd = exec.CommandContext(ctx, "ssh", opts.Via, `printf %s "$HOME"`)
+		cmd = exec.CommandContext(ctx, SSHBin(), opts.Via, `printf %s "$HOME"`)
 	default:
 		return ""
 	}
@@ -214,26 +271,96 @@ func farHome(opts Options) string {
 	return strings.TrimSpace(string(out))
 }
 
-// Connect starts a core connection and completes the handshake: plain
-// JSON-RPC until hello says framed, framed from then on.
-func Connect(ctx context.Context, opts Options) (*Conn, error) {
-	args := []string{"connect"}
-	if opts.Session != "" {
-		args = append(args, "--session", opts.Session)
+// tailWriter keeps the last max bytes written while optionally forwarding to dst.
+type tailWriter struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+	max int
+	dst io.Writer
+}
+
+func (t *tailWriter) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	if len(p) >= t.max {
+		t.buf.Reset()
+		t.buf.Write(p[len(p)-t.max:])
+	} else {
+		if over := t.buf.Len() + len(p) - t.max; over > 0 {
+			t.buf.Next(over)
+		}
+		t.buf.Write(p)
 	}
+	t.mu.Unlock()
+	if t.dst != nil {
+		_, _ = t.dst.Write(p)
+	}
+	return len(p), nil
+}
+
+func (t *tailWriter) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return strings.TrimSpace(t.buf.String())
+}
+
+// ensureLocalServer starts a stopped local hc server when a direct local
+// handshake fails, mirroring FarHCLine's guard for remote/WSL hops.
+func ensureLocalServer(ctx context.Context, opts Options) bool {
+	if opts.Wsl != "" || opts.Via != "" || ctx.Err() != nil {
+		return false
+	}
+	bin := opts.Bin
+	if bin == "" {
+		bin = DefaultBin()
+	}
+	run := func(sub ...string) error {
+		if opts.Session != "" {
+			sub = append(sub, "--session", opts.Session)
+		}
+		rctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(rctx, bin, sub...)
+		hideWindow(cmd)
+		if home, err := os.UserHomeDir(); err == nil {
+			cmd.Dir = home
+		}
+		env := append(os.Environ(), "POWERSHELL_UPDATECHECK=Off")
+		if opts.Session != "" {
+			env = append(env, "HC_SESSION="+opts.Session)
+		}
+		cmd.Env = env
+		return cmd.Run()
+	}
+	if run("server", "status") == nil {
+		return false // already running — the failure was elsewhere
+	}
+	if run("server", "start") != nil {
+		_ = run("server", "restart")
+	}
+	for i := 0; i < 15 && ctx.Err() == nil; i++ {
+		if run("server", "status") == nil {
+			return true
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return true
+}
+
+func connectOnce(ctx context.Context, opts Options, args []string) (*Conn, bool, error) {
 	cmd := hcConnectCmd(opts, args)
 	hideWindow(cmd)
 	stdin, err := cmd.StdinPipe()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	cmd.Stderr = os.Stderr
+	stderr := &tailWriter{max: 1024, dst: os.Stderr}
+	cmd.Stderr = stderr
 	if err := cmd.Start(); err != nil {
-		return nil, fmt.Errorf("hc: start %s: %w", cmd.Path, err)
+		return nil, false, fmt.Errorf("hc: start %s: %w", cmd.Path, err)
 	}
 	c := &Conn{opts: opts, cmd: cmd, in: stdin, pending: map[int64]chan response{}, streams: map[uint32]*Stream{}}
 
@@ -242,9 +369,54 @@ func Connect(ctx context.Context, opts Options) (*Conn, error) {
 	if err := c.helloPlain(ctx, br); err != nil {
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
-		return nil, err
+		if detail := compactStderr(stderr.String()); detail != "" {
+			return nil, true, fmt.Errorf("%w (%s)", err, detail)
+		}
+		return nil, true, err
 	}
 	go c.readFrames(br)
+	return c, true, nil
+}
+
+func compactStderr(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	lines := strings.Split(s, "\n")
+	var out []string
+	for i := len(lines) - 1; i >= 0 && len(out) < 2; i-- {
+		if l := strings.TrimSpace(lines[i]); l != "" {
+			out = append([]string{l}, out...)
+		}
+	}
+	joined := strings.Join(out, " | ")
+	if len(joined) > 220 {
+		return joined[len(joined)-220:]
+	}
+	return joined
+}
+
+// Connect starts a core connection and completes the handshake: plain
+// JSON-RPC until hello says framed, framed from then on.
+func Connect(ctx context.Context, opts Options) (*Conn, error) {
+	args := []string{"connect"}
+	if opts.Session != "" {
+		args = append(args, "--session", opts.Session)
+	}
+	c, started, err := connectOnce(ctx, opts, args)
+	if err != nil && started && opts.Wsl == "" && opts.Via == "" && ctx.Err() == nil {
+		if ensureLocalServer(ctx, opts) {
+			if c2, _, err2 := connectOnce(ctx, opts, args); err2 == nil {
+				c, err = c2, nil
+			} else {
+				err = err2
+			}
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
 	if opts.Wsl != "" || opts.Via != "" {
 		c.home = farHome(opts)
 	} else if home, err := os.UserHomeDir(); err == nil {
@@ -324,14 +496,18 @@ func (c *Conn) helloPlain(ctx context.Context, br *bufio.Reader) error {
 			return
 		}
 	}()
-	timer := time.NewTimer(10 * time.Second)
-	defer timer.Stop()
+	var timerCh <-chan time.Time
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		timer := time.NewTimer(20 * time.Second)
+		defer timer.Stop()
+		timerCh = timer.C
+	}
 	select {
 	case err := <-result:
 		return err
 	case <-ctx.Done():
 		return ctx.Err()
-	case <-timer.C:
+	case <-timerCh:
 		return errors.New("hc: no answer to hello")
 	}
 }
@@ -476,6 +652,24 @@ func (c *Conn) fail(err error) {
 	c.terminate(err)
 }
 
+// SetOnClose registers a callback invoked once when the connection ends
+// (whether from an unexpected EOF or Close). If the connection has already
+// ended, fn runs immediately on its own goroutine.
+func (c *Conn) SetOnClose(fn func(error)) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	closed, err := c.closed, c.err
+	if !closed {
+		c.onClose = fn
+	}
+	c.mu.Unlock()
+	if closed && fn != nil {
+		go fn(err)
+	}
+}
+
 func (c *Conn) terminate(err error) bool {
 	c.mu.Lock()
 	if c.closed {
@@ -487,6 +681,8 @@ func (c *Conn) terminate(err error) bool {
 	c.pending = map[int64]chan response{}
 	streams := c.streams
 	c.streams = map[uint32]*Stream{}
+	onClose := c.onClose
+	c.onClose = nil
 	c.mu.Unlock()
 
 	for _, ch := range pending {
@@ -496,6 +692,9 @@ func (c *Conn) terminate(err error) bool {
 		if s.onClose != nil {
 			s.onClose(err.Error())
 		}
+	}
+	if onClose != nil {
+		go onClose(err)
 	}
 	return true
 }

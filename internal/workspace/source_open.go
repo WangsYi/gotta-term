@@ -27,8 +27,7 @@ func (w *Workspace) openSourceEntry(src Source, ref Ref, name string) *Tab {
 	if hs, ok := src.(*herdrSource); ok {
 		if t := hs.openTab(ref); t != nil {
 			if i := indexOfTab(w.Tabs, t); i >= 0 {
-				w.Active = i
-				w.changed()
+				w.Activate(i)
 				return t
 			}
 		}
@@ -55,9 +54,7 @@ func (w *Workspace) openSourceEntry(src Source, ref Ref, name string) *Tab {
 		hs.remember(ref, t)
 	}
 	w.Tabs = append(w.Tabs, t)
-	w.useSpace(t.Space)
-	w.Active = indexOfTab(w.Tabs, t)
-	w.changed()
+	w.Activate(indexOfTab(w.Tabs, t))
 	return t
 }
 

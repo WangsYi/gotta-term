@@ -567,6 +567,13 @@ func (w *Workspace) tabBar(c *ui.Context, th *theme.Theme) {
 		}
 		// The strip shows one space's tabs: the work area the sidebar
 		// switched to. Another space's tabs wait under their space, the
+		// Clear stripBounds on all tabs so tabs outside the current space
+		// (or scrolled off-strip) never carry stale hit rects.
+		for _, tab := range w.Tabs {
+			if tab != nil {
+				tab.stripBounds = ui.Rect{}
+			}
+		}
 		// way herdr-app keeps a machine's screens apart.
 		vis := w.spaceTabs(w.curSpaceKey())
 		n := len(vis)
@@ -922,6 +929,7 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 					w.finishTabDrag()
 				}
 			})
+			w.restoreSpace = ""
 			w.Activate(i)
 			if fp := tab.Focused; fp != nil && fp.Leaf != nil {
 				if foc, ok2 := fp.Leaf.(interface{ Focus() }); ok2 {
@@ -977,14 +985,22 @@ func (w *Workspace) tabMenu(m *ui.Menu, i int) {
 		}
 	})
 	// Move entries hide when the move would cross the pinned/unpinned
-	// boundary or the tab list bounds (Warp's can_move_tab).
-	if i < len(w.Tabs)-1 && w.Tabs[i+1].Pinned == t.Pinned &&
-		m.Item(i18n.T("workspace.tab.move_tab_right")).Chosen() {
-		w.MoveTab(i, i+1)
+	// boundary or the current space's tab strip bounds (Warp's can_move_tab).
+	vis := w.spaceTabs(w.tabSpace(t))
+	pos := -1
+	for k, gi := range vis {
+		if gi == i {
+			pos = k
+			break
+		}
 	}
-	if i > 0 && w.Tabs[i-1].Pinned == t.Pinned &&
+	if pos >= 0 && pos < len(vis)-1 && w.Tabs[vis[pos+1]].Pinned == t.Pinned &&
+		m.Item(i18n.T("workspace.tab.move_tab_right")).Chosen() {
+		w.MoveTab(i, vis[pos+1])
+	}
+	if pos > 0 && w.Tabs[vis[pos-1]].Pinned == t.Pinned &&
 		m.Item(i18n.T("workspace.tab.move_tab_left")).Chosen() {
-		w.MoveTab(i, i-1)
+		w.MoveTab(i, vis[pos-1])
 	}
 	m.Separator()
 	if m.Item(i18n.T("workspace.tab.move_to_window")).Disabled(w.isHerdrTab(t)).Chosen() {
@@ -1139,7 +1155,7 @@ func (w *Workspace) newSessionMenu(m *ui.Menu) {
 		if m.Item(sh.Name).Chosen() {
 			// A distro already on screen is where it lives: land in its
 			// space instead of listing it a second time.
-			if strings.HasPrefix(sh.ID, "wsl:") && w.jumpToMachine(sh.ID) {
+			if strings.HasPrefix(sh.ID, "wsl:") && w.jumpToPlainMachine(sh.ID) {
 				continue
 			}
 			dir := ""
@@ -1166,7 +1182,7 @@ func (w *Workspace) newSessionMenu(m *ui.Menu) {
 				if sm.Item(h.Label()).Chosen() {
 					// A host this window is already talking to: show its
 					// space rather than open a second machine for it.
-					if w.jumpToMachine("ssh:" + h.Alias) {
+					if w.jumpToPlainMachine("ssh:" + h.Alias) {
 						continue
 					}
 					w.AddTabSSH(h)
@@ -1480,6 +1496,9 @@ func (w *Workspace) Run(action string) {
 		w.RequestCloseWindow()
 	}
 	if len(action) == 5 && action[0] == 't' && action[4] >= '1' && action[4] <= '8' {
-		w.Activate(int(action[4] - '1'))
+		vis := w.spaceTabs(w.curSpaceKey())
+		if idx := int(action[4] - '1'); idx < len(vis) {
+			w.Activate(vis[idx])
+		}
 	}
 }

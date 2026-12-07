@@ -265,11 +265,11 @@ func (w *Workspace) outlineHint(c *ui.Context, u *ui.Theme, text string) {
 func (w *Workspace) outlineTabMenu(m *ui.Menu, i int, t *Tab) {
 	if hu := w.hcTabState(t); hu != nil {
 		if m.Item(i18n.T("gotta.outline.new_terminal")).Chosen() {
-			w.Active = i
+			w.Activate(i)
 			w.hcNewTab(hu)
 		}
 		if m.Item(i18n.T("gotta.outline.run_command")).Chosen() {
-			w.Active = i
+			w.Activate(i)
 			w.hcAsk(func(line string) hc.RunParams {
 				p := hu.runBase()
 				p.Line = line
@@ -288,7 +288,11 @@ func (w *Workspace) outlineTabMenu(m *ui.Menu, i int, t *Tab) {
 		w.resetTabName(t)
 	}
 	if m.Item(i18n.T("gotta.outline.pin")).Checked(t.Pinned).Chosen() {
-		w.PinTab(i)
+		if t.Pinned {
+			w.UnpinTab(i)
+		} else {
+			w.PinTab(i)
+		}
 	}
 	m.Separator()
 	if m.Item(i18n.T("gotta.outline.close_tab")).Chosen() {
@@ -305,7 +309,8 @@ func (w *Workspace) outlineTabMenu(m *ui.Menu, i int, t *Tab) {
 // focus chain in the pane's context — off the UI thread. A failure
 // lands on the outline's status line rather than dying silently.
 func (w *Workspace) muxJump(c *ui.Context, ti int, t *Tab, n *PaneNode, st *muxState, ch muxChild) {
-	w.Active = ti
+	w.restoreSpace = ""
+	w.Activate(ti)
 	t.Focused = n
 	n.hnd.Focus(c)
 	w.changed()

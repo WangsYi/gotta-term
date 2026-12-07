@@ -48,6 +48,11 @@ func (w *Workspace) sourcePaneLost(t *Tab, pane PaneContent) {
 		w.changed()
 		return
 	}
+	if hs.Status() == SourceOffline || hs.isDialing() {
+		n.healed = false
+		w.changed()
+		return
+	}
 	if term := hs.Terminal(addr); term != nil && term.State == "live" {
 		w.healSourcePane(t, n, pane, hs, addr)
 		return
@@ -73,6 +78,11 @@ func (w *Workspace) healSourcePane(t *Tab, n *PaneNode, dead PaneContent, hs *he
 			if !containsTab(w.Tabs, t) || n.Leaf != dead || nodeOfPane(t, dead) != n {
 				return
 			}
+			if hs.Status() == SourceOffline || hs.isDialing() {
+				n.healed = false
+				w.changed()
+				return
+			}
 			if hs.Terminal(addr) == nil {
 				// The terminal is gone from the core: there is nothing
 				// left to reattach, and closing the pane is not this
@@ -87,7 +97,6 @@ func (w *Workspace) healSourcePane(t *Tab, n *PaneNode, dead PaneContent, hs *he
 				return
 			}
 			n.Leaf = p
-			n.healed = false
 			dead.Close()
 			w.watchSourcePane(t, n, p)
 			w.changed()

@@ -66,11 +66,15 @@ func TestConnectCmdTargets(t *testing.T) {
 	}
 
 	// The session is a flag on the far side too, and a name with a
-	// space travels quoted.
+	// space travels safely quoted inside SSHShCommand.
 	got = hcConnectCmd(Options{Via: "box", Session: "my work"}, []string{"connect", "--session", "my work"})
 	remote = got.Args[len(got.Args)-1]
-	if !strings.Contains(remote, "--session 'my work'") {
-		t.Fatalf("ssh session = %v", got.Args)
+	far := FarHCLine([]string{"connect", "--session", "my work"})
+	if !strings.Contains(far, "--session 'my work'") || !strings.Contains(far, "HC_SESSION='my work'") {
+		t.Fatalf("far = %q", far)
+	}
+	if want := SSHShCommand(far); remote != want {
+		t.Fatalf("ssh session = %q, want %q", remote, want)
 	}
 
 	// The local hc is a console binary: spawned bare it opens a console
@@ -168,6 +172,56 @@ func TestReadHeaderRejectsOversizedPayload(t *testing.T) {
 	binary.LittleEndian.PutUint32(raw[5:], uint32(maxFramePayloadSize+1))
 	if _, err := readHeader(bytes.NewReader(raw[:])); err == nil {
 		t.Fatal("readHeader accepted a frame larger than the payload limit")
+	}
+}
+
+func TestFarHCLineAutoStartAndQuoting(t *testing.T) {
+	line := FarHCLine([]string{"connect", "--session", "it's a test"})
+	for _, want := range []string{
+		"command -v hc >/dev/null 2>&1",
+		"hc server status --session 'it'\\''s a test' </dev/null >/dev/null 2>&1",
+		"hc server start --session 'it'\\''s a test' </dev/null >/dev/null 2>&1 || hc server restart --session 'it'\\''s a test' </dev/null >/dev/null 2>&1",
+		"HC_SESSION='it'\\''s a test'",
+		"exec hc connect --session 'it'\\''s a test'",
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("FarHCLine missing %q in:\n%s", want, line)
+		}
+	}
+	shCmd := SSHShCommand(line)
+	if !strings.HasPrefix(shCmd, "sh -c '") || !strings.HasSuffix(shCmd, "'") {
+		t.Fatalf("SSHShCommand = %q", shCmd)
+	}
+}
+
+func TestConnSetOnClose(t *testing.T) {
+	c := &Conn{
+		in:      &testWriteCloser{},
+		pending: map[int64]chan response{},
+		streams: map[uint32]*Stream{},
+	}
+	fired := make(chan error, 1)
+	c.SetOnClose(func(err error) { fired <- err })
+	c.terminate(errors.New("eof"))
+	select {
+	case err := <-fired:
+		if err == nil || err.Error() != "eof" {
+			t.Fatalf("onClose err = %v, want eof", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SetOnClose did not fire on terminate")
+	}
+
+	// Registering after terminate fires immediately.
+	late := make(chan error, 1)
+	c.SetOnClose(func(err error) { late <- err })
+	select {
+	case err := <-late:
+		if err == nil || err.Error() != "eof" {
+			t.Fatalf("late onClose err = %v, want eof", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("SetOnClose did not fire when registered after close")
 	}
 }
 

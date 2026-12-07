@@ -43,6 +43,7 @@ type WSpace struct {
 	Name   string
 	Folder string
 	Color  string // "", or one of TabColors' IDs
+	Herdr  bool
 }
 
 // localSpaceID is the id of a machine's default space.
@@ -53,6 +54,76 @@ const localSpaceID = "main"
 func isNormalMachine(source string) bool {
 	return source == "" || source == "local" ||
 		strings.HasPrefix(source, "wsl:") || strings.HasPrefix(source, "ssh:")
+}
+
+// splitSpaceKey splits a "<machine>/<id>" space key into its parts.
+func splitSpaceKey(key string) (machine, id string) {
+	if i := strings.LastIndex(key, "/"); i >= 0 {
+		return key[:i], key[i+1:]
+	}
+	return key, ""
+}
+
+// isOwnSpaceID reports whether (machine, id) names an ordinary space
+// owned by this window (the implicit "main" floor or a user-created group).
+func (w *Workspace) isOwnSpaceID(machine, id string) bool {
+	if id == localSpaceID {
+		return true
+	}
+	if w == nil {
+		return false
+	}
+	w.spMu.Lock()
+	defer w.spMu.Unlock()
+	for _, s := range w.own {
+		if s.Source == machine && s.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+// isHerdrSpace reports whether sp belongs to a herdr source's document
+// (as opposed to an ordinary local/WSL/SSH space sharing the same key).
+func (w *Workspace) isHerdrSpace(sp WSpace) bool {
+	if sp.Herdr {
+		return true
+	}
+	if w == nil || sp.Source == "" || w.srcs.get(sp.Source) == nil {
+		return false
+	}
+	return !w.isOwnSpaceID(sp.Source, sp.ID)
+}
+
+// isHerdrSpaceKey reports whether key names a herdr source's space.
+func (w *Workspace) isHerdrSpaceKey(key string) bool {
+	m, id := splitSpaceKey(key)
+	if w == nil || m == "" || w.srcs.get(m) == nil {
+		return false
+	}
+	return !w.isOwnSpaceID(m, id)
+}
+
+// isPlainRemoteTab reports whether t is an ordinary remote tab (WSL or SSH),
+// excluding herdr client tabs, source-backed panes, and herdr document spaces
+// even when a herdr core uses the same wsl:<distro> or ssh:<host> key.
+func (w *Workspace) isPlainRemoteTab(t *Tab) bool {
+	if t == nil || w.hcTabState(t) != nil {
+		return false
+	}
+	m, id := splitSpaceKey(w.tabSpace(t))
+	if !strings.HasPrefix(m, "wsl:") && !strings.HasPrefix(m, "ssh:") {
+		return false
+	}
+	for _, n := range t.Leaves() {
+		if n.Source != "" {
+			return false
+		}
+	}
+	if w.srcs.get(m) != nil {
+		return w.isOwnSpaceID(m, id)
+	}
+	return true
 }
 
 // normalDefaultSpace is the implicit space every ordinary machine has.
@@ -183,8 +254,8 @@ func (w *Workspace) plainMachinesInUse(prefix string) []string {
 		out = append(out, m)
 	}
 	for _, t := range w.Tabs {
-		if t == nil || w.hcTabState(t) != nil {
-			continue // a machine view's tabs are its document's, listed with the core
+		if !w.isPlainRemoteTab(t) {
+			continue
 		}
 		add(w.tabMachine(t))
 	}
@@ -207,6 +278,28 @@ func (w *Workspace) jumpToMachine(machine string) bool {
 	}
 	w.enterSpace(sps[0].Key)
 	return true
+}
+
+// jumpToPlainMachine lands on an ordinary remote machine (WSL/SSH) if it
+// is already in use with ordinary tabs/spaces, without hijacking into a
+// herdr source sharing the same key.
+func (w *Workspace) jumpToPlainMachine(machine string) bool {
+	var list []string
+	switch {
+	case strings.HasPrefix(machine, "wsl:"):
+		list = w.plainMachinesInUse("wsl:")
+	case strings.HasPrefix(machine, "ssh:"):
+		list = w.plainMachinesInUse("ssh:")
+	default:
+		return false
+	}
+	for _, m := range list {
+		if m == machine {
+			w.enterSpace(spaceKey(machine, localSpaceID))
+			return true
+		}
+	}
+	return false
 }
 
 // renameOwnSpace retitles a space the user made. A machine's default
@@ -292,19 +385,20 @@ func (w *Workspace) ungroupSpace(sp WSpace) {
 // addSourceSpace makes a space on a herdr machine. Its spaces live in
 // the machine's document — herdr-app reads the same file — so the space
 // is written there first, and the window switches to it once it exists.
-func (w *Workspace) addSourceSpace(src Source, name string) {
+func (w *Workspace) addSourceSpace(src Source, name string) bool {
 	hs, ok := src.(*herdrSource)
 	if !ok {
-		return
+		return false
 	}
 	id, err := hs.AddSpaceDoc(name)
 	if err != nil {
 		w.srcErr = err.Error()
 		w.changed()
-		return
+		return false
 	}
 	w.srcErr = ""
 	w.enterSpace(spaceKey(src.Key(), id))
+	return true
 }
 
 // renameSourceSpace retitles a space on a herdr machine, in its own
@@ -372,13 +466,13 @@ func (w *Workspace) closeOwnSpace(sp WSpace) {
 func (w *Workspace) sourceSpaces(src Source) []WSpace {
 	var out []WSpace
 	for _, g := range src.Groups() {
-		out = append(out, WSpace{Key: spaceKey(src.Key(), g.ID), Source: src.Key(), ID: g.ID, Name: g.Name, Folder: g.Detail})
+		out = append(out, WSpace{Key: spaceKey(src.Key(), g.ID), Source: src.Key(), ID: g.ID, Name: g.Name, Folder: g.Detail, Herdr: true})
 	}
 	// A machine with no arrangement keeps a space of its own: its
 	// terminals open there as tabs, one each. It is "默认" like every
 	// other machine's floor — the machine's row says the machine.
 	if len(out) == 0 {
-		out = append(out, WSpace{Key: spaceKey(src.Key(), "_"), Source: src.Key(), ID: "_", Name: i18n.T("gotta.space.default")})
+		out = append(out, WSpace{Key: spaceKey(src.Key(), "_"), Source: src.Key(), ID: "_", Name: i18n.T("gotta.space.default"), Herdr: true})
 	}
 	return out
 }
@@ -401,8 +495,11 @@ func (w *Workspace) spaceOf(key string) *WSpace {
 func (w *Workspace) allSpaces() []WSpace {
 	var out []WSpace
 	out = append(out, w.normalSpaces("")...)
-	for _, m := range w.remoteMachinesInUse() {
-		out = append(out, w.normalSpaces(m.Source)...)
+	for _, m := range w.plainMachinesInUse("wsl:") {
+		out = append(out, w.normalSpaces(m)...)
+	}
+	for _, m := range w.plainMachinesInUse("ssh:") {
+		out = append(out, w.normalSpaces(m)...)
 	}
 	for _, src := range w.srcs.all() {
 		out = append(out, w.sourceSpaces(src)...)
@@ -457,15 +554,29 @@ func (w *Workspace) curSpace() WSpace {
 // curSpaceKey is the key of the space the strip shows.
 func (w *Workspace) curSpaceKey() string { return w.curSpace().Key }
 
-// useSpace switches the strip to a space's tabs. The space's first tab
-// comes up; a space with none shows the empty page.
+// useSpace switches the strip to a space's tabs. It restores that space's
+// last active tab if still present, otherwise its first tab; a space with
+// none shows the empty page.
 func (w *Workspace) useSpace(key string) {
 	if key == "" {
 		return
 	}
+	if w.space != key {
+		w.tabScroll = 0
+	}
 	w.space = key
 	if vis := w.spaceTabs(key); len(vis) > 0 {
-		w.Active = vis[0]
+		pick := vis[0]
+		if last := w.spaceLastTab[key]; last != nil {
+			for _, i := range vis {
+				if w.Tabs[i] == last {
+					pick = i
+					break
+				}
+			}
+		}
+		w.Active = pick
+		w.rememberSpaceTab(w.Tabs[pick])
 	} else {
 		w.Active = -1
 	}
@@ -498,7 +609,7 @@ func (w *Workspace) tabSpace(t *Tab) string {
 // the truth about what a space holds.
 func (w *Workspace) enterSpace(key string) {
 	sp := w.spaceOf(key)
-	if sp == nil || isNormalMachine(sp.Source) {
+	if sp == nil || !w.isHerdrSpace(*sp) {
 		w.useSpace(key)
 		return
 	}
@@ -512,7 +623,11 @@ func (w *Workspace) enterSpace(key string) {
 		// its spaces dials it again, and the spaces fill when it answers.
 		// A dial already running is left to finish.
 		if hs, ok := src.(*herdrSource); ok {
-			w.hcDialSource(hs.opts, hs.key)
+			w.hcDialSourceWith(hs.opts, hs.Name(), key, false)
+		}
+	} else if src.Status() == SourceConnecting {
+		if hs, ok := src.(*herdrSource); ok {
+			hs.setTargetSpace(key)
 		}
 	}
 	if src.Status() != SourceOnline {
@@ -571,12 +686,121 @@ func (w *Workspace) machineSpace(src Source) string {
 }
 
 // spaceForMachine is the space a new tab on an ordinary machine joins:
-// the one the strip shows when it is the machine's, else its default.
+// the one the strip shows when it is the machine's ordinary space, else its default.
 func (w *Workspace) spaceForMachine(machine string) string {
-	if w.curSpace().Source == machine {
+	if cur := w.curSpace(); cur.Source == machine && !w.isHerdrSpace(cur) {
 		return w.curSpaceKey()
 	}
 	return spaceKey(machine, localSpaceID)
+}
+
+func (w *Workspace) hasHeldInSpace(key string) bool {
+	for _, ts := range w.held {
+		sp := ts.Space
+		if sp == "" {
+			sp = spaceKey("", localSpaceID)
+		}
+		if sp == key {
+			return true
+		}
+	}
+	return false
+}
+
+// navSpaceVisible reports whether sp should appear in the left navigator
+// and the switcher menu: ordinary spaces with 0 open tabs hide automatically,
+// while Herdr spaces remain visible when they have open tabs, remote doc tabs,
+// live layout-less terminals, or a non-online connection status.
+func (w *Workspace) navSpaceVisible(sp WSpace) bool {
+	if len(w.spaceTabs(sp.Key)) > 0 {
+		return true
+	}
+	if !w.isHerdrSpace(sp) {
+		return false
+	}
+	if w.hasHeldInSpace(sp.Key) {
+		return true
+	}
+	src := w.srcs.get(sp.Source)
+	if src == nil {
+		return false
+	}
+	if src.Status() != SourceOnline {
+		return true
+	}
+	if sp.ID == "_" {
+		hs, ok := src.(*herdrSource)
+		if !ok {
+			return true
+		}
+		for _, term := range hs.terms() {
+			if term.State == "live" {
+				return true
+			}
+		}
+		return false
+	}
+	for _, g := range src.Groups() {
+		if g.ID == sp.ID {
+			return len(g.Entries) > 0
+		}
+	}
+	return false
+}
+
+func (w *Workspace) findOwnSpace(key string) (WSpace, bool) {
+	w.spMu.Lock()
+	defer w.spMu.Unlock()
+	for _, s := range w.own {
+		if s.Key == key {
+			return s, true
+		}
+	}
+	return WSpace{}, false
+}
+
+func (w *Workspace) pruneOwnSpace(key string) {
+	if key == "" || w.isHerdrSpaceKey(key) {
+		return
+	}
+	m, id := splitSpaceKey(key)
+	if id == "" || id == localSpaceID {
+		return
+	}
+	w.spMu.Lock()
+	for i := range w.own {
+		if w.own[i].Source == m && w.own[i].ID == id {
+			w.own = append(w.own[:i], w.own[i+1:]...)
+			break
+		}
+	}
+	w.spMu.Unlock()
+}
+
+func (w *Workspace) nextSpaceWithTabs(exclude string, near int) string {
+	if len(w.Tabs) == 0 {
+		return ""
+	}
+	sameMachine := machineOfSpace(exclude)
+	for _, t := range w.Tabs {
+		if t == nil {
+			continue
+		}
+		if sp := w.tabSpace(t); sp != exclude && machineOfSpace(sp) == sameMachine {
+			return sp
+		}
+	}
+	def := spaceKey("", localSpaceID)
+	if exclude != def && len(w.spaceTabs(def)) > 0 {
+		return def
+	}
+	if near < 0 {
+		near = 0
+	}
+	if near >= len(w.Tabs) {
+		near = len(w.Tabs) - 1
+	}
+	return w.tabSpace(w.Tabs[near])
 }
 
 // newTabInCurrentSpace opens a tab in the space the strip shows: a
@@ -584,6 +808,10 @@ func (w *Workspace) spaceForMachine(machine string) string {
 // terminal on a herdr machine.
 func (w *Workspace) newTabInCurrentSpace() {
 	sp := w.curSpace()
+	if w.isHerdrSpace(sp) {
+		w.newTerminalInSpace(sp)
+		return
+	}
 	switch {
 	case sp.Source == "" || sp.Source == "local":
 		_ = w.addTab(w.Shell, "")
@@ -629,6 +857,15 @@ func (w *Workspace) newTerminalInSpace(sp WSpace) {
 	if !ok {
 		return
 	}
+	if hs.connDead() {
+		hs.offlineIf(hs.conn())
+	}
+	if hs.Status() == SourceOffline {
+		w.srcErr = i18n.T("gotta.outline.reconnecting")
+		w.hcDialSourceWith(hs.opts, hs.Name(), sp.Key, false)
+		w.changed()
+		return
+	}
 	spec, err := hs.Start("")
 	if err != nil {
 		w.srcErr = err.Error()
@@ -669,9 +906,7 @@ func (w *Workspace) openSpecAsTab(src Source, spec *PaneSpec, name string) *Tab 
 	}
 	w.wireSpecExit(t, root)
 	w.Tabs = append(w.Tabs, t)
-	w.useSpace(t.Space)
-	w.Active = indexOfTab(w.Tabs, t)
-	w.changed()
+	w.Activate(len(w.Tabs) - 1)
 	return t
 }
 
@@ -731,8 +966,22 @@ func (w *Workspace) healTabSpaces() {
 // tab of no machine at all.
 func (w *Workspace) spaceForTab(key string, t *Tab) string {
 	m := machineOfSpace(key)
-	if isNormalMachine(m) || t == nil {
+	if t == nil || (!w.isHerdrSpaceKey(key) && isNormalMachine(m)) {
 		return key
+	}
+	hasSourceLeaf := false
+	for _, n := range t.Leaves() {
+		if n.Source == m {
+			hasSourceLeaf = true
+			break
+		}
+	}
+	if !hasSourceLeaf {
+		// The machine's space is not this tab's: the machine may not even be
+		// in the window any more (a save from a build before spaces were
+		// keyed per machine). Such a tab has nowhere to show, so it comes
+		// home to this machine instead of waiting in a space nobody lists.
+		return spaceKey("", localSpaceID)
 	}
 	// The "_" space is a stand-in for a machine whose arrangement had
 	// not been read. Once the document answers, a tab parked there
@@ -746,16 +995,7 @@ func (w *Workspace) spaceForTab(key string, t *Tab) string {
 			}
 		}
 	}
-	for _, n := range t.Leaves() {
-		if n.Source == m {
-			return key
-		}
-	}
-	// The machine's space is not this tab's: the machine may not even be
-	// in the window any more (a save from a build before spaces were
-	// keyed per machine). Such a tab has nowhere to show, so it comes
-	// home to this machine instead of waiting in a space nobody lists.
-	return spaceKey("", localSpaceID)
+	return key
 }
 
 // spaceTakes says whether sp may hold a dragged pane. An ordinary
@@ -763,7 +1003,7 @@ func (w *Workspace) spaceForTab(key string, t *Tab) string {
 // terminals — a pane streaming from elsewhere would be a window onto
 // nothing there, the same rule a client tab keeps.
 func (w *Workspace) spaceTakes(sp WSpace, p PaneContent) bool {
-	if isNormalMachine(sp.Source) {
+	if !w.isHerdrSpace(sp) {
 		return true
 	}
 	src, ok := w.srcs.get(sp.Source).(*herdrSource)
@@ -796,27 +1036,32 @@ func (w *Workspace) dropTabOnSpace(from int, sp WSpace) {
 	if w.tabSpace(t) == sp.Key {
 		return
 	}
-	if w.tabMachine(t) != sp.Source {
+	if w.tabMachine(t) != sp.Source || w.isHerdrSpaceKey(w.tabSpace(t)) != w.isHerdrSpace(sp) {
 		w.srcErr = i18n.T("gotta.space.drop_machine")
 		w.changed()
 		return
 	}
 	// A herdr tab with an entry in the document moves there first; one
 	// the user started by hand (no entry yet) just re-keys.
-	if src, ok := w.srcs.get(sp.Source).(*herdrSource); ok {
-		if ref, found := src.refOf(t); found {
-			if err := src.MoveTabDoc(ref.Entry, ref.Group, sp.ID); err != nil {
-				w.srcErr = err.Error()
-				w.changed()
-				return
+	if w.isHerdrSpace(sp) {
+		if src, ok := w.srcs.get(sp.Source).(*herdrSource); ok {
+			if ref, found := src.refOf(t); found {
+				if err := src.MoveTabDoc(ref.Entry, ref.Group, sp.ID); err != nil {
+					w.srcErr = err.Error()
+					w.changed()
+					return
+				}
 			}
 		}
 	}
+	oldSp := w.tabSpace(t)
 	t.Space = sp.Key
+	if oldSp != sp.Key && len(w.spaceTabs(oldSp)) == 0 && !w.isHerdrSpaceKey(oldSp) {
+		w.pruneOwnSpace(oldSp)
+	}
 	w.srcErr = ""
 	w.enterSpace(sp.Key)
-	w.Active = indexOfTab(w.Tabs, t)
-	w.changed()
+	w.Activate(indexOfTab(w.Tabs, t))
 }
 
 // movePaneToSpace commits a pane dragged onto a space's outline row:
@@ -843,15 +1088,18 @@ func (w *Workspace) movePaneToSpace(src *PaneNode, sp WSpace) {
 	// A write that fails leaves the drag unmoved, as a tab drag does.
 	var hs *herdrSource
 	var tabRef string
-	if s, ok := w.srcs.get(sp.Source).(*herdrSource); ok {
-		id, err := s.AddTabDoc(sp.ID, sourceBox(src))
-		if err != nil {
-			w.srcErr = err.Error()
-			w.changed()
-			return
+	if w.isHerdrSpace(sp) {
+		if s, ok := w.srcs.get(sp.Source).(*herdrSource); ok {
+			id, err := s.AddTabDoc(sp.ID, sourceBox(src))
+			if err != nil {
+				w.srcErr = err.Error()
+				w.changed()
+				return
+			}
+			hs, tabRef = s, id
 		}
-		hs, tabRef = s, id
 	}
+	oldSp := w.tabSpace(home)
 	// Out of the home tree, whole: no Close, the pane keeps running.
 	if src == home.Root {
 		home.Root = nil
@@ -874,9 +1122,11 @@ func (w *Workspace) movePaneToSpace(src *PaneNode, sp WSpace) {
 	w.Tabs = append(w.Tabs, t)
 	w.srcErr = ""
 	w.closeIfEmpty(home)
+	if oldSp != sp.Key && len(w.spaceTabs(oldSp)) == 0 && !w.isHerdrSpaceKey(oldSp) {
+		w.pruneOwnSpace(oldSp)
+	}
 	w.enterSpace(sp.Key)
-	w.Active = indexOfTab(w.Tabs, t)
-	w.changed()
+	w.Activate(indexOfTab(w.Tabs, t))
 }
 
 // fixActive aims Active back inside the space the strip shows: a
@@ -900,6 +1150,26 @@ func (w *Workspace) emptySpacePage(c *ui.Context, th *theme.Theme) {
 	u := th.UI()
 	sp := w.curSpace()
 	ui.Column(c).Fill().Gap(10).AlignItems(ui.Center).Center().Children(func() {
+		if w.isHerdrSpace(sp) {
+			if hs, ok := w.srcs.get(sp.Source).(*herdrSource); ok {
+				switch hs.Status() {
+				case SourceConnecting:
+					ui.Text(c, i18n.T("gotta.outline.connecting_long")).FontSize(fonts.Scale(fonts.SizeBody)).TextColor(u.TextMuted)
+					ui.Text(c, sp.Name).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted.Alpha(0.8))
+					return
+				case SourceOffline:
+					ui.Text(c, i18n.T("gotta.space.offline")).FontSize(fonts.Scale(fonts.SizeBody)).TextColor(u.TextMuted)
+					ui.Text(c, sp.Name).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted.Alpha(0.8))
+					if w.srcErr != "" {
+						ui.Text(c, w.srcErr).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(ui.Hex("#e05561"))
+					}
+					if ui.Button(c, i18n.T("gotta.outline.reconnect")).Clicked() {
+						w.hcDialSourceWith(hs.opts, hs.Name(), sp.Key, false)
+					}
+					return
+				}
+			}
+		}
 		ui.Text(c, i18n.T("gotta.space.empty")).FontSize(fonts.Scale(fonts.SizeBody)).TextColor(u.TextMuted)
 		ui.Text(c, sp.Name).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted.Alpha(0.8))
 		if ui.Button(c, i18n.T("gotta.outline.new_terminal")).Clicked() {

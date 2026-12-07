@@ -56,9 +56,11 @@ type TabState struct {
 	Rename string      `json:"rename,omitempty"`
 	Named  bool        `json:"named,omitempty"` // the person named the tab
 	Color  string      `json:"color,omitempty"`
-	Pinned bool        `json:"pinned,omitempty"`
-	Space  string      `json:"space,omitempty"` // the work area the tab belongs to
-	Root   *NodeState  `json:"root,omitempty"`
+	Pinned     bool        `json:"pinned,omitempty"`
+	Space      string      `json:"space,omitempty"` // the work area the tab belongs to
+	SpaceName  string      `json:"-"`
+	SpaceColor string      `json:"-"`
+	Root       *NodeState  `json:"root,omitempty"`
 	HC     *HCTabState `json:"hc,omitempty"`
 }
 
@@ -223,6 +225,9 @@ func SaveWindows(closed []TabState, wss []*Workspace) error {
 			}
 			out.Tabs = append(out.Tabs, packTab(ws, t))
 		}
+		// Held tabs belong to offline remote sources that did not finish
+		// coming back before quit; keep them so the next launch still has them.
+		out.Tabs = append(out.Tabs, ws.held...)
 	}
 	b, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
@@ -350,7 +355,7 @@ func (w *Workspace) Apply(s *WinState) {
 		// now would make local shells of its panes.
 		held := false
 		for _, key := range tabSourceKeys(ts.Root) {
-			if w.srcs.get(key) == nil {
+			if !sourceReady(w.srcs.get(key)) {
 				w.holdTab(ts)
 				held = true
 				break

@@ -263,11 +263,20 @@ func TestHCAttachProcFollowsTheHop(t *testing.T) {
 	}
 	// An ssh target, the same way.
 	bin, args = hcAttachProc(hc.Options{Via: "me@box"}, "t7")
-	if bin != "ssh" || args[1] != "-tt" || args[2] != "me@box" {
+	if bin != hc.SSHBin() || args[1] != "-tt" || args[2] != "me@box" {
 		t.Fatalf("ssh = %v %v: attach needs a tty on the far side", bin, args)
 	}
-	if line := args[len(args)-1]; !strings.Contains(line, "exec hc attach t7") {
-		t.Fatalf("ssh line = %q", line)
+	if got, want := args[len(args)-1], hc.SSHShCommand(hc.FarHCLine([]string{"attach", "t7", "--history", "200"})); got != want {
+		t.Fatalf("ssh line = %q, want %q", got, want)
+	}
+	// Session propagates on local, WSL, and SSH attach/read commands.
+	_, args = hcAttachProc(hc.Options{Via: "me@box", Session: "my work"}, "t7")
+	if got, want := args[len(args)-1], hc.SSHShCommand(hc.FarHCLine([]string{"attach", "t7", "--history", "200", "--session", "my work"})); got != want {
+		t.Fatalf("ssh session line = %q, want %q", got, want)
+	}
+	_, args = hcReadProc(hc.Options{Wsl: "archlinux", Session: "dev"}, "t7")
+	if got := args[len(args)-1]; !strings.Contains(got, "exec hc read t7 --session dev") {
+		t.Fatalf("wsl read session = %q", got)
 	}
 }
 

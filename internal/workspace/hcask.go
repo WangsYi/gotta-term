@@ -55,6 +55,10 @@ var (
 // which hc to use is a dialog. A connection with no hc anywhere opens
 // the install guide instead.
 func (w *Workspace) hcResolveThen(opts hc.Options, ready func(bin string)) {
+	w.hcResolveThenOrCancel(opts, ready, nil)
+}
+
+func (w *Workspace) hcResolveThenOrCancel(opts hc.Options, ready func(bin string), onCancel func()) {
 	// A hop over ssh or wsl runs the hc on the far machine; ours is
 	// not involved, so none of these questions apply.
 	if opts.Via != "" || opts.Wsl != "" {
@@ -84,8 +88,9 @@ func (w *Workspace) hcResolveThen(opts hc.Options, ready func(bin string)) {
 					open: true,
 					bad:  bad,
 					retry: func() {
-						w.hcResolveThen(opts, ready)
+						w.hcResolveThenOrCancel(opts, ready, onCancel)
 					},
+					cancel: onCancel,
 				}
 				w.changed()
 				return
@@ -105,6 +110,7 @@ func (w *Workspace) hcResolveThen(opts hc.Options, ready func(bin string)) {
 					bundled: bundled,
 					binVer:  bundledVer,
 					ready:   ready,
+					cancel:  onCancel,
 				}
 				w.changed()
 				return
@@ -117,9 +123,10 @@ func (w *Workspace) hcResolveThen(opts hc.Options, ready func(bin string)) {
 // hcNoBinAsk is the no-hc-anywhere dialog: how to get one, and where
 // the bundled copy would have been.
 type hcNoBinAsk struct {
-	open  bool
-	bad   string // why the connection's own hc was not usable, when it named one
-	retry func()
+	open   bool
+	bad    string // why the connection's own hc was not usable, when it named one
+	retry  func()
+	cancel func()
 }
 
 // hcNoBinDialog tells the user how to install herdr core themselves,
@@ -149,6 +156,7 @@ func (w *Workspace) hcNoBinDialog(c *ui.Context) {
 			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 				if ui.Button(c.Key("nobin-manage"), i18n.T("gotta.hc.core_open_manager")).Clicked() {
 					retry := a.retry
+					a.cancel = nil
 					a.open = false
 					w.noBinAsk = nil
 					w.hcCoreUI.retryAfterInstall = retry
@@ -159,6 +167,7 @@ func (w *Workspace) hcNoBinDialog(c *ui.Context) {
 					a.open = false
 				}
 				if ui.Button(c.Key("nobin-retry"), i18n.T("gotta.hc.no_bin_retry")).Clicked() {
+					a.cancel = nil
 					a.open = false
 					if a.retry != nil {
 						a.retry()
@@ -166,6 +175,7 @@ func (w *Workspace) hcNoBinDialog(c *ui.Context) {
 				}
 				if ui.PrimaryButton(c.Key("nobin-dl"), i18n.T("gotta.hc.core_download")).Clicked() {
 					retry := a.retry
+					a.cancel = nil
 					a.open = false
 					w.noBinAsk = nil
 					w.OpenHCCoreManagerAndDownload(retry)
@@ -174,7 +184,12 @@ func (w *Workspace) hcNoBinDialog(c *ui.Context) {
 		})
 	})
 	if !a.open {
+		cancel := a.cancel
+		a.cancel = nil
 		w.noBinAsk = nil
+		if cancel != nil {
+			cancel()
+		}
 	}
 }
 
@@ -188,6 +203,7 @@ type hcVerAsk struct {
 	bundled string // the one that ships with the app
 	binVer  string
 	ready   func(bin string) // what the choice continues
+	cancel  func()
 }
 
 // hcVerDialog asks which hc to use and remembers the answer.
@@ -213,7 +229,12 @@ func (w *Workspace) hcVerDialog(c *ui.Context) {
 		})
 	})
 	if !a.open {
+		cancel := a.cancel
+		a.cancel = nil
 		w.verAsk = nil
+		if cancel != nil {
+			cancel()
+		}
 	}
 }
 
@@ -221,6 +242,7 @@ func (w *Workspace) hcVerDialog(c *ui.Context) {
 func (w *Workspace) hcVerPick(c *ui.Context, label, bin, prefer string, a *hcVerAsk) {
 	if ui.Button(c, label).Grow(1).Clicked() {
 		setHCPreference(prefer)
+		a.cancel = nil
 		a.open = false
 		w.verAsk = nil
 		if a.ready != nil {

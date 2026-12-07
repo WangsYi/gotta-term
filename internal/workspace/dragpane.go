@@ -434,13 +434,14 @@ func (w *Workspace) dragHoverTab(x, y float32) {
 	if d == nil || d.pending {
 		return
 	}
-	for i, t := range w.Tabs {
+	for _, i := range w.spaceTabs(w.curSpaceKey()) {
+		t := w.Tabs[i]
 		b := t.stripBounds
 		if b.W > 0 && x >= b.X && x < b.X+b.W && y >= b.Y && y < b.Y+b.H {
 			if d.hoverTab != i {
 				d.hoverTab, d.hoverAt = i, time.Now()
 			} else if i != w.Active && time.Since(d.hoverAt) > 300*time.Millisecond {
-				w.Active = i
+				w.Activate(i)
 				d.dropLeaf = nil // leaf rects are the old tab's now
 			}
 			return
@@ -450,7 +451,8 @@ func (w *Workspace) dragHoverTab(x, y float32) {
 
 // tabUnder returns the tab whose strip row contains the point, or nil.
 func (w *Workspace) tabUnder(x, y float32) *Tab {
-	for _, t := range w.Tabs {
+	for _, i := range w.spaceTabs(w.curSpaceKey()) {
+		t := w.Tabs[i]
 		b := t.stripBounds
 		if b.W > 0 && x >= b.X && x < b.X+b.W && y >= b.Y && y < b.Y+b.H {
 			return t

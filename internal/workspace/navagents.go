@@ -393,13 +393,14 @@ func navAgentIcon(c *ui.Context, agentName, visibleTitle string, size float32, c
 // state color (and the machine tag on the right when present).
 func (w *Workspace) navAgentRow(c *ui.Context, u *ui.Theme, r navAgentEntry) {
 	activate := func() {
+		w.restoreSpace = ""
 		switch {
 		case r.src != nil:
 			w.jumpToTerm(r.src, r.term.Address)
 		case r.mux != nil && r.muxChild != nil:
 			w.muxJump(c, r.ti, r.tab, r.node, r.mux, *r.muxChild)
 		case r.tab != nil:
-			w.Active = r.ti
+			w.Activate(r.ti)
 			r.tab.Focused = r.node
 			r.node.hnd.Focus(c)
 			w.changed()

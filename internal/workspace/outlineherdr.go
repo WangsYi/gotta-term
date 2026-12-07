@@ -45,7 +45,7 @@ func (w *Workspace) hcActivateTab(hu *hcUI) {
 		return
 	}
 	if i := indexOfTab(w.Tabs, hu.on); i >= 0 {
-		w.Active = i
+		w.Activate(i)
 	}
 }
 

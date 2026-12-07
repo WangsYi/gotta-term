@@ -47,7 +47,7 @@ func (w *Workspace) spaceSwitcher(c *ui.Context, th *theme.Theme) {
 		el = el.Background(theme.PillHover(u))
 	}
 	el.Children(func() {
-		if sp.Source == "" || isNormalMachine(sp.Source) {
+		if !w.isHerdrSpace(sp) {
 			ui.Icon(c, icons.Folder).Size(13, 13).TextColor(theme.BadgeTeal(u))
 		} else {
 			ui.Icon(c, icons.Terminal).Size(13, 13).TextColor(u.Accent)
@@ -103,16 +103,28 @@ func (w *Workspace) spaceMenu(m *ui.Menu) {
 		name   string
 		spaces []WSpace
 	}
+	filterVisible := func(sps []WSpace) []WSpace {
+		var out []WSpace
+		for _, sp := range sps {
+			if w.navSpaceVisible(sp) {
+				out = append(out, sp)
+			}
+		}
+		return out
+	}
 	cur := w.curSpaceKey()
-	groups := []group{{localSourceName(), w.normalSpaces("")}}
-	for _, rm := range w.remoteMachinesInUse() {
-		groups = append(groups, group{w.machineLabel(rm.Source), w.normalSpaces(rm.Source)})
+	groups := []group{{localSourceName(), filterVisible(w.normalSpaces(""))}}
+	for _, m := range w.plainMachinesInUse("wsl:") {
+		groups = append(groups, group{strings.TrimPrefix(m, "wsl:"), filterVisible(w.normalSpaces(m))})
+	}
+	for _, m := range w.plainMachinesInUse("ssh:") {
+		groups = append(groups, group{strings.TrimPrefix(m, "ssh:"), filterVisible(w.normalSpaces(m))})
 	}
 	for _, src := range w.srcs.all() {
 		if _, local := src.(*localSource); local {
 			continue
 		}
-		groups = append(groups, group{src.Name(), w.sourceSpaces(src)})
+		groups = append(groups, group{src.Name(), filterVisible(w.sourceSpaces(src))})
 	}
 	// One machine's spaces are the whole list: a submenu for the only
 	// machine would be a click spent on nothing.
@@ -124,6 +136,7 @@ func (w *Workspace) spaceMenu(m *ui.Menu) {
 	}
 	add := func(mm *ui.Menu, sp WSpace) {
 		if mm.Item(sp.Name).Radio(sp.Key == cur).Chosen() {
+			w.restoreSpace = ""
 			w.enterSpace(sp.Key)
 		}
 	}

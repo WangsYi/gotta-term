@@ -36,12 +36,17 @@ type herdrSource struct {
 	c   *hc.Conn
 	sub hcSource
 
-	mu     sync.Mutex
-	status SourceStatus
-	layout hc.Layout
-	loaded bool
-	lver   uint64
-	lerr   string
+	mu            sync.Mutex
+	status        SourceStatus
+	everConnected bool
+	dialing       bool
+	autoAttempts  int
+	closed        bool
+	targetSpace   string
+	layout        hc.Layout
+	loaded        bool
+	lver          uint64
+	lerr          string
 
 	// wmu serializes document writes. Two closes and a drag can queue
 	// writes at once, and every write carries the version it read: an
@@ -78,14 +83,15 @@ func newHerdrSource(opts hc.Options, c *hc.Conn, sub hcSource) *herdrSource {
 	key := sourceKey(opts)
 	name := sourceLocation(opts)
 	s := &herdrSource{
-		key:     key,
-		name:    name,
-		opts:    opts,
-		machine: opts.Machine,
-		label:   name,
-		c:       c,
-		sub:     sub,
-		status:  SourceOnline,
+		key:           key,
+		name:          name,
+		opts:          opts,
+		machine:       opts.Machine,
+		label:         name,
+		c:             c,
+		sub:           sub,
+		status:        SourceOnline,
+		everConnected: c != nil || sub != nil,
 	}
 	if c == nil {
 		s.status = SourceConnecting
@@ -255,9 +261,10 @@ func (s *herdrSource) remember(ref Ref, t *Tab) {
 // window takes its terminal with it — only program exit, which shuts
 // pane processes without closing tabs, leaves the machine alone.
 func (s *herdrSource) KillTerm(addr string) error {
-	s.mu.Lock()
-	c := s.c
-	s.mu.Unlock()
+	return s.killTermWith(s.conn(), addr)
+}
+
+func (s *herdrSource) killTermWith(c *hc.Conn, addr string) error {
 	if c == nil {
 		return errors.New(i18n.T("gotta.outline.core_offline"))
 	}
@@ -327,8 +334,11 @@ func (s *herdrSource) pendSpace(spaceID string) {
 // Callers run it beside the UI thread right after a successful
 // document read, where the version in hand is current.
 func (s *herdrSource) flushPending() {
+	s.flushPendingWith(s.conn())
+}
+
+func (s *herdrSource) flushPendingWith(c *hc.Conn) {
 	s.mu.Lock()
-	c := s.c
 	var kills []string
 	for a := range s.pendKills {
 		kills = append(kills, a)
@@ -346,21 +356,21 @@ func (s *herdrSource) flushPending() {
 		return
 	}
 	for _, addr := range kills {
-		if err := s.KillTerm(addr); err == nil {
+		if err := s.killTermWith(c, addr); err == nil {
 			s.mu.Lock()
 			delete(s.pendKills, addr)
 			s.mu.Unlock()
 		}
 	}
 	for _, r := range removes {
-		if err := s.RemoveTabDoc(r[0], r[1]); err == nil {
+		if err := s.removeTabDocWith(c, r[0], r[1]); err == nil {
 			s.mu.Lock()
 			delete(s.pendRemoves, r)
 			s.mu.Unlock()
 		}
 	}
 	for _, id := range spaces {
-		if err := s.RemoveSpaceDoc(id); err == nil {
+		if err := s.removeSpaceDocWith(c, id); err == nil {
 			s.mu.Lock()
 			delete(s.pendSpaces, id)
 			s.mu.Unlock()
@@ -368,15 +378,34 @@ func (s *herdrSource) flushPending() {
 	}
 }
 
+// loadAndFlushWith reads the layout document off the UI thread using c and
+// flushes any queued closes right after a successful read.
+func (s *herdrSource) loadAndFlushWith(ctx context.Context, c *hc.Conn) error {
+	if s == nil || c == nil {
+		return nil
+	}
+	lctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	err := s.refreshWithConn(lctx, c)
+	if err == nil {
+		s.flushPendingWith(c)
+	}
+	return err
+}
+
 // RemoveTabDoc takes a tab out of the machine's document. A close is
 // real only when the arrangement forgets the tab too: a document that
 // still names a killed terminal would grow a replacement pane at the
 // next open.
 func (s *herdrSource) RemoveTabDoc(spaceID, tabID string) error {
+	return s.removeTabDocWith(s.conn(), spaceID, tabID)
+}
+
+func (s *herdrSource) removeTabDocWith(c *hc.Conn, spaceID, tabID string) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
 	s.mu.Lock()
-	c, machine, ver := s.c, s.machine, s.lver
+	machine, ver := s.machine, s.lver
 	l := s.layout
 	s.mu.Unlock()
 	if c == nil {
@@ -395,18 +424,16 @@ func (s *herdrSource) RemoveTabDoc(spaceID, tabID string) error {
 	if idx < 0 {
 		return nil // not the document's to forget
 	}
-	l.Spaces = append([]hc.Space(nil), l.Spaces...)
-	for i := range l.Spaces {
-		l.Spaces[i].Tabs = append([]hc.LayoutTab(nil), l.Spaces[i].Tabs...)
-	}
+	l = cloneLayout(l)
 	sp := l.SpaceOf(spaceID)
 	sp.Tabs = append(sp.Tabs[:idx], sp.Tabs[idx+1:]...)
+	writeLayout := cloneLayout(l)
 	if s.prefixedNamespace() {
-		localizeLayoutTerminals(&l, machine)
+		localizeLayoutTerminals(&writeLayout, machine)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	nv, err := c.DocSet(ctx, hc.DocNameHerdr, machine, l, ver)
+	nv, err := c.DocSet(ctx, hc.DocNameHerdr, machine, writeLayout, ver)
 	if err != nil {
 		return err
 	}
@@ -421,10 +448,14 @@ func (s *herdrSource) RemoveTabDoc(spaceID, tabID string) error {
 // closing a space closes its tabs for real, and the arrangement drops
 // the space with them.
 func (s *herdrSource) RemoveSpaceDoc(spaceID string) error {
+	return s.removeSpaceDocWith(s.conn(), spaceID)
+}
+
+func (s *herdrSource) removeSpaceDocWith(c *hc.Conn, spaceID string) error {
 	s.wmu.Lock()
 	defer s.wmu.Unlock()
 	s.mu.Lock()
-	c, machine, ver := s.c, s.machine, s.lver
+	machine, ver := s.machine, s.lver
 	l := s.layout
 	s.mu.Unlock()
 	if c == nil {
@@ -440,17 +471,15 @@ func (s *herdrSource) RemoveSpaceDoc(spaceID string) error {
 	if idx < 0 {
 		return nil // not the document's to forget
 	}
-	l.Spaces = append([]hc.Space(nil), l.Spaces...)
-	for i := range l.Spaces {
-		l.Spaces[i].Tabs = append([]hc.LayoutTab(nil), l.Spaces[i].Tabs...)
-	}
+	l = cloneLayout(l)
 	l.Spaces = append(l.Spaces[:idx], l.Spaces[idx+1:]...)
+	writeLayout := cloneLayout(l)
 	if s.prefixedNamespace() {
-		localizeLayoutTerminals(&l, machine)
+		localizeLayoutTerminals(&writeLayout, machine)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	nv, err := c.DocSet(ctx, hc.DocNameHerdr, machine, l, ver)
+	nv, err := c.DocSet(ctx, hc.DocNameHerdr, machine, writeLayout, ver)
 	if err != nil {
 		return err
 	}
@@ -484,10 +513,7 @@ func (s *herdrSource) WriteTabDoc(ref Ref, root *hc.PaneBox) error {
 	if l.SpaceOf(ref.Group) == nil {
 		return nil // the space is gone from the document already
 	}
-	l.Spaces = append([]hc.Space(nil), l.Spaces...)
-	for i := range l.Spaces {
-		l.Spaces[i].Tabs = append([]hc.LayoutTab(nil), l.Spaces[i].Tabs...)
-	}
+	l = cloneLayout(l)
 	sp := l.SpaceOf(ref.Group)
 	tb := sp.TabOf(ref.Entry)
 	if tb == nil {
@@ -506,12 +532,13 @@ func (s *herdrSource) WriteTabDoc(ref Ref, root *hc.PaneBox) error {
 		root.ID = ref.Entry
 		tb.Root = root
 	}
+	writeLayout := cloneLayout(l)
 	if s.prefixedNamespace() {
-		localizeLayoutTerminals(&l, machine)
+		localizeLayoutTerminals(&writeLayout, machine)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	nv, err := c.DocSet(ctx, hc.DocNameHerdr, machine, l, ver)
+	nv, err := c.DocSet(ctx, hc.DocNameHerdr, machine, writeLayout, ver)
 	if err != nil {
 		return err
 	}
@@ -547,20 +574,18 @@ func (s *herdrSource) AddTabDoc(spaceID string, root *hc.PaneBox) (string, error
 	}
 	// Work on a copy: a write that fails must not leave the machine's
 	// document half-grown in memory.
-	l.Spaces = append([]hc.Space(nil), l.Spaces...)
-	for i := range l.Spaces {
-		l.Spaces[i].Tabs = append([]hc.LayoutTab(nil), l.Spaces[i].Tabs...)
-	}
+	l = cloneLayout(l)
 	id := tabBoxID()
 	root.ID = id
 	sp := l.SpaceOf(spaceID)
 	sp.Tabs = append(sp.Tabs, hc.LayoutTab{ID: id, Root: root})
+	writeLayout := cloneLayout(l)
 	if s.prefixedNamespace() {
-		localizeLayoutTerminals(&l, machine)
+		localizeLayoutTerminals(&writeLayout, machine)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	nv, err := c.DocSet(ctx, hc.DocNameHerdr, machine, l, ver)
+	nv, err := c.DocSet(ctx, hc.DocNameHerdr, machine, writeLayout, ver)
 	if err != nil {
 		return "", err
 	}
@@ -587,18 +612,16 @@ func (s *herdrSource) AddSpaceDoc(name string) (string, error) {
 	}
 	// Work on a copy: a write that fails must not leave the document
 	// half-grown in memory.
-	l.Spaces = append([]hc.Space(nil), l.Spaces...)
-	for i := range l.Spaces {
-		l.Spaces[i].Tabs = append([]hc.LayoutTab(nil), l.Spaces[i].Tabs...)
-	}
+	l = cloneLayout(l)
 	id := docBoxID("sp")
 	l.Spaces = append(l.Spaces, hc.Space{ID: id, Name: name})
+	writeLayout := cloneLayout(l)
 	if s.prefixedNamespace() {
-		localizeLayoutTerminals(&l, machine)
+		localizeLayoutTerminals(&writeLayout, machine)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	nv, err := c.DocSet(ctx, hc.DocNameHerdr, machine, l, ver)
+	nv, err := c.DocSet(ctx, hc.DocNameHerdr, machine, writeLayout, ver)
 	if err != nil {
 		return "", err
 	}
@@ -624,17 +647,15 @@ func (s *herdrSource) RenameSpaceDoc(spaceID, name string) error {
 	if l.SpaceOf(spaceID) == nil {
 		return nil // not the document's to rename
 	}
-	l.Spaces = append([]hc.Space(nil), l.Spaces...)
-	for i := range l.Spaces {
-		l.Spaces[i].Tabs = append([]hc.LayoutTab(nil), l.Spaces[i].Tabs...)
-	}
+	l = cloneLayout(l)
 	l.SpaceOf(spaceID).Name = name
+	writeLayout := cloneLayout(l)
 	if s.prefixedNamespace() {
-		localizeLayoutTerminals(&l, machine)
+		localizeLayoutTerminals(&writeLayout, machine)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	nv, err := c.DocSet(ctx, hc.DocNameHerdr, machine, l, ver)
+	nv, err := c.DocSet(ctx, hc.DocNameHerdr, machine, writeLayout, ver)
 	if err != nil {
 		return err
 	}
@@ -829,12 +850,13 @@ func (s *herdrSource) ReplaceTerm(from, to string) error {
 	}
 	// The write speaks the machine's own names: herdr-app there reads
 	// bare ids, so this window's prefixed ones go back to bare.
+	writeLayout := cloneLayout(nl)
 	if s.prefixedNamespace() {
-		localizeLayoutTerminals(&nl, machine)
+		localizeLayoutTerminals(&writeLayout, machine)
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	nv, err := c.DocSet(ctx, hc.DocNameHerdr, machine, nl, ver)
+	nv, err := c.DocSet(ctx, hc.DocNameHerdr, machine, writeLayout, ver)
 	if err != nil {
 		return err
 	}
@@ -919,18 +941,160 @@ func retargetBox(b *hc.PaneBox, from, to string) bool {
 func (s *herdrSource) Status() SourceStatus {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.status == SourceOnline && s.c != nil && s.c.Err() != nil {
+		return SourceOffline
+	}
 	return s.status
+}
+
+func (s *herdrSource) conn() *hc.Conn {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.c
+}
+
+func (s *herdrSource) hasSub() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.sub != nil
+}
+
+func (s *herdrSource) connDead() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.c != nil && s.c.Err() != nil
+}
+
+func (s *herdrSource) beginDial(targetSpace string, resetAuto bool) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.dialing {
+		if !s.closed && targetSpace != "" {
+			s.targetSpace = targetSpace
+		}
+		return false
+	}
+	s.dialing = true
+	s.status = SourceConnecting
+	s.loaded = false
+	if targetSpace != "" {
+		s.targetSpace = targetSpace
+	}
+	if resetAuto {
+		s.autoAttempts = 0
+	}
+	return true
+}
+
+func (s *herdrSource) isDialing() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.dialing
+}
+
+func (s *herdrSource) endDial() {
+	s.mu.Lock()
+	s.dialing = false
+	s.mu.Unlock()
+}
+
+func (s *herdrSource) isEverConnected() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.everConnected
+}
+
+func (s *herdrSource) markEverConnected() {
+	s.mu.Lock()
+	s.everConnected = true
+	s.mu.Unlock()
+}
+
+func (s *herdrSource) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
+
+func (s *herdrSource) setTargetSpace(key string) {
+	if key == "" {
+		return
+	}
+	s.mu.Lock()
+	s.targetSpace = key
+	s.mu.Unlock()
+}
+
+func (s *herdrSource) takeTargetSpace() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	k := s.targetSpace
+	s.targetSpace = ""
+	return k
+}
+
+func (s *herdrSource) offlineIf(c *hc.Conn) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || (c != nil && s.c != c) || s.status == SourceOffline {
+		return false
+	}
+	s.status = SourceOffline
+	return true
+}
+
+func (s *herdrSource) nextAutoDelay(delays []time.Duration) (time.Duration, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.autoAttempts >= len(delays) {
+		return 0, false
+	}
+	d := delays[s.autoAttempts]
+	s.autoAttempts++
+	return d, true
 }
 
 // setLink is how a reconnect hands a fresh connection over.
 func (s *herdrSource) setLink(c *hc.Conn, sub hcSource) {
 	s.mu.Lock()
+	oldC, oldSub := s.c, s.sub
+	if oldC == c {
+		oldC = nil
+	}
+	if oldSub == sub {
+		oldSub = nil
+	}
 	s.c, s.sub = c, sub
 	if c != nil || sub != nil {
 		s.status = SourceOnline
+		s.everConnected = true
+		s.autoAttempts = 0
+	} else {
+		s.loaded = false
 	}
-	s.loaded = false
 	s.mu.Unlock()
+	if oldSub != nil || oldC != nil {
+		go func() {
+			if ssub, ok := oldSub.(*hc.Subscription); ok && ssub != nil {
+				_ = ssub.Close()
+			}
+			if oldC != nil {
+				_ = oldC.Close()
+			}
+		}()
+	}
 }
 
 // offline marks the link lost. The layout is kept: the spaces are still
@@ -981,9 +1145,10 @@ func (s *herdrSource) tabs() []HerdrTab {
 // and each tab's pane tree. It is the one place herdr's structure comes
 // from — Herdr keeps no spaces.json, the core's document is the truth.
 func (s *herdrSource) Refresh(ctx context.Context) error {
-	s.mu.Lock()
-	c := s.c
-	s.mu.Unlock()
+	return s.refreshWithConn(ctx, s.conn())
+}
+
+func (s *herdrSource) refreshWithConn(ctx context.Context, c *hc.Conn) error {
 	if c == nil {
 		return errors.New(i18n.T("gotta.outline.core_offline"))
 	}
@@ -1203,7 +1368,7 @@ func (s *herdrSource) Groups() []Group {
 	out := make([]Group, 0, len(s.layout.Spaces))
 	n := 0
 	for _, sp := range s.layout.Spaces {
-		if sp.Recent {
+		if sp.Recent || s.pendSpaces[sp.ID] {
 			continue
 		}
 		n++
@@ -1220,7 +1385,7 @@ func (s *herdrSource) Groups() []Group {
 			g.Name = spaceFallbackName(folder, n)
 		}
 		for _, tb := range sp.Tabs {
-			if tb.Settled {
+			if tb.Settled || s.pendRemoves[[2]string{sp.ID, tb.ID}] {
 				continue
 			}
 			e := Entry{ID: tb.ID, Name: tb.Name, Kind: EntryTab}
@@ -1322,11 +1487,13 @@ func (s *herdrSource) Watch(fn func(SourceEvent)) {
 	}
 	sub.OnChange = func(ev hc.Event) {
 		switch ev.Type {
-		case "terminal":
+		case "terminal", "created", "restarted":
 			if t := sub.Get(ev.Terminal); t != nil && t.State == "live" {
 				fn(SourceEvent{Kind: SourceAdded, Ref: Ref{Source: s.key, Term: t.Address}, Text: t.DisplayName()})
 				return
 			}
+			fn(SourceEvent{Kind: SourceRemoved, Ref: Ref{Source: s.key, Term: ev.Terminal}})
+		case "removed", "finished", "lost":
 			fn(SourceEvent{Kind: SourceRemoved, Ref: Ref{Source: s.key, Term: ev.Terminal}})
 		case "status", "title", "foreground":
 			fn(SourceEvent{Kind: SourceChanged, Ref: Ref{Source: s.key, Term: ev.Terminal}})
@@ -1391,6 +1558,8 @@ func (s *herdrSource) readScreen(addr string) string {
 func (s *herdrSource) Close() error {
 	s.mu.Lock()
 	c, sub := s.c, s.sub
+	s.closed = true
+	s.dialing = false
 	s.c, s.sub = nil, nil
 	s.status = SourceOffline
 	s.mu.Unlock()
