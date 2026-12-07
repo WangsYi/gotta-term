@@ -4,14 +4,13 @@ package updater
 
 import (
 	"context"
-	"encoding/base64"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
-	"unicode/utf16"
 )
 
 func TestDetectInstallMode(t *testing.T) {
@@ -81,7 +80,7 @@ func TestReplacePortableExecutableAndCleanup(t *testing.T) {
 	}
 }
 
-func TestInstallerHelperScriptEncoding(t *testing.T) {
+func TestInstallerHelperScriptContents(t *testing.T) {
 	script := installerHelperScript()
 	for _, want := range []string{
 		`$start.ArgumentList = "/S /D=$dir"`,
@@ -89,22 +88,11 @@ func TestInstallerHelperScriptEncoding(t *testing.T) {
 		`VersionInfo.ProductVersion`,
 		`GOTTA_UPD_VERSION`,
 		`update.log`,
+		`Start-Relaunch`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("helper script missing %q:\n%s", want, script)
 		}
-	}
-	b64 := encodePowerShellUTF16LE(script)
-	raw, err := base64.StdEncoding.DecodeString(b64)
-	if err != nil || len(raw)%2 != 0 {
-		t.Fatalf("invalid base64 UTF-16LE output: err=%v len=%d", err, len(raw))
-	}
-	u16 := make([]uint16, len(raw)/2)
-	for i := range u16 {
-		u16[i] = uint16(raw[2*i]) | uint16(raw[2*i+1])<<8
-	}
-	if decoded := string(utf16.Decode(u16)); decoded != script {
-		t.Fatalf("roundtrip UTF-16LE mismatch")
 	}
 }
 
@@ -121,11 +109,16 @@ func TestInstallerHelperInstallsExpectedVersion(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "installed gotta")
 	exe := filepath.Join(dir, "gotta.exe")
 	work := t.TempDir()
+	scriptPath := filepath.Join(work, "update.ps1")
+	if err := os.WriteFile(scriptPath, []byte(installerHelperScript()), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	t.Setenv("GOTTA_UPD_PID", "0")
 	t.Setenv("GOTTA_UPD_INSTALLER", installer)
 	t.Setenv("GOTTA_UPD_DIR", dir)
 	t.Setenv("GOTTA_UPD_EXE", exe)
 	t.Setenv("GOTTA_UPD_WORKDIR", work)
+	t.Setenv("GOTTA_UPD_SCRIPT", scriptPath)
 	t.Setenv("GOTTA_UPD_VERSION", version)
 	t.Setenv("GOTTA_UPD_SILENT", "1")
 	t.Setenv("GOTTA_UPD_SKIP_RELAUNCH", "1")
@@ -133,7 +126,8 @@ func TestInstallerHelperInstallsExpectedVersion(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	out, err := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive",
-		"-EncodedCommand", encodePowerShellUTF16LE(installerHelperScript())).CombinedOutput()
+		"-ExecutionPolicy", "Bypass",
+		"-Command", "& ([scriptblock]::Create([IO.File]::ReadAllText($env:GOTTA_UPD_SCRIPT)))").CombinedOutput()
 	if err != nil {
 		log, _ := os.ReadFile(filepath.Join(work, "update.log"))
 		t.Fatalf("installer helper failed: %v\n%s\nlog:\n%s", err, out, log)
@@ -150,5 +144,130 @@ func TestInstallerHelperInstallsExpectedVersion(t *testing.T) {
 	}
 	if _, err := os.Stat(work); !os.IsNotExist(err) {
 		t.Fatalf("successful update kept its work directory: %v", err)
+	}
+}
+
+func testSystemCmdExe(t *testing.T) (cmdExe, productVer string) {
+	t.Helper()
+	cmdExe = os.Getenv("ComSpec")
+	if cmdExe == "" {
+		cmdExe = filepath.Join(os.Getenv("SystemRoot"), "System32", "cmd.exe")
+	}
+	// Copy outside System32 so Windows does not resolve a system .mui
+	// version resource different from the standalone copied gotta.exe.
+	probeCopy := filepath.Join(t.TempDir(), "probe.exe")
+	if err := copyExecutableFile(cmdExe, probeCopy); err != nil {
+		t.Fatalf("copy %s for version probe: %v", cmdExe, err)
+	}
+	t.Setenv("GOTTA_TEST_VER_EXE", probeCopy)
+	out, err := exec.Command("powershell.exe", "-NoProfile", "-Command",
+		`(Get-Item -LiteralPath $env:GOTTA_TEST_VER_EXE).VersionInfo.ProductVersion`).Output()
+	if err != nil {
+		t.Fatalf("read ProductVersion of %s: %v", probeCopy, err)
+	}
+	ver := strings.TrimPrefix(strings.TrimSpace(string(out)), "v")
+	if ver == "" {
+		t.Fatalf("empty ProductVersion on %s", probeCopy)
+	}
+	return cmdExe, ver
+}
+
+func TestLaunchInstallerHelperRunsAndCleansWorkDir(t *testing.T) {
+	cmdExe, expectedVer := testSystemCmdExe(t)
+	installDir := filepath.Join(t.TempDir(), "installed gotta")
+	if err := os.MkdirAll(installDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetExe := filepath.Join(installDir, "gotta.exe")
+	argsFile := filepath.Join(t.TempDir(), "installer-args.txt")
+
+	workDir, err := os.MkdirTemp("", "gotta-update-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(workDir) })
+
+	stub := filepath.Join(workDir, "fake-setup.cmd")
+	script := fmt.Sprintf("@echo off\r\n> \"%s\" echo %%*\r\ncopy /y \"%s\" \"%s\" >nul\r\n",
+		argsFile, cmdExe, targetExe)
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("GOTTA_UPD_SKIP_RELAUNCH", "1")
+	if err := launchInstallerHelperForPID(0, targetExe, stub, workDir, expectedVer); err != nil {
+		t.Fatalf("launchInstallerHelperForPID: %v", err)
+	}
+
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(workDir); os.IsNotExist(err) {
+			break
+		}
+		if b, err := os.ReadFile(filepath.Join(workDir, "update.log")); err == nil &&
+			strings.Contains(string(b), "update failed:") {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if _, err := os.Stat(workDir); !os.IsNotExist(err) {
+		logData, _ := os.ReadFile(filepath.Join(workDir, "update.log"))
+		t.Fatalf("helper did not finish and clean %s within timeout (stat err=%v)\nlog:\n%s",
+			workDir, err, logData)
+	}
+
+	if _, err := os.Stat(targetExe); err != nil {
+		t.Fatalf("target executable missing after stub install: %v", err)
+	}
+	rawArgs, err := os.ReadFile(argsFile)
+	if err != nil {
+		t.Fatalf("read recorded stub args: %v", err)
+	}
+	wantArg := "/S /D=" + installDir
+	if !strings.Contains(string(rawArgs), wantArg) {
+		t.Fatalf("installer args = %q, want substring %q", strings.TrimSpace(string(rawArgs)), wantArg)
+	}
+}
+
+func TestLaunchInstallerHelperLogsFailureWhenInstallerFails(t *testing.T) {
+	installDir := filepath.Join(t.TempDir(), "installed gotta")
+	if err := os.MkdirAll(installDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetExe := filepath.Join(installDir, "gotta.exe")
+
+	workDir, err := os.MkdirTemp("", "gotta-update-fail-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(workDir) })
+
+	stub := filepath.Join(workDir, "failing-setup.cmd")
+	if err := os.WriteFile(stub, []byte("@exit /b 7\r\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("GOTTA_UPD_SKIP_RELAUNCH", "1")
+	if err := launchInstallerHelperForPID(0, targetExe, stub, workDir, "9.9.9"); err != nil {
+		t.Fatalf("launchInstallerHelperForPID: %v", err)
+	}
+
+	logPath := filepath.Join(workDir, "update.log")
+	var logText string
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(logPath); err == nil {
+			logText = string(b)
+			if strings.Contains(logText, "update failed: installer exited with code 7") {
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !strings.Contains(logText, "starting update to 9.9.9") {
+		t.Fatalf("update.log missing startup entry:\n%s", logText)
+	}
+	if !strings.Contains(logText, "update failed: installer exited with code 7") {
+		t.Fatalf("update.log missing expected failure entry:\n%s", logText)
 	}
 }

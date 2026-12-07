@@ -3,7 +3,6 @@
 package updater
 
 import (
-	"encoding/base64"
 	"fmt"
 	"io"
 	"os"
@@ -13,13 +12,20 @@ import (
 	"strings"
 	"syscall"
 	"time"
-	"unicode/utf16"
 )
 
 const (
 	createNewProcessGroup = 0x00000200
-	detachedProcess       = 0x00000008
+	createNoWindow        = 0x08000000
 )
+
+var procAllowSetForegroundWindow = syscall.NewLazyDLL("user32.dll").NewProc("AllowSetForegroundWindow")
+
+func allowSetForegroundWindow() {
+	// ASFW_ANY (-1) lets the detached helper / relaunched window take focus
+	// after Gotta quits.
+	_, _, _ = procAllowSetForegroundWindow.Call(^uintptr(0))
+}
 
 // DetectInstallMode inspects exePath's directory to identify whether Gotta was
 // installed via the -with-hc installer, standalone installer, or portable exe.
@@ -168,6 +174,10 @@ func canWriteDir(dir string) bool {
 }
 
 func launchInstallerHelper(exePath, installerPath, workDir, version string) error {
+	return launchInstallerHelperForPID(os.Getpid(), exePath, installerPath, workDir, version)
+}
+
+func launchInstallerHelperForPID(waitPID int, exePath, installerPath, workDir, version string) error {
 	absExe, err := filepath.Abs(exePath)
 	if err != nil {
 		return err
@@ -176,10 +186,19 @@ func launchInstallerHelper(exePath, installerPath, workDir, version string) erro
 	if err != nil {
 		return err
 	}
+	absWork, err := filepath.Abs(workDir)
+	if err != nil {
+		return err
+	}
 	installDir := filepath.Dir(absExe)
 	silent := "0"
 	if canWriteDir(installDir) {
 		silent = "1"
+	}
+
+	scriptPath := filepath.Join(absWork, "update.ps1")
+	if err := os.WriteFile(scriptPath, []byte(installerHelperScript()), 0o600); err != nil {
+		return fmt.Errorf("write update helper script: %w", err)
 	}
 
 	psExe := "powershell.exe"
@@ -190,27 +209,41 @@ func launchInstallerHelper(exePath, installerPath, workDir, version string) erro
 		}
 	}
 
-	encoded := encodePowerShellUTF16LE(installerHelperScript())
+	allowSetForegroundWindow()
+
+	// Run from %TEMP% so the helper holds no directory handle on installDir
+	// or workDir while updating or cleaning up. Avoid DETACHED_PROCESS (which
+	// makes PowerShell 5.1 exit silently with code 0) and avoid
+	// `-WindowStyle Hidden -EncodedCommand` (which triggers Windows Defender
+	// Cloud Protection stalls/blocks from unsigned binaries); HideWindow +
+	// CREATE_NO_WINDOW keeps the console completely hidden while reading the
+	// helper script file directly.
 	cmd := exec.Command(psExe,
 		"-NoProfile",
 		"-NonInteractive",
-		"-WindowStyle", "Hidden",
-		"-EncodedCommand", encoded,
+		"-ExecutionPolicy", "Bypass",
+		"-Command", "& ([scriptblock]::Create([IO.File]::ReadAllText($env:GOTTA_UPD_SCRIPT)))",
 	)
+	cmd.Dir = os.TempDir()
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow:    true,
-		CreationFlags: createNewProcessGroup | detachedProcess,
+		CreationFlags: createNewProcessGroup | createNoWindow,
 	}
 	cmd.Env = append(os.Environ(),
-		"GOTTA_UPD_PID="+strconv.Itoa(os.Getpid()),
+		"GOTTA_UPD_PID="+strconv.Itoa(waitPID),
 		"GOTTA_UPD_INSTALLER="+absInst,
 		"GOTTA_UPD_DIR="+installDir,
 		"GOTTA_UPD_EXE="+absExe,
-		"GOTTA_UPD_WORKDIR="+workDir,
+		"GOTTA_UPD_WORKDIR="+absWork,
+		"GOTTA_UPD_SCRIPT="+scriptPath,
 		"GOTTA_UPD_VERSION="+version,
 		"GOTTA_UPD_SILENT="+silent,
 	)
-	return cmd.Start()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	_ = cmd.Process.Release()
+	return nil
 }
 
 func installerHelperScript() string {
@@ -227,6 +260,16 @@ $log = Join-Path $work 'update.log'
 function Write-Log([string]$message) {
   Add-Content -LiteralPath $log -Value ((Get-Date -Format o) + ' ' + $message) -Encoding UTF8
 }
+function Start-Relaunch {
+  if (-not $skipRelaunch -and $exe -and (Test-Path -LiteralPath $exe)) {
+    $wd = if ($dir) { $dir } else { Split-Path -Parent $exe }
+    if ($wd) {
+      Start-Process -FilePath $exe -WorkingDirectory $wd -WindowStyle Normal | Out-Null
+    } else {
+      Start-Process -FilePath $exe -WindowStyle Normal | Out-Null
+    }
+  }
+}
 $installed = $false
 try {
   Write-Log ('starting update to ' + $expected + ' using ' + $inst)
@@ -240,6 +283,7 @@ try {
   $start = @{FilePath = $inst; Wait = $true; PassThru = $true}
   if ($silent -and $dir) {
     $start.ArgumentList = "/S /D=$dir"
+    $start.WindowStyle = 'Hidden'
   }
   Write-Log ('running installer for ' + $dir)
   $process = Start-Process @start
@@ -262,9 +306,7 @@ try {
 } catch {
   Write-Log ('update failed: ' + $_.Exception.Message)
   if (-not $skipRelaunch) {
-    if ($exe -and (Test-Path -LiteralPath $exe)) {
-      Start-Process -FilePath $exe | Out-Null
-    }
+    Start-Relaunch
     Add-Type -AssemblyName PresentationFramework
     [System.Windows.MessageBox]::Show(
       ('Gotta update failed.' + [Environment]::NewLine + [Environment]::NewLine + $_.Exception.Message + [Environment]::NewLine + [Environment]::NewLine + 'Log: ' + $log),
@@ -274,22 +316,10 @@ try {
   }
 }
 if ($installed) {
-  if (-not $skipRelaunch -and $exe) {
-    Start-Process -FilePath $exe | Out-Null
-  }
+  Start-Relaunch
   if ($work -and (Test-Path -LiteralPath $work)) {
-    Remove-Item -LiteralPath $work -Recurse -Force
+    Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
   }
 }
 `
-}
-
-func encodePowerShellUTF16LE(script string) string {
-	u := utf16.Encode([]rune(script))
-	raw := make([]byte, len(u)*2)
-	for i, v := range u {
-		raw[2*i] = byte(v)
-		raw[2*i+1] = byte(v >> 8)
-	}
-	return base64.StdEncoding.EncodeToString(raw)
 }
