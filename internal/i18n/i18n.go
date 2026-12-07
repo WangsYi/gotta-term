@@ -158,7 +158,7 @@ var messages = map[string][2]string{
 	"gotta.nav.herdr":                {"HERDR", "HERDR"},
 	"gotta.nav.ssh":                  {"SSH", "SSH"},
 	"gotta.nav.counts":               {"{0} spaces · {1} tabs · {2} panes", "{0} 个空间 · {1} 个标签 · {2} 个窗格"},
-	"gotta.nav.connections":          {"CONNECTIONS", "连接"},
+	"gotta.nav.connections":          {"HERDR CORES", "HERDR 连接"},
 	"gotta.nav.workspaces":           {"WORKSPACES", "工作区"},
 	"gotta.nav.badge_editor":         {"editor", "编辑"},
 	"gotta.nav.badge_local":          {"local", "本机"},

@@ -55,6 +55,18 @@ func DefaultBin() string {
 	return binName()
 }
 
+// ErrServerStopped reports that a NoAutoStart connection found the target
+// herdr-core server stopped and refused to start it.
+var ErrServerStopped = errors.New("hc server is not running")
+
+// IsServerStopped reports whether err indicates the target hc server is stopped.
+func IsServerStopped(err error) bool {
+	if err == nil {
+		return false
+	}
+	return errors.Is(err, ErrServerStopped) || strings.Contains(strings.ToLower(err.Error()), "hc server is not running")
+}
+
 // Options describe how to reach a core.
 type Options struct {
 	// Bin is the local hc; "" means DefaultBin.
@@ -73,6 +85,10 @@ type Options struct {
 	Wsl string
 	// Session picks a named hc session ("" is the default one).
 	Session string
+	// NoAutoStart refuses to start a stopped target server when connecting
+	// (returning ErrServerStopped instead). Background auto-reconnect uses
+	// this so stopping hc externally stays stopped.
+	NoAutoStart bool
 }
 
 // Conn is one live connection to a core: the `hc connect` child, its
@@ -174,6 +190,10 @@ func sessionArg(args []string) string {
 // ssh stdin, falling back to `server restart` when a crashed core left a
 // stale socket, and waiting briefly until `server status` reports ready).
 func FarHCLine(args []string) string {
+	return farHCLine(args, true)
+}
+
+func farHCLine(args []string, autoStart bool) string {
 	parts := []string{"hc"}
 	for _, a := range args {
 		parts = append(parts, shellQuote(a))
@@ -186,7 +206,15 @@ func FarHCLine(args []string) string {
 		sessFlag = ` --session ` + qs
 	}
 	statusCmd := `hc server status` + sessFlag + ` </dev/null >/dev/null 2>&1`
-	startCmd := `(hc server start` + sessFlag + ` </dev/null >/dev/null 2>&1 || hc server restart` + sessFlag + ` </dev/null >/dev/null 2>&1)`
+	startOrFail := `if command -v hc >/dev/null 2>&1 && ! ` + statusCmd + `; then ` +
+		`echo "hc server is not running" >&2; exit 1; fi; `
+	if autoStart {
+		startCmd := `(hc server start` + sessFlag + ` </dev/null >/dev/null 2>&1 || hc server restart` + sessFlag + ` </dev/null >/dev/null 2>&1)`
+		startOrFail = `if command -v hc >/dev/null 2>&1 && ! ` + statusCmd + `; then ` +
+			startCmd + `; ` +
+			`_i=0; while [ "$_i" -lt 25 ] && ! ` + statusCmd + `; do _i=$((_i+1)); sleep 0.2 2>/dev/null || sleep 1; done; ` +
+			`fi; `
+	}
 	// cd first: a shell we start over wsl.exe inherits this app's folder,
 	// and a core started there opens every new terminal in it.
 	return `cd "$HOME" 2>/dev/null; ` +
@@ -196,10 +224,7 @@ func FarHCLine(args []string) string {
 		// banner crashes it at startup (a 7.6.x zh-Hans layout bug) would
 		// die before its prompt in every terminal the core opens.
 		`export POWERSHELL_UPDATECHECK=Off; ` +
-		`if command -v hc >/dev/null 2>&1 && ! ` + statusCmd + `; then ` +
-		startCmd + `; ` +
-		`_i=0; while [ "$_i" -lt 25 ] && ! ` + statusCmd + `; do _i=$((_i+1)); sleep 0.2 2>/dev/null || sleep 1; done; ` +
-		`fi; ` +
+		startOrFail +
 		`exec ` + strings.Join(parts, " ")
 }
 
@@ -207,7 +232,7 @@ func FarHCLine(args []string) string {
 // or one on another machine reached over ssh or wsl. The remote hcs
 // are whatever those machines have; ours is not involved there.
 func hcConnectCmd(opts Options, args []string) *exec.Cmd {
-	line := FarHCLine(args)
+	line := farHCLine(args, !opts.NoAutoStart)
 	switch {
 	case opts.Wsl != "":
 		cmd := exec.Command("wsl.exe", "-d", opts.Wsl, "sh", "-c", line)
@@ -304,6 +329,29 @@ func (t *tailWriter) String() string {
 	return strings.TrimSpace(t.buf.String())
 }
 
+func runLocalHCSub(ctx context.Context, opts Options, bin string, timeout time.Duration, sub ...string) error {
+	if opts.Session != "" {
+		sub = append(sub, "--session", opts.Session)
+	}
+	rctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	cmd := exec.CommandContext(rctx, bin, sub...)
+	hideWindow(cmd)
+	if home, err := os.UserHomeDir(); err == nil {
+		cmd.Dir = home
+	}
+	env := append(os.Environ(), "POWERSHELL_UPDATECHECK=Off")
+	if opts.Session != "" {
+		env = append(env, "HC_SESSION="+opts.Session)
+	}
+	cmd.Env = env
+	return cmd.Run()
+}
+
+func localServerRunning(ctx context.Context, opts Options, bin string) bool {
+	return runLocalHCSub(ctx, opts, bin, 5*time.Second, "server", "status") == nil
+}
+
 // ensureLocalServer starts a stopped local hc server when a direct local
 // handshake fails, mirroring FarHCLine's guard for remote/WSL hops.
 func ensureLocalServer(ctx context.Context, opts Options) bool {
@@ -316,22 +364,7 @@ func ensureLocalServer(ctx context.Context, opts Options) bool {
 	}
 	ensureLocalConPTY(bin)
 	run := func(sub ...string) error {
-		if opts.Session != "" {
-			sub = append(sub, "--session", opts.Session)
-		}
-		rctx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		defer cancel()
-		cmd := exec.CommandContext(rctx, bin, sub...)
-		hideWindow(cmd)
-		if home, err := os.UserHomeDir(); err == nil {
-			cmd.Dir = home
-		}
-		env := append(os.Environ(), "POWERSHELL_UPDATECHECK=Off")
-		if opts.Session != "" {
-			env = append(env, "HC_SESSION="+opts.Session)
-		}
-		cmd.Env = env
-		return cmd.Run()
+		return runLocalHCSub(ctx, opts, bin, 8*time.Second, sub...)
 	}
 	if run("server", "status") == nil {
 		return false // already running — the failure was elsewhere
@@ -402,20 +435,27 @@ func compactStderr(s string) string {
 // Connect starts a core connection and completes the handshake: plain
 // JSON-RPC until hello says framed, framed from then on.
 func Connect(ctx context.Context, opts Options) (*Conn, error) {
-	if opts.Wsl == "" && opts.Via == "" && ctx.Err() == nil {
+	directLocal := opts.Wsl == "" && opts.Via == ""
+	if directLocal && ctx.Err() == nil {
 		bin := opts.Bin
 		if bin == "" {
 			bin = DefaultBin()
 		}
-		ensureLocalConPTY(bin)
-		healLocalServerIfRedirectionTrust(ctx, opts, bin)
+		if opts.NoAutoStart {
+			if !localServerRunning(ctx, opts, bin) {
+				return nil, ErrServerStopped
+			}
+		} else {
+			ensureLocalConPTY(bin)
+			healLocalServerIfRedirectionTrust(ctx, opts, bin)
+		}
 	}
 	args := []string{"connect"}
 	if opts.Session != "" {
 		args = append(args, "--session", opts.Session)
 	}
 	c, started, err := connectOnce(ctx, opts, args)
-	if err != nil && started && opts.Wsl == "" && opts.Via == "" && ctx.Err() == nil {
+	if err != nil && started && directLocal && !opts.NoAutoStart && ctx.Err() == nil {
 		if ensureLocalServer(ctx, opts) {
 			if c2, _, err2 := connectOnce(ctx, opts, args); err2 == nil {
 				c, err = c2, nil

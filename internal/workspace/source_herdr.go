@@ -1742,6 +1742,20 @@ func (w *Workspace) hasPaneForSource(sourceKey string) bool {
 	return false
 }
 
+func (w *Workspace) hasHeldForSource(sourceKey string) bool {
+	if sourceKey == "" {
+		return false
+	}
+	for _, ts := range w.held {
+		for _, k := range tabSourceKeys(ts.Root) {
+			if k == sourceKey {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // unmountedSourceTerms lists live terminals reported by src that are not
 // currently mounted in any leaf of this workspace.
 func (w *Workspace) unmountedSourceTerms(src *herdrSource) []hc.Terminal {

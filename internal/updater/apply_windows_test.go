@@ -84,9 +84,12 @@ func TestInstallerHelperScriptContents(t *testing.T) {
 	script := installerHelperScript()
 	for _, want := range []string{
 		`$start.ArgumentList = "/S /D=$dir"`,
+		`WaitForExit(50)`,
 		`$process.ExitCode -ne 0`,
 		`VersionInfo.ProductVersion`,
 		`GOTTA_UPD_VERSION`,
+		`GOTTA_UPD_LANG`,
+		`GOTTA_UPD_LOG_COPY`,
 		`update.log`,
 		`Start-Relaunch`,
 	} {
@@ -194,6 +197,8 @@ func TestLaunchInstallerHelperRunsAndCleansWorkDir(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	appData := t.TempDir()
+	t.Setenv("APPDATA", appData)
 	t.Setenv("GOTTA_UPD_SKIP_RELAUNCH", "1")
 	if err := launchInstallerHelperForPID(0, targetExe, stub, workDir, expectedVer); err != nil {
 		t.Fatalf("launchInstallerHelperForPID: %v", err)
@@ -214,6 +219,9 @@ func TestLaunchInstallerHelperRunsAndCleansWorkDir(t *testing.T) {
 		logData, _ := os.ReadFile(filepath.Join(workDir, "update.log"))
 		t.Fatalf("helper did not finish and clean %s within timeout (stat err=%v)\nlog:\n%s",
 			workDir, err, logData)
+	}
+	if b, err := os.ReadFile(filepath.Join(appData, "gotta", "last-update.log")); err != nil || !strings.Contains(string(b), "update installed successfully") {
+		t.Fatalf("last-update.log missing success entry (err=%v): %s", err, b)
 	}
 
 	if _, err := os.Stat(targetExe); err != nil {
@@ -247,6 +255,7 @@ func TestLaunchInstallerHelperLogsFailureWhenInstallerFails(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	t.Setenv("APPDATA", t.TempDir())
 	t.Setenv("GOTTA_UPD_SKIP_RELAUNCH", "1")
 	if err := launchInstallerHelperForPID(0, targetExe, stub, workDir, "9.9.9"); err != nil {
 		t.Fatalf("launchInstallerHelperForPID: %v", err)

@@ -12,6 +12,9 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"gotta/internal/config"
+	"gotta/internal/i18n"
 )
 
 const (
@@ -229,6 +232,11 @@ func launchInstallerHelperForPID(waitPID int, exePath, installerPath, workDir, v
 		HideWindow:    true,
 		CreationFlags: createNewProcessGroup | createNoWindow,
 	}
+	logCopy := ""
+	if cfgDir, err := config.Dir(); err == nil {
+		logCopy = filepath.Join(cfgDir, "last-update.log")
+	}
+
 	cmd.Env = append(os.Environ(),
 		"GOTTA_UPD_PID="+strconv.Itoa(waitPID),
 		"GOTTA_UPD_INSTALLER="+absInst,
@@ -238,6 +246,8 @@ func launchInstallerHelperForPID(waitPID int, exePath, installerPath, workDir, v
 		"GOTTA_UPD_SCRIPT="+scriptPath,
 		"GOTTA_UPD_VERSION="+version,
 		"GOTTA_UPD_SILENT="+silent,
+		"GOTTA_UPD_LANG="+i18n.Current(),
+		"GOTTA_UPD_LOG_COPY="+logCopy,
 	)
 	if err := cmd.Start(); err != nil {
 		return err
@@ -256,9 +266,68 @@ $work = $env:GOTTA_UPD_WORKDIR
 $expected = $env:GOTTA_UPD_VERSION
 $silent = $env:GOTTA_UPD_SILENT -eq '1'
 $skipRelaunch = $env:GOTTA_UPD_SKIP_RELAUNCH -eq '1'
+$lang = $env:GOTTA_UPD_LANG
+$logCopy = $env:GOTTA_UPD_LOG_COPY
 $log = Join-Path $work 'update.log'
 function Write-Log([string]$message) {
   Add-Content -LiteralPath $log -Value ((Get-Date -Format o) + ' ' + $message) -Encoding UTF8
+}
+function Save-LogCopy {
+  if ($logCopy -and (Test-Path -LiteralPath $log)) {
+    Copy-Item -LiteralPath $log -Destination $logCopy -Force -ErrorAction SilentlyContinue
+  }
+}
+$script:updForm = $null
+function Show-Progress {
+  if ($skipRelaunch) { return }
+  try {
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    $f = New-Object System.Windows.Forms.Form
+    $f.Text = 'Gotta'
+    $f.Size = New-Object System.Drawing.Size(380, 104)
+    $f.StartPosition = 'CenterScreen'
+    $f.FormBorderStyle = 'FixedDialog'
+    $f.ControlBox = $false
+    $f.TopMost = $true
+    $f.ShowInTaskbar = $true
+    $lbl = New-Object System.Windows.Forms.Label
+    $lbl.Location = New-Object System.Drawing.Point(16, 16)
+    $lbl.Size = New-Object System.Drawing.Size(344, 22)
+    $verLabel = if ($expected) { ' v' + $expected.TrimStart('v') } else { '' }
+    if ($lang -like 'zh*') {
+      $lbl.Text = '正在安装 Gotta' + $verLabel + '，完成后将自动重启…'
+    } else {
+      $lbl.Text = 'Installing Gotta' + $verLabel + ', restarting automatically…'
+    }
+    $bar = New-Object System.Windows.Forms.ProgressBar
+    $bar.Location = New-Object System.Drawing.Point(16, 44)
+    $bar.Size = New-Object System.Drawing.Size(334, 16)
+    $bar.Style = 'Marquee'
+    $bar.MarqueeAnimationSpeed = 25
+    $f.Controls.Add($lbl)
+    $f.Controls.Add($bar)
+    $f.Show()
+    $f.Refresh()
+    [System.Windows.Forms.Application]::DoEvents()
+    $script:updForm = $f
+  } catch {}
+}
+function Pump-UI {
+  try {
+    if ($script:updForm -and -not $script:updForm.IsDisposed) {
+      [System.Windows.Forms.Application]::DoEvents()
+    }
+  } catch {}
+}
+function Close-Progress {
+  try {
+    if ($script:updForm -and -not $script:updForm.IsDisposed) {
+      $script:updForm.Close()
+      $script:updForm.Dispose()
+    }
+  } catch {}
+  $script:updForm = $null
 }
 function Start-Relaunch {
   if (-not $skipRelaunch -and $exe -and (Test-Path -LiteralPath $exe)) {
@@ -273,20 +342,26 @@ function Start-Relaunch {
 $installed = $false
 try {
   Write-Log ('starting update to ' + $expected + ' using ' + $inst)
+  Show-Progress
   for ($i = 0; $i -lt 300; $i++) {
     if ($pidToWait -le 0 -or -not (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue)) { break }
+    Pump-UI
     Start-Sleep -Milliseconds 100
   }
   if (-not (Test-Path -LiteralPath $inst)) {
     throw ('downloaded installer is missing: ' + $inst)
   }
-  $start = @{FilePath = $inst; Wait = $true; PassThru = $true}
+  $start = @{FilePath = $inst; PassThru = $true}
   if ($silent -and $dir) {
     $start.ArgumentList = "/S /D=$dir"
     $start.WindowStyle = 'Hidden'
   }
   Write-Log ('running installer for ' + $dir)
   $process = Start-Process @start
+  $null = $process.Handle
+  while (-not $process.WaitForExit(50)) {
+    Pump-UI
+  }
   if ($process.ExitCode -ne 0) {
     throw ('installer exited with code ' + $process.ExitCode)
   }
@@ -305,6 +380,8 @@ try {
   Write-Log ('update installed successfully; version ' + $actual)
 } catch {
   Write-Log ('update failed: ' + $_.Exception.Message)
+  Close-Progress
+  Save-LogCopy
   if (-not $skipRelaunch) {
     Start-Relaunch
     Add-Type -AssemblyName PresentationFramework
@@ -316,7 +393,10 @@ try {
   }
 }
 if ($installed) {
+  Save-LogCopy
   Start-Relaunch
+  if (-not $skipRelaunch) { Start-Sleep -Milliseconds 150 }
+  Close-Progress
   if ($work -and (Test-Path -LiteralPath $work)) {
     Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
   }

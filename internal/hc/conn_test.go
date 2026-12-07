@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -251,5 +252,32 @@ func TestCloseFailsPendingCall(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("pending call did not return after the connection closed")
+	}
+}
+
+func TestFarHCLineNoAutoStart(t *testing.T) {
+	line := farHCLine([]string{"connect", "--session", "it's a test"}, false)
+	for _, want := range []string{
+		"hc server status --session 'it'\\''s a test' </dev/null >/dev/null 2>&1",
+		`echo "hc server is not running" >&2; exit 1`,
+		"exec hc connect --session 'it'\\''s a test'",
+	} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("farHCLine(autoStart=false) missing %q in:\n%s", want, line)
+		}
+	}
+	for _, forbid := range []string{"hc server start", "hc server restart"} {
+		if strings.Contains(line, forbid) {
+			t.Fatalf("farHCLine(autoStart=false) must not contain %q in:\n%s", forbid, line)
+		}
+	}
+	if !IsServerStopped(ErrServerStopped) {
+		t.Fatal("IsServerStopped(ErrServerStopped) = false, want true")
+	}
+	if !IsServerStopped(fmt.Errorf("EOF (hc server is not running)")) {
+		t.Fatal("IsServerStopped(wrapped message) = false, want true")
+	}
+	if IsServerStopped(errors.New("connection timeout")) {
+		t.Fatal("IsServerStopped(timeout) = true, want false")
 	}
 }

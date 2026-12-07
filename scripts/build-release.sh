@@ -64,21 +64,70 @@ setup_makensis_shim() {
 	if [ -z "$real_makensis" ]; then
 		return 1
 	fi
+	py_exe=$(python3 -c 'import sys; print(sys.executable)')
 	if command -v cygpath >/dev/null 2>&1; then
 		real_win=$(cygpath -w "$real_makensis")
+		py_win=$(cygpath -w "$py_exe")
 	else
 		real_win=$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$real_makensis")
+		py_win=$(python3 -c 'import os,sys; print(os.path.abspath(sys.argv[1]))' "$py_exe")
 	fi
 	mkdir -p "$shim_dir"
-	python3 - "$shim_dir/makensis.cmd" "$real_win" <<'EOF'
+	cat <<'EOF' > "$shim_dir/patch_nsi.py"
+import os
+import re
 import sys
-path, exe = sys.argv[1], sys.argv[2]
+
+nsi_path = None
+for arg in sys.argv[1:]:
+    if arg.lower().endswith(".nsi"):
+        nsi_path = arg
+        break
+
+if not nsi_path:
+    sys.exit(0)
+
+if not os.path.isfile(nsi_path):
+    print(f"patch_nsi.py: missing .nsi file: {nsi_path}", file=sys.stderr)
+    sys.exit(1)
+
+with open(nsi_path, "r", encoding="utf-8-sig", newline="") as f:
+    text = f.read()
+
+fn_matches = list(re.finditer(r"(?ms)^Function CloseApp\r?\n.*?^FunctionEnd\r?$", text))
+if len(fn_matches) != 1:
+    print(f"patch_nsi.py: expected 1 Function CloseApp block in {nsi_path}, found {len(fn_matches)}", file=sys.stderr)
+    sys.exit(1)
+
+m = fn_matches[0]
+block = m.group(0)
+old = "$$_.ExecutablePath -and $$_.ProcessId -ne $$PID -and $$_.ProcessId -ne $$installer -and $$_.ExecutablePath.StartsWith($$dir, [StringComparison]::OrdinalIgnoreCase)"
+new = (
+    old
+    + " -and $$_.Name -notlike 'hc.exe*'"
+    + " -and -not $$_.ExecutablePath.StartsWith($$dir + 'conpty\\', [StringComparison]::OrdinalIgnoreCase)"
+)
+count = block.count(old)
+if count != 1:
+    print(f"patch_nsi.py: expected 1 CloseApp filter match in {nsi_path}, got {count}", file=sys.stderr)
+    sys.exit(1)
+
+patched_block = block.replace(old, new, 1)
+patched = text[:m.start()] + patched_block + text[m.end():]
+with open(nsi_path, "w", encoding="utf-8-sig", newline="") as f:
+    f.write(patched)
+EOF
+	python3 - "$shim_dir/makensis.cmd" "$real_win" "$py_win" <<'EOF'
+import sys
+path, exe, py = sys.argv[1], sys.argv[2], sys.argv[3]
 content = (
     "@echo off\r\n"
     "if \"%~1\"==\"-VERSION\" (\r\n"
     f"  \"{exe}\" %*\r\n"
     "  exit /b %ERRORLEVEL%\r\n"
     ")\r\n"
+    f"\"{py}\" \"%~dp0patch_nsi.py\" %*\r\n"
+    "if errorlevel 1 exit /b %ERRORLEVEL%\r\n"
     "echo used>\"%~dp0used\"\r\n"
     f"\"{exe}\" -DMUI_FINISHPAGE_SHOWREADME_NOTCHECKED %*\r\n"
 )

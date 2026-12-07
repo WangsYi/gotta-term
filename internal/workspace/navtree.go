@@ -348,12 +348,22 @@ func (w *Workspace) navConnectionRow(c *ui.Context, u *ui.Theme, tint ui.Color, 
 						TextColor(tint).SingleLine()
 				})
 			}
-			if st.hover && status == SourceOnline {
-				navAction(c, u, "+", i18n.T("gotta.conn.new_remote_tab", src.Name()), func() {
-					w.newHerdrTab(src)
-				})
-				navActionIcon(c, u, icons.PanelRight, i18n.T("gotta.conn.split_remote", src.Name()), func() {
-					_ = w.SplitHerdrNew(DirH, src.Key())
+			if st.hover {
+				switch status {
+				case SourceOnline:
+					navAction(c, u, "+", i18n.T("gotta.conn.new_remote_tab", src.Name()), func() {
+						w.newHerdrTab(src)
+					})
+					navActionIcon(c, u, icons.PanelRight, i18n.T("gotta.conn.split_remote", src.Name()), func() {
+						_ = w.SplitHerdrNew(DirH, src.Key())
+					})
+				case SourceOffline:
+					navAction(c, u, "↻", i18n.T("gotta.outline.reconnect"), func() {
+						w.hcDialSourceWith(src.opts, src.Name(), "", false)
+					})
+				}
+				navAction(c, u, "×", i18n.T("gotta.conn.disconnect"), func() {
+					w.disconnectSource(src)
 				})
 			}
 		},

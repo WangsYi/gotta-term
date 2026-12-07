@@ -797,3 +797,132 @@ func TestCreateUserSpaceOpensDefaultTab(t *testing.T) {
 		t.Fatalf("curSpace = %+v, want unbound Workspace-First space dev", w.curSpace())
 	}
 }
+
+func TestAutoReconnectNoAutoStartDropsStoppedUnusedSource(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	stubBundled(t, "", "")
+	stubDeploy(t, false, nil)
+
+	oldDelays := hcAutoReconnectDelays
+	hcAutoReconnectDelays = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond}
+	t.Cleanup(func() { hcAutoReconnectDelays = oldDelays })
+
+	oldDial, oldBridge := hcDial, hcBridgePane
+	t.Cleanup(func() { hcDial, hcBridgePane = oldDial, oldBridge })
+	hcBridgePane = func(ws *Workspace, opts hc.Options, addr string, cols, rows int) (PaneContent, error) {
+		return fakeSourcePane(ws, addr), nil
+	}
+
+	c1 := &hc.Conn{
+		KillFunc: func(context.Context, string) error { return nil },
+		RmFunc:   func(context.Context, string) error { return nil },
+	}
+	t.Cleanup(func() { _ = c1.Close() })
+	sub1 := &fakeHC{terms: []hc.Terminal{{Address: "t1", State: "live"}}}
+
+	var dialCount atomic.Int32
+	var reconnectNoAutoStart atomic.Bool
+	hcDial = func(ctx context.Context, opts hc.Options) (*hc.Conn, hcSource, error) {
+		if dialCount.Add(1) == 1 {
+			return c1, sub1, nil
+		}
+		reconnectNoAutoStart.Store(opts.NoAutoStart)
+		return nil, nil, hc.ErrServerStopped
+	}
+
+	opts := hc.Options{Via: "dgx-head"}
+	w.hcDialSource(opts, "dgx-head")
+	untilReal(t, "dgx-head initial connect", func() bool {
+		w.drainWork()
+		return dialCount.Load() >= 1 && len(w.Tabs) >= 2
+	})
+
+	// Close the only remote tab so dgx-head has no mounted panes or held tabs.
+	w.CloseTab(1)
+	if w.hasPaneForSource("dgx-head") {
+		t.Fatal("expected no mounted pane for dgx-head after CloseTab")
+	}
+
+	_ = c1.Close()
+	untilReal(t, "auto-reconnect drops stopped unused source", func() bool {
+		w.drainWork()
+		return dialCount.Load() >= 2 && w.srcs.get("dgx-head") == nil
+	})
+	time.Sleep(40 * time.Millisecond)
+	w.drainWork()
+
+	if !reconnectNoAutoStart.Load() {
+		t.Fatal("background auto-reconnect did not set Options.NoAutoStart")
+	}
+	if dialCount.Load() != 2 {
+		t.Fatalf("dialCount = %d, want 2 (stopped server should not retry)", dialCount.Load())
+	}
+	if w.srcs.get("dgx-head") != nil {
+		t.Fatal("stopped unused source was not dropped from w.srcs")
+	}
+	if w.srcErr != "" {
+		t.Fatalf("w.srcErr = %q, want empty after dropping unused stopped source", w.srcErr)
+	}
+}
+
+func TestAutoReconnectNoAutoStartKeepsOfflineWhenPaneMounted(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	stubBundled(t, "", "")
+	stubDeploy(t, false, nil)
+
+	oldDelays := hcAutoReconnectDelays
+	hcAutoReconnectDelays = []time.Duration{10 * time.Millisecond, 20 * time.Millisecond}
+	t.Cleanup(func() { hcAutoReconnectDelays = oldDelays })
+
+	oldDial, oldBridge := hcDial, hcBridgePane
+	t.Cleanup(func() { hcDial, hcBridgePane = oldDial, oldBridge })
+	hcBridgePane = func(ws *Workspace, opts hc.Options, addr string, cols, rows int) (PaneContent, error) {
+		return fakeSourcePane(ws, addr), nil
+	}
+
+	c1 := &hc.Conn{}
+	t.Cleanup(func() { _ = c1.Close() })
+	sub1 := &fakeHC{terms: []hc.Terminal{{Address: "t1", State: "live"}}}
+
+	var dialCount atomic.Int32
+	var reconnectNoAutoStart atomic.Bool
+	hcDial = func(ctx context.Context, opts hc.Options) (*hc.Conn, hcSource, error) {
+		if dialCount.Add(1) == 1 {
+			return c1, sub1, nil
+		}
+		reconnectNoAutoStart.Store(opts.NoAutoStart)
+		return nil, nil, errors.New("EOF (hc server is not running)")
+	}
+
+	opts := hc.Options{Via: "dgx-head"}
+	w.hcDialSource(opts, "dgx-head")
+	untilReal(t, "dgx-head initial connect with mounted tab", func() bool {
+		w.drainWork()
+		return dialCount.Load() >= 1 && w.hasPaneForSource("dgx-head")
+	})
+
+	src, _ := w.srcs.get("dgx-head").(*herdrSource)
+	if src == nil {
+		t.Fatal("missing source dgx-head")
+	}
+
+	_ = c1.Close()
+	untilReal(t, "auto-reconnect stops retrying when pane mounted", func() bool {
+		w.drainWork()
+		return dialCount.Load() >= 2 && strings.Contains(w.srcErr, "hc server is not running")
+	})
+	time.Sleep(40 * time.Millisecond)
+	w.drainWork()
+
+	if !reconnectNoAutoStart.Load() {
+		t.Fatal("background auto-reconnect did not set Options.NoAutoStart")
+	}
+	if dialCount.Load() != 2 {
+		t.Fatalf("dialCount = %d, want 2 (stopped server must not keep retrying)", dialCount.Load())
+	}
+	if w.srcs.get("dgx-head") != src || src.Status() != SourceOffline {
+		t.Fatalf("expected source to stay SourceOffline with mounted pane; got src=%v status=%v", w.srcs.get("dgx-head"), src.Status())
+	}
+}

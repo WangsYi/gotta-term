@@ -588,13 +588,13 @@ func (w *Workspace) hcWireSource(src *herdrSource) {
 	w.triggerAgentPoll()
 }
 
-func (w *Workspace) scheduleHCReconnect(src *herdrSource) {
+func (w *Workspace) scheduleHCReconnect(src *herdrSource) bool {
 	if w.sourcesClosed || src == nil || src.isClosed() {
-		return
+		return false
 	}
 	d, ok := src.nextAutoDelay(hcAutoReconnectDelays)
 	if !ok {
-		return
+		return false
 	}
 	time.AfterFunc(d, func() {
 		w.post(func() {
@@ -604,6 +604,7 @@ func (w *Workspace) scheduleHCReconnect(src *herdrSource) {
 			w.hcDialSourceWith(src.opts, src.Name(), "", true)
 		})
 	})
+	return true
 }
 
 // reconcileSourcePanes inspects dead panes belonging to src once the source
@@ -2129,6 +2130,9 @@ func (w *Workspace) hcDialSourceWith(opts hc.Options, label, targetSpace string,
 	w.hcResolveThenOrCancel(opts, func(bin string) {
 		dial := opts
 		dial.Bin = bin
+		if auto {
+			dial.NoAutoStart = true
+		}
 		go func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 			defer cancel()
@@ -2170,8 +2174,14 @@ func (w *Workspace) hcDialSourceWith(opts hc.Options, label, targetSpace string,
 						if _, hop := hc.HopOf(opts); hop {
 							w.hcDeployOffer(hcConnOf(opts, label), err)
 						}
+					} else if hc.IsServerStopped(err) {
+						if !w.hasPaneForSource(src.Key()) && !w.hasHeldForSource(src.Key()) {
+							w.disconnectSource(src)
+						}
 					} else {
-						w.scheduleHCReconnect(src)
+						if !w.scheduleHCReconnect(src) && !w.hasPaneForSource(src.Key()) && !w.hasHeldForSource(src.Key()) {
+							w.disconnectSource(src)
+						}
 					}
 					return
 				}
