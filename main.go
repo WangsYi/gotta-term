@@ -220,6 +220,9 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "--herdr-info" {
 		os.Exit(herdr.RunInfoCLI(os.Args[2:]))
 	}
+	if hc.RelaunchCleanViaShell() {
+		os.Exit(0)
+	}
 	initRuntimeVersion()
 	go updater.CleanupLeftovers()
 	go hc.CleanupManagedLeftovers()

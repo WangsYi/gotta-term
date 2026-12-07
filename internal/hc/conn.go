@@ -402,6 +402,14 @@ func compactStderr(s string) string {
 // Connect starts a core connection and completes the handshake: plain
 // JSON-RPC until hello says framed, framed from then on.
 func Connect(ctx context.Context, opts Options) (*Conn, error) {
+	if opts.Wsl == "" && opts.Via == "" && ctx.Err() == nil {
+		bin := opts.Bin
+		if bin == "" {
+			bin = DefaultBin()
+		}
+		ensureLocalConPTY(bin)
+		healLocalServerIfRedirectionTrust(ctx, opts, bin)
+	}
 	args := []string{"connect"}
 	if opts.Session != "" {
 		args = append(args, "--session", opts.Session)

@@ -130,7 +130,7 @@ type Session struct {
 	// KeyHook intercepts key presses on session terminals before default handling.
 	KeyHook func(mods ui.Modifiers, key ui.Key) bool
 	// OnCopyHook runs after the terminal copies text to the clipboard.
-	OnCopyHook func()
+	OnCopyHook func(terminal.CopySource)
 }
 
 // PasteDest is where clipboard files materialize for a session's shell:
@@ -395,9 +395,9 @@ func (s *Session) makeInitLocked() bool {
 		OnKey: func(mods ui.Modifiers, key ui.Key) bool {
 			return s.KeyHook != nil && s.KeyHook(mods, key)
 		},
-		OnCopy: func(string, terminal.CopySource) {
+		OnCopy: func(_ string, by terminal.CopySource) {
 			if s.OnCopyHook != nil {
-				s.OnCopyHook()
+				s.OnCopyHook(by)
 			}
 		},
 		ClipboardRead: terminal.ClipboardAsk,
@@ -622,9 +622,9 @@ func (s *Session) Submit(cmd string) *Block {
 		OnKey: func(mods ui.Modifiers, key ui.Key) bool {
 			return s.KeyHook != nil && s.KeyHook(mods, key)
 		},
-		OnCopy: func(string, terminal.CopySource) {
+		OnCopy: func(_ string, by terminal.CopySource) {
 			if s.OnCopyHook != nil {
-				s.OnCopyHook()
+				s.OnCopyHook(by)
 			}
 		},
 		ClipboardRead: terminal.ClipboardAsk,

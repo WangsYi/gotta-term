@@ -86,17 +86,20 @@ type Pane struct {
 	histItems []history.Entry
 	histIdx   int
 
-	complOpen     bool
-	compl         *complete.Result
-	complIdx      int           // -1: menu open, nothing picked — Enter submits the typed text
-	complSeq      int           // stale-result guard for completions-while-typing
-	complCh       chan complMsg // background completion results
-	hasTermSel    bool
-	selDown       bool
-	selDownX      float32
-	selDownY      float32
-	selClicks     int
-	lastKeyRepeat bool
+	complOpen         bool
+	compl             *complete.Result
+	complIdx          int           // -1: menu open, nothing picked — Enter submits the typed text
+	complSeq          int           // stale-result guard for completions-while-typing
+	complCh           chan complMsg // background completion results
+	hasTermSel        bool
+	selDown           bool
+	selDownX          float32
+	selDownY          float32
+	selDragX          float32
+	selDragY          float32
+	selClicks         int
+	lastKeyRepeat     bool
+	lastCopyClearsSel bool
 
 	// OnOpenLink handles Ctrl+click on a printed file path; the
 	// workspace opens it in the editor.
@@ -166,10 +169,13 @@ func NewOn(sess *session.Session, th *theme.Theme) (*Pane, error) {
 	})
 	sess.PasteHook = p.onPaste
 	sess.KeyHook = p.onTermKey
-	sess.OnCopyHook = func() {
-		if p.hasTermSel {
-			p.hasTermSel = false
-			p.invalidate()
+	sess.OnCopyHook = func(by terminal.CopySource) {
+		if by == terminal.CopyUser && p.lastCopyClearsSel {
+			p.lastCopyClearsSel = false
+			if p.hasTermSel {
+				p.hasTermSel = false
+				p.invalidate()
+			}
 		}
 	}
 	sess.SetOnDone(func(b *session.Block) {
@@ -536,6 +542,28 @@ func (p *Pane) paneMenu(m *ui.Menu) {
 // overlay carrying the pane actions.
 func (p *Pane) termView(c *ui.Context, it *terminal.Terminal) ui.Element {
 	tv := terminal.View(c, it)
+	// Track Dragged()/DragEnded() in addition to ObserveInput: ObserveInput
+	// never receives InputPointerMove, and misses InputPointerUp whenever a
+	// large drag selection releases outside tv's bounds.
+	dx, dy, held := tv.Dragged()
+	_, _, dragEnded := tv.DragEnded()
+	if held {
+		p.selDown = true
+		p.selDragX += dx
+		p.selDragY += dy
+		if math.Hypot(float64(p.selDragX), float64(p.selDragY)) > 4 {
+			p.hasTermSel = true
+		}
+	} else {
+		if dragEnded && math.Hypot(float64(p.selDragX), float64(p.selDragY)) > 4 {
+			p.hasTermSel = true
+		}
+		if p.selDown {
+			p.selDown = false
+			p.selDragX, p.selDragY = 0, 0
+			p.released()
+		}
+	}
 	tv.ObserveInput(p.observeTermInput)
 	tv.Children(func() {
 		ov := ui.Box(c).Fill()
@@ -552,22 +580,44 @@ func (p *Pane) observeTermInput(ev ui.InputEvent) {
 	switch ev.Kind {
 	case ui.InputKeyDown:
 		p.lastKeyRepeat = ev.Repeat
+		p.lastCopyClearsSel = ev.Mods == ui.Ctrl && ev.Key == ui.KeyC
+		switch {
+		case (ev.Mods == ui.Ctrl|ui.Shift || ev.Mods == ui.Super) && ev.Key == ui.KeyA:
+			if !p.hasTermSel {
+				p.hasTermSel = true
+				p.invalidate()
+			}
+		case (ev.Mods == ui.Ctrl|ui.Shift || ev.Mods == ui.Super) && ev.Key == ui.KeyK:
+			if (p.Sess == nil || !p.Sess.Alt()) && p.hasTermSel {
+				p.hasTermSel = false
+				p.invalidate()
+			}
+		case ev.Mods == 0:
+			switch ev.Key {
+			case ui.KeyEnter, ui.KeyBackspace, ui.KeyDelete, ui.KeyEscape, ui.KeyTab,
+				ui.KeyUp, ui.KeyDown, ui.KeyLeft, ui.KeyRight:
+				if p.hasTermSel {
+					p.hasTermSel = false
+					p.invalidate()
+				}
+			}
+		}
 	case ui.InputText:
-		p.hasTermSel = false
+		p.lastCopyClearsSel = false
+		if p.hasTermSel {
+			p.hasTermSel = false
+			p.invalidate()
+		}
 	case ui.InputPointerDown:
+		p.lastCopyClearsSel = false
 		if ev.Button == 0 {
 			p.selDown = true
 			p.selDownX, p.selDownY = ev.X, ev.Y
+			p.selDragX, p.selDragY = 0, 0
 			p.selClicks = ev.Clicks
-			p.hasTermSel = ev.Clicks >= 2
+			extend := ev.Mods&ui.Shift != 0 && p.hasTermSel
+			p.hasTermSel = ev.Clicks >= 2 || extend
 			p.pressed()
-		}
-	case ui.InputPointerMove:
-		if p.selDown {
-			dx, dy := ev.X-p.selDownX, ev.Y-p.selDownY
-			if math.Hypot(float64(dx), float64(dy)) > 4 {
-				p.hasTermSel = true
-			}
 		}
 	case ui.InputPointerUp:
 		if ev.Button == 0 {
@@ -576,10 +626,12 @@ func (p *Pane) observeTermInput(ev ui.InputEvent) {
 			hadSel := p.hasTermSel
 			if wasDown {
 				dx, dy := ev.X-p.selDownX, ev.Y-p.selDownY
-				if p.selClicks >= 2 || math.Hypot(float64(dx), float64(dy)) > 4 {
+				if p.selClicks >= 2 || math.Hypot(float64(dx), float64(dy)) > 4 ||
+					math.Hypot(float64(p.selDragX), float64(p.selDragY)) > 4 {
 					p.hasTermSel = true
 				}
 			}
+			p.selDragX, p.selDragY = 0, 0
 			if p.hasTermSel != hadSel || (!p.hasTermSel && wasDown) {
 				p.invalidate()
 			}
