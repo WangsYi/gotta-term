@@ -123,6 +123,7 @@ if [ ! -f "$shim_dir/used" ]; then
 fi
 
 cp "build/.tmp-base/windows-amd64/gotta.exe" build/release/gotta.exe
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 "$GO" build -ldflags="-s -w" -o build/release/gotta-cli.exe ./cmd/gotta-cli
 cp "build/.tmp-base/windows-amd64/gotta-setup-$VERSION-amd64.exe" \
 	"build/release/gotta-setup-$VERSION-amd64.exe"
 
@@ -132,6 +133,7 @@ ls -la build/release/
 	cd build/release
 	sha256sum \
 		"gotta-setup-$VERSION-amd64.exe" \
-		"gotta.exe" > SHA256SUMS.txt
+		"gotta.exe" \
+		"gotta-cli.exe" > SHA256SUMS.txt
 	cat SHA256SUMS.txt
 )

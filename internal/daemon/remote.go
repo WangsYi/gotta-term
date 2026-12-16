@@ -18,7 +18,7 @@ import (
 // and tunnel to a remote host's gotta-daemon over a shared SSH transport.
 type SSHRunner interface {
 	Exec(script string, timeout time.Duration) ([]byte, error)
-	WriteFile(path string, data []byte) error
+	Write(path string, data []byte) error
 	DialTCP(ctx context.Context, addr string) (net.Conn, error)
 }
 
@@ -82,7 +82,7 @@ func ConnectSSH(ctx context.Context, sshCli SSHRunner, opts RemoteOptions) (*Cli
 		remoteHome := strings.TrimSpace(string(homeRaw))
 		tmpPath := strings.TrimRight(remoteHome, "/") + "/" + tmpRemote
 		finalPath := strings.TrimRight(remoteHome, "/") + "/.local/bin/gotta-daemon"
-		if werr := sshCli.WriteFile(tmpPath, data); werr != nil {
+		if werr := sshCli.Write(tmpPath, data); werr != nil {
 			return nil, fmt.Errorf("daemon: upload gotta-daemon to %s: %w", host, werr)
 		}
 		installCmd := fmt.Sprintf(`chmod 0755 %s && mv -f %s %s`, shQuote(tmpPath), shQuote(tmpPath), shQuote(finalPath))

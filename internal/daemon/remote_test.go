@@ -16,7 +16,7 @@ func (f *fakeSSHRunner) Exec(script string, _ time.Duration) ([]byte, error) {
 	return nil, nil
 }
 
-func (f *fakeSSHRunner) WriteFile(string, []byte) error {
+func (f *fakeSSHRunner) Write(string, []byte) error {
 	return nil
 }
 

@@ -18,6 +18,7 @@ import (
 	_ "github.com/egoist/mygo/locales/zh-Hans" // MyGo's own menus/dialogs in Chinese
 	"github.com/egoist/mygo/ui"
 
+	"gotta/internal/cli"
 	"gotta/internal/config"
 	"gotta/internal/daemon"
 	"gotta/internal/fonts"
@@ -203,6 +204,10 @@ func main() {
 	initRuntimeVersion()
 	if maybeRunDaemon(os.Args[1:]) {
 		return
+	}
+	if len(os.Args) > 1 && cli.IsCLICommand(os.Args[1]) {
+		cli.AttachConsoleIfCLI()
+		os.Exit(cli.Run(context.Background(), os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 	}
 	go updater.CleanupLeftovers()
 	fonts.Register()
