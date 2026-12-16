@@ -77,8 +77,10 @@ type Values struct {
 	EditorTabSize         int     `key:"code.editor.tab_size"`
 	EditorSoftWrap        bool    `key:"code.editor.soft_wrap"`
 	EditorLineNumbers     bool    `key:"code.editor.line_numbers"`
-	// ExplorerAutoSync makes the project explorer follow the focused
-	// pane; off (default) the tree stays where the user put it.
+	// ExplorerFollowPinned pins the project explorer to its current root
+	// instead of following the focused project; off (default) means auto-follow.
+	ExplorerFollowPinned bool `key:"explorer.follow_pinned"`
+	// ExplorerAutoSync legacy key retained for schema compatibility.
 	ExplorerAutoSync bool `key:"explorer.auto_sync"`
 	// GitFollowPinned pins the git panel to its current repo instead
 	// of following the focused pane; off (default) means auto-follow.
@@ -393,6 +395,7 @@ func applyParsed(v *Values, m map[string]string) {
 	n("code.editor.tab_size", &v.EditorTabSize)
 	b("code.editor.soft_wrap", &v.EditorSoftWrap)
 	b("code.editor.line_numbers", &v.EditorLineNumbers)
+	b("explorer.follow_pinned", &v.ExplorerFollowPinned)
 	b("explorer.auto_sync", &v.ExplorerAutoSync)
 	b("git.follow_pinned", &v.GitFollowPinned)
 	b("mux.tmux", &v.MuxTmux)
@@ -504,6 +507,7 @@ func (s *Store) marshal() string {
 	w("", "soft_wrap", strconv.FormatBool(v.EditorSoftWrap))
 	w("", "line_numbers", strconv.FormatBool(v.EditorLineNumbers))
 	b.WriteString("\n[explorer]\n")
+	w("", "follow_pinned", strconv.FormatBool(v.ExplorerFollowPinned))
 	w("", "auto_sync", strconv.FormatBool(v.ExplorerAutoSync))
 	b.WriteString("\n[git]\n")
 	w("", "follow_pinned", strconv.FormatBool(v.GitFollowPinned))

@@ -332,6 +332,7 @@ func TestExplorerRefreshMenu(t *testing.T) {
 	w.ToggleExplorer()
 	tt.Advance(300 * time.Millisecond)
 	e := w.explorerFor()
+	e.SetAuto(false)
 	e.newTree(vfs.Local, dir)
 	waitFor(t, tt, func() bool {
 		e.tree.Drain()
@@ -399,6 +400,7 @@ func TestExplorerRootPicker(t *testing.T) {
 	w.ToggleExplorer()
 	tt.Advance(300 * time.Millisecond)
 	e := w.explorerFor()
+	e.SetAuto(false)
 	e.newTree(vfs.Local, t.TempDir())
 	waitFor(t, tt, func() bool {
 		e.tree.Drain()

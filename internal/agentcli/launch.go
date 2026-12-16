@@ -7,9 +7,12 @@ import (
 
 // LaunchOptions controls how an external coding-agent CLI invocation is built.
 type LaunchOptions struct {
-	Yolo      bool     `json:"yolo,omitempty"`
-	Prompt    string   `json:"prompt,omitempty"`
-	ExtraArgs []string `json:"extra_args,omitempty"`
+	Yolo            bool     `json:"yolo,omitempty"`
+	Prompt          string   `json:"prompt,omitempty"`
+	ResumeSessionID string   `json:"resume_session_id,omitempty"`
+	ContinueLatest  bool     `json:"continue_latest,omitempty"`
+	Model           string   `json:"model,omitempty"`
+	ExtraArgs       []string `json:"extra_args,omitempty"`
 }
 
 // BuildCommand returns the argv slice for executing preset via daemon.CreatePane
@@ -21,6 +24,31 @@ func BuildCommand(preset Preset, resolvedPath string, opts LaunchOptions) []stri
 	}
 	argv := []string{exe}
 	argv = append(argv, preset.DefaultArgs...)
+	if rid := strings.TrimSpace(opts.ResumeSessionID); rid != "" {
+		switch preset.ID {
+		case "claude":
+			argv = append(argv, "--resume", rid)
+		case "codex":
+			argv = append(argv, "resume", rid)
+		case "pi":
+			argv = append(argv, "--session", rid)
+		case "gemini":
+			argv = append(argv, "--resume", rid)
+		}
+	} else if opts.ContinueLatest {
+		switch preset.ID {
+		case "claude", "pi", "opencode":
+			argv = append(argv, "--continue")
+		case "codex":
+			argv = append(argv, "resume", "--last")
+		}
+	}
+	if m := strings.TrimSpace(opts.Model); m != "" {
+		switch preset.ID {
+		case "claude", "codex", "pi", "gemini", "opencode", "agy":
+			argv = append(argv, "--model", m)
+		}
+	}
 	if opts.Yolo {
 		argv = append(argv, preset.YoloArgs...)
 	}

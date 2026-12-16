@@ -77,6 +77,63 @@ func (d *piDriver) Cancel(ctx context.Context) error {
 	})
 }
 
+func (d *piDriver) SetYolo(enabled bool) {
+	d.mu.Lock()
+	d.opts.Yolo = enabled
+	d.mu.Unlock()
+}
+
+func (d *piDriver) SetModel(_ context.Context, model string) error {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return nil
+	}
+	prov, mid, hasSlash := strings.Cut(model, "/")
+	if !hasSlash {
+		mid = model
+		prov = ""
+	}
+	payload := map[string]any{
+		"id":      fmt.Sprintf("m-%d", d.nextID.Add(1)),
+		"type":    "set_model",
+		"modelId": mid,
+	}
+	if prov != "" {
+		payload["provider"] = prov
+	}
+	if err := d.wr.writeJSON(payload); err != nil {
+		return err
+	}
+	d.emit(Event{Kind: "model", Model: model})
+	return nil
+}
+
+func (d *piDriver) SetThinking(_ context.Context, level string) error {
+	level = strings.TrimSpace(level)
+	if level == "" {
+		return nil
+	}
+	return d.wr.writeJSON(map[string]any{
+		"id":    fmt.Sprintf("t-%d", d.nextID.Add(1)),
+		"type":  "set_thinking_level",
+		"level": level,
+	})
+}
+
+func (d *piDriver) Compact(_ context.Context) error {
+	return d.wr.writeJSON(map[string]any{
+		"id":   fmt.Sprintf("cmp-%d", d.nextID.Add(1)),
+		"type": "compact",
+	})
+}
+
+func (d *piDriver) ClearSession(_ context.Context) error {
+	return d.wr.writeJSON(map[string]any{
+		"id":   fmt.Sprintf("ns-%d", d.nextID.Add(1)),
+		"type": "new_session",
+	})
+}
+
 func (d *piDriver) Close() error {
 	d.mu.Lock()
 	d.closed = true
@@ -144,6 +201,10 @@ func (d *piDriver) readLoop() {
 				if delta := strVal(ame, "delta"); delta != "" {
 					d.emit(Event{Kind: "thought_delta", Text: delta})
 				}
+			case "image":
+				if ib := imageFromMap(ame); ib != nil {
+					d.emit(Event{Kind: "image", Image: ib})
+				}
 			}
 
 		case "tool_execution_start":
@@ -199,7 +260,10 @@ func (d *piDriver) readLoop() {
 			reqID := strVal(m, "id")
 			title := strVal(m, "title", "message")
 			if method == "confirm" || method == "select" {
-				if d.opts.Yolo {
+				d.mu.Lock()
+				yolo := d.opts.Yolo
+				d.mu.Unlock()
+				if yolo {
 					_ = d.wr.writeJSON(map[string]any{
 						"type":      "extension_ui_response",
 						"id":        reqID,

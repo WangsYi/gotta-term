@@ -1,0 +1,193 @@
+package agentproto
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"testing"
+	"time"
+
+	"gotta/internal/agentcli"
+)
+
+func TestHistoryStoreAndLocalJSONLDiscovery(t *testing.T) {
+	home := t.TempDir()
+	projCwd := filepath.Join(home, "proj-alpha")
+
+	// Seed Claude JSONL session
+	clDir := filepath.Join(home, ".claude", "projects", "proj-alpha")
+	if err := os.MkdirAll(clDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	clFile := filepath.Join(clDir, "cl-sess-101.jsonl")
+	_ = os.WriteFile(clFile, []byte(`{"type":"user","sessionId":"cl-sess-101","cwd":`+jsonQuote(projCwd)+`,"message":{"role":"user","content":"Fix login redirect bug"}}`+"\n"), 0o644)
+
+	// Seed Pi JSONL session
+	piDir := filepath.Join(home, ".pi", "agent", "sessions", "2026-12-16")
+	if err := os.MkdirAll(piDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	piFile := filepath.Join(piDir, "pi-sess-202.jsonl")
+	_ = os.WriteFile(piFile, []byte(`{"type":"session","id":"pi-sess-202","cwd":`+jsonQuote(projCwd)+`}
+{"type":"message","message":{"role":"user","content":"Refactor websocket transport"}}
+`), 0o644)
+
+	// Seed Codex JSONL session
+	cxDir := filepath.Join(home, ".codex", "sessions", "2026", "12")
+	if err := os.MkdirAll(cxDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cxFile := filepath.Join(cxDir, "rollout-cx-303.jsonl")
+	_ = os.WriteFile(cxFile, []byte(`{"type":"session_meta","payload":{"id":"cx-303","cwd":`+jsonQuote(projCwd)+`}}
+{"type":"event_msg","payload":{"type":"user_message","message":"Add unit tests for storage"}}
+`), 0o644)
+
+	hs := NewHistoryStore(filepath.Join(t.TempDir(), "agent-sessions.json"))
+	hs.Record(SavedSession{
+		AgentID:   "agy",
+		SessionID: "acp-demo-99",
+		TargetID:  "local",
+		Cwd:       projCwd,
+		Title:     "Manual recorded session",
+		UpdatedAt: time.Now(),
+	})
+
+	clList := hs.listWithHome("claude", "local", projCwd, home, 10)
+	if len(clList) != 1 || clList[0].SessionID != "cl-sess-101" || clList[0].Title != "Fix login redirect bug" {
+		t.Fatalf("claude discovered = %+v", clList)
+	}
+	piList := hs.listWithHome("pi", "local", projCwd, home, 10)
+	if len(piList) != 1 || piList[0].SessionID != "pi-sess-202" || piList[0].ResumeToken() != piFile {
+		t.Fatalf("pi discovered = %+v", piList)
+	}
+	cxList := hs.listWithHome("codex", "local", projCwd, home, 10)
+	if len(cxList) != 1 || cxList[0].SessionID != "cx-303" || cxList[0].Title != "Add unit tests for storage" {
+		t.Fatalf("codex discovered = %+v", cxList)
+	}
+	allList := hs.listWithHome("", "local", projCwd, home, 10)
+	if len(allList) != 4 {
+		t.Fatalf("all discovered = %d, want 4", len(allList))
+	}
+}
+
+func TestACPResumeModelAndCommands(t *testing.T) {
+	pp := NewPipePair()
+	preset, _ := agentcli.FindPreset("agy")
+
+	loadedID := make(chan string, 1)
+	modelSet := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(pp.ServerReader)
+		wr := &lineWriter{w: pp.ServerWriter}
+		for sc.Scan() {
+			var req rpcEnvelope
+			if json.Unmarshal(sc.Bytes(), &req) != nil {
+				continue
+			}
+			switch req.Method {
+			case "initialize":
+				_ = wr.writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"protocolVersion": 1},
+				})
+			case "session/load":
+				var p struct {
+					SessionID string `json:"sessionId"`
+				}
+				_ = json.Unmarshal(req.Params, &p)
+				loadedID <- p.SessionID
+				_ = wr.writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"sessionId": p.SessionID},
+				})
+				_ = wr.writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": p.SessionID,
+						"update": map[string]any{
+							"sessionUpdate": "available_commands_update",
+							"availableCommands": []map[string]any{
+								{"name": "review", "description": "Review workspace diff"},
+							},
+						},
+					},
+				})
+			case "session/set_model":
+				var p struct {
+					ModelID string `json:"modelId"`
+				}
+				_ = json.Unmarshal(req.Params, &p)
+				modelSet <- p.ModelID
+				_ = wr.writeJSON(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{}})
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	sess, err := NewSessionWithTransport(ctx, pp.Client, SessionOpts{
+		Agent:           preset,
+		Cwd:             `E:\work\warp-go`,
+		ResumeSessionID: "prev-acp-42",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	if got := <-loadedID; got != "prev-acp-42" {
+		t.Fatalf("session/load sessionId = %q, want prev-acp-42", got)
+	}
+
+	if err := sess.SetModel(ctx, "gemini-2.5-pro"); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-modelSet; got != "gemini-2.5-pro" {
+		t.Fatalf("set_model = %q, want gemini-2.5-pro", got)
+	}
+
+	snap := waitSnap(t, sess, func(s Snapshot) bool { return len(s.AvailableCommands) > 0 }, "available_commands_update")
+	if snap.AvailableCommands[0].Name != "review" {
+		t.Fatalf("commands = %+v, want review", snap.AvailableCommands)
+	}
+}
+
+func TestBuildStructuredCommandResumeFlags(t *testing.T) {
+	cl, _ := agentcli.FindPreset("claude")
+	argv := BuildStructuredCommand(SessionOpts{
+		Agent:           cl,
+		BinaryPath:      "claude",
+		ResumeSessionID: "cl-123",
+		Model:           "sonnet",
+		Yolo:            true,
+	})
+	for _, want := range []string{"--resume", "cl-123", "--model", "sonnet", "--dangerously-skip-permissions"} {
+		if !slices.Contains(argv, want) {
+			t.Fatalf("claude structured argv missing %q: %v", want, argv)
+		}
+	}
+
+	pi, _ := agentcli.FindPreset("pi")
+	piArgv := BuildStructuredCommand(SessionOpts{
+		Agent:          pi,
+		BinaryPath:     "pi",
+		ContinueLatest: true,
+		ThinkingLevel:  "high",
+	})
+	for _, want := range []string{"--continue", "--thinking", "high"} {
+		if !slices.Contains(piArgv, want) {
+			t.Fatalf("pi structured argv missing %q: %v", want, piArgv)
+		}
+	}
+}
+
+func jsonQuote(s string) string {
+	b, _ := json.Marshal(s)
+	return string(b)
+}

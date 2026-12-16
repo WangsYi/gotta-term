@@ -710,16 +710,20 @@ func (w *Workspace) SpawnDaemonTab(host, label, sh, cwd string, cmd []string) {
 // LaunchAgentRequest configures launching a coding agent or interactive shell
 // across Local, WSL, or SSH environments.
 type LaunchAgentRequest struct {
-	TargetID    string // "local", "wsl:<distro>", "ssh:<host>"
-	AgentID     string // "" = plain shell, else agentcli preset ID
-	BinaryPath  string // optional resolved path from probe
-	Cwd         string
-	Label       string
-	Prompt      string
-	Yolo        bool
-	Placement   string    // "replace", "tab", "split-right", "split-below"
-	ReplaceTab  *Tab      // when Placement == "replace", target tab holding ReplaceNode
-	ReplaceNode *PaneNode // when Placement == "replace", leaf to morph in-place
+	TargetID        string // "local", "wsl:<distro>", "ssh:<host>"
+	AgentID         string // "" = plain shell, else agentcli preset ID
+	BinaryPath      string // optional resolved path from probe
+	Cwd             string
+	Label           string
+	Prompt          string
+	Yolo            bool
+	ResumeSessionID string
+	ContinueLatest  bool
+	Model           string
+	ThinkingLevel   string
+	Placement       string    // "replace", "tab", "split-right", "split-below"
+	ReplaceTab      *Tab      // when Placement == "replace", target tab holding ReplaceNode
+	ReplaceNode     *PaneNode // when Placement == "replace", leaf to morph in-place
 }
 
 // LaunchAgent starts the requested agent (or plain shell when AgentID=="") on
@@ -750,8 +754,11 @@ func (w *Workspace) LaunchAgent(req LaunchAgentRequest) {
 			bin = det.Path
 		}
 		argv = agentcli.BuildCommand(preset, bin, agentcli.LaunchOptions{
-			Yolo:   req.Yolo,
-			Prompt: req.Prompt,
+			Yolo:            req.Yolo,
+			Prompt:          req.Prompt,
+			ResumeSessionID: req.ResumeSessionID,
+			ContinueLatest:  req.ContinueLatest,
+			Model:           req.Model,
 		})
 	}
 

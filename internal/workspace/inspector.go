@@ -36,7 +36,7 @@ func (w *Workspace) rightInspectorHeader(c *ui.Context, u *ui.Theme) {
 		gitCount = len(g.st.Changes)
 	}
 	swarmCnt := w.ensureSwarmMgr().ActiveWorkerCount()
-	ui.Row(c).Height(paneHeaderHeight).FillWidth().Padding(0, 8, 0, 10).Gap(4).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).Height(paneHeaderHeight).FillWidth().Padding(0, 6, 0, 6).Gap(2).AlignItems(ui.Center).Children(func() {
 		w.inspectorTab(c, u, icons.FolderOpen, i18n.T("gotta.inspector.files"), rightFiles, 0)
 		w.inspectorTab(c, u, icons.GitBranch, i18n.T("gotta.inspector.git"), rightGit, gitCount)
 		w.inspectorTab(c, u, icons.ListTree, i18n.T("gotta.inspector.swarm"), rightSwarm, swarmCnt)
@@ -65,7 +65,7 @@ func (w *Workspace) inspectorTab(c *ui.Context, u *ui.Theme, icon *ui.SVG, label
 		col = u.Text
 		weight = 600
 	}
-	btn := ui.Column(c).Height(paneHeaderHeight).Padding(0, 8).Justify(ui.Center).Cursor(ui.CursorPointer)
+	btn := ui.Column(c).Height(paneHeaderHeight).Padding(0, 6).Justify(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
 	hov := btn.Hovered()
 	if !active && hov {
 		col = u.Text
@@ -75,13 +75,13 @@ func (w *Workspace) inspectorTab(c *ui.Context, u *ui.Theme, icon *ui.SVG, label
 		w.rightOpen = true
 		w.changed()
 	}).Children(func() {
-		ui.Row(c).Grow(1).Gap(6).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Grow(1).Gap(4).AlignItems(ui.Center).Children(func() {
 			icCol := col
 			if active {
 				icCol = u.Accent
 			}
-			ui.Icon(c, icon).Size(13, 13).TextColor(icCol)
-			ui.Text(c, label).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(weight).TextColor(col).SingleLine()
+			ui.Icon(c, icon).Size(13, 13).TextColor(icCol).Shrink(0)
+			ui.Text(c, label).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(weight).TextColor(col).SingleLine().Shrink(0)
 			if badge > 0 {
 				ui.Row(c).Padding(1, 5).Radius(8).Background(theme.PillActive(u)).Children(func() {
 					ui.Text(c, fmt.Sprintf("%d", badge)).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(u.Accent).SingleLine()

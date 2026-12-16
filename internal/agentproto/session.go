@@ -43,13 +43,16 @@ func NewSessionWithTransport(ctx context.Context, tr Transport, opts SessionOpts
 		driver:  drv,
 		toolIdx: map[string]int{},
 		snap: Snapshot{
-			AgentID:   opts.Agent.ID,
-			AgentName: opts.Agent.Name,
-			Protocol:  drv.Name(),
-			TargetID:  opts.TargetID,
-			Cwd:       opts.Cwd,
-			State:     StateStarting,
-			StartedAt: time.Now(),
+			AgentID:       opts.Agent.ID,
+			AgentName:     opts.Agent.Name,
+			Protocol:      drv.Name(),
+			TargetID:      opts.TargetID,
+			Cwd:           opts.Cwd,
+			State:         StateStarting,
+			Yolo:          opts.Yolo,
+			ThinkingLevel: opts.ThinkingLevel,
+			Usage:         Usage{Model: opts.Model},
+			StartedAt:     time.Now(),
 		},
 	}
 	if s.snap.TargetID == "" {
@@ -88,6 +91,12 @@ func (s *Session) Snapshot() Snapshot {
 	defer s.mu.Unlock()
 	cp := s.snap
 	cp.Entries = append([]Entry(nil), s.snap.Entries...)
+	for i := range cp.Entries {
+		if len(cp.Entries[i].Images) > 0 {
+			cp.Entries[i].Images = append([]ImageBlock(nil), cp.Entries[i].Images...)
+		}
+	}
+	cp.AvailableCommands = append([]SlashCommand(nil), s.snap.AvailableCommands...)
 	if s.snap.PendingApproval != nil {
 		pa := *s.snap.PendingApproval
 		pa.Options = append([]ApprovalOption(nil), pa.Options...)
@@ -118,7 +127,24 @@ func (s *Session) SendPrompt(ctx context.Context, text string) error {
 	s.snap.TurnStartedAt = time.Now()
 	s.snap.Err = ""
 	drv := s.driver
+	sid := s.snap.SessionID
+	agID := s.snap.AgentID
+	tgt := s.snap.TargetID
+	cwd := s.snap.Cwd
+	mdl := s.snap.Usage.Model
+	isFirstPrompt := len(s.snap.Entries) == 1
 	s.mu.Unlock()
+	if sid != "" && isFirstPrompt {
+		DefaultHistory().Record(SavedSession{
+			AgentID:   agID,
+			SessionID: sid,
+			TargetID:  tgt,
+			Cwd:       cwd,
+			Title:     extractTextPreview(text, 64),
+			Model:     mdl,
+			Source:    "gotta",
+		})
+	}
 	s.notifyChange()
 	if ctx == nil {
 		ctx = context.Background()
@@ -167,6 +193,107 @@ func (s *Session) markApprovalResolvedLocked(approvalID, chosenLabel string, all
 			s.snap.State = StateDone
 		}
 	}
+}
+
+// SetYolo toggles auto-approval of permissions for this session.
+func (s *Session) SetYolo(enabled bool) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.snap.Yolo = enabled
+	drv := s.driver
+	s.mu.Unlock()
+	if cd, ok := drv.(CommandDriver); ok {
+		cd.SetYolo(enabled)
+	}
+	s.notifyChange()
+}
+
+// SetModel updates the active model via the underlying structured driver.
+func (s *Session) SetModel(ctx context.Context, model string) error {
+	if s == nil || strings.TrimSpace(model) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	s.snap.Usage.Model = strings.TrimSpace(model)
+	drv := s.driver
+	s.mu.Unlock()
+	s.notifyChange()
+	if cd, ok := drv.(CommandDriver); ok {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return cd.SetModel(ctx, strings.TrimSpace(model))
+	}
+	return nil
+}
+
+// SetThinking updates reasoning/thinking depth (off|low|medium|high).
+func (s *Session) SetThinking(ctx context.Context, level string) error {
+	if s == nil || strings.TrimSpace(level) == "" {
+		return nil
+	}
+	s.mu.Lock()
+	s.snap.ThinkingLevel = strings.TrimSpace(level)
+	drv := s.driver
+	s.mu.Unlock()
+	s.notifyChange()
+	if cd, ok := drv.(CommandDriver); ok {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return cd.SetThinking(ctx, strings.TrimSpace(level))
+	}
+	return nil
+}
+
+// Compact triggers context compaction on drivers that support it (Pi/Claude/Codex/ACP).
+func (s *Session) Compact(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	drv := s.driver
+	s.seq++
+	s.snap.Entries = append(s.snap.Entries, Entry{
+		ID:        fmt.Sprintf("sys-%d", s.seq),
+		Kind:      EntrySystem,
+		Timestamp: time.Now(),
+		Text:      "Context compaction requested (/compact)",
+	})
+	s.mu.Unlock()
+	s.notifyChange()
+	if cd, ok := drv.(CommandDriver); ok {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return cd.Compact(ctx)
+	}
+	return nil
+}
+
+// Clear resets the conversation inside the active structured session.
+func (s *Session) Clear(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	drv := s.driver
+	s.snap.Entries = nil
+	s.snap.PendingApproval = nil
+	s.toolIdx = map[string]int{}
+	s.snap.State = StateIdle
+	s.snap.Activity = ""
+	s.mu.Unlock()
+	s.notifyChange()
+	if cd, ok := drv.(CommandDriver); ok {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		return cd.ClearSession(ctx)
+	}
+	return nil
 }
 
 // Cancel interrupts the active agent turn.
@@ -252,9 +379,38 @@ func (s *Session) notifyChange() {
 func (s *Session) applyEvent(ev Event) {
 	s.mu.Lock()
 	var fireExits []func()
+	var recordSess *SavedSession
 	switch ev.Kind {
 	case "session_id":
 		s.snap.SessionID = ev.SessionID
+		if s.driver != nil && ev.SessionID != "" {
+			cp := SavedSession{
+				AgentID:   s.snap.AgentID,
+				SessionID: ev.SessionID,
+				TargetID:  s.snap.TargetID,
+				Cwd:       s.snap.Cwd,
+				Model:     s.snap.Usage.Model,
+				Source:    "gotta",
+			}
+			recordSess = &cp
+		}
+	case "commands":
+		s.snap.AvailableCommands = append([]SlashCommand(nil), ev.Commands...)
+	case "image":
+		if ev.Image != nil {
+			n := len(s.snap.Entries)
+			if n > 0 && s.snap.Entries[n-1].Kind == EntryAssistant {
+				s.snap.Entries[n-1].Images = append(s.snap.Entries[n-1].Images, *ev.Image)
+			} else {
+				s.seq++
+				s.snap.Entries = append(s.snap.Entries, Entry{
+					ID:        fmt.Sprintf("img-%d", s.seq),
+					Kind:      EntryAssistant,
+					Timestamp: time.Now(),
+					Images:    []ImageBlock{*ev.Image},
+				})
+			}
+		}
 	case "model":
 		if ev.Model != "" {
 			s.snap.Usage.Model = ev.Model
@@ -345,6 +501,9 @@ func (s *Session) applyEvent(ev Event) {
 		s.onExit = nil
 	}
 	s.mu.Unlock()
+	if recordSess != nil {
+		DefaultHistory().Record(*recordSess)
+	}
 	s.notifyChange()
 	for _, fn := range fireExits {
 		if fn != nil {

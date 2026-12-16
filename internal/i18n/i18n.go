@@ -672,6 +672,23 @@ var messages = map[string][2]string{
 	"gotta.mcp.imported_count":             {"Imported {0} MCP servers", "已导入 {0} 个外部 MCP 服务器"},
 	"gotta.mcp.none_external":              {"No external MCP servers configured yet. Click Import or add one above.", "暂未配置外部 MCP 服务器，可点击一键导入或在上方添加。"},
 	"gotta.mcp.no_external_found":          {"No Claude/Cursor MCP configs found on this machine", "未在本机检测到 Claude / Cursor 的 MCP 配置文件"},
+	"gotta.composer.resume":                {"Resume", "恢复会话"},
+	"gotta.composer.continue_latest":       {"Continue latest session", "继续最近会话"},
+	"gotta.composer.no_sessions":           {"No saved sessions found for this agent", "暂未发现该代理的历史会话"},
+	"gotta.composer.attach":                {"Attach file / @mention", "引用文件 / @路径"},
+	"gotta.composer.pick_file":             {"Browse local file…", "选择本地文件…"},
+	"gotta.composer.commands":              {"Commands (/)", "斜杠命令 (/)"},
+	"gotta.composer.cmd_compact":           {"Compact conversation context", "压缩上下文以节省 Token"},
+	"gotta.composer.cmd_clear":             {"Clear & start a new turn", "清空会话内容并重新开始"},
+	"gotta.composer.cmd_swarm":             {"Open Multi-Agent Swarm", "打开多代理 Swarm 面板"},
+	"gotta.composer.cmd_cli":               {"Open interactive CLI in right split", "在右侧分屏打开原生 CLI 终端"},
+	"gotta.composer.cmd_resume":            {"Continue latest saved session", "恢复最近一次历史会话"},
+	"gotta.composer.cmd_yolo":              {"Toggle permission bypass (YOLO)", "切换免确认 / YOLO 权限模式"},
+	"gotta.composer.thinking":              {"Think", "思考"},
+	"gotta.composer.model":                 {"Model", "模型"},
+	"gotta.composer.yolo_short":            {"YOLO", "YOLO"},
+	"gotta.composer.ask_short":             {"Ask", "确认"},
+	"gotta.composer.copied_id":             {"Session ID copied", "已复制会话 ID"},
 
 	// Gotta's own UI strings (authored; everything above the fold is
 	// the app's message table).

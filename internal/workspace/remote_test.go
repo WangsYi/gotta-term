@@ -64,6 +64,8 @@ func TestExplorerRootMenu(t *testing.T) {
 	tt.Frame()
 	w.OpenFilesDrawer()
 	tt.Advance(300 * time.Millisecond) // let the slide finish
+	w.explorer.SetAuto(false)
+	tt.Frame()
 	// The root label is a chip in the header — clicking it drops the menu.
 	r, ok := tt.Find(w.explorer.fs().Base(w.explorer.root))
 	if !ok {

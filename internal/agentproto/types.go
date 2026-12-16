@@ -51,12 +51,30 @@ type PlanStep struct {
 	Status string `json:"status"` // "pending", "in_progress", "completed", "failed"
 }
 
+// SlashCommand describes one native slash command advertised by the agent or host.
+type SlashCommand struct {
+	Name        string `json:"name"`
+	Description string `json:"description,omitempty"`
+	Hint        string `json:"hint,omitempty"`
+}
+
+// ImageBlock captures an image returned natively by an agent protocol (ACP,
+// Claude Stream-JSON, Pi RPC, Codex App-Server) or inline markdown.
+type ImageBlock struct {
+	Alt        string `json:"alt,omitempty"`
+	MIMEType   string `json:"mime_type,omitempty"`
+	DataBase64 string `json:"data_base64,omitempty"`
+	Path       string `json:"path,omitempty"`
+	URL        string `json:"url,omitempty"`
+}
+
 // Entry is a single timeline item inside a structured agent session.
 type Entry struct {
 	ID          string           `json:"id"`
 	Kind        EntryKind        `json:"kind"`
 	Timestamp   time.Time        `json:"timestamp"`
 	Text        string           `json:"text,omitempty"`
+	Images      []ImageBlock     `json:"images,omitempty"`
 	ToolName    string           `json:"tool_name,omitempty"`
 	ToolKind    string           `json:"tool_kind,omitempty"`
 	ToolStatus  string           `json:"tool_status,omitempty"` // "running", "completed", "failed"
@@ -84,15 +102,18 @@ type Snapshot struct {
 	Protocol        string    `json:"protocol"`
 	TargetID        string    `json:"target_id"`
 	Cwd             string    `json:"cwd"`
-	SessionID       string    `json:"session_id,omitempty"`
-	State           State     `json:"state"`
-	Activity        string    `json:"activity,omitempty"`
-	Usage           Usage     `json:"usage,omitempty"`
-	Entries         []Entry   `json:"entries"`
-	PendingApproval *Entry    `json:"pending_approval,omitempty"`
-	Err             string    `json:"err,omitempty"`
-	StartedAt       time.Time `json:"started_at"`
-	TurnStartedAt   time.Time `json:"turn_started_at,omitempty"`
+	SessionID         string         `json:"session_id,omitempty"`
+	State             State          `json:"state"`
+	Activity          string         `json:"activity,omitempty"`
+	Yolo              bool           `json:"yolo,omitempty"`
+	ThinkingLevel     string         `json:"thinking_level,omitempty"`
+	AvailableCommands []SlashCommand `json:"available_commands,omitempty"`
+	Usage             Usage          `json:"usage,omitempty"`
+	Entries           []Entry        `json:"entries"`
+	PendingApproval   *Entry         `json:"pending_approval,omitempty"`
+	Err               string         `json:"err,omitempty"`
+	StartedAt         time.Time      `json:"started_at"`
+	TurnStartedAt     time.Time      `json:"turn_started_at,omitempty"`
 }
 
 // ActivityOrApproval returns the most urgent concise status line for sidebars
@@ -123,6 +144,10 @@ type SessionOpts struct {
 	Cwd             string
 	Yolo            bool
 	InitialPrompt   string
+	ResumeSessionID string
+	ContinueLatest  bool
+	Model           string
+	ThinkingLevel   string
 	MCPServers      []map[string]any // optional MCP server entries for ACP session/new
 	ClaudeMCPConfig string           // optional temp file path for claude --mcp-config
 	ExtraEnv        []string         // optional KEY=VALUE env pairs (e.g. GOTTA_MCP_URL/TOKEN)
@@ -144,6 +169,8 @@ type Event struct {
 	ApprovalID string
 	Options    []ApprovalOption
 	Usage      *Usage
+	Commands   []SlashCommand
+	Image      *ImageBlock
 	Err        string
 }
 
@@ -158,6 +185,16 @@ type Driver interface {
 	Close() error
 }
 
+// CommandDriver is an optional interface implemented by structured protocol
+// drivers supporting live model, thinking, compaction, session reset, and YOLO toggles.
+type CommandDriver interface {
+	SetYolo(enabled bool)
+	SetModel(ctx context.Context, model string) error
+	SetThinking(ctx context.Context, level string) error
+	Compact(ctx context.Context) error
+	ClearSession(ctx context.Context) error
+}
+
 // BuildStructuredCommand constructs the CLI argv for launching opts.Agent in its
 // structured protocol mode (ACP, Pi RPC, Claude Stream-JSON, Codex App-Server).
 func BuildStructuredCommand(opts SessionOpts) []string {
@@ -167,12 +204,33 @@ func BuildStructuredCommand(opts SessionOpts) []string {
 	}
 	argv := []string{exe}
 	argv = append(argv, opts.Agent.StructuredArgs...)
-	if opts.Agent.StructuredMode == "claude-stream" {
+	switch opts.Agent.StructuredMode {
+	case "claude-stream":
 		if opts.Yolo {
 			argv = append(argv, "--dangerously-skip-permissions")
 		}
+		if rid := strings.TrimSpace(opts.ResumeSessionID); rid != "" {
+			argv = append(argv, "--resume", rid)
+		} else if opts.ContinueLatest {
+			argv = append(argv, "--continue")
+		}
+		if mdl := strings.TrimSpace(opts.Model); mdl != "" {
+			argv = append(argv, "--model", mdl)
+		}
 		if cfg := strings.TrimSpace(opts.ClaudeMCPConfig); cfg != "" {
 			argv = append(argv, "--mcp-config", cfg)
+		}
+	case "pi-rpc":
+		if rid := strings.TrimSpace(opts.ResumeSessionID); rid != "" {
+			argv = append(argv, "--session", rid)
+		} else if opts.ContinueLatest {
+			argv = append(argv, "--continue")
+		}
+		if mdl := strings.TrimSpace(opts.Model); mdl != "" {
+			argv = append(argv, "--model", mdl)
+		}
+		if th := strings.TrimSpace(opts.ThinkingLevel); th != "" {
+			argv = append(argv, "--thinking", th)
 		}
 	}
 	return argv

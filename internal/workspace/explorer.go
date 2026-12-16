@@ -68,7 +68,7 @@ type explorer struct {
 }
 
 func (w *Workspace) newExplorer() *explorer {
-	return &explorer{ws: w, width: 22, auto: settings.Current().Values().ExplorerAutoSync, mtimes: map[string]time.Time{}}
+	return &explorer{ws: w, width: 22, auto: !settings.Current().Values().ExplorerFollowPinned, mtimes: map[string]time.Time{}}
 }
 
 // fs resolves the tree's filesystem (local when none is mounted).
@@ -323,37 +323,107 @@ func (w *Workspace) followFocusedPane(e *explorer) {
 }
 
 func (w *Workspace) followFocusedPaneMode(e *explorer, jump bool) {
-	if tp := w.focusedTerm(); tp != nil {
-		if ih := tp.Sess.InlineSSH(); ih != nil {
-			var cur *vfs.SSHFS
-			if tp.Sess.SSHFS != nil && tp.Sess.SSHFS.Host == ih.Host {
-				cur = tp.Sess.SSHFS
-			}
-			w.autoMountSSHAt(e, ih.Host, ih.Args, tp.Sess.CWD(), cur, jump)
-			return
-		}
-		if tp.Sess.SSHHost != "" {
-			w.autoMountSSHAt(e, tp.Sess.SSHHost, tp.Sess.SSHArgs, tp.Sess.CWD(), tp.Sess.SSHFS, jump)
-			return
-		}
-		if d, ok := strings.CutPrefix(tp.Sess.ShellID(), "wsl:"); ok {
-			w.autoMountWSL(e, tp.Sess, d)
-			return
-		}
-		w.autoLocal(e)
-		return
-	}
-	if ep := w.focusedEditor(); ep != nil {
-		w.autoMountEditor(e, ep)
-		return
-	}
-	// Non-pane leaves (settings…) keep the mounted root — focusing a
-	// settings tab must not snap the tree back to local and force a
-	// reconnect when a remote pane regains focus.
 	if t := w.ActiveTab(); t != nil && t.Focused != nil && t.Focused.Leaf != nil {
+		n := t.Focused
+		switch lp := n.Leaf.(type) {
+		case *AgentSessionPane:
+			w.followTargetAndDir(e, lp.TargetID, lp.CWD(), jump)
+			return
+		case *NewSessionPane:
+			if lp.Cwd != "" && !strings.HasPrefix(lp.TargetID, "ssh:") {
+				w.followTargetAndDir(e, lp.TargetID, lp.Cwd, jump)
+				return
+			}
+		case *SwarmPane:
+			if mgr := w.swarmMgr; mgr != nil {
+				snaps := mgr.ListSnapshots()
+				if cur := lp.currentSwarm(snaps); cur != nil && cur.RepoDir != "" && !strings.HasPrefix(cur.TargetID, "ssh:") {
+					w.followTargetAndDir(e, cur.TargetID, cur.RepoDir, jump)
+					return
+				}
+			}
+		case *termview.Pane:
+			cwd := ""
+			if lp.Sess != nil {
+				if ih := lp.Sess.InlineSSH(); ih != nil {
+					var cur *vfs.SSHFS
+					if lp.Sess.SSHFS != nil && lp.Sess.SSHFS.Host == ih.Host {
+						cur = lp.Sess.SSHFS
+					}
+					w.autoMountSSHAt(e, ih.Host, ih.Args, lp.Sess.CWD(), cur, jump)
+					return
+				}
+				if lp.Sess.SSHHost != "" {
+					w.autoMountSSHAt(e, lp.Sess.SSHHost, lp.Sess.SSHArgs, lp.Sess.CWD(), lp.Sess.SSHFS, jump)
+					return
+				}
+				if d, ok := strings.CutPrefix(lp.Sess.ShellID(), "wsl:"); ok {
+					w.autoMountWSL(e, lp.Sess, d)
+					return
+				}
+				cwd = lp.Sess.CWD()
+			}
+			if cwd == "" {
+				cwd = n.DaemonCwd
+			}
+			if n.TargetID != "" && n.TargetID != "local" {
+				w.followTargetAndDir(e, n.TargetID, cwd, jump)
+				return
+			}
+			if cwd != "" {
+				w.autoLocalRoot(e, cwd)
+				return
+			}
+			w.autoLocal(e)
+			return
+		case *editorpane.Pane:
+			w.autoMountEditor(e, lp)
+			return
+		}
+		// Other utility leaves (Settings, Overview, Agents, MCPHub) keep the
+		// mounted root intact so returning to a remote tab does not snap back.
 		return
 	}
 	w.autoLocal(e)
+}
+
+func (w *Workspace) followTargetAndDir(e *explorer, targetID, dir string, jump bool) {
+	if e == nil {
+		return
+	}
+	targetID = strings.TrimSpace(targetID)
+	dir = strings.TrimSpace(dir)
+	switch {
+	case strings.HasPrefix(targetID, "ssh:"):
+		host := strings.TrimPrefix(targetID, "ssh:")
+		w.autoMountSSHAt(e, host, nil, dir, nil, jump)
+	case strings.HasPrefix(targetID, "wsl:"):
+		distro := strings.TrimPrefix(targetID, "wsl:")
+		w.autoMountWSLCWD(e, distro, dir)
+	default:
+		if dir != "" {
+			w.autoLocalRoot(e, dir)
+		} else {
+			w.autoLocal(e)
+		}
+	}
+}
+
+// OpenProjectInExplorer opens the right Files inspector drawer rooted at the
+// given target environment and directory (Local, WSL, or SSH).
+func (w *Workspace) OpenProjectInExplorer(targetID, dir string) {
+	if w.explorer == nil {
+		w.explorer = w.newExplorer()
+	}
+	e := w.explorer
+	if e.svc == (ui.Services{}) && w.svc != (ui.Services{}) {
+		e.svc = w.svc
+	}
+	w.rightPage = rightFiles
+	w.rightOpen = true
+	e.lastReveal = ""
+	w.followTargetAndDir(e, targetID, dir, true)
+	w.changed()
 }
 
 // newTree roots a fresh tree; async directory loads invalidate the UI
@@ -821,9 +891,14 @@ func shellQuote(p string) string {
 
 // focusedCWD is the cwd of the active tab's focused leaf (fallback ".").
 func (w *Workspace) focusedCWD() string {
-	if t := w.ActiveTab(); t != nil && t.Focused != nil && t.Focused.Leaf != nil {
-		if cwd := t.Focused.Leaf.CWD(); cwd != "" {
-			return cwd
+	if t := w.ActiveTab(); t != nil && t.Focused != nil {
+		if t.Focused.Leaf != nil {
+			if cwd := t.Focused.Leaf.CWD(); cwd != "" {
+				return cwd
+			}
+		}
+		if t.Focused.DaemonCwd != "" {
+			return t.Focused.DaemonCwd
 		}
 	}
 	if d, err := os.Getwd(); err == nil {
@@ -900,8 +975,8 @@ func (w *Workspace) explorerView(c *ui.Context, u *ui.Theme) ui.Element {
 				} else {
 					pick = pick.Cursor(ui.CursorPointer)
 				}
-				// Auto-follow sync toggle: left-click mounts focused pane once,
-				// right-click toggles persisted auto-follow.
+				// Auto-follow sync toggle: left-click or right-click toggles persisted
+				// project auto-follow (matching the Git panel's pin/follow behavior).
 				syncCol := u.TextMuted
 				sy := ui.Row(c).Size(24, 24).Justify(ui.Center).AlignItems(ui.Center).Radius(6).Shrink(0)
 				if e.auto {
@@ -917,18 +992,16 @@ func (w *Workspace) explorerView(c *ui.Context, u *ui.Theme) ui.Element {
 						if ev.Kind != ui.InputPointerDown {
 							return false
 						}
-						switch ev.Button {
-						case 0:
-							w.followFocusedPane(e)
-						case 1:
+						if ev.Button == 0 || ev.Button == 1 {
 							e.auto = !e.auto
-							settings.Current().Set(func(v *settings.Values) { v.ExplorerAutoSync = e.auto })
+							settings.Current().Set(func(v *settings.Values) { v.ExplorerFollowPinned = !e.auto })
 							if e.auto {
-								w.followFocusedPane(e)
+								w.followFocusedPaneMode(e, true)
 							}
+							w.changed()
+							return true
 						}
-						w.changed()
-						return true
+						return false
 					})
 			})
 			scr := ui.Scroll(c).Grow(1).ClipY()

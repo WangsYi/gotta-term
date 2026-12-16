@@ -2,12 +2,16 @@ package workspace
 
 import (
 	"context"
+	"encoding/base64"
 	"fmt"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/agentcli"
@@ -30,6 +34,8 @@ type AgentSessionPane struct {
 	BinPath     string
 
 	Prompt        string
+	attachedFiles []string
+	imgCache      *mdImageCache
 	scroll        ui.ScrollState
 	wantFocus     bool
 	stickyBottom  bool
@@ -49,6 +55,7 @@ func NewAgentSessionPane(w *Workspace, sess *agentproto.Session, opts LaunchAgen
 		CwdDir:       opts.Cwd,
 		CustomLabel:  strings.TrimSpace(opts.Label),
 		BinPath:      opts.BinaryPath,
+		imgCache:     newMDImageCache(),
 		wantFocus:    true,
 		stickyBottom: true,
 		scroll:       ui.ScrollState{Y: math.MaxFloat32},
@@ -572,13 +579,12 @@ func (p *AgentSessionPane) renderApprovalCard(c *ui.Context, u *ui.Theme, ent ag
 }
 
 func (p *AgentSessionPane) renderAssistantEntry(c *ui.Context, u *ui.Theme, ent agentproto.Entry, brandCol ui.Color) {
-	segs := splitAssistantSegments(ent.Text)
-	if len(segs) == 0 {
+	if strings.TrimSpace(ent.Text) == "" && len(ent.Images) == 0 {
 		return
 	}
 	ui.Column(c).FillWidth().Padding(4, 2).Gap(8).Children(func() {
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, icons.ForAgent(p.AgentID)).Size(13, 13).TextColor(brandCol)
+			ui.Icon(c, icons.ForAgent(p.AgentID)).Size(14, 14).TextColor(brandCol)
 			ui.Text(c, p.Title()).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
 				TextColor(brandCol).SingleLine()
 			ui.Spacer(c)
@@ -593,42 +599,11 @@ func (p *AgentSessionPane) renderAssistantEntry(c *ui.Context, u *ui.Theme, ent 
 				ui.Icon(c, icons.Copy).Size(12, 12).TextColor(u.TextMuted)
 			})
 		})
-		for _, seg := range segs {
-			seg := seg
-			if seg.isCode {
-				ui.Column(c).FillWidth().Radius(9).Background(theme.InputBg(u)).
-					Border(1, theme.CardBorder(u)).Children(func() {
-					ui.Row(c).FillWidth().Height(26).Padding(0, 10).
-						Background(u.Text.Alpha(0.03)).AlignItems(ui.Center).Children(func() {
-						lang := seg.lang
-						if lang == "" {
-							lang = "code"
-						}
-						ui.Text(c, lang).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
-							TextColor(u.TextMuted).SingleLine()
-						ui.Spacer(c)
-						cb := ui.Row(c).Height(20).Padding(0, 6).Gap(4).Radius(4).
-							AlignItems(ui.Center).Cursor(ui.CursorPointer)
-						if cb.Hovered() {
-							cb = cb.Background(theme.PillHover(u))
-						}
-						cb.OnClick(func() {
-							p.copyText(seg.body)
-						}).Children(func() {
-							ui.Icon(c, icons.Copy).Size(11, 11).TextColor(u.TextMuted)
-							ui.Text(c, i18n.T("gotta.proto.copy")).FontSize(fonts.Scale(fonts.SizeBadge)).
-								TextColor(u.TextMuted).SingleLine()
-						})
-					})
-					ui.Column(c).FillWidth().Padding(8, 12, 10, 12).Children(func() {
-						ui.Text(c, seg.body).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeCaption)).
-							TextColor(u.Text).Wrap()
-					})
-				})
-			} else if strings.TrimSpace(seg.body) != "" {
-				ui.Text(c, strings.TrimSpace(seg.body)).FontSize(fonts.Scale(fonts.SizeItem)).
-					TextColor(u.Text).Wrap()
-			}
+		if strings.TrimSpace(ent.Text) != "" {
+			renderMarkdown(c, u, ent.Text, p.imgCache, p.CWD(), p.copyText, p.W)
+		}
+		for _, ib := range ent.Images {
+			renderImageBlock(c, u, p.imgCache, p.CWD(), ib, p.W)
 		}
 	})
 }
@@ -641,47 +616,43 @@ func (p *AgentSessionPane) renderStatusStrip(c *ui.Context, u *ui.Theme, snap ag
 	if st == string(agentproto.StateExited) {
 		st = "done"
 	}
-	ui.Row(c).FillWidth().Height(32).Padding(0, 16).Gap(8).
+	ui.Row(c).FillWidth().Height(28).Padding(0, 14).Gap(6).
 		Background(theme.ChromeBg(u)).AlignItems(ui.Center).Children(func() {
 		renderStatusDot(c, u, st)
 		ui.Text(c, agentStateLabel(st)).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
-			TextColor(u.Text).SingleLine()
+			TextColor(u.Text).SingleLine().Shrink(0)
 
 		if cwd := shortHeaderPath(p.CWD()); cwd != "" {
-			ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
-				ui.Icon(c, icons.FolderOpen).Size(11, 11).TextColor(u.TextMuted)
-				ui.Text(c, cwd).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
+			cwdBtn := ui.Row(c).Height(20).Padding(0, 5).Gap(4).Radius(4).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(1)
+			if cwdBtn.Hovered() {
+				cwdBtn = cwdBtn.Background(theme.PillHover(u))
+			}
+			cwdBtn.Tooltip(p.CWD()).OnClick(func() {
+				if p.W != nil {
+					p.W.OpenProjectInExplorer(p.TargetID, p.CWD())
+				}
+			}).Children(func() {
+				ui.Icon(c, icons.FolderOpen).Size(11, 11).TextColor(u.TextMuted).Shrink(0)
+				ui.Text(c, cwd).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).
+					MaxWidth(110).SingleLine().Ellipsis("…")
 			})
 		} else {
 			ui.Box(c).Size(0, 0)
 		}
 
-		// Quick split into raw CLI terminal
-		cliBtn := ui.Row(c).Height(22).Padding(0, 7).Gap(4).Radius(5).
-			Background(u.Text.Alpha(0.04)).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-		if cliBtn.Hovered() {
-			cliBtn = cliBtn.Background(theme.PillHover(u))
-		}
-		cliBtn.Tooltip(i18n.T("gotta.proto.open_cli_tip")).OnClick(func() {
-			p.openCLIFallback()
-		}).Children(func() {
-			ui.Icon(c, icons.Terminal).Size(11, 11).TextColor(u.TextMuted)
-			ui.Text(c, i18n.T("gotta.proto.open_cli")).FontSize(fonts.Scale(fonts.SizeBadge)).
-				TextColor(u.TextMuted).SingleLine()
-		})
-
 		act := snap.ActivityOrApproval()
 		if act != "" {
 			ui.Text(c, act).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).
-				Grow(1).MinWidth(40).SingleLine().Ellipsis("…")
+				Grow(1).MinWidth(30).Shrink(2).SingleLine().Ellipsis("…")
 		} else {
 			ui.Spacer(c)
 		}
 
 		// Jump to bottom pill when user scrolled up
 		if p.scroll.MaxY > 24 && p.scroll.Y < p.scroll.MaxY-28 {
-			jb := ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(5).
-				Background(theme.PillHover(u)).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+			jb := ui.Row(c).Height(20).Padding(0, 6).Gap(4).Radius(5).
+				Background(theme.PillHover(u)).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
 			jb.OnClick(func() {
 				p.stickyBottom = true
 				p.scroll.ScrollTo(0, math.MaxFloat32, ui.Smooth)
@@ -697,23 +668,36 @@ func (p *AgentSessionPane) renderStatusStrip(c *ui.Context, u *ui.Theme, snap ag
 
 		if snap.Usage.InputTokens+snap.Usage.OutputTokens > 0 {
 			tok := fmt.Sprintf("↑%s ↓%s", formatTokens(snap.Usage.InputTokens), formatTokens(snap.Usage.OutputTokens))
-			ui.Text(c, tok).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
+			ui.Text(c, tok).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine().Shrink(0)
 		} else {
 			ui.Box(c).Size(0, 0)
 		}
 
-		if snap.Usage.Model != "" {
-			ui.Row(c).Height(20).Padding(0, 7).Radius(5).Background(brandCol.Alpha(0.14)).
-				AlignItems(ui.Center).Children(func() {
-				ui.Text(c, snap.Usage.Model).FontSize(fonts.Scale(fonts.SizeBadge)).
-					TextColor(brandCol).SingleLine()
+		if snap.SessionID != "" {
+			shortSID := snap.SessionID
+			if len(shortSID) > 8 {
+				shortSID = shortSID[:8]
+			}
+			sidBtn := ui.Row(c).Height(20).Padding(0, 5).Radius(4).Background(u.Text.Alpha(0.05)).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(snap.SessionID)
+			if sidBtn.Hovered() {
+				sidBtn = sidBtn.Background(theme.PillHover(u))
+			}
+			sidBtn.OnClick(func() {
+				if p.W != nil {
+					p.W.svc.WriteClipboard(snap.SessionID)
+					p.W.say(i18n.T("gotta.composer.copied_id"))
+				}
+			}).Children(func() {
+				ui.Text(c, shortSID).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+					TextColor(u.TextMuted).SingleLine()
 			})
 		} else {
 			ui.Box(c).Size(0, 0)
 		}
 
 		ui.Row(c).Height(20).Padding(0, 7).Radius(5).Background(theme.BadgeTeal(u).Alpha(0.16)).
-			AlignItems(ui.Center).Children(func() {
+			AlignItems(ui.Center).Shrink(0).Children(func() {
 			ui.Text(c, p.ProtocolBadge()).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
 				TextColor(theme.BadgeTeal(u)).SingleLine()
 		})
@@ -721,60 +705,497 @@ func (p *AgentSessionPane) renderStatusStrip(c *ui.Context, u *ui.Theme, snap ag
 }
 
 func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agentproto.Snapshot, brandCol ui.Color) {
-	ui.Column(c).FillWidth().Background(theme.PaneCardBg(u)).AlignItems(ui.Center).Children(func() {
-		ui.Row(c).FillWidth().MaxWidth(780).Padding(8, 28, 8, 28).Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, icons.ForAgent(p.AgentID)).Size(16, 16).TextColor(brandCol).Shrink(0)
-			inp := ui.TextInput(c, &p.Prompt).Grow(1).Height(34).
-				FontSize(fonts.Scale(fonts.SizeItem)).
-				Placeholder(i18n.T("gotta.proto.followup_hint")).
-				Background(ui.Transparent).Border(0, ui.Transparent).
-				OnSubmit(func() { p.submitPrompt() })
-			if p.wantFocus {
-				inp.Focus()
-				p.wantFocus = false
-			}
+	ui.Column(c).FillWidth().Padding(10, 18, 10, 18).Background(theme.PaneCardBg(u)).
+		AlignItems(ui.Center).Children(func() {
+		// Inline Slash Command Palette when prompt starts with "/"
+		trimmed := strings.TrimSpace(p.Prompt)
+		if strings.HasPrefix(trimmed, "/") {
+			p.renderSlashPopup(c, u, snap, strings.TrimPrefix(trimmed, "/"))
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
 
-			if snap.State == agentproto.StateWorking || snap.State == agentproto.StateBlocked {
-				stopBtn := ui.Row(c).Height(26).Padding(0, 10).Gap(4).Radius(6).
-					Background(theme.StatusError(u).Alpha(0.14)).Border(1, theme.StatusError(u).Alpha(0.45)).
-					AlignItems(ui.Center).Cursor(ui.CursorPointer)
-				if stopBtn.Hovered() {
-					stopBtn = stopBtn.Background(theme.StatusError(u).Alpha(0.24))
-				}
-				stopBtn.OnClick(func() {
-					if p.Sess != nil {
-						go func() { _ = p.Sess.Cancel() }()
+		cardBorder := theme.ComposerBorder(u)
+		card := ui.Column(c).FillWidth().MaxWidth(800).Padding(10, 14, 10, 14).Gap(8).
+			Radius(14).Background(theme.ComposerBg(u)).Border(1, cardBorder)
+		card.Children(func() {
+			// Attached @file chips
+			if len(p.attachedFiles) > 0 {
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					for idx, fp := range p.attachedFiles {
+						idx, fp := idx, fp
+						chip := ui.Row(c).Height(22).Padding(0, 8).Gap(5).Radius(6).
+							Background(theme.PillActive(u)).Border(1, theme.PillActiveBorder(u)).
+							AlignItems(ui.Center).Cursor(ui.CursorPointer)
+						chip.OnClick(func() {
+							p.attachedFiles = append(p.attachedFiles[:idx], p.attachedFiles[idx+1:]...)
+							if p.W != nil {
+								p.W.changed()
+							}
+						}).Children(func() {
+							ui.Icon(c, icons.File).Size(11, 11).TextColor(u.Accent)
+							ui.Text(c, filepath.Base(fp)).FontSize(fonts.Scale(fonts.SizeBadge)).
+								TextColor(u.Text).SingleLine()
+							ui.Icon(c, icons.Close).Size(10, 10).TextColor(u.TextMuted)
+						})
 					}
-				}).Children(func() {
-					ui.Text(c, i18n.T("gotta.proto.stop")).FontSize(fonts.Scale(fonts.SizeBadge)).
-						FontWeight(600).TextColor(theme.StatusError(u)).SingleLine()
 				})
 			} else {
 				ui.Box(c).Size(0, 0)
 			}
 
-			sendDisabled := p.Sess == nil || p.Sess.Exited()
-			sendBg := u.Accent
-			sendFg := u.AccentText
-			if sendDisabled {
-				sendBg = theme.InputBg(u)
-				sendFg = u.TextMuted
+			inp := ui.TextInput(c, &p.Prompt).FillWidth().Height(36).
+				FontSize(fonts.Scale(fonts.SizeItem)).
+				Placeholder(i18n.T("gotta.proto.followup_hint")).
+				Background(ui.Transparent).Border(0, ui.Transparent).
+				OnSubmit(func() { p.submitOrRunCommand() })
+			if p.wantFocus {
+				inp.Focus()
+				p.wantFocus = false
 			}
-			sendBtn := ui.Row(c).Height(26).Padding(0, 12).Gap(5).Radius(6).
-				Background(sendBg).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-			if !sendDisabled && sendBtn.Hovered() {
-				sendBtn = sendBtn.Background(u.Accent.Alpha(0.88))
-			}
-			sendBtn.OnClick(func() {
-				if !sendDisabled {
-					p.submitPrompt()
+
+			// Kettu Bottom Controls Bar (compact icon utilities + full-label pills so nothing clips)
+			ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+				// [+] Attach / @file
+				attBtn := ui.Row(c).Size(26, 26).Radius(7).Background(theme.InputBg(u)).
+					Border(1, theme.CardBorder(u)).Justify(ui.Center).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.composer.attach"))
+				if attBtn.Hovered() {
+					attBtn = attBtn.Background(theme.PillHover(u))
 				}
-			}).Children(func() {
-				ui.Text(c, i18n.T("gotta.proto.send")).FontSize(fonts.Scale(fonts.SizeBadge)).
-					FontWeight(600).TextColor(sendFg).SingleLine()
+				attBtn.PopoverMenuButton(func(m *ui.Menu) {
+					if p.TargetID == "" || p.TargetID == "local" {
+						if m.Item(i18n.T("gotta.composer.pick_file")).Chosen() {
+							p.pickAttachFile()
+						}
+						m.Separator()
+						if ents, err := os.ReadDir(p.CWD()); err == nil {
+							cnt := 0
+							for _, ent := range ents {
+								if cnt >= 10 {
+									break
+								}
+								name := ent.Name()
+								if strings.HasPrefix(name, ".") {
+									continue
+								}
+								cnt++
+								if m.Item("@" + name).Chosen() {
+									p.attachFile(name)
+								}
+							}
+						}
+					} else {
+						m.Item("@" + p.CWD()).Disabled(true)
+					}
+				}).Children(func() {
+					ui.Icon(c, icons.Plus).Size(12, 12).TextColor(u.TextMuted)
+				})
+
+				// [/] Slash commands popover
+				cmdBtn := ui.Row(c).Size(26, 26).Radius(7).Background(theme.InputBg(u)).
+					Border(1, theme.CardBorder(u)).Justify(ui.Center).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.composer.commands"))
+				if cmdBtn.Hovered() {
+					cmdBtn = cmdBtn.Background(theme.PillHover(u))
+				}
+				cmdBtn.PopoverMenuButton(func(m *ui.Menu) {
+					for _, cmd := range p.allSlashCommands(snap) {
+						cmd := cmd
+						lbl := "/" + cmd.Name
+						if cmd.Description != "" {
+							lbl += "  ·  " + cmd.Description
+						}
+						if m.Item(lbl).Chosen() {
+							p.executeSlashCommand(cmd.Name)
+						}
+					}
+				}).Children(func() {
+					ui.Text(c, "/").Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+						FontWeight(700).TextColor(u.TextMuted).SingleLine()
+				})
+
+				// [History] Resume saved session
+				resBtn := ui.Row(c).Size(26, 26).Radius(7).
+					Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+					Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+					Label(i18n.T("gotta.composer.resume")).Tooltip(i18n.T("gotta.composer.resume"))
+				if resBtn.Hovered() {
+					resBtn = resBtn.Background(theme.PillHover(u))
+				}
+				resBtn.PopoverMenuButton(func(m *ui.Menu) {
+					if m.Item(i18n.T("gotta.composer.continue_latest")).Chosen() {
+						p.resumeWith("", true)
+					}
+					m.Separator()
+					saved := agentproto.DefaultHistory().ListFor(p.AgentID, p.TargetID, p.CWD(), 10)
+					if len(saved) == 0 {
+						m.Item(i18n.T("gotta.composer.no_sessions")).Disabled(true)
+						return
+					}
+					for _, ss := range saved {
+						ss := ss
+						lbl := ss.Title
+						if lbl == "" {
+							lbl = ss.SessionID
+						}
+						if ss.Model != "" {
+							lbl += "  ·  " + ss.Model
+						}
+						if m.Item(lbl).Checked(snap.SessionID == ss.SessionID).Chosen() {
+							p.resumeWith(ss.ResumeToken(), false)
+						}
+					}
+				}).Children(func() {
+					ui.Icon(c, icons.History).Size(12, 12).TextColor(u.TextMuted)
+				})
+
+				// [CLI] Quick split into interactive CLI
+				cliBtn := ui.Row(c).Size(26, 26).Radius(7).
+					Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+					Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+					Tooltip(i18n.T("gotta.proto.open_cli_tip")).Label(i18n.T("gotta.proto.open_cli"))
+				if cliBtn.Hovered() {
+					cliBtn = cliBtn.Background(theme.PillHover(u))
+				}
+				cliBtn.OnClick(func() { p.openCLIFallback() }).Children(func() {
+					ui.Icon(c, icons.Terminal).Size(12, 12).TextColor(u.TextMuted)
+				})
+
+				// Permission Ask / YOLO live toggle
+				permFg := u.TextMuted
+				permBg := theme.InputBg(u)
+				permBd := theme.CardBorder(u)
+				permLbl := i18n.T("gotta.composer.ask_short")
+				if snap.Yolo {
+					permFg = theme.StatusBlocked(u)
+					permBg = permFg.Alpha(0.14)
+					permBd = permFg.Alpha(0.45)
+					permLbl = i18n.T("gotta.composer.yolo_short")
+				}
+				permBtn := ui.Row(c).Height(26).Padding(0, 8).Gap(4).Radius(7).
+					Background(permBg).Border(1, permBd).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+				permBtn.OnClick(func() {
+					if p.Sess != nil {
+						p.Sess.SetYolo(!snap.Yolo)
+					}
+				}).Children(func() {
+					ui.Icon(c, icons.Lock).Size(11, 11).TextColor(permFg)
+					ui.Text(c, permLbl).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+						TextColor(permFg).SingleLine()
+				})
+
+				ui.Spacer(c)
+
+				// Thinking level picker
+				thinkLvl := snap.ThinkingLevel
+				if thinkLvl == "" {
+					thinkLvl = "medium"
+				}
+				thBtn := ui.Row(c).Height(26).Padding(0, 8).Gap(4).Radius(7).
+					Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+				if thBtn.Hovered() {
+					thBtn = thBtn.Background(theme.PillHover(u))
+				}
+				thBtn.PopoverMenuButton(func(m *ui.Menu) {
+					for _, lvl := range []string{"off", "low", "medium", "high"} {
+						lvl := lvl
+						if m.Item(lvl).Checked(thinkLvl == lvl).Chosen() && p.Sess != nil {
+							go func() { _ = p.Sess.SetThinking(context.Background(), lvl) }()
+						}
+					}
+				}).Children(func() {
+					ui.Text(c, i18n.T("gotta.composer.thinking")+":"+thinkLvl).
+						FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
+				})
+
+				// Model picker
+				mdlName := snap.Usage.Model
+				if mdlName == "" {
+					mdlName = i18n.T("gotta.composer.model")
+				}
+				mdlBtn := ui.Row(c).Height(26).Padding(0, 8).Gap(5).Radius(7).
+					Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(1)
+				if mdlBtn.Hovered() {
+					mdlBtn = mdlBtn.Background(theme.PillHover(u))
+				}
+				mdlBtn.PopoverMenuButton(func(m *ui.Menu) {
+					for _, opt := range modelsForAgent(p.AgentID) {
+						opt := opt
+						if m.Item(opt).Checked(snap.Usage.Model == opt).Chosen() && p.Sess != nil {
+							go func() { _ = p.Sess.SetModel(context.Background(), opt) }()
+						}
+					}
+				}).Children(func() {
+					ui.Icon(c, icons.ForAgent(p.AgentID)).Size(12, 12).TextColor(brandCol).Shrink(0)
+					ui.Text(c, mdlName).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+						TextColor(u.Text).SingleLine().Ellipsis("…")
+					ui.Icon(c, icons.ChevDown).Size(10, 10).TextColor(u.TextMuted).Shrink(0)
+				})
+
+				if snap.State == agentproto.StateWorking || snap.State == agentproto.StateBlocked {
+					stopBtn := ui.Row(c).Height(26).Padding(0, 9).Gap(4).Radius(7).
+						Background(theme.StatusError(u).Alpha(0.14)).Border(1, theme.StatusError(u).Alpha(0.45)).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+					if stopBtn.Hovered() {
+						stopBtn = stopBtn.Background(theme.StatusError(u).Alpha(0.24))
+					}
+					stopBtn.OnClick(func() {
+						if p.Sess != nil {
+							go func() { _ = p.Sess.Cancel() }()
+						}
+					}).Children(func() {
+						ui.Text(c, i18n.T("gotta.proto.stop")).FontSize(fonts.Scale(fonts.SizeBadge)).
+							FontWeight(600).TextColor(theme.StatusError(u)).SingleLine()
+					})
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
+
+				sendDisabled := p.Sess == nil || p.Sess.Exited()
+				sendBg := u.Accent
+				sendFg := u.AccentText
+				if sendDisabled {
+					sendBg = theme.InputBg(u)
+					sendFg = u.TextMuted
+				}
+				sendBtn := ui.Row(c).Height(26).Padding(0, 12).Gap(5).Radius(13).
+					Background(sendBg).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+				if !sendDisabled && sendBtn.Hovered() {
+					sendBtn = sendBtn.Background(u.Accent.Alpha(0.88))
+				}
+				sendBtn.OnClick(func() {
+					if !sendDisabled {
+						p.submitOrRunCommand()
+					}
+				}).Children(func() {
+					ui.Text(c, i18n.T("gotta.proto.send")).FontSize(fonts.Scale(fonts.SizeBadge)).
+						FontWeight(600).TextColor(sendFg).SingleLine()
+				})
 			})
 		})
 	})
+}
+
+func (p *AgentSessionPane) renderSlashPopup(c *ui.Context, u *ui.Theme, snap agentproto.Snapshot, filter string) {
+	q := strings.ToLower(strings.TrimSpace(filter))
+	var hits []agentproto.SlashCommand
+	for _, cmd := range p.allSlashCommands(snap) {
+		if q == "" || strings.Contains(strings.ToLower(cmd.Name), q) || strings.Contains(strings.ToLower(cmd.Description), q) {
+			hits = append(hits, cmd)
+			if len(hits) >= 7 {
+				break
+			}
+		}
+	}
+	if len(hits) == 0 {
+		ui.Box(c).Size(0, 0)
+		return
+	}
+	ui.Column(c).FillWidth().MaxWidth(800).Margin(0, 0, 6, 0).Padding(6, 8).Gap(2).Radius(10).
+		Background(theme.ComposerBg(u)).Border(1, theme.CardBorder(u)).Children(func() {
+		for _, cmd := range hits {
+			cmd := cmd
+			row := ui.Row(c).FillWidth().Height(26).Padding(0, 8).Gap(10).Radius(6).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer)
+			if row.Hovered() {
+				row = row.Background(theme.PillHover(u))
+			}
+			row.OnClick(func() { p.executeSlashCommand(cmd.Name) }).Children(func() {
+				ui.Text(c, "/"+cmd.Name).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+					FontWeight(600).TextColor(u.Accent).MinWidth(88).SingleLine()
+				ui.Text(c, cmd.Description).FontSize(fonts.Scale(fonts.SizeBadge)).
+					TextColor(u.TextMuted).Grow(1).SingleLine().Ellipsis("…")
+			})
+		}
+	})
+}
+
+func (p *AgentSessionPane) allSlashCommands(snap agentproto.Snapshot) []agentproto.SlashCommand {
+	cmds := []agentproto.SlashCommand{
+		{Name: "compact", Description: i18n.T("gotta.composer.cmd_compact")},
+		{Name: "clear", Description: i18n.T("gotta.composer.cmd_clear")},
+		{Name: "resume", Description: i18n.T("gotta.composer.cmd_resume")},
+		{Name: "yolo", Description: i18n.T("gotta.composer.cmd_yolo")},
+		{Name: "swarm", Description: i18n.T("gotta.composer.cmd_swarm")},
+		{Name: "cli", Description: i18n.T("gotta.composer.cmd_cli")},
+	}
+	seen := map[string]bool{}
+	for _, c := range cmds {
+		seen[c.Name] = true
+	}
+	for _, ac := range snap.AvailableCommands {
+		n := strings.TrimPrefix(ac.Name, "/")
+		if n != "" && !seen[n] {
+			seen[n] = true
+			cmds = append(cmds, agentproto.SlashCommand{Name: n, Description: ac.Description})
+		}
+	}
+	return cmds
+}
+
+func (p *AgentSessionPane) submitOrRunCommand() {
+	trimmed := strings.TrimSpace(p.Prompt)
+	if strings.HasPrefix(trimmed, "/") {
+		fields := strings.Fields(strings.TrimPrefix(trimmed, "/"))
+		if len(fields) > 0 && p.tryHostSlash(fields[0], fields[1:]) {
+			p.Prompt = ""
+			if p.W != nil {
+				p.W.changed()
+			}
+			return
+		}
+	}
+	if len(p.attachedFiles) > 0 && trimmed != "" {
+		var refs []string
+		for _, fp := range p.attachedFiles {
+			refs = append(refs, "@"+fp)
+		}
+		p.Prompt = strings.Join(refs, " ") + "\n" + p.Prompt
+		p.attachedFiles = nil
+	}
+	p.submitPrompt()
+}
+
+func (p *AgentSessionPane) executeSlashCommand(name string) {
+	p.Prompt = ""
+	if p.tryHostSlash(name, nil) {
+		if p.W != nil {
+			p.W.changed()
+		}
+		return
+	}
+	p.Prompt = "/" + name + " "
+	p.wantFocus = true
+	if p.W != nil {
+		p.W.changed()
+	}
+}
+
+func (p *AgentSessionPane) tryHostSlash(name string, args []string) bool {
+	switch strings.ToLower(name) {
+	case "compact":
+		if p.Sess != nil {
+			go func() { _ = p.Sess.Compact(context.Background()) }()
+		}
+		return true
+	case "clear":
+		if p.Sess != nil {
+			go func() { _ = p.Sess.Clear(context.Background()) }()
+		}
+		return true
+	case "resume", "continue":
+		p.resumeWith("", true)
+		return true
+	case "yolo":
+		if p.Sess != nil {
+			p.Sess.SetYolo(!p.Sess.Snapshot().Yolo)
+		}
+		return true
+	case "model":
+		if len(args) > 0 && p.Sess != nil {
+			m := strings.Join(args, " ")
+			go func() { _ = p.Sess.SetModel(context.Background(), m) }()
+			return true
+		}
+	case "think", "thinking":
+		if len(args) > 0 && p.Sess != nil {
+			l := args[0]
+			go func() { _ = p.Sess.SetThinking(context.Background(), l) }()
+			return true
+		}
+	case "swarm":
+		if p.W != nil {
+			p.W.OpenSwarmPage()
+		}
+		return true
+	case "cli":
+		p.openCLIFallback()
+		return true
+	}
+	return false
+}
+
+func (p *AgentSessionPane) attachFile(f string) {
+	for _, cur := range p.attachedFiles {
+		if cur == f {
+			return
+		}
+	}
+	p.attachedFiles = append(p.attachedFiles, f)
+	if p.W != nil {
+		p.W.changed()
+	}
+}
+
+func (p *AgentSessionPane) pickAttachFile() {
+	if p.W == nil {
+		return
+	}
+	def := resolveLocalAgentCwd(p.CWD())
+	go func() {
+		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:      p.W.Win,
+			Title:       i18n.T("gotta.composer.pick_file"),
+			DefaultPath: def,
+		})
+		if err == nil && len(paths) > 0 {
+			p.W.post(func() { p.attachFile(paths[0]) })
+		}
+	}()
+}
+
+func (p *AgentSessionPane) resumeWith(resumeID string, contLatest bool) {
+	if p.W == nil {
+		return
+	}
+	var repTab *Tab
+	var repNode *PaneNode
+	for _, tb := range p.W.Tabs {
+		if tb == nil {
+			continue
+		}
+		for _, l := range tb.Leaves() {
+			if l.Leaf == p {
+				repTab = tb
+				repNode = l
+				break
+			}
+		}
+	}
+	p.W.LaunchStructuredAgent(LaunchAgentRequest{
+		TargetID:        p.TargetID,
+		AgentID:         p.AgentID,
+		BinaryPath:      p.BinPath,
+		Cwd:             p.CWD(),
+		Label:           p.CustomLabel,
+		ResumeSessionID: resumeID,
+		ContinueLatest:  contLatest,
+		Placement:       "replace",
+		ReplaceTab:      repTab,
+		ReplaceNode:     repNode,
+	})
+}
+
+func modelsForAgent(agentID string) []string {
+	switch strings.ToLower(strings.TrimSpace(agentID)) {
+	case "claude":
+		return []string{"claude-sonnet-4-5", "claude-opus-4-1", "claude-haiku-3-5"}
+	case "codex":
+		return []string{"gpt-5-codex", "o4-mini", "gpt-4.1"}
+	case "gemini", "agy":
+		return []string{"gemini-2.5-pro", "gemini-2.5-flash", "claude-sonnet-4"}
+	case "pi":
+		return []string{"anthropic/claude-sonnet-4", "google/gemini-2.5-pro", "openai/gpt-5"}
+	case "kimi":
+		return []string{"kimi-k2", "kimi-k2-thinking"}
+	case "qwen":
+		return []string{"qwen3-coder-plus", "qwen3-max"}
+	default:
+		return []string{"default"}
+	}
 }
 
 // LaunchStructuredAgent starts a coding agent in Kettu native structured protocol
@@ -878,6 +1299,10 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 			Cwd:             strings.TrimSpace(req.Cwd),
 			Yolo:            req.Yolo,
 			InitialPrompt:   req.Prompt,
+			ResumeSessionID: req.ResumeSessionID,
+			ContinueLatest:  req.ContinueLatest,
+			Model:           req.Model,
+			ThinkingLevel:   req.ThinkingLevel,
 			MCPServers:      mcpServers,
 			ClaudeMCPConfig: claudeCfg,
 			ExtraEnv:        extraEnv,
@@ -973,18 +1398,22 @@ func formatTokens(n int) string {
 }
 
 // OpenAgentDemo opens a rich structured AgentSessionPane populated with demo
-// entries (user prompt, thought, tool calls, code block, and pending approval)
-// for scene screenshots and visual inspection.
+// entries (Markdown headings, table, checklists, SVG diagram, code block, and
+// pending approval) for scene screenshots and visual inspection.
 func (w *Workspace) OpenAgentDemo() {
+	const demoSVG = `<svg xmlns="http://www.w3.org/2000/svg" width="520" height="110" viewBox="0 0 520 110"><rect x="1" y="1" width="518" height="108" rx="10" fill="#182030" stroke="#334155"/><rect x="20" y="28" width="120" height="54" rx="8" fill="#1E293B" stroke="#4D9BF5"/><text x="80" y="53" fill="#E2E8F0" font-size="12" font-family="sans-serif" text-anchor="middle">Gotta UI</text><text x="80" y="70" fill="#94A3B8" font-size="10" font-family="sans-serif" text-anchor="middle">Loopback MCP</text><line x1="140" y1="55" x2="200" y2="55" stroke="#4D9BF5" stroke-width="2"/><rect x="200" y="28" width="120" height="54" rx="8" fill="#1E293B" stroke="#38BDF8"/><text x="260" y="53" fill="#E2E8F0" font-size="12" font-family="sans-serif" text-anchor="middle">ACP / RPC</text><text x="260" y="70" fill="#38BDF8" font-size="10" font-family="sans-serif" text-anchor="middle">JSON-RPC 2.0</text><line x1="320" y1="55" x2="380" y2="55" stroke="#34D399" stroke-width="2"/><rect x="380" y="28" width="120" height="54" rx="8" fill="#1E293B" stroke="#34D399"/><text x="440" y="53" fill="#E2E8F0" font-size="12" font-family="sans-serif" text-anchor="middle">Agent Session</text><text x="440" y="70" fill="#34D399" font-size="10" font-family="sans-serif" text-anchor="middle">Streaming + Tools</text></svg>`
+	demoB64 := base64.StdEncoding.EncodeToString([]byte(demoSVG))
+
 	sess := agentproto.NewDemoSession(agentproto.Snapshot{
-		AgentID:   "agy",
-		AgentName: "Antigravity (agy)",
-		Protocol:  "acp",
-		TargetID:  "local",
-		Cwd:       `E:\work\warp-go`,
-		SessionID: "demo-acp-01",
-		State:     agentproto.StateBlocked,
-		Activity:  "Waiting approval: go test ./...",
+		AgentID:       "agy",
+		AgentName:     "Antigravity (agy)",
+		Protocol:      "acp",
+		TargetID:      "local",
+		Cwd:           `E:\work\warp-go`,
+		SessionID:     "demo-acp-01",
+		State:         agentproto.StateBlocked,
+		Activity:      "Waiting approval: go test ./...",
+		ThinkingLevel: "medium",
 		Usage: agentproto.Usage{
 			InputTokens:  12400,
 			OutputTokens: 1850,
@@ -1016,7 +1445,10 @@ func (w *Workspace) OpenAgentDemo() {
 				ID:        "a-1",
 				Kind:      agentproto.EntryAssistant,
 				Timestamp: time.Now().Add(-18 * time.Second),
-				Text:      "Found the root cause in `transport_windows.go`. `.cmd` and `.bat` shims now resolve via `cmd.exe /d /c` with `CreationFlags: 0x08000000`:\n\n```go\nif strings.EqualFold(ext, \".cmd\") || strings.EqualFold(ext, \".bat\") {\n    return exec.CommandContext(ctx, \"cmd.exe\", append([]string{\"/d\", \"/c\"}, argv...)...)\n}\n```\n\nReady to verify the ACP unit tests now.",
+				Text:      "### Windows Shim Fix Summary\n\nFound **root cause** in `transport_windows.go`. `.cmd` shims now launch cleanly via `cmd.exe /d /c`:\n\n- [x] Hidden console flags (`0x08000000`) applied\n- [ ] Verify full `agentproto` test suite\n\n| Module | Protocol | Status |\n| --- | --- | --- |\n| `driver_acp.go` | ACP JSON-RPC | Ready |\n| `driver_pi.go` | Pi RPC | Ready |\n\n```go\nif strings.EqualFold(ext, \".cmd\") || strings.EqualFold(ext, \".bat\") {\n    return exec.CommandContext(ctx, \"cmd.exe\", append([]string{\"/d\", \"/c\"}, argv...)...)\n}\n```",
+				Images: []agentproto.ImageBlock{
+					{Alt: "Pipeline: Gotta Hub -> ACP / RPC -> Agent Session", MIMEType: "image/svg+xml", DataBase64: demoB64},
+				},
 			},
 			{
 				ID:         "ap-1",

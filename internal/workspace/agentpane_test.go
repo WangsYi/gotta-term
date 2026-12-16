@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -51,7 +52,10 @@ func TestAgentSessionPaneTimelineApprovalAndNav(t *testing.T) {
 		t.Fatalf("expected model pill in status strip: %v", tt.Texts())
 	}
 
-	// Click "Thinking" to expand collapsed reasoning block.
+	// Scroll to top to click collapsed "Thinking" reasoning block.
+	pane.stickyBottom = false
+	pane.scroll.Y = 0
+	tt.Frame()
 	if err := tt.Click(i18n.T("gotta.proto.thinking")); err != nil {
 		t.Fatalf("click thinking failed: %v", err)
 	}
@@ -60,7 +64,10 @@ func TestAgentSessionPaneTimelineApprovalAndNav(t *testing.T) {
 		t.Fatalf("expected thought th-1 to expand on click")
 	}
 
-	// Click "Allow once" to resolve pending approval.
+	// Scroll back to bottom and click "Allow once" to resolve pending approval.
+	pane.stickyBottom = true
+	pane.scroll.Y = math.MaxFloat32
+	tt.Frame()
 	if err := tt.Click("Allow once"); err != nil {
 		t.Fatalf("click Allow once failed: %v", err)
 	}

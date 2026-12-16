@@ -62,6 +62,23 @@ func (d *claudeDriver) Cancel(ctx context.Context) error {
 	})
 }
 
+func (d *claudeDriver) SetYolo(enabled bool) {
+	d.mu.Lock()
+	d.opts.Yolo = enabled
+	d.mu.Unlock()
+}
+
+func (d *claudeDriver) SetModel(ctx context.Context, model string) error {
+	if model == "" {
+		return nil
+	}
+	return d.SendPrompt(ctx, "/model "+model)
+}
+
+func (d *claudeDriver) SetThinking(context.Context, string) error { return nil }
+func (d *claudeDriver) Compact(ctx context.Context) error          { return d.SendPrompt(ctx, "/compact") }
+func (d *claudeDriver) ClearSession(ctx context.Context) error     { return d.SendPrompt(ctx, "/clear") }
+
 func (d *claudeDriver) Close() error {
 	d.mu.Lock()
 	d.closed = true
@@ -122,6 +139,10 @@ func (d *claudeDriver) readLoop() {
 					continue
 				}
 				switch strVal(bm, "type") {
+				case "image":
+					if ib := imageFromMap(bm); ib != nil {
+						d.emit(Event{Kind: "image", Image: ib})
+					}
 				case "tool_use":
 					d.emit(Event{
 						Kind:       "tool_start",
@@ -162,7 +183,10 @@ func (d *claudeDriver) readLoop() {
 			req := mapVal(m, "request")
 			tool := strVal(req, "tool_name", "subtype")
 			detail := formatPiArgs(req["input"])
-			if d.opts.Yolo {
+			d.mu.Lock()
+			yolo := d.opts.Yolo
+			d.mu.Unlock()
+			if yolo {
 				_ = d.RespondApproval(context.Background(), reqID, "allow", true)
 				return
 			}

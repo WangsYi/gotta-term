@@ -114,6 +114,31 @@ func sliceVal(m map[string]any, keys ...string) []any {
 	return nil
 }
 
+func imageFromMap(m map[string]any) *ImageBlock {
+	if m == nil {
+		return nil
+	}
+	src := mapVal(m, "source")
+	if src == nil {
+		src = m
+	}
+	b64 := strVal(src, "data", "base64")
+	url := strVal(src, "uri", "url")
+	pth := strVal(src, "path")
+	mime := strVal(src, "mimeType", "media_type", "mime")
+	alt := strVal(m, "alt", "title", "name")
+	if b64 == "" && url == "" && pth == "" {
+		return nil
+	}
+	return &ImageBlock{
+		Alt:        alt,
+		MIMEType:   mime,
+		DataBase64: b64,
+		Path:       pth,
+		URL:        url,
+	}
+}
+
 // NewDriver returns the structured protocol Driver for preset.
 func NewDriver(mode string) (Driver, error) {
 	switch mode {

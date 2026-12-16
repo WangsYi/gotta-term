@@ -13,7 +13,6 @@ import (
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
 	"gotta/internal/theme"
-	"gotta/internal/vfs"
 )
 
 func agentBrandColor(u *ui.Theme, agentID string) ui.Color {
@@ -298,11 +297,9 @@ func (w *Workspace) navProjectGroup(c *ui.Context, u *ui.Theme, p sidebarProject
 						Placement: "tab",
 					})
 				}
-				if p.targetID == "local" && p.dir != "" && p.dir != "." {
+				if p.dir != "" && p.dir != "." {
 					if m.Item(i18n.T("gotta.sidebar.open_in_files")).Chosen() {
-						w.rightPage = rightFiles
-						w.rightOpen = true
-						w.ExplorerMount(vfs.Local, p.dir, p.dir)
+						w.OpenProjectInExplorer(p.targetID, p.dir)
 					}
 				}
 				if p.explicit {

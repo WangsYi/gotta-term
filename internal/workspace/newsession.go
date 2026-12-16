@@ -8,6 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/agentcli"
+	"gotta/internal/agentproto"
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
@@ -27,6 +28,8 @@ type NewSessionPane struct {
 	Prompt              string
 	Yolo                bool
 	UseCLI              bool
+	Model               string
+	ThinkingLevel       string
 	Placement           string // "replace", "split-right", "split-below"
 	editingDir          bool
 	showLabel           bool
@@ -178,6 +181,10 @@ func (ns *NewSessionPane) pickLocalFolder() {
 }
 
 func (ns *NewSessionPane) submitLaunch(sel envTarget) {
+	ns.submitLaunchWithOpts(sel, "", false)
+}
+
+func (ns *NewSessionPane) submitLaunchWithOpts(sel envTarget, resumeID string, contLatest bool) {
 	binPath := ""
 	if ns.AgentID != "" {
 		for _, ag := range sel.Probe.Agents {
@@ -206,16 +213,20 @@ func (ns *NewSessionPane) submitLaunch(sel envTarget) {
 		}
 	}
 	req := LaunchAgentRequest{
-		TargetID:    ns.TargetID,
-		AgentID:     ns.AgentID,
-		BinaryPath:  binPath,
-		Cwd:         ns.Cwd,
-		Label:       ns.Label,
-		Prompt:      ns.Prompt,
-		Yolo:        ns.Yolo,
-		Placement:   placement,
-		ReplaceTab:  repTab,
-		ReplaceNode: repNode,
+		TargetID:        ns.TargetID,
+		AgentID:         ns.AgentID,
+		BinaryPath:      binPath,
+		Cwd:             ns.Cwd,
+		Label:           ns.Label,
+		Prompt:          ns.Prompt,
+		Yolo:            ns.Yolo,
+		ResumeSessionID: resumeID,
+		ContinueLatest:  contLatest,
+		Model:           ns.Model,
+		ThinkingLevel:   ns.ThinkingLevel,
+		Placement:       placement,
+		ReplaceTab:      repTab,
+		ReplaceNode:     repNode,
 	}
 	if !ns.UseCLI && ns.AgentID != "" {
 		if pre, ok := agentcli.FindPreset(ns.AgentID); ok && pre.SupportsStructured() {
@@ -346,8 +357,8 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 						// Permission / YOLO toggle
 						if ns.AgentID != "" {
-							perm := ui.Row(c).Height(28).Padding(0, 10).Gap(6).Radius(7).
-								AlignItems(ui.Center).Cursor(ui.CursorPointer)
+							perm := ui.Row(c).Height(28).Padding(0, 9).Gap(5).Radius(7).
+								AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
 							permFg := u.TextMuted
 							if ns.Yolo {
 								perm = perm.Background(theme.StatusBlocked(u).Alpha(0.15)).Border(1, theme.StatusBlocked(u).Alpha(0.45))
@@ -359,11 +370,11 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 									permFg = u.Text
 								}
 							}
-							permLabel := i18n.T("gotta.newsession.ask_mode")
+							permLabel := i18n.T("gotta.composer.ask_short")
 							if ns.Yolo {
-								permLabel = i18n.T("gotta.newsession.yolo_mode")
+								permLabel = i18n.T("gotta.composer.yolo_short")
 							}
-							perm.OnClick(func() {
+							perm.Tooltip(i18n.T("gotta.newsession.ask_mode")).OnClick(func() {
 								ns.Yolo = !ns.Yolo
 								w.changed()
 							}).Children(func() {
@@ -375,7 +386,7 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 
 						// Optional label toggle
 						lblBtn := ui.Row(c).Height(28).Padding(0, 9).Gap(5).Radius(7).
-							AlignItems(ui.Center).Cursor(ui.CursorPointer).
+							AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
 							Background(theme.InputBg(u)).Border(1, theme.CardBorder(u))
 						lblFg := u.TextMuted
 						if ns.showLabel || ns.Label != "" {
@@ -405,7 +416,7 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 							curPreset, hasPreset = agentcli.FindPreset(ns.AgentID)
 						}
 						if hasPreset && curPreset.SupportsStructured() {
-							ui.Row(c).Height(28).Padding(2, 2).Gap(2).Radius(7).
+							ui.Row(c).Height(28).Padding(2, 2).Gap(2).Radius(7).Shrink(0).
 								Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
 								AlignItems(ui.Center).Children(func() {
 								nativeActive := !ns.UseCLI
@@ -525,7 +536,7 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 						// Primary Launch Button
 						goBtn := ui.Row(c).Height(28).Padding(0, 12).Gap(5).Radius(14).
 							Background(u.Accent).Justify(ui.Center).AlignItems(ui.Center).
-							Cursor(ui.CursorPointer)
+							Cursor(ui.CursorPointer).Shrink(0)
 						if goBtn.Hovered() {
 							goBtn = goBtn.Background(u.Accent.Alpha(0.88))
 						}
@@ -643,6 +654,44 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 							TextColor(u.Text).SingleLine()
 						ui.Icon(c, icons.ChevDown).Size(10, 10).TextColor(u.TextMuted)
 					})
+
+					if ns.AgentID != "" {
+						resBtn := ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(7).
+							AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+						if resBtn.Hovered() {
+							resBtn = resBtn.Background(theme.PillHover(u))
+						}
+						resBtn.PopoverMenuButton(func(m *ui.Menu) {
+							if m.Item(i18n.T("gotta.composer.continue_latest")).Chosen() {
+								ns.submitLaunchWithOpts(sel, "", true)
+							}
+							m.Separator()
+							saved := agentproto.DefaultHistory().ListFor(ns.AgentID, ns.TargetID, ns.Cwd, 10)
+							if len(saved) == 0 {
+								m.Item(i18n.T("gotta.composer.no_sessions")).Disabled(true)
+								return
+							}
+							for _, ss := range saved {
+								ss := ss
+								lbl := ss.Title
+								if lbl == "" {
+									lbl = ss.SessionID
+								}
+								if dir := shortHeaderPath(ss.Cwd); dir != "" {
+									lbl += "  ·  " + dir
+								}
+								if m.Item(lbl).Chosen() {
+									ns.submitLaunchWithOpts(sel, ss.ResumeToken(), false)
+								}
+							}
+						}).Children(func() {
+							ui.Icon(c, icons.History).Size(12, 12).TextColor(u.TextMuted)
+							ui.Text(c, i18n.T("gotta.composer.resume")).FontSize(fonts.Scale(fonts.SizeCaption)).
+								FontWeight(500).TextColor(u.TextMuted).SingleLine()
+						})
+					} else {
+						ui.Box(c).Size(0, 0)
+					}
 
 					ui.Spacer(c)
 

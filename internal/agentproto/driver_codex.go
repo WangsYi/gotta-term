@@ -56,24 +56,42 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 	if cwd == "" {
 		cwd = "."
 	}
-	res, err := d.call(ctx, "thread/start", map[string]any{
-		"cwd": cwd,
-	})
-	if err != nil {
-		return fmt.Errorf("codex thread/start: %w", err)
+	var threadID string
+	if rid := strings.TrimSpace(opts.ResumeSessionID); rid != "" {
+		if rres, rerr := d.call(ctx, "thread/resume", map[string]any{"threadId": rid}); rerr == nil {
+			var rp struct {
+				Thread struct {
+					ID string `json:"id"`
+				} `json:"thread"`
+			}
+			_ = json.Unmarshal(rres, &rp)
+			threadID = rp.Thread.ID
+			if threadID == "" {
+				threadID = rid
+			}
+		}
 	}
-	var parsed struct {
-		Thread struct {
-			ID string `json:"id"`
-		} `json:"thread"`
-	}
-	if err := json.Unmarshal(res, &parsed); err != nil || parsed.Thread.ID == "" {
-		return fmt.Errorf("codex thread/start invalid result: %s", string(res))
+	if threadID == "" {
+		res, err := d.call(ctx, "thread/start", map[string]any{
+			"cwd": cwd,
+		})
+		if err != nil {
+			return fmt.Errorf("codex thread/start: %w", err)
+		}
+		var parsed struct {
+			Thread struct {
+				ID string `json:"id"`
+			} `json:"thread"`
+		}
+		if err := json.Unmarshal(res, &parsed); err != nil || parsed.Thread.ID == "" {
+			return fmt.Errorf("codex thread/start invalid result: %s", string(res))
+		}
+		threadID = parsed.Thread.ID
 	}
 	d.mu.Lock()
-	d.threadID = parsed.Thread.ID
+	d.threadID = threadID
 	d.mu.Unlock()
-	emit(Event{Kind: "session_id", SessionID: parsed.Thread.ID})
+	emit(Event{Kind: "session_id", SessionID: threadID})
 	emit(Event{Kind: "state", State: StateIdle})
 	return nil
 }
@@ -119,12 +137,21 @@ func (d *codexDriver) call(ctx context.Context, method string, params any) (json
 func (d *codexDriver) SendPrompt(ctx context.Context, text string) error {
 	d.mu.Lock()
 	tid := d.threadID
+	mdl := strings.TrimSpace(d.opts.Model)
+	effort := strings.TrimSpace(d.opts.ThinkingLevel)
 	d.mu.Unlock()
 	d.emit(Event{Kind: "state", State: StateWorking})
-	res, err := d.call(ctx, "turn/start", map[string]any{
+	params := map[string]any{
 		"threadId": tid,
 		"input":    []map[string]any{{"type": "text", "text": text}},
-	})
+	}
+	if mdl != "" {
+		params["model"] = mdl
+	}
+	if effort != "" && effort != "off" {
+		params["effort"] = effort
+	}
+	res, err := d.call(ctx, "turn/start", params)
 	if err != nil {
 		d.emit(Event{Kind: "error", Err: err.Error()})
 		return err
@@ -172,6 +199,63 @@ func (d *codexDriver) Cancel(ctx context.Context) error {
 		"turnId":   turnID,
 	})
 	return err
+}
+
+func (d *codexDriver) SetYolo(enabled bool) {
+	d.mu.Lock()
+	d.opts.Yolo = enabled
+	d.mu.Unlock()
+}
+
+func (d *codexDriver) SetModel(_ context.Context, model string) error {
+	d.mu.Lock()
+	d.opts.Model = strings.TrimSpace(model)
+	d.mu.Unlock()
+	if model != "" {
+		d.emit(Event{Kind: "model", Model: model})
+	}
+	return nil
+}
+
+func (d *codexDriver) SetThinking(_ context.Context, level string) error {
+	d.mu.Lock()
+	d.opts.ThinkingLevel = strings.TrimSpace(level)
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *codexDriver) Compact(ctx context.Context) error {
+	d.mu.Lock()
+	tid := d.threadID
+	d.mu.Unlock()
+	if tid == "" {
+		return nil
+	}
+	_, err := d.call(ctx, "thread/compact", map[string]any{"threadId": tid})
+	return err
+}
+
+func (d *codexDriver) ClearSession(ctx context.Context) error {
+	cwd := strings.TrimSpace(d.opts.Cwd)
+	if cwd == "" {
+		cwd = "."
+	}
+	res, err := d.call(ctx, "thread/start", map[string]any{"cwd": cwd})
+	if err != nil {
+		return err
+	}
+	var parsed struct {
+		Thread struct {
+			ID string `json:"id"`
+		} `json:"thread"`
+	}
+	if json.Unmarshal(res, &parsed) == nil && parsed.Thread.ID != "" {
+		d.mu.Lock()
+		d.threadID = parsed.Thread.ID
+		d.mu.Unlock()
+		d.emit(Event{Kind: "session_id", SessionID: parsed.Thread.ID})
+	}
+	return nil
 }
 
 func (d *codexDriver) Close() error {
@@ -252,7 +336,10 @@ func (d *codexDriver) readLoop() {
 		case "turn/completed":
 			d.emit(Event{Kind: "turn_done"})
 		case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
-			if d.opts.Yolo {
+			d.mu.Lock()
+			yolo := d.opts.Yolo
+			d.mu.Unlock()
+			if yolo {
 				_ = d.wr.writeJSON(map[string]any{
 					"id":     env.ID,
 					"result": map[string]any{"decision": "accept"},
