@@ -66,9 +66,13 @@ func (d *acpDriver) Start(ctx context.Context, tr Transport, opts SessionOpts, e
 	if cwd == "" {
 		cwd = "."
 	}
+	mcpServers := any([]any{})
+	if len(opts.MCPServers) > 0 {
+		mcpServers = opts.MCPServers
+	}
 	sessRes, err := d.call(ctx, "session/new", map[string]any{
 		"cwd":        cwd,
-		"mcpServers": []any{},
+		"mcpServers": mcpServers,
 	})
 	if err != nil {
 		return fmt.Errorf("acp session/new: %w", err)

@@ -158,7 +158,7 @@ func isUtilityLeaf(p PaneContent) bool {
 		return true
 	}
 	switch p.(type) {
-	case *NewSessionPane, *OverviewPane, *AgentsPane, *SettingsPane:
+	case *NewSessionPane, *OverviewPane, *AgentsPane, *SettingsPane, *SwarmPane, *MCPHubPane:
 		return true
 	}
 	return false

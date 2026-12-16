@@ -167,6 +167,9 @@ func SpawnTransport(ctx context.Context, opts SessionOpts) (Transport, error) {
 		return nil, fmt.Errorf("agentproto: unsupported target %q", targetID)
 	}
 
+	if len(opts.ExtraEnv) > 0 {
+		cmd.Env = append(os.Environ(), opts.ExtraEnv...)
+	}
 	hideWindow(cmd)
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {

@@ -345,10 +345,10 @@ func captionInnerHeight(c *ui.Context) float32 {
 func (w *Workspace) sideSplit(c *ui.Context, th *theme.Theme) {
 	u := th.UI()
 	rightArea := func() {
-		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Fill().Background(theme.Canvas(u)).Children(func() {
+		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Fill().Background(theme.PaneCardBg(u)).Children(func() {
 			w.workspaceTopBar(c, th)
 			ui.Box(c).Height(1).FillWidth().Background(theme.ChromeDivider(u))
-			ui.Box(c).Grow(1).Shrink(1).MinHeight(0).Fill().Padding(6, 6, 6, 6).Children(func() {
+			ui.Box(c).Grow(1).Shrink(1).MinHeight(0).Fill().Children(func() {
 				w.bodySplit(c, th)
 			})
 		})
@@ -434,13 +434,13 @@ func (w *Workspace) bodySplit(c *ui.Context, th *theme.Theme) {
 		}
 		uiSplitPercent(c, &centerPct, &w.rightSplit, splitOpts{
 			width: 1,
-			color: ui.Transparent,
+			color: theme.ChromeDivider(u),
 		}, func() {
-			ui.Row(c).Fill().MinWidth(0).MinHeight(0).Padding(0, 6, 0, 0).AlignItems(ui.Stretch).Children(func() {
+			ui.Row(c).Fill().MinWidth(0).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
 				w.content(c, th)
 			})
 		}, func() {
-			ui.Box(c).Fill().MinWidth(0).MinHeight(0).Padding(0, 0, 0, 6).Children(func() {
+			ui.Box(c).Fill().MinWidth(0).MinHeight(0).Children(func() {
 				w.rightInspector(c, u)
 			})
 		}).MinWidth(0).MinHeight(0).Fill()
@@ -498,16 +498,21 @@ func (w *Workspace) leafView(c *ui.Context, th *theme.Theme, t *Tab, n *PaneNode
 	u := th.UI()
 	focused := (n == t.Focused || solo) && !w.focusCaptured()
 	pad := float32(0)
+	rad := float32(0)
+	cardBorder := ui.Transparent
+	bdW := float32(0)
 	if t.LeafCount() > 1 {
 		pad = 2
-	}
-	cardBorder := theme.PaneCardBorder(u)
-	if t.LeafCount() > 1 && focused {
-		cardBorder = u.Accent.Alpha(0.48)
+		rad = 6
+		bdW = 1
+		cardBorder = theme.PaneCardBorder(u)
+		if focused {
+			cardBorder = u.Accent.Alpha(0.48)
+		}
 	}
 	outer := ui.Box(c).Fill().Padding(pad, pad, pad, pad).Bind(&n.hnd)
 	outer.Children(func() {
-		box := ui.Column(c).Fill().Radius(10).Background(theme.PaneCardBg(u)).Border(1, cardBorder).Clip()
+		box := ui.Column(c).Fill().Radius(rad).Background(theme.PaneCardBg(u)).Border(bdW, cardBorder).Clip()
 		if !n.entered {
 			box.Jump("in", 0.35)
 			n.entered = true
@@ -544,7 +549,7 @@ func (w *Workspace) leafView(c *ui.Context, th *theme.Theme, t *Tab, n *PaneNode
 	}
 }
 
-// --- Kettu top context bar --------------------------------------------------
+// --- Delta architectural top bar with Gotta multi-tab strip -----------------
 
 func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 	u := c.Theme()
@@ -554,9 +559,68 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 	at := w.ActiveTab()
 
 	bar.Children(func() {
-		// Left cluster: expand sidebar toggle (when collapsed) + active context breadcrumb.
-		ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(barH).Padding(0, 8, 0, 10).Gap(8).
-			AlignItems(ui.Center).Clip().Children(func() {
+		// Left cluster: expand-sidebar toggle + multi-tab strip + new tab (+) button.
+		stripRow := ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(barH).Padding(0, 6, 0, 8).Gap(4).
+			AlignItems(ui.Center).Clip().Bind(&w.tabStripHnd)
+		avail := w.tabStripHnd.Bounds(c).W
+		if avail <= 60 {
+			avail = 600
+		}
+		if !w.explorerOpen {
+			avail -= 30
+		}
+		avail -= 38 // reserve room for + button
+
+		vis := w.spaceTabs(w.curSpaceKey())
+		if len(vis) == 0 && len(w.Tabs) > 0 {
+			for i := range w.Tabs {
+				vis = append(vis, i)
+			}
+		}
+		maxShow := int(avail / tabMinWidth)
+		if maxShow < 1 {
+			maxShow = 1
+		}
+		if w.tabScrollFor != w.Active {
+			w.tabScrollFor = w.Active
+			activePos := -1
+			for k, gi := range vis {
+				if gi == w.Active {
+					activePos = k
+					break
+				}
+			}
+			if activePos >= 0 {
+				if activePos < w.tabScroll {
+					w.tabScroll = activePos
+				} else if activePos >= w.tabScroll+maxShow {
+					w.tabScroll = activePos - maxShow + 1
+				}
+			}
+		}
+		if w.tabScroll > len(vis)-maxShow {
+			w.tabScroll = max(0, len(vis)-maxShow)
+		}
+		if w.tabScroll < 0 {
+			w.tabScroll = 0
+		}
+		end := min(len(vis), w.tabScroll+maxShow)
+		scrollShown := len(vis) > maxShow
+		if scrollShown {
+			avail -= 2 * tabScrollArrowW
+		}
+		tabW := float32(160)
+		if end > w.tabScroll {
+			tabW = avail / float32(end-w.tabScroll)
+			if tabW < tabMinWidth {
+				tabW = tabMinWidth
+			}
+			if tabW > 188 {
+				tabW = 188
+			}
+		}
+
+		stripRow.Children(func() {
 			if !w.explorerOpen {
 				sb := ui.Row(c).Size(26, 26).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.sidebar.toggle")).Label(i18n.T("gotta.sidebar.toggle"))
@@ -571,65 +635,61 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 				})
 			}
 
-			if at != nil && at.Focused != nil && at.Focused.Leaf != nil {
-				switch at.Focused.Leaf.(type) {
-				case *NewSessionPane:
-					ui.Icon(c, icons.Plus).Size(13, 13).TextColor(u.Accent)
-					ui.Text(c, i18n.T("gotta.newsession.title")).FontSize(fonts.Scale(fonts.SizeItem)).
-						FontWeight(600).TextColor(u.Text).SingleLine()
-				case *OverviewPane:
-					ui.Icon(c, icons.ListTree).Size(13, 13).TextColor(u.Accent)
-					ui.Text(c, i18n.T("gotta.overview.title")).FontSize(fonts.Scale(fonts.SizeItem)).
-						FontWeight(600).TextColor(u.Text).SingleLine()
-				case *AgentsPane:
-					ui.Icon(c, icons.Monitor).Size(13, 13).TextColor(u.Accent)
-					ui.Text(c, i18n.T("gotta.agents_hub.title")).FontSize(fonts.Scale(fonts.SizeItem)).
-						FontWeight(600).TextColor(u.Text).SingleLine()
-				case *SettingsPane:
-					ui.Icon(c, icons.Settings).Size(13, 13).TextColor(u.Accent)
-					ui.Text(c, i18n.T("menu.settings")).FontSize(fonts.Scale(fonts.SizeItem)).
-						FontWeight(600).TextColor(u.Text).SingleLine()
-				default:
-					targetID, dir := w.leafTargetAndDir(at.Focused)
-					projName := projectDisplayName(targetID, dir)
-					envLbl := shortProjectEnvLabel(targetID)
-					sessTitle := strings.TrimSpace(at.Title())
-
-					ui.Row(c).Gap(6).AlignItems(ui.Center).Tooltip(dir).Children(func() {
-						ui.Icon(c, icons.ProjectFolder).Size(13, 13).TextColor(ui.Hex("#4D9BF5"))
-						ui.Text(c, projName).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
-							TextColor(u.Text).SingleLine().Ellipsis("…")
-					})
-					if sessTitle != "" && !strings.EqualFold(sessTitle, projName) {
-						ui.Text(c, "/").FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted).SingleLine()
-						ui.Text(c, sessTitle).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(500).
-							TextColor(u.TextMuted).SingleLine().Ellipsis("…").Shrink(1)
-					}
-					if envLbl != "" {
-						bg := theme.PillActive(u)
-						fg := u.Accent
-						if strings.HasPrefix(envLbl, "@") {
-							fg = theme.BadgeTeal(u)
-							bg = fg.Alpha(0.14)
-						}
-						ui.Row(c).Padding(2, 7).Radius(5).Background(bg).Shrink(0).Children(func() {
-							ui.Text(c, envLbl).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
-								TextColor(fg).SingleLine()
-						})
-					}
-					if cnt := at.LeafCount(); cnt > 1 {
-						ui.Row(c).Padding(2, 6).Radius(5).Background(theme.InputBg(u)).
-							Border(1, theme.CardBorder(u)).Shrink(0).Children(func() {
-							ui.Text(c, fmt.Sprintf("%d panes", cnt)).FontSize(fonts.Scale(fonts.SizeBadge)).
-								TextColor(u.TextMuted).SingleLine()
-						})
-					}
+			w.tabScrollArrow(c, th, true, scrollShown, w.tabScroll > 0, func() {
+				if w.tabScroll > 0 {
+					w.tabScroll--
+					w.changed()
 				}
+			})
+			for k := w.tabScroll; k < end; k++ {
+				w.topTabPill(c, th, vis[k], tabW)
 			}
+			w.tabScrollArrow(c, th, false, scrollShown, end < len(vis), func() {
+				if end < len(vis) {
+					w.tabScroll++
+					w.changed()
+				}
+			})
+
+			addBtn := ui.Row(c).Size(26, 26).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+				Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.newsession.title")).
+				Label(i18n.T("gotta.newsession.title"))
+			if addBtn.Hovered() {
+				addBtn = addBtn.Background(theme.PillHover(u))
+			}
+			addBtn.ContextMenu(w.newSessionMenu).OnClick(func() {
+				w.OpenNewSession("", "")
+			}).Children(func() {
+				ui.Icon(c, icons.Plus).Size(13, 13).TextColor(u.TextMuted)
+			})
 		})
 
-		// Right cluster: layout splits, workbench drawer toggle, update badge, main menu, OS caption spacer.
+		// Right cluster: Swarm trigger, layout splits, right drawer toggle, update badge, main menu, OS caption spacer.
 		ui.Row(c).Height(capH).AlignSelf(ui.Start).Shrink(0).AlignItems(ui.Center).Children(func() {
+			swAct := w.ensureSwarmMgr().ActiveWorkerCount()
+			swBtn := ui.Row(c).Height(26).Padding(0, 8).Gap(5).Radius(6).
+				Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).
+				Tooltip(i18n.T("gotta.swarm.title"))
+			if at != nil && at.Focused != nil {
+				if _, isSw := at.Focused.Leaf.(*SwarmPane); isSw {
+					swBtn = swBtn.Background(theme.PillActive(u))
+				}
+			}
+			if swBtn.Hovered() {
+				swBtn = swBtn.Background(theme.PillHover(u))
+			}
+			swBtn.OnClick(func() {
+				w.OpenSwarmPage()
+			}).Children(func() {
+				ui.Icon(c, icons.ListTree).Size(12, 12).TextColor(u.TextMuted)
+				ui.Text(c, i18n.T("gotta.inspector.swarm")).FontSize(fonts.Scale(fonts.SizeBadge)).
+					FontWeight(600).TextColor(u.TextMuted).SingleLine()
+				if swAct > 0 {
+					ui.Box(c).Size(6, 6).Radius(3).Background(theme.StatusWorking(u))
+				}
+			})
+			ui.Box(c).Width(2).Shrink(0)
+
 			if at != nil && at.Focused != nil && !isUtilityLeaf(at.Focused.Leaf) {
 				splitR := ui.Row(c).Size(28, 28).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Tooltip(i18n.T("terminal.menu.split_pane_right")).Label(i18n.T("terminal.menu.split_pane_right"))
@@ -749,6 +809,152 @@ func arrowOpacity(shown, live bool) float32 {
 	return 1
 }
 
+func (w *Workspace) topTabPill(c *ui.Context, th *theme.Theme, i int, width float32) {
+	t := c.Theme()
+	if i < 0 || i >= len(w.Tabs) {
+		return
+	}
+	tab := w.Tabs[i]
+	active := i == w.Active
+
+	pillW := width - 2
+	if tab.Pinned {
+		pillW = 34
+	} else if pillW < 40 {
+		pillW = 40
+	}
+	el := ui.Row(c).Height(28).Margin(0, 1).Padding(0, 8, 0, 9).Gap(6).Radius(6).
+		AlignItems(ui.Center).Cursor(ui.CursorPointer).Clip()
+	if !tab.entered {
+		el.Jump("in", 0.35)
+		el.Jump("w", pillW)
+		tab.entered = true
+		tab.lastZoom = c.Zoom()
+	} else if tab.lastZoom != c.Zoom() {
+		el.Jump("w", pillW)
+		tab.lastZoom = c.Zoom()
+	}
+	wAnim := el.AnimateTo("w", pillW, easeIn)
+	el = el.Opacity(el.AnimateTo("in", 1, easeIn)).Width(wAnim)
+	if tab.Pinned {
+		el = el.Justify(ui.Center).Padding(0, 0)
+	}
+	b := el.Bounds()
+	if tab.stripBounds.W == 0 {
+		tab.stripBounds = b
+	}
+	hov := el.Hovered()
+
+	el.Children(func() {
+		if tab.Pinned {
+			if tab.Color != "" {
+				ui.Box(c).Size(8, 8).Radius(4).Background(w.colorFor(tab.Color))
+			} else if title := tab.Title(); title != "" {
+				ui.Text(c, string([]rune(title)[0])).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(t.TextMuted)
+			}
+			return
+		}
+		if tab.Color != "" {
+			ui.Box(c).Size(8, 8).Radius(4).Background(w.colorFor(tab.Color))
+		} else {
+			ic := icons.Terminal
+			icCol := t.TextMuted
+			if active {
+				icCol = t.Accent
+			}
+			if tab.Focused != nil {
+				switch lp := tab.Focused.Leaf.(type) {
+				case *AgentSessionPane:
+					ic = icons.ForAgent(lp.AgentID)
+					icCol = agentBrandColor(t, lp.AgentID)
+				case *SwarmPane:
+					ic = icons.ListTree
+					icCol = t.Accent
+				case *MCPHubPane:
+					ic = icons.Globe
+					icCol = theme.BadgeTeal(t)
+				case *NewSessionPane:
+					ic = icons.Plus
+				case *OverviewPane:
+					ic = icons.ListTree
+				case *editorpane.Pane:
+					ic = icons.File
+				case *SettingsPane:
+					ic = icons.Settings
+				case *AgentsPane:
+					ic = icons.Monitor
+				}
+			}
+			ui.Icon(c, ic).Size(13, 13).TextColor(icCol)
+		}
+
+		mw := wAnim - 46
+		if mw < 30 {
+			mw = 30
+		}
+		titleCol := t.TextMuted
+		weight := 500
+		if active {
+			titleCol = t.Text
+			weight = 600
+		}
+		label := tab.Title()
+		if tab.editing && tab.editBuf != "" {
+			label = tab.editBuf
+		}
+		ui.Text(c, label).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(weight).
+			TextColor(titleCol).SingleLine().Ellipsis("…").MaxWidth(mw)
+		ui.Spacer(c)
+
+		if active || hov {
+			x := ui.Row(c).Absolute().Top(4).Bottom(4).Right(4).Width(20).Radius(5).
+				Justify(ui.Center).AlignItems(ui.Center)
+			if x.Hovered() {
+				x = x.Background(theme.PillHover(t))
+			}
+			x.Children(func() {
+				ui.Icon(c, icons.Close).Size(11, 11).TextColor(t.TextMuted)
+			})
+			x.Cursor(ui.CursorPointer).HandleInput(func(ev ui.InputEvent) bool {
+				if ev.Kind == ui.InputPointerDown {
+					w.RequestCloseTab(i)
+					return true
+				}
+				return false
+			})
+		}
+	})
+
+	if active {
+		el = el.Background(theme.PillActive(t)).Border(1, theme.CardBorder(t))
+	} else if hov {
+		el = el.Background(theme.PillHover(t))
+	}
+	el.Drag(i)
+	if _, over := ui.DragOver[int](el); over {
+		el = el.BorderStartWidth(2).BorderColor(t.Accent)
+	}
+	if from, ok := ui.Drop[int](el); ok && from != i {
+		w.MoveTab(from, i)
+	}
+	el.HandleInput(func(ev ui.InputEvent) bool {
+		if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
+			w.Activate(i)
+			if fp := tab.Focused; fp != nil && fp.Leaf != nil {
+				if foc, ok2 := fp.Leaf.(interface{ Focus() }); ok2 {
+					foc.Focus()
+				}
+			}
+			if ev.Clicks >= 2 {
+				w.editTabName(tab)
+			}
+			return true
+		}
+		return false
+	})
+	el.PopoverMenu(func(m *ui.Menu) { w.tabMenu(m, i) })
+}
+
 func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32) {
 	t := c.Theme()
 	if i < 0 || i >= len(w.Tabs) {
@@ -807,13 +1013,26 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 				icCol = t.Accent
 			}
 			if tab.Focused != nil {
-				switch tab.Focused.Leaf.(type) {
+				switch lp := tab.Focused.Leaf.(type) {
+				case *AgentSessionPane:
+					ic = icons.ForAgent(lp.AgentID)
+					icCol = agentBrandColor(t, lp.AgentID)
+				case *SwarmPane:
+					ic = icons.ListTree
+					icCol = t.Accent
+				case *MCPHubPane:
+					ic = icons.Globe
+					icCol = theme.BadgeTeal(t)
+				case *NewSessionPane:
+					ic = icons.Plus
+				case *OverviewPane:
+					ic = icons.ListTree
 				case *editorpane.Pane:
 					ic = icons.File
 				case *SettingsPane:
 					ic = icons.Settings
 				case *AgentsPane:
-					ic = icons.Globe
+					ic = icons.Monitor
 				}
 			}
 			ui.Icon(c, ic).Size(13, 13).TextColor(icCol)
@@ -879,7 +1098,7 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 		}
 	})
 	if active {
-		el = el.Background(t.Background).Border(1, theme.CardBorder(t))
+		el = el.Background(theme.PillActive(t)).Border(1, theme.CardBorder(t))
 	} else if hov {
 		el = el.Background(theme.PillHover(t))
 	}

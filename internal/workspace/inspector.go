@@ -11,17 +11,18 @@ import (
 	"gotta/internal/theme"
 )
 
-// rightInspector renders Kettu's unified right workbench card hosting Files
-// and Git source control tabs in a matching elevated rounded container.
+// rightInspector renders Delta's flush right workbench drawer hosting Files,
+// Git source control, and live Swarm status cleanly inside a hairline divider.
 func (w *Workspace) rightInspector(c *ui.Context, u *ui.Theme) {
-	ui.Column(c).Fill().MinWidth(0).Radius(10).Background(theme.PaneCardBg(u)).
-		Border(1, theme.PaneCardBorder(u)).Clip().Children(func() {
+	ui.Column(c).Fill().MinWidth(0).Background(theme.PaneCardBg(u)).Clip().Children(func() {
 		w.rightInspectorHeader(c, u)
 		ui.Box(c).Height(1).FillWidth().Background(theme.ChromeDivider(u))
 		ui.Column(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
 			switch w.rightPage {
 			case rightGit:
 				w.gitView(c, u)
+			case rightSwarm:
+				w.renderSwarmDrawer(c, u)
 			default:
 				w.explorerView(c, u)
 			}
@@ -34,9 +35,11 @@ func (w *Workspace) rightInspectorHeader(c *ui.Context, u *ui.Theme) {
 	if g := w.git; g != nil && g.st != nil {
 		gitCount = len(g.st.Changes)
 	}
+	swarmCnt := w.ensureSwarmMgr().ActiveWorkerCount()
 	ui.Row(c).Height(paneHeaderHeight).FillWidth().Padding(0, 8, 0, 10).Gap(4).AlignItems(ui.Center).Children(func() {
 		w.inspectorTab(c, u, icons.FolderOpen, i18n.T("gotta.inspector.files"), rightFiles, 0)
 		w.inspectorTab(c, u, icons.GitBranch, i18n.T("gotta.inspector.git"), rightGit, gitCount)
+		w.inspectorTab(c, u, icons.ListTree, i18n.T("gotta.inspector.swarm"), rightSwarm, swarmCnt)
 		ui.Spacer(c)
 		closeBtn := ui.Row(c).Size(24, 24).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
 			Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.explorer.collapse")).Label(i18n.T("gotta.explorer.collapse"))

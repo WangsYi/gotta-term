@@ -194,6 +194,10 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		ws.OpenOverviewPage()
 	case a == "acp-demo":
 		ws.OpenAgentDemo()
+	case a == "swarm-demo":
+		ws.OpenSwarmDemo()
+	case a == "mcp-hub":
+		ws.OpenMCPHubPage()
 	case a == "agentshub":
 		ws.OpenAgentsPage("")
 	case a == "right-files" || a == "rightopen":

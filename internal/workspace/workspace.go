@@ -21,9 +21,11 @@ import (
 	"gotta/internal/editorpane"
 	"gotta/internal/gitcmd"
 	"gotta/internal/i18n"
+	"gotta/internal/mcphub"
 	"gotta/internal/session"
 	"gotta/internal/sshconfig"
 	"gotta/internal/sshconn"
+	"gotta/internal/swarm"
 	"gotta/internal/termview"
 	"gotta/internal/vfs"
 )
@@ -160,6 +162,7 @@ type Workspace struct {
 	// tabScrollFor is the active tab the window was last synced to.
 	tabScroll    int
 	tabScrollFor int
+	tabStripHnd  ui.Handle
 
 	// explorerOpen tracks whether the left Navigator sidebar is expanded;
 	// explorer holds the file-tree state and left sidebar split width.
@@ -241,6 +244,11 @@ type Workspace struct {
 	navHistory  []*Tab
 	navCursor   int
 	navSuppress bool
+
+	// Built-in Loopback MCP Hub & Multi-Agent Swarm orchestrator.
+	mcpStore *mcphub.Store
+	mcpHub   *mcphub.Server
+	swarmMgr *swarm.Manager
 }
 
 // New returns a workspace with one tab on the default shell in dir.
@@ -875,11 +883,47 @@ func (w *Workspace) ActivateLast() {
 	}
 }
 
-// CloseSources closes pooled SSH clients when the window closes.
+// CloseSources closes pooled SSH clients, Loopback MCP hub, and Swarm workers when the window closes.
 func (w *Workspace) CloseSources() {
 	if w.sshPool != nil {
 		w.sshPool.CloseAll()
 	}
+	if w.swarmMgr != nil {
+		w.swarmMgr.Close()
+	}
+	if w.mcpHub != nil {
+		_ = w.mcpHub.Close()
+	}
+}
+
+func (w *Workspace) ensureMCPStore() *mcphub.Store {
+	if w.mcpStore == nil {
+		w.mcpStore = mcphub.NewStore("")
+	}
+	return w.mcpStore
+}
+
+func (w *Workspace) ensureMCPHub() *mcphub.Server {
+	if w.mcpHub == nil {
+		srv := mcphub.NewServer(w.ensureMCPStore())
+		_ = srv.Start()
+		w.mcpHub = srv
+		if w.swarmMgr != nil {
+			w.swarmMgr.RegisterMCPTools(srv)
+		}
+	}
+	return w.mcpHub
+}
+
+func (w *Workspace) ensureSwarmMgr() *swarm.Manager {
+	if w.swarmMgr == nil {
+		hub := w.ensureMCPHub()
+		mgr := swarm.NewManager(hub)
+		mgr.RegisterMCPTools(hub)
+		mgr.OnChange(func() { w.post(func() { w.changed() }) })
+		w.swarmMgr = mgr
+	}
+	return w.swarmMgr
 }
 
 // CloseTab closes tab i's panes and removes it.
@@ -1352,9 +1396,10 @@ func (t *Tab) Split(w *Workspace, dir int, second bool) error {
 const (
 	rightFiles = 0
 	rightGit   = 1
+	rightSwarm = 2
 )
 
-// ToggleRightDrawer opens or collapses the right inspector drawer (Files | Git).
+// ToggleRightDrawer opens or collapses the right inspector drawer (Files | Git | Swarm).
 func (w *Workspace) ToggleRightDrawer() {
 	w.rightOpen = !w.rightOpen
 	w.changed()
@@ -1370,6 +1415,13 @@ func (w *Workspace) OpenFilesDrawer() {
 // OpenGitDrawer opens the right inspector drawer on the Git tab.
 func (w *Workspace) OpenGitDrawer() {
 	w.rightPage = rightGit
+	w.rightOpen = true
+	w.changed()
+}
+
+// OpenSwarmDrawer opens the right inspector drawer on the live Swarm tab.
+func (w *Workspace) OpenSwarmDrawer() {
+	w.rightPage = rightSwarm
 	w.rightOpen = true
 	w.changed()
 }

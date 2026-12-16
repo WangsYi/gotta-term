@@ -154,14 +154,10 @@ func (d *codexDriver) RespondApproval(ctx context.Context, approvalID, optionID 
 	if allow {
 		decision = "accept"
 	}
-	err := d.wr.writeJSON(map[string]any{
+	return d.wr.writeJSON(map[string]any{
 		"id":     rawID,
 		"result": map[string]any{"decision": decision},
 	})
-	if err == nil {
-		d.emit(Event{Kind: "state", State: StateWorking})
-	}
-	return err
 }
 
 func (d *codexDriver) Cancel(ctx context.Context) error {

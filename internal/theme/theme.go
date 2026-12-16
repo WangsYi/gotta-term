@@ -123,48 +123,48 @@ func ChromeDivider(u *ui.Theme) ui.Color {
 	if u.Dark {
 		return blend(u.Text, 0.075, u.Background)
 	}
-	return blend(ui.Hex("#000000"), 0.085, u.Background)
+	return blend(ui.Hex("#000000"), 0.08, u.Background)
 }
 
-// Canvas returns the outer frame backdrop behind elevated Kettu pane cards.
+// Canvas returns the outer frame backdrop behind Delta-style flush surfaces.
 func Canvas(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.Hex("#111113")
+		return ui.Hex("#16171B")
+	}
+	if u.Dark {
+		return u.Background
+	}
+	return ui.Hex("#FFFFFF")
+}
+
+// ChromeBg returns the quiet top context / tab strip surface matching Delta's
+// calm obsidian header chrome.
+func ChromeBg(u *ui.Theme) ui.Color {
+	if u == nil {
+		return ui.Hex("#141519")
+	}
+	if u.Dark {
+		return blend(ui.Hex("#000000"), 0.22, u.Background)
+	}
+	return blend(ui.Hex("#000000"), 0.025, ui.Hex("#FFFFFF"))
+}
+
+// SidebarBg returns the Delta-inspired recessed left sidebar backdrop (#121316
+// range on dark, #F4F5F7 on light).
+func SidebarBg(u *ui.Theme) ui.Color {
+	if u == nil {
+		return ui.Hex("#121316")
 	}
 	if u.Dark {
 		return blend(ui.Hex("#000000"), 0.34, u.Background)
 	}
-	return blend(ui.Hex("#000000"), 0.065, u.Background)
+	return blend(ui.Hex("#000000"), 0.04, ui.Hex("#FFFFFF"))
 }
 
-// ChromeBg returns the elevated architectural strip surface for secondary
-// toolbars and top window context chrome.
-func ChromeBg(u *ui.Theme) ui.Color {
-	if u == nil {
-		return ui.Hex("#141416")
-	}
-	if u.Dark {
-		return blend(ui.Hex("#000000"), 0.28, u.Background)
-	}
-	return blend(ui.Hex("#000000"), 0.045, u.Background)
-}
-
-// SidebarBg returns the Kettu-inspired left navigator backdrop (#141416 on
-// dark, #F3F3F5 on light).
-func SidebarBg(u *ui.Theme) ui.Color {
-	if u == nil {
-		return ui.Hex("#141416")
-	}
-	if u.Dark {
-		return blend(ui.Hex("#000000"), 0.25, u.Background)
-	}
-	return blend(ui.Hex("#000000"), 0.045, u.Background)
-}
-
-// PaneCardBg returns the elevated rounded pane card surface over Canvas.
+// PaneCardBg returns the primary reading/working canvas surface.
 func PaneCardBg(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.Hex("#1B1B1E")
+		return ui.Hex("#18191D")
 	}
 	if u.Dark {
 		return u.Background

@@ -117,12 +117,15 @@ func (s Snapshot) ActivityOrApproval() string {
 
 // SessionOpts configures launching or attaching a structured agent session.
 type SessionOpts struct {
-	Agent         agentcli.Preset
-	BinaryPath    string
-	TargetID      string // "local", "wsl:<distro>", "ssh:<host>"
-	Cwd           string
-	Yolo          bool
-	InitialPrompt string
+	Agent           agentcli.Preset
+	BinaryPath      string
+	TargetID        string // "local", "wsl:<distro>", "ssh:<host>"
+	Cwd             string
+	Yolo            bool
+	InitialPrompt   string
+	MCPServers      []map[string]any // optional MCP server entries for ACP session/new
+	ClaudeMCPConfig string           // optional temp file path for claude --mcp-config
+	ExtraEnv        []string         // optional KEY=VALUE env pairs (e.g. GOTTA_MCP_URL/TOKEN)
 }
 
 // Event is an internal normalized wire event emitted by a protocol Driver.
@@ -164,8 +167,13 @@ func BuildStructuredCommand(opts SessionOpts) []string {
 	}
 	argv := []string{exe}
 	argv = append(argv, opts.Agent.StructuredArgs...)
-	if opts.Yolo && opts.Agent.StructuredMode == "claude-stream" {
-		argv = append(argv, "--dangerously-skip-permissions")
+	if opts.Agent.StructuredMode == "claude-stream" {
+		if opts.Yolo {
+			argv = append(argv, "--dangerously-skip-permissions")
+		}
+		if cfg := strings.TrimSpace(opts.ClaudeMCPConfig); cfg != "" {
+			argv = append(argv, "--mcp-config", cfg)
+		}
 	}
 	return argv
 }

@@ -132,10 +132,12 @@ func (w *Workspace) outlineQuickActions(c *ui.Context, u *ui.Theme) {
 	at := w.ActiveTab()
 	isNewSess := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*NewSessionPane); return ok }()
 	isOverview := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*OverviewPane); return ok }()
+	isSwarm := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*SwarmPane); return ok }()
+	isMCP := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*MCPHubPane); return ok }()
 	isAgents := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*AgentsPane); return ok }()
 
 	navItem := func(ic *ui.SVG, label string, active bool, badge int, badgeAlert bool, trail string, onClick func()) {
-		r := ui.Row(c).FillWidth().Height(29).Padding(0, 9).Gap(8).Radius(7).
+		r := ui.Row(c).FillWidth().Height(28).Padding(0, 9).Gap(8).Radius(6).
 			AlignItems(ui.Center).Cursor(ui.CursorPointer)
 		fg := u.Text.Alpha(0.84)
 		icCol := u.TextMuted
@@ -182,13 +184,25 @@ func (w *Workspace) outlineQuickActions(c *ui.Context, u *ui.Theme) {
 	if installedCnt > 0 {
 		hubTrail = fmt.Sprintf("%d", installedCnt)
 	}
+	swarmWorkers := w.ensureSwarmMgr().ActiveWorkerCount()
+	mcpCnt := len(w.ensureMCPHub().Tools()) + len(w.ensureMCPStore().List())
+	mcpTrail := ""
+	if mcpCnt > 0 {
+		mcpTrail = fmt.Sprintf("%d", mcpCnt)
+	}
 
-	ui.Column(c).FillWidth().Shrink(0).Padding(8, 8, 4, 8).Gap(2).Children(func() {
+	ui.Column(c).FillWidth().Shrink(0).Padding(8, 8, 4, 8).Gap(1).Children(func() {
 		navItem(icons.Plus, i18n.T("gotta.newsession.title"), isNewSess, 0, false, "Ctrl+N", func() {
 			w.OpenNewSession("", "")
 		})
 		navItem(icons.ListTree, i18n.T("gotta.overview.title"), isOverview, overviewBadge, overviewAlert, "", func() {
 			w.OpenOverviewPage()
+		})
+		navItem(icons.GitBranch, i18n.T("gotta.inspector.swarm"), isSwarm, swarmWorkers, false, "", func() {
+			w.OpenSwarmPage()
+		})
+		navItem(icons.Globe, i18n.T("gotta.mcp.title"), isMCP, 0, false, mcpTrail, func() {
+			w.OpenMCPHubPage()
 		})
 		navItem(icons.Monitor, i18n.T("gotta.env.sidebar_hub"), isAgents, 0, false, hubTrail, func() {
 			w.OpenAgentsPage("")

@@ -66,11 +66,7 @@ func (d *piDriver) RespondApproval(ctx context.Context, approvalID, optionID str
 	if optionID != "" {
 		resp["value"] = optionID
 	}
-	if err := d.wr.writeJSON(resp); err != nil {
-		return err
-	}
-	d.emit(Event{Kind: "state", State: StateWorking})
-	return nil
+	return d.wr.writeJSON(resp)
 }
 
 func (d *piDriver) Cancel(ctx context.Context) error {

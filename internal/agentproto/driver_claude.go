@@ -43,7 +43,7 @@ func (d *claudeDriver) RespondApproval(ctx context.Context, approvalID, optionID
 	if allow {
 		behavior = "allow"
 	}
-	err := d.wr.writeJSON(map[string]any{
+	return d.wr.writeJSON(map[string]any{
 		"type": "control_response",
 		"response": map[string]any{
 			"subtype":    "success",
@@ -51,10 +51,6 @@ func (d *claudeDriver) RespondApproval(ctx context.Context, approvalID, optionID
 			"response":   map[string]any{"behavior": behavior},
 		},
 	})
-	if err == nil {
-		d.emit(Event{Kind: "state", State: StateWorking})
-	}
-	return err
 }
 
 func (d *claudeDriver) Cancel(ctx context.Context) error {
