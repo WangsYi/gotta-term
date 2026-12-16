@@ -12,6 +12,7 @@ import (
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
+	"gotta/internal/settings"
 	"gotta/internal/termview"
 	"gotta/internal/theme"
 )
@@ -23,31 +24,14 @@ const (
 	sideGit
 )
 
-// sideCardHeader is the top chrome strip of the flush Left Navigator Sidebar,
-// aligned with the top tab bar height and carrying brand/title, New Connection
-// (+), and collapse sidebar control.
+// sideCardHeader is Zone 1 of the Left Sidebar: 40px flush header aligned with
+// the main TabBar, holding the collapse toggle, workspace identity, and a single +
+// session/connection trigger.
 func (w *Workspace) sideCardHeader(c *ui.Context, u *ui.Theme) {
-	ui.Column(c).FillWidth().Shrink(0).Background(theme.ChromeBg(u)).Children(func() {
+	ui.Column(c).FillWidth().Shrink(0).Background(theme.SidebarBg(u)).Children(func() {
 		ui.Row(c).Height(tabBarHeight(c)).FillWidth().
-			Padding(0, 8, 0, 12).Gap(6).
+			Padding(0, 8, 0, 10).Gap(6).
 			AlignItems(ui.Center).DragWindow().Children(func() {
-			ui.Icon(c, icons.Terminal).Size(14, 14).TextColor(u.Accent)
-			ui.Text(c, "Gotta").FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
-				TextColor(u.Text).SingleLine().Grow(1)
-
-			// New connection / session menu (+).
-			connBtn := ui.Row(c).Size(24, 24).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
-				Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.conn.new")).Label(i18n.T("gotta.conn.new"))
-			connFg := u.TextMuted
-			if connBtn.Hovered() {
-				connBtn = connBtn.Background(theme.PillHover(u))
-				connFg = u.Text
-			}
-			connBtn.PopoverMenuButton(w.newSessionMenu).Children(func() {
-				ui.Icon(c, icons.Plus).Size(13, 13).TextColor(connFg)
-			})
-
-			// Collapse sidebar toggle.
 			colBtn := ui.Row(c).Size(24, 24).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
 				Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.sidebar.toggle")).Label(i18n.T("gotta.sidebar.toggle"))
 			colFg := u.TextMuted
@@ -60,6 +44,21 @@ func (w *Workspace) sideCardHeader(c *ui.Context, u *ui.Theme) {
 				w.changed()
 			}).Children(func() {
 				ui.Icon(c, icons.PanelLeftClose).Size(14, 14).TextColor(colFg)
+			})
+
+			ui.Text(c, "Gotta").FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
+				TextColor(u.Text).SingleLine().Grow(1)
+
+			// Single New Connection / Session (+) trigger.
+			connBtn := ui.Row(c).Size(24, 24).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+				Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.conn.new")).Label(i18n.T("gotta.conn.new"))
+			connFg := u.TextMuted
+			if connBtn.Hovered() {
+				connBtn = connBtn.Background(theme.PillHover(u))
+				connFg = u.Text
+			}
+			connBtn.PopoverMenuButton(w.newSessionMenu).Children(func() {
+				ui.Icon(c, icons.Plus).Size(14, 14).TextColor(connFg)
 			})
 		})
 		ui.Box(c).Height(1).FillWidth().Background(theme.ChromeDivider(u))
@@ -89,8 +88,9 @@ func (w *Workspace) outlineView(c *ui.Context, u *ui.Theme) {
 	ui.Box(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().Clip().Background(theme.SidebarBg(u)).Children(func() {
 		ui.Column(c).Fill().Children(func() {
 			w.outlineQuickActions(c, u)
-			w.outlineHead(c, u)
-			w.outlineFilter(c, u)
+			if w.outlineQuery != "" {
+				w.outlineActiveFilterChip(c, u)
+			}
 			w.navAgentsSplit(c, u, func() { w.navBlocks(c, u) })
 			w.outlineFooter(c, u)
 			w.sidebarFooter(c, u)
@@ -99,51 +99,82 @@ func (w *Workspace) outlineView(c *ui.Context, u *ui.Theme) {
 	})
 }
 
-// outlineQuickActions provides calm Orchbee-style primary actions at the top of
-// the left sidebar: New workspace and Search (Ctrl+Shift+P).
+// outlineQuickActions is Zone 2: calm Orchbee flat borderless ghost action
+// rows (New agent, Agents & Machines Hub, Unified Search).
 func (w *Workspace) outlineQuickActions(c *ui.Context, u *ui.Theme) {
-	ui.Column(c).FillWidth().Shrink(0).Padding(8, 10, 2, 10).Gap(4).Children(func() {
-		ui.Row(c).FillWidth().Gap(6).Children(func() {
-			newWs := ui.Row(c).Grow(1).Height(28).Padding(0, 8).Gap(6).Radius(7).
-				AlignItems(ui.Center).Cursor(ui.CursorPointer).
-				Background(theme.InputBg(u)).Border(1, theme.CardBorder(u))
-			nwCol := u.Text
-			if newWs.Hovered() {
-				newWs = newWs.Background(theme.PillHover(u))
+	installedCnt := 0
+	if dm := w.daemon; dm != nil {
+		if p, ok := dm.envProbes["local"]; ok {
+			for _, a := range p.Agents {
+				if a.Installed {
+					installedCnt++
+				}
 			}
-			newWs.OnClick(func() {
-				w.promptNewSpace("")
-			}).Children(func() {
-				ui.Icon(c, icons.Plus).Size(12, 12).TextColor(u.Accent)
-				ui.Text(c, i18n.T("gotta.sidebar.new_workspace")).FontSize(fonts.Scale(fonts.SizeCaption)).
-					FontWeight(500).TextColor(nwCol).SingleLine().Ellipsis("…")
-			})
+		} else {
+			for _, a := range dm.agents {
+				if a.Installed {
+					installedCnt++
+				}
+			}
+		}
+	}
+	ghostRow := func(ic *ui.SVG, icCol ui.Color, label, trail string, onClick func()) {
+		r := ui.Row(c).FillWidth().Height(28).Padding(0, 8).Gap(8).Radius(6).
+			AlignItems(ui.Center).Cursor(ui.CursorPointer)
+		fg := u.Text.Alpha(0.86)
+		if r.Hovered() {
+			r = r.Background(theme.PillHover(u))
+			fg = u.Text
+		}
+		r.OnClick(onClick).Children(func() {
+			ui.Icon(c, ic).Size(13, 13).TextColor(icCol).Shrink(0)
+			ui.Text(c, label).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(500).
+				TextColor(fg).SingleLine().Ellipsis("…").Grow(1).MinWidth(48)
+			if trail != "" {
+				ui.Text(c, trail).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine().Shrink(0)
+			}
+		})
+	}
+	ui.Column(c).FillWidth().Shrink(0).Padding(8, 8, 4, 8).Gap(2).Children(func() {
+		ghostRow(icons.Plus, u.Accent, i18n.T("gotta.agent.new_action"), "", func() {
+			w.OpenAgentLaunchDialog()
+		})
+		hubCount := ""
+		if installedCnt > 0 {
+			hubCount = fmt.Sprintf("%d", installedCnt)
+		}
+		ghostRow(icons.Monitor, u.TextMuted, i18n.T("gotta.env.sidebar_hub"), hubCount, func() {
+			w.OpenAgentsPage("")
+		})
+		ghostRow(icons.Search, u.TextMuted, i18n.T("gotta.sidebar.search"), "Ctrl+K", func() {
+			w.OpenPalette()
+		})
+	})
+}
 
-			srch := ui.Row(c).Height(28).Padding(0, 9).Gap(5).Radius(7).
-				AlignItems(ui.Center).Cursor(ui.CursorPointer).
-				Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
-				Tooltip(i18n.T("gotta.sidebar.search"))
-			if srch.Hovered() {
-				srch = srch.Background(theme.PillHover(u))
-			}
-			srch.OnClick(func() {
-				w.OpenPalette()
-			}).Children(func() {
-				ui.Icon(c, icons.Search).Size(12, 12).TextColor(u.TextMuted)
-				ui.Text(c, i18n.T("gotta.sidebar.search")).FontSize(fonts.Scale(fonts.SizeCaption)).
-					TextColor(u.TextMuted).SingleLine()
+func (w *Workspace) outlineActiveFilterChip(c *ui.Context, u *ui.Theme) {
+	ui.Row(c).FillWidth().Shrink(0).Padding(2, 10, 4, 10).Children(func() {
+		chip := ui.Row(c).FillWidth().Height(24).Padding(0, 8).Gap(6).Radius(6).
+			Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).AlignItems(ui.Center)
+		chip.Children(func() {
+			ui.Icon(c, icons.Filter).Size(11, 11).TextColor(u.Accent)
+			ui.Text(c, w.outlineQuery).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.Text).SingleLine().Grow(1)
+			ui.Icon(c, icons.Close).Size(11, 11).TextColor(u.TextMuted).Cursor(ui.CursorPointer).
+				Tooltip(i18n.T("gotta.outline.clear")).OnClick(func() {
+				w.outlineQuery = ""
+				w.changed()
 			})
 		})
 	})
 }
 
-// sidebarFooter is the compact 34px workstation strip at the bottom of the
-// left sidebar replacing the legacy full-width bottom status bar.
+// sidebarFooter is Zone 4: quiet 36px bottom bar with Settings, Daemon status
+// link to the Environments Hub, and a 1-click Light/Dark theme switcher.
 func (w *Workspace) sidebarFooter(c *ui.Context, u *ui.Theme) {
 	ui.Box(c).Height(1).FillWidth().Shrink(0).Background(theme.ChromeDivider(u))
-	ui.Row(c).Height(34).FillWidth().Shrink(0).Padding(0, 8, 0, 8).Gap(6).
-		AlignItems(ui.Center).Background(theme.ChromeBg(u)).Children(func() {
-		setBtn := ui.Row(c).Size(24, 24).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+	ui.Row(c).Height(36).FillWidth().Shrink(0).Padding(0, 8, 0, 8).Gap(6).
+		AlignItems(ui.Center).Background(theme.SidebarBg(u)).Children(func() {
+		setBtn := ui.Row(c).Size(26, 26).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
 			Cursor(ui.CursorPointer).Tooltip(i18n.T("menu.settings")).Label(i18n.T("menu.settings"))
 		setFg := u.TextMuted
 		if setBtn.Hovered() {
@@ -153,11 +184,11 @@ func (w *Workspace) sidebarFooter(c *ui.Context, u *ui.Theme) {
 		setBtn.OnClick(func() {
 			w.OpenSettingsPage("Appearance")
 		}).Children(func() {
-			ui.Icon(c, icons.Settings).Size(13, 13).TextColor(setFg)
+			ui.Icon(c, icons.Settings).Size(14, 14).TextColor(setFg)
 		})
 
 		localUp, bgCount, remoteHosts, _ := w.daemonStats()
-		dotCol := u.TextMuted.Alpha(0.55)
+		dotCol := u.TextMuted.Alpha(0.5)
 		chipLabel := i18n.T("gotta.daemon.chip_running")
 		if localUp {
 			dotCol = theme.StatusDone(u)
@@ -168,21 +199,13 @@ func (w *Workspace) sidebarFooter(c *ui.Context, u *ui.Theme) {
 		if remoteHosts > 0 {
 			chipLabel += fmt.Sprintf(" · %d SSH", remoteHosts)
 		}
-		dBtn := ui.Row(c).Height(22).Padding(0, 7).Gap(5).Radius(6).
+		dBtn := ui.Row(c).Height(24).Padding(0, 8).Gap(6).Radius(6).
 			AlignItems(ui.Center).Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.daemon.chip_tip"))
 		if dBtn.Hovered() {
 			dBtn = dBtn.Background(theme.PillHover(u))
 		}
-		dBtn.Menu(func(m *ui.Menu) {
-			if m.Item(i18n.T("gotta.daemon.new_persistent")).Chosen() {
-				w.SpawnDaemonTab("local", "", "", "", nil)
-			}
-			if m.Item(i18n.T("gotta.daemon.connect_ssh")).Chosen() {
-				w.OpenRemoteDaemonDialog()
-			}
-			if m.Item(i18n.T("gotta.palette.daemon_resume")).Chosen() {
-				w.RestoreDaemonResumes("local", "")
-			}
+		dBtn.OnClick(func() {
+			w.OpenAgentsPage("")
 		}).Children(func() {
 			ui.Box(c).Size(6, 6).Radius(3).Background(dotCol)
 			ui.Text(c, chipLabel).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
@@ -190,17 +213,22 @@ func (w *Workspace) sidebarFooter(c *ui.Context, u *ui.Theme) {
 
 		ui.Spacer(c)
 
-		agBtn := ui.Row(c).Height(22).Padding(0, 8).Radius(6).AlignItems(ui.Center).
-			Background(theme.PillActive(u)).Border(1, theme.PillActiveBorder(u)).
-			Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.agent.launch_title"))
-		if agBtn.Hovered() {
-			agBtn = agBtn.Background(u.Accent.Alpha(0.24))
+		nextTheme := "Light"
+		themeLabel := i18n.T("gotta.env.theme_light")
+		if !u.Dark {
+			nextTheme = "Dark"
+			themeLabel = i18n.T("gotta.env.theme_dark")
 		}
-		agBtn.OnClick(func() {
-			w.OpenAgentLaunchDialog()
+		thBtn := ui.Row(c).Height(24).Padding(0, 8).Radius(6).AlignItems(ui.Center).
+			Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.palette.theme"))
+		if thBtn.Hovered() {
+			thBtn = thBtn.Background(theme.PillHover(u))
+		}
+		thBtn.OnClick(func() {
+			settings.Current().Set(func(v *settings.Values) { v.Theme = nextTheme })
+			w.changed()
 		}).Children(func() {
-			ui.Text(c, i18n.T("gotta.sidebar.new_agent")).FontSize(fonts.Scale(fonts.SizeBadge)).
-				FontWeight(600).TextColor(u.Accent).SingleLine()
+			ui.Text(c, themeLabel).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
 		})
 	})
 }

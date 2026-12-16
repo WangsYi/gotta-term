@@ -495,8 +495,9 @@ func (w *Workspace) leafView(c *ui.Context, th *theme.Theme, t *Tab, n *PaneNode
 	}
 	box = box.Opacity(box.AnimateTo("in", 1, easeIn))
 	_, isSettings := p.(*SettingsPane)
+	_, isAgents := p.(*AgentsPane)
 	box = box.Children(func() {
-		if !isSettings {
+		if !isSettings && !isAgents {
 			w.paneHeader(c, th, t, n, solo)
 		}
 		ui.Box(c).Grow(1).Shrink(1).MinHeight(0).Fill().Clip().Children(func() {
@@ -843,6 +844,8 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 					ic = icons.File
 				case *SettingsPane:
 					ic = icons.Settings
+				case *AgentsPane:
+					ic = icons.Globe
 				}
 			}
 			ui.Icon(c, ic).Size(13, 13).TextColor(icCol)
@@ -1223,6 +1226,9 @@ func (w *Workspace) appMenu(m *ui.Menu) {
 	m.Separator()
 	if m.Item(i18n.T("workspace.binding.close_window")).Chosen() {
 		w.RequestCloseWindow()
+	}
+	if w.OnQuitCompletely != nil && m.Item(i18n.T("gotta.tray.quit_completely")).Chosen() {
+		w.OnQuitCompletely()
 	}
 }
 

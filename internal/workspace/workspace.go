@@ -113,9 +113,10 @@ type Workspace struct {
 	// windows lies under the screen point a dragged tab was released at,
 	// which then adopts the tab — Windows Terminal's drag a tab from one
 	// window to another.
-	OnLastTabClosed func()
-	OnNewWindow     func()
-	OnTearOff       func(t *Tab, screenX, screenY int32)
+	OnLastTabClosed  func()
+	OnNewWindow      func()
+	OnQuitCompletely func()
+	OnTearOff        func(t *Tab, screenX, screenY int32)
 	OnDropTab       func(t *Tab, screenX, screenY int32) bool
 
 	// closed is the reopen-closed-session stack (most recent last).

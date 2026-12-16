@@ -125,3 +125,53 @@ func TestSetupSkillsInstallUpdateStatusUninstall(t *testing.T) {
 		t.Fatalf("expected skill removed, err=%v", err)
 	}
 }
+
+func TestParseVersionAndPosixProbeOutput(t *testing.T) {
+	cases := []struct {
+		in, want string
+	}{
+		{"claude 1.0.52 (Claude Code)\n", "1.0.52"},
+		{"v0.12.3-beta.1", "0.12.3-beta.1"},
+		{"codex-cli 0.1.25", "0.1.25"},
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := ParseVersionOutput(tc.in); got != tc.want {
+			t.Errorf("ParseVersionOutput(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	raw := strings.Join([]string{
+		"META\t/home/dev\tLinux\tx86_64",
+		"AGENT\tclaude\t/usr/local/bin/claude\tok\t1.0.52 (Claude Code)",
+		"AGENT\tcodex\t/home/dev/.npm-global/bin/codex\told\tcodex v0.2.0",
+		"AGENT\tpi\t\tnone\t",
+	}, "\n")
+	res := ParsePosixProbeOutput(raw)
+	if res.HomeDir != "/home/dev" || res.OS != "Linux" || res.Arch != "x86_64" {
+		t.Fatalf("meta mismatch: %+v", res)
+	}
+	byID := map[string]DetectedAgent{}
+	for _, a := range res.Agents {
+		byID[a.Preset.ID] = a
+	}
+	if !byID["claude"].Installed || byID["claude"].Version != "1.0.52" || !byID["claude"].SkillCurrent {
+		t.Fatalf("claude mismatch: %+v", byID["claude"])
+	}
+	if !byID["codex"].Installed || byID["codex"].Version != "0.2.0" || !byID["codex"].SkillInstalled || byID["codex"].SkillCurrent {
+		t.Fatalf("codex mismatch: %+v", byID["codex"])
+	}
+	if byID["pi"].Installed {
+		t.Fatalf("pi should not be installed: %+v", byID["pi"])
+	}
+
+	posLine := BuildPosixShellLine([]string{"codex", "--dangerously-bypass-approvals-and-sandbox", "hello world"})
+	if posLine != "codex --dangerously-bypass-approvals-and-sandbox 'hello world'" {
+		t.Fatalf("BuildPosixShellLine = %q", posLine)
+	}
+
+	scr := SetupPosixSkillsScript([]string{"claude"})
+	if !strings.Contains(scr, `.claude/skills/gotta/SKILL.md`) || !strings.Contains(scr, skillVersionMarker) {
+		t.Fatalf("SetupPosixSkillsScript missing claude skill: %q", scr)
+	}
+}

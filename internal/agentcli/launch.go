@@ -60,6 +60,19 @@ func BuildShellLine(argv []string) string {
 	return strings.Join(parts, " ")
 }
 
+// BuildPosixShellLine formats argv using POSIX shell quoting regardless of
+// host OS (used when starting commands inside WSL distros or over SSH).
+func BuildPosixShellLine(argv []string) string {
+	if len(argv) == 0 {
+		return ""
+	}
+	parts := make([]string, len(argv))
+	for i, a := range argv {
+		parts[i] = posixQuote(a)
+	}
+	return strings.Join(parts, " ")
+}
+
 func psQuote(s string) string {
 	if s != "" && !strings.ContainsAny(s, " \t'\"`$&|;()<>[]{}") {
 		return s

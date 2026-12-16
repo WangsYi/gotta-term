@@ -213,11 +213,13 @@ func (w *Workspace) navAgentsSplit(c *ui.Context, u *ui.Theme, tree func()) {
 			ui.Column(c).FillWidth().Children(body)
 		})
 	}
-	if !w.foldOpen(outlineSectAgents, true) {
-		// Folded: nothing to drag and nothing to read, so the tree takes
-		// the panel and the section's head sits at the bottom.
+	rows := w.navAgentEntries()
+	defOpen := len(rows) > 0
+	if !w.foldOpen(outlineSectAgents, defOpen) {
+		// Compact resting bar when folded or idle: no empty 25% reserve.
 		scroll(tree)
-		w.navAgents(c, u)
+		ui.Box(c).Height(1).FillWidth().Shrink(0).Background(theme.ChromeDivider(u))
+		w.navAgentsHead(c, u, rows, false, defOpen)
 		return
 	}
 	uiSplitPercent(c, &w.treePct, &w.navSplit, splitOpts{
@@ -227,11 +229,8 @@ func (w *Workspace) navAgentsSplit(c *ui.Context, u *ui.Theme, tree func()) {
 	},
 		func() { scroll(tree) },
 		func() {
-			// Pin the Agents section header above the scroll area so scrolling
-			// long agent lists never pushes the section title out of sight.
-			rows := w.navAgentEntries()
 			ui.Column(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
-				w.navAgentsHead(c, u, rows, true)
+				w.navAgentsHead(c, u, rows, true, defOpen)
 				ui.Scroll(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().ClipY().TrackScroll(&w.agentsScroll).Children(func() {
 					ui.Column(c).FillWidth().Children(func() { w.navAgentsBody(c, u, rows) })
 				})
@@ -242,15 +241,16 @@ func (w *Workspace) navAgentsSplit(c *ui.Context, u *ui.Theme, tree func()) {
 // navAgents draws the folded/inline Agents section: its head and, if open, its body.
 func (w *Workspace) navAgents(c *ui.Context, u *ui.Theme) {
 	rows := w.navAgentEntries()
-	head := w.foldOpen(outlineSectAgents, true)
-	w.navAgentsHead(c, u, rows, head)
+	defOpen := len(rows) > 0
+	head := w.foldOpen(outlineSectAgents, defOpen)
+	w.navAgentsHead(c, u, rows, head, defOpen)
 	if !head {
 		return
 	}
 	w.navAgentsBody(c, u, rows)
 }
 
-func (w *Workspace) navAgentsHead(c *ui.Context, u *ui.Theme, rows []navAgentEntry, open bool) {
+func (w *Workspace) navAgentsHead(c *ui.Context, u *ui.Theme, rows []navAgentEntry, open, defOpen bool) {
 	blocked := 0
 	for _, r := range rows {
 		if r.state == "blocked" {
@@ -261,9 +261,9 @@ func (w *Workspace) navAgentsHead(c *ui.Context, u *ui.Theme, rows []navAgentEnt
 		navRow(c, navRowSpec{
 			height: navRowHHead,
 			bg:     func(navRowState) ui.Color { return navAgentsHead },
-			click:  func() { w.toggleOutlineFold(outlineSectAgents, true) },
+			click:  func() { w.toggleOutlineFold(outlineSectAgents, defOpen) },
 			build: func(navRowState) {
-				navCaret(c, u, open, func() { w.toggleOutlineFold(outlineSectAgents, true) })
+				navCaret(c, u, open, func() { w.toggleOutlineFold(outlineSectAgents, defOpen) })
 				ui.Text(c, i18n.T("gotta.outline.agents")).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
 					TextColor(u.Text.Alpha(0.85)).Grow(1).Shrink(0.2).MinWidth(64)
 				if blocked > 0 {

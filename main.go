@@ -106,7 +106,12 @@ func openWindow(w *workspace.Workspace, sx, sy int32) {
 	w.Win = win
 	wins = append(wins, w)
 	win.OnClose(func(e *mygo.CloseEvent) {
-		if updatingExit.Load() {
+		if updatingExit.Load() || fullQuit.Load() {
+			return
+		}
+		if trayEnabled.Load() && len(wins) <= 1 {
+			e.PreventDefault()
+			win.Hide()
 			return
 		}
 		if w.AskQuit() {
@@ -115,6 +120,7 @@ func openWindow(w *workspace.Workspace, sx, sy int32) {
 		}
 	})
 	w.OnLastTabClosed = win.Close
+	w.OnQuitCompletely = func() { quitApp(true) }
 	// A tab torn out of the strip — dragged out of the window, or
 	// "Move to new window" — gets a full window of its own: tab strip,
 	// explorer, palette, shortcuts, all of it, since it is a Workspace.
@@ -231,6 +237,10 @@ func main() {
 		updatingExit.Store(true)
 		mygo.RunOnMain(func() {
 			_ = workspace.SaveWindows(closedTabs, wins)
+			if appTray != nil {
+				appTray.Destroy()
+				appTray = nil
+			}
 		})
 		if portableRelaunch {
 			mygo.App.Relaunch()
@@ -246,6 +256,9 @@ func main() {
 	settings.Current().Subscribe(func(v settings.Values) {
 		i18n.Set(v.Language)
 		fonts.SetTextScale(v.UITextScale)
+		mygo.RunOnMain(func() {
+			refreshTrayMenu()
+		})
 		if autoCheck.Swap(v.AutoCheckUpdates) != v.AutoCheckUpdates && os.Getenv("GOTTA_NO_AUTO_UPDATE") == "" {
 			if v.AutoCheckUpdates {
 				upd.StartBackground(8*time.Second, 12*time.Hour)
@@ -265,11 +278,17 @@ func main() {
 	}
 	sceneInit(ws)
 	mygo.App.WhenReady(func() {
+		setupTray()
 		ws.StartDaemon()
 		newWindow(ws)
 		runScenes(ws)
 		if autoCheck.Load() && os.Getenv("GOTTA_NO_AUTO_UPDATE") == "" {
 			upd.StartBackground(8*time.Second, 12*time.Hour)
+		}
+	})
+	mygo.App.OnWindowAllClosed(func() {
+		if !trayEnabled.Load() || fullQuit.Load() || updatingExit.Load() {
+			mygo.App.Quit()
 		}
 	})
 	if err := mygo.App.Run(); err != nil {

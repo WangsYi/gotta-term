@@ -1,0 +1,126 @@
+package workspace
+
+import (
+	"testing"
+
+	"github.com/egoist/mygo/ui"
+
+	"gotta/internal/agentcli"
+	"gotta/internal/i18n"
+)
+
+func TestAgentsHubRendersEnvironmentsAndVersions(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	dm := w.daemonMgrFor()
+	dm.envProbes["local"] = agentcli.EnvProbeResult{
+		TargetID: "local",
+		Kind:     agentcli.EnvLocal,
+		HomeDir:  `C:\Users\dev`,
+		OS:       "windows",
+		Arch:     "amd64",
+		Agents: []agentcli.DetectedAgent{
+			{
+				Preset:       agentcli.Catalog()[0],
+				Installed:    true,
+				Path:         `C:\bin\claude.exe`,
+				Version:      "1.0.52",
+				SkillCurrent: true,
+			},
+		},
+	}
+	dm.hosts = []string{"local", "prod"}
+	dm.snaps["prod"] = daemonHostSnap{Host: "prod", Connected: true}
+	dm.envProbes["ssh:prod"] = agentcli.EnvProbeResult{
+		TargetID: "ssh:prod",
+		Kind:     agentcli.EnvSSH,
+		HomeDir:  "/home/deploy",
+		OS:       "Linux",
+		Arch:     "x86_64",
+		Agents: []agentcli.DetectedAgent{
+			{
+				Preset:    agentcli.Catalog()[1],
+				Installed: true,
+				Path:      "/usr/local/bin/codex",
+				Version:   "0.2.1",
+			},
+		},
+	}
+
+	w.OpenAgentsPage("local")
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 800)
+	tt.Frame()
+
+	// AgentsPane omits the terminal/editor 28px paneHeader drag bar.
+	if tt.HasText(i18n.T("gotta.pane.drag")) {
+		t.Fatalf("agents hub should omit paneHeader drag bar: %v", tt.Texts())
+	}
+	if !tt.HasText("v1.0.52") {
+		t.Fatalf("agents hub missing local probed version v1.0.52: %v", tt.Texts())
+	}
+	if !tt.HasText("prod") {
+		t.Fatalf("agents hub missing remote SSH target prod: %v", tt.Texts())
+	}
+
+	// Switch to remote SSH target prod -> renders remote version v0.2.1.
+	w.OpenAgentsPage("ssh:prod")
+	tt.Frame()
+	if !tt.HasText("v0.2.1") {
+		t.Fatalf("agents hub missing remote SSH version v0.2.1: %v", tt.Texts())
+	}
+}
+
+func TestRedesignedLaunchModalShowsMachineAgentDirectory(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	dm := w.daemonMgrFor()
+	dm.envProbes["local"] = agentcli.EnvProbeResult{
+		TargetID: "local",
+		Kind:     agentcli.EnvLocal,
+		HomeDir:  `C:\Users\dev`,
+		Agents: []agentcli.DetectedAgent{
+			{
+				Preset:    agentcli.Catalog()[0],
+				Installed: true,
+				Path:      `C:\bin\claude.exe`,
+				Version:   "2.3.4",
+			},
+		},
+	}
+
+	w.OpenAgentLaunchDialog()
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 800)
+	tt.Frame()
+
+	for _, want := range []string{
+		i18n.T("gotta.env.target_label"),
+		i18n.T("gotta.env.agent_label"),
+		i18n.T("gotta.env.cwd_label"),
+		i18n.T("gotta.env.manage_link"),
+		"v2.3.4",
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("launch modal missing %q: %v", want, tt.Texts())
+		}
+	}
+}
+
+func TestRedesignedSidebarOmitsDuplicateSearchAndCompactsIdleAgents(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	tt := frameOutline(w)
+	tt.Frame()
+
+	// New sidebar shows unified Search action and Agents & Machines hub link.
+	if !tt.HasText(i18n.T("gotta.env.sidebar_hub")) || !tt.HasText(i18n.T("gotta.agent.new_action")) {
+		t.Fatalf("redesigned sidebar missing core actions: %v", tt.Texts())
+	}
+	// Legacy duplicate outline filter input is hidden at rest, and idle Agents
+	// rests as a compact header bar without reserving an empty 25% panel.
+	if tt.HasText(i18n.T("gotta.outline.filter")) {
+		t.Fatalf("redesigned sidebar still rendered legacy outline filter box: %v", tt.Texts())
+	}
+	if tt.HasText(i18n.T("gotta.outline.no_agents")) {
+		t.Fatalf("idle Agents list should be compact instead of rendering empty body: %v", tt.Texts())
+	}
+}

@@ -565,6 +565,10 @@ func paletteItems(w *Workspace) []paletteItem {
 			run: func(w *Workspace) { w.paletteOpen = false; w.OpenAgentLaunchDialog() },
 		},
 		paletteItem{
+			ID: "agents:manage", Title: i18n.T("gotta.palette.agents_manage"),
+			run: func(w *Workspace) { w.paletteOpen = false; w.OpenAgentsPage("") },
+		},
+		paletteItem{
 			ID: "daemon:connect-ssh", Title: i18n.T("gotta.palette.daemon_ssh"),
 			run: func(w *Workspace) { w.paletteOpen = false; w.OpenRemoteDaemonDialog() },
 		},

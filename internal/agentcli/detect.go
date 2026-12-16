@@ -8,11 +8,15 @@ import (
 	"strings"
 )
 
-// DetectedAgent holds one catalog entry alongside its local detection state.
+// DetectedAgent holds one catalog entry alongside its local/remote detection
+// state, probed CLI version, and Gotta skill installation status.
 type DetectedAgent struct {
-	Preset    Preset `json:"preset"`
-	Installed bool   `json:"installed"`
-	Path      string `json:"path,omitempty"`
+	Preset         Preset `json:"preset"`
+	Installed      bool   `json:"installed"`
+	Path           string `json:"path,omitempty"`
+	Version        string `json:"version,omitempty"`
+	SkillInstalled bool   `json:"skill_installed,omitempty"`
+	SkillCurrent   bool   `json:"skill_current,omitempty"`
 }
 
 // DetectLocal scans PATH and common user/npm/scoop/cargo bin directories for

@@ -15,14 +15,14 @@ import (
 // Weights and step geometry for the Workspace-First 1–2 level navigator tree
 // and Connections tray.
 const (
-	navWBlock  = 0.015
-	navWBorder = 0.045
-	navWHead   = 0.04
-	navWSpace  = 0.015
+	navWBlock  = 0.0
+	navWBorder = 0.0
+	navWHead   = 0.0
+	navWSpace  = 0.0
 	navWTab    = 0.0
 	navWPane   = 0.0
-	navWActive = 0.14
-	navWHover  = 0.045
+	navWActive = 0.12
+	navWHover  = 0.055
 	navWAgent  = 0.09
 
 	navIndentSpace = 6.0
@@ -178,10 +178,8 @@ func (w *Workspace) navBlocks(c *ui.Context, u *ui.Theme) {
 			if flat {
 				sp := vis[0]
 				spMatch := q == "" || outlineHit(q, sp.Name, sp.Folder)
-				ui.Box(c).FillWidth().Padding(3, 6).Children(func() {
+				ui.Box(c).FillWidth().Padding(2, 6).Children(func() {
 					ui.Column(c).FillWidth().Radius(7).Clip().
-						Background(tint.Alpha(navWBlock)).
-						Border(1, tint.Alpha(navWBorder)).
 						Children(func() {
 							for _, idx := range w.spaceTabs(sp.Key) {
 								if !spMatch && !w.navTabHit(idx, w.Tabs[idx], q) {
@@ -198,10 +196,8 @@ func (w *Workspace) navBlocks(c *ui.Context, u *ui.Theme) {
 			} else {
 				for _, sp := range vis {
 					spTint := w.navGroupTint(tint, sp)
-					ui.Box(c).FillWidth().Padding(3, 6).Children(func() {
+					ui.Box(c).FillWidth().Padding(2, 6).Children(func() {
 						ui.Column(c).FillWidth().Radius(7).Clip().
-							Background(spTint.Alpha(navWBlock)).
-							Border(1, spTint.Alpha(navWBorder)).
 							Children(func() {
 								w.navSpace(c, u, spTint, sp, navIndentSpace)
 							})

@@ -17,6 +17,8 @@ import (
 	"gotta/internal/i18n"
 	"gotta/internal/session"
 	"gotta/internal/settings"
+	"gotta/internal/shell"
+	"gotta/internal/sshconfig"
 	"gotta/internal/sshconn"
 	"gotta/internal/termview"
 )
@@ -38,19 +40,34 @@ type daemonMgr struct {
 	cancels map[string]context.CancelFunc
 
 	// Snapshot caches owned by UI thread (updated via w.post).
-	hosts  []string // stable display order ("local", then remote hosts)
-	snaps  map[string]daemonHostSnap
-	agents []agentcli.DetectedAgent
-	skills []agentcli.SkillTargetStatus
+	hosts      []string // stable display order ("local", then remote hosts)
+	snaps      map[string]daemonHostSnap
+	agents     []agentcli.DetectedAgent
+	skills     []agentcli.SkillTargetStatus
+	envProbes  map[string]agentcli.EnvProbeResult
+	envProbing map[string]bool
+	recentDirs map[string][]string
 }
 
 func (w *Workspace) daemonMgrFor() *daemonMgr {
 	if w.daemon == nil {
 		w.daemon = &daemonMgr{
-			remotes: map[string]*daemon.Client{},
-			cancels: map[string]context.CancelFunc{},
-			snaps:   map[string]daemonHostSnap{},
+			remotes:    map[string]*daemon.Client{},
+			cancels:    map[string]context.CancelFunc{},
+			snaps:      map[string]daemonHostSnap{},
+			envProbes:  map[string]agentcli.EnvProbeResult{},
+			envProbing: map[string]bool{},
+			recentDirs: map[string][]string{},
 		}
+	}
+	if w.daemon.envProbes == nil {
+		w.daemon.envProbes = map[string]agentcli.EnvProbeResult{}
+	}
+	if w.daemon.envProbing == nil {
+		w.daemon.envProbing = map[string]bool{}
+	}
+	if w.daemon.recentDirs == nil {
+		w.daemon.recentDirs = map[string][]string{}
 	}
 	return w.daemon
 }
@@ -177,6 +194,23 @@ func (w *Workspace) DetachDaemons() {
 	}
 	for _, c := range remotes {
 		_ = c.Close()
+	}
+}
+
+// ShutdownLocalDaemon cleanly shuts down the local persistent gotta-daemon
+// (used by "Quit Completely" in the tray/app menu).
+func (w *Workspace) ShutdownLocalDaemon(ctx context.Context) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if cli := w.daemonClient("local"); cli != nil {
+		_ = cli.Shutdown(ctx)
+		w.DetachDaemons()
+		return
+	}
+	if cli, err := daemon.DialStateDir(ctx, daemon.DefaultStateDir()); err == nil {
+		_ = cli.Shutdown(ctx)
+		_ = cli.Close()
 	}
 }
 
@@ -377,19 +411,239 @@ func (w *Workspace) refreshDaemonHost(host string) {
 	}()
 }
 
-// RefreshAgentsAndSkills updates detected local coding-agent CLIs and SKILL.md
-// installation statuses off the UI thread.
+// RefreshAgentsAndSkills updates detected local coding-agent CLIs, versions,
+// and SKILL.md installation statuses off the UI thread.
 func (w *Workspace) RefreshAgentsAndSkills() {
 	dm := w.daemonMgrFor()
+	if !dm.envProbing["local"] {
+		dm.envProbing["local"] = true
+	}
 	go func() {
-		agents := agentcli.DetectLocal(context.Background())
+		res := agentcli.ProbeLocal(context.Background())
 		skills := agentcli.SkillStatus("")
 		w.post(func() {
-			dm.agents = agents
+			dm.agents = res.Agents
 			dm.skills = skills
+			dm.envProbes["local"] = res
+			delete(dm.envProbing, "local")
 			w.changed()
 		})
 	}()
+}
+
+type envTarget struct {
+	ID      string // "local", "wsl:<distro>", "ssh:<host>"
+	Kind    string // agentcli.EnvLocal, agentcli.EnvWSL, agentcli.EnvSSH
+	Name    string
+	Detail  string
+	Online  bool
+	Snap    *daemonHostSnap
+	Probed  bool
+	Probing bool
+	Probe   agentcli.EnvProbeResult
+}
+
+// ListEnvTargets discovers Local PC, installed WSL distros, and known/connected SSH hosts.
+func (w *Workspace) ListEnvTargets() []envTarget {
+	dm := w.daemonMgrFor()
+	var out []envTarget
+
+	localProbe, hasLocal := dm.envProbes["local"]
+	localSnap := dm.snaps["local"]
+	localHome := localProbe.HomeDir
+	if localHome == "" {
+		localHome, _ = os.UserHomeDir()
+	}
+	out = append(out, envTarget{
+		ID:      "local",
+		Kind:    agentcli.EnvLocal,
+		Name:    i18n.T("gotta.env.local_name"),
+		Detail:  localHome,
+		Online:  true,
+		Snap:    &localSnap,
+		Probed:  hasLocal,
+		Probing: dm.envProbing["local"],
+		Probe:   localProbe,
+	})
+
+	for _, sh := range shell.Available() {
+		if distro, ok := strings.CutPrefix(sh.ID, "wsl:"); ok {
+			p, has := dm.envProbes[sh.ID]
+			out = append(out, envTarget{
+				ID:      sh.ID,
+				Kind:    agentcli.EnvWSL,
+				Name:    distro,
+				Detail:  p.HomeDir,
+				Online:  true,
+				Probed:  has,
+				Probing: dm.envProbing[sh.ID],
+				Probe:   p,
+			})
+		}
+	}
+
+	sshSeen := map[string]bool{}
+	addSSH := func(alias, detail string) {
+		alias = strings.TrimSpace(alias)
+		if alias == "" || alias == "local" || sshSeen[alias] {
+			return
+		}
+		sshSeen[alias] = true
+		id := "ssh:" + alias
+		p, has := dm.envProbes[id]
+		snap, hasSnap := dm.snaps[alias]
+		var snapPtr *daemonHostSnap
+		if hasSnap {
+			cp := snap
+			snapPtr = &cp
+		}
+		online := snap.Connected || (has && p.Err == "")
+		if detail == "" && p.HomeDir != "" {
+			detail = p.HomeDir
+		}
+		out = append(out, envTarget{
+			ID:      id,
+			Kind:    agentcli.EnvSSH,
+			Name:    alias,
+			Detail:  detail,
+			Online:  online,
+			Snap:    snapPtr,
+			Probed:  has,
+			Probing: dm.envProbing[id],
+			Probe:   p,
+		})
+	}
+	for _, h := range sshconfig.Hosts(sshconfig.ConfigFile()) {
+		det := h.HostName
+		if h.User != "" && det != "" {
+			det = h.User + "@" + det
+		}
+		addSSH(h.Alias, det)
+	}
+	for _, h := range dm.hosts {
+		if h != "local" {
+			addSSH(h, "")
+		}
+	}
+	return out
+}
+
+// ProbeEnvironment scans targetID ("local", "wsl:<distro>", or "ssh:<host>")
+// off the UI thread and caches the probed agent versions & skill status.
+func (w *Workspace) ProbeEnvironment(targetID string) {
+	if targetID == "" {
+		targetID = "local"
+	}
+	dm := w.daemonMgrFor()
+	if dm.envProbing[targetID] {
+		return
+	}
+	dm.envProbing[targetID] = true
+	w.changed()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		var res agentcli.EnvProbeResult
+		switch {
+		case targetID == "local":
+			res = agentcli.ProbeLocal(ctx)
+		case strings.HasPrefix(targetID, "wsl:"):
+			distro := strings.TrimPrefix(targetID, "wsl:")
+			res = agentcli.ProbeWSL(ctx, distro)
+		case strings.HasPrefix(targetID, "ssh:"):
+			host := strings.TrimPrefix(targetID, "ssh:")
+			sc, _ := w.pool().Acquire(host, "", nil)
+			if err := sc.Dial(ctx, nil); err != nil {
+				res = agentcli.EnvProbeResult{
+					TargetID: targetID,
+					Kind:     agentcli.EnvSSH,
+					ProbedAt: time.Now(),
+					Err:      err.Error(),
+				}
+				for _, p := range agentcli.Catalog() {
+					res.Agents = append(res.Agents, agentcli.DetectedAgent{Preset: p})
+				}
+			} else {
+				res = agentcli.ProbeSSH(ctx, host, sc)
+			}
+		default:
+			res = agentcli.EnvProbeResult{TargetID: targetID, Err: "unknown environment", ProbedAt: time.Now()}
+		}
+		w.post(func() {
+			delete(dm.envProbing, targetID)
+			dm.envProbes[targetID] = res
+			if targetID == "local" {
+				dm.agents = res.Agents
+				dm.skills = agentcli.SkillStatus("")
+			}
+			w.changed()
+		})
+	}()
+}
+
+// ProbeAllEnvironments probes local and WSL targets (and connected SSH hosts)
+// that do not yet have a cached probe result.
+func (w *Workspace) ProbeAllEnvironments() {
+	dm := w.daemonMgrFor()
+	for _, tgt := range w.ListEnvTargets() {
+		if tgt.Kind == agentcli.EnvSSH && (tgt.Snap == nil || !tgt.Snap.Connected) {
+			continue
+		}
+		if _, ok := dm.envProbes[tgt.ID]; ok {
+			continue
+		}
+		w.ProbeEnvironment(tgt.ID)
+	}
+}
+
+// InstallEnvSkills installs or updates Gotta's SKILL.md on the requested target.
+func (w *Workspace) InstallEnvSkills(targetID string, agents []string) {
+	if targetID == "" || targetID == "local" {
+		w.RunSkillSetup(agents)
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
+		var err error
+		switch {
+		case strings.HasPrefix(targetID, "wsl:"):
+			err = agentcli.SetupWSLSkills(ctx, strings.TrimPrefix(targetID, "wsl:"), agents)
+		case strings.HasPrefix(targetID, "ssh:"):
+			host := strings.TrimPrefix(targetID, "ssh:")
+			sc, _ := w.pool().Acquire(host, "", nil)
+			if derr := sc.Dial(ctx, nil); derr != nil {
+				err = derr
+			} else {
+				err = agentcli.SetupSSHSkills(sc, agents)
+			}
+		}
+		w.post(func() {
+			if err != nil {
+				w.say(i18n.T("gotta.skill.setup_fail", err))
+			} else {
+				w.say(i18n.T("gotta.env.skill_remote_ok", targetID))
+			}
+			w.ProbeEnvironment(targetID)
+		})
+	}()
+}
+
+// recordRecentDir tracks recent directories per environment target.
+func (dm *daemonMgr) recordRecentDir(targetID, dir string) {
+	dir = strings.TrimSpace(dir)
+	if targetID == "" || dir == "" || dir == "~" {
+		return
+	}
+	cur := dm.recentDirs[targetID]
+	next := []string{dir}
+	for _, d := range cur {
+		if d != dir && len(next) < 6 {
+			next = append(next, d)
+		}
+	}
+	dm.recentDirs[targetID] = next
 }
 
 // RunSkillSetup installs or updates Gotta's SKILL.md across supported CLIs and
@@ -453,79 +707,264 @@ func (w *Workspace) SpawnDaemonTab(host, label, sh, cwd string, cmd []string) {
 	}()
 }
 
-// LaunchCLIAgent runs a coding-agent preset inside a persistent daemon pane
-// (or opens a split in the active tab), falling back to a local shell tab if
-// the daemon is disabled.
-func (w *Workspace) LaunchCLIAgent(agentID, host, cwd, prompt string, yolo, splitRight bool) {
-	det, ok := agentcli.ResolvePreset(agentID)
-	if !ok {
-		w.say(i18n.T("gotta.agent.unknown", agentID))
-		return
+// LaunchAgentRequest configures launching a coding agent or interactive shell
+// across Local, WSL, or SSH environments.
+type LaunchAgentRequest struct {
+	TargetID   string // "local", "wsl:<distro>", "ssh:<host>"
+	AgentID    string // "" = plain shell, else agentcli preset ID
+	BinaryPath string // optional resolved path from probe
+	Cwd        string
+	Label      string
+	Prompt     string
+	Yolo       bool
+	Placement  string // "tab", "split-right", "split-below"
+}
+
+// LaunchAgent starts the requested agent (or plain shell when AgentID=="") on
+// Local, WSL, or SSH using persistent daemon panes when available.
+func (w *Workspace) LaunchAgent(req LaunchAgentRequest) {
+	targetID := strings.TrimSpace(req.TargetID)
+	if targetID == "" {
+		targetID = "local"
 	}
-	if host == "" {
-		host = "local"
-	}
-	if host == "local" && !det.Installed {
-		w.say(i18n.T("gotta.agent.not_installed", det.Preset.Name))
-		return
-	}
-	if cwd == "" {
-		cwd = w.FocusedCWD()
-	}
-	if host == "local" {
-		cwd = resolveLocalAgentCwd(cwd)
-	}
-	argv := agentcli.BuildCommand(det.Preset, det.Path, agentcli.LaunchOptions{
-		Yolo:   yolo,
-		Prompt: prompt,
-	})
-	cli := w.daemonClient(host)
-	if cli == nil {
-		// Fallback when persistent daemon is turned off in settings: run via shell.
-		p, err := w.newPaneIn("", cwd)
-		if err != nil {
-			w.say(err.Error())
+	dm := w.daemonMgrFor()
+
+	var preset agentcli.Preset
+	var argv []string
+	if req.AgentID != "" {
+		var ok bool
+		preset, ok = agentcli.FindPreset(strings.ToLower(strings.TrimSpace(req.AgentID)))
+		if !ok {
+			w.say(i18n.T("gotta.agent.unknown", req.AgentID))
 			return
 		}
-		line := agentcli.BuildShellLine(argv)
-		if tp, ok := p.(*termview.Pane); ok && tp.Sess != nil {
-			go func() {
-				time.Sleep(450 * time.Millisecond)
-				tp.Sess.SendInput([]byte(line + "\r"))
-			}()
+		bin := strings.TrimSpace(req.BinaryPath)
+		if targetID == "local" && bin == "" {
+			det, _ := agentcli.ResolvePreset(preset.ID)
+			if !det.Installed {
+				w.say(i18n.T("gotta.agent.not_installed", det.Preset.Name))
+				return
+			}
+			bin = det.Path
 		}
-		if splitRight {
-			w.mountSplitPane(w.ActiveTab(), nil, p, "", "", det.Preset.ID, DirH, true)
+		argv = agentcli.BuildCommand(preset, bin, agentcli.LaunchOptions{
+			Yolo:   req.Yolo,
+			Prompt: req.Prompt,
+		})
+	}
+
+	label := strings.TrimSpace(req.Label)
+	if label == "" {
+		if preset.ID != "" {
+			label = preset.ID
 		} else {
-			w.pushTabIn(p, det.Preset.ID, w.curSpaceKey())
+			label = "shell"
 		}
-		return
 	}
 
 	var targetTab *Tab
 	var targetNode *PaneNode
-	if splitRight {
+	dir := DirH
+	switch req.Placement {
+	case "split-right":
 		targetTab = w.ActiveTab()
 		if targetTab != nil {
 			targetNode = targetTab.Focused
 		}
+		dir = DirH
+	case "split-below":
+		targetTab = w.ActiveTab()
+		if targetTab != nil {
+			targetNode = targetTab.Focused
+		}
+		dir = DirV
 	}
-	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		info, err := cli.CreatePane(ctx, daemon.CreatePaneRequest{
-			Label:   det.Preset.ID,
-			Command: argv,
-			Cwd:     cwd,
-			Cols:    120,
-			Rows:    32,
-		})
-		if err != nil {
-			w.post(func() { w.say(err.Error()) })
+
+	switch {
+	case targetID == "local":
+		cwd := req.Cwd
+		if cwd == "" {
+			cwd = w.FocusedCWD()
+		}
+		cwd = resolveLocalAgentCwd(cwd)
+		dm.recordRecentDir(targetID, cwd)
+
+		cli := w.daemonClient("local")
+		if cli == nil {
+			p, err := w.newPaneIn("", cwd)
+			if err != nil {
+				w.say(err.Error())
+				return
+			}
+			if len(argv) > 0 {
+				line := agentcli.BuildShellLine(argv)
+				if tp, ok := p.(*termview.Pane); ok && tp.Sess != nil {
+					go func() {
+						time.Sleep(450 * time.Millisecond)
+						tp.Sess.SendInput([]byte(line + "\r"))
+					}()
+				}
+			}
+			if targetTab != nil {
+				w.mountSplitPane(targetTab, targetNode, p, "", "", label, dir, true)
+			} else {
+				w.pushTabIn(p, label, w.curSpaceKey())
+			}
 			return
 		}
-		w.attachAndMountPane(cli, host, info, targetTab, targetNode, DirH, true)
-	}()
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			info, err := cli.CreatePane(ctx, daemon.CreatePaneRequest{
+				Label:   label,
+				Command: argv,
+				Cwd:     cwd,
+				Cols:    120,
+				Rows:    32,
+			})
+			if err != nil {
+				w.post(func() { w.say(err.Error()) })
+				return
+			}
+			w.attachAndMountPane(cli, "local", info, targetTab, targetNode, dir, true)
+		}()
+
+	case strings.HasPrefix(targetID, "wsl:"):
+		distro := strings.TrimPrefix(targetID, "wsl:")
+		wslCwd := resolvePOSIXCwd(req.Cwd)
+		dm.recordRecentDir(targetID, wslCwd)
+
+		var cmd []string
+		shArg := targetID
+		if len(argv) > 0 {
+			posixCmd := agentcli.BuildPosixShellLine(argv)
+			shArg = ""
+			cmd = []string{"wsl.exe", "-d", distro}
+			if wslCwd != "" && wslCwd != "~" {
+				cmd = append(cmd, "--cd", wslCwd)
+			} else {
+				cmd = append(cmd, "--cd", "~")
+			}
+			cmd = append(cmd, "--", "sh", "-lic", posixCmd)
+		}
+
+		cli := w.daemonClient("local")
+		if cli == nil {
+			if len(cmd) == 0 {
+				if targetTab != nil {
+					_ = w.SplitShell(dir, targetID)
+				} else {
+					_ = w.AddTabShell(targetID, wslCwd)
+				}
+				return
+			}
+			p, err := w.newPaneIn(targetID, wslCwd)
+			if err != nil {
+				w.say(err.Error())
+				return
+			}
+			line := agentcli.BuildPosixShellLine(argv)
+			if tp, ok := p.(*termview.Pane); ok && tp.Sess != nil {
+				go func() {
+					time.Sleep(600 * time.Millisecond)
+					tp.Sess.SendInput([]byte(line + "\r"))
+				}()
+			}
+			if targetTab != nil {
+				w.mountSplitPane(targetTab, targetNode, p, "", "", label, dir, true)
+			} else {
+				w.pushTabIn(p, label, w.curSpaceKey())
+			}
+			return
+		}
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			info, err := cli.CreatePane(ctx, daemon.CreatePaneRequest{
+				Label:   label,
+				Shell:   shArg,
+				Command: cmd,
+				Cwd:     wslCwd,
+				Cols:    120,
+				Rows:    32,
+			})
+			if err != nil {
+				w.post(func() { w.say(err.Error()) })
+				return
+			}
+			w.attachAndMountPane(cli, "local", info, targetTab, targetNode, dir, true)
+		}()
+
+	case strings.HasPrefix(targetID, "ssh:"):
+		host := strings.TrimPrefix(targetID, "ssh:")
+		sshCwd := resolvePOSIXCwd(req.Cwd)
+		dm.recordRecentDir(targetID, sshCwd)
+
+		go func() {
+			cli := w.daemonClient(host)
+			if cli == nil {
+				ctxDial, cancelDial := context.WithTimeout(context.Background(), 30*time.Second)
+				sc, _ := w.pool().Acquire(host, "", nil)
+				if err := sc.Dial(ctxDial, nil); err != nil {
+					cancelDial()
+					w.post(func() { w.say(i18n.T("gotta.daemon.connect_fail", host, err)) })
+					return
+				}
+				sv := settings.Current().Values()
+				c, err := daemon.ConnectSSH(ctxDial, sc, daemon.RemoteOptions{
+					Host:       host,
+					AutoDeploy: sv.RemoteDaemonAutoDeploy,
+					AutoResume: sv.DaemonAutoResume,
+					Version:    config.CurrentVersion(),
+				})
+				cancelDial()
+				if err != nil {
+					w.post(func() { w.say(i18n.T("gotta.daemon.connect_fail", host, err)) })
+					return
+				}
+				w.AttachDaemonClient(host, c)
+				cli = c
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			defer cancel()
+			info, err := cli.CreatePane(ctx, daemon.CreatePaneRequest{
+				Label:   label,
+				Command: argv,
+				Cwd:     sshCwd,
+				Cols:    120,
+				Rows:    32,
+			})
+			if err != nil {
+				w.post(func() { w.say(err.Error()) })
+				return
+			}
+			w.attachAndMountPane(cli, host, info, targetTab, targetNode, dir, true)
+		}()
+	}
+}
+
+// LaunchCLIAgent runs a coding-agent preset inside a persistent daemon pane
+// (or opens a split in the active tab), falling back to a local shell tab if
+// the daemon is disabled.
+func (w *Workspace) LaunchCLIAgent(agentID, host, cwd, prompt string, yolo, splitRight bool) {
+	target := host
+	if target == "" {
+		target = "local"
+	} else if target != "local" && !strings.HasPrefix(target, "wsl:") && !strings.HasPrefix(target, "ssh:") {
+		target = "ssh:" + target
+	}
+	placement := "tab"
+	if splitRight {
+		placement = "split-right"
+	}
+	w.LaunchAgent(LaunchAgentRequest{
+		TargetID:  target,
+		AgentID:   agentID,
+		Cwd:       cwd,
+		Prompt:    prompt,
+		Yolo:      yolo,
+		Placement: placement,
+	})
 }
 
 // ReattachBackgroundPane attaches an unattached running daemon pane into a tab.
@@ -860,18 +1299,24 @@ func (w *Workspace) daemonStats() (localUp bool, bgCount, remoteHosts, resumeCou
 	return localUp, bgCount, remoteHosts, resumeCount
 }
 
-// Test / Scene hook helper: opens the Launch CLI Agent dialog.
+// OpenAgentLaunchDialog opens the redesigned Machine+Agent+Directory launch sheet
+// pre-seeded with the currently focused environment and directory.
 func (w *Workspace) OpenAgentLaunchDialog() {
-	w.RefreshAgentsAndSkills()
+	targetID, _ := w.focusedEnvAndCwd()
+	if _, ok := w.daemonMgrFor().envProbes[targetID]; !ok {
+		w.ProbeEnvironment(targetID)
+	}
 	sel := settings.Current().Values().DefaultAgent
 	if sel == "" {
 		sel = "claude"
 	}
+	_, cwd := w.suggestedCwdForTarget(targetID)
 	w.agentAsk = &agentLaunchAsk{
-		open:       true,
-		agentID:    sel,
-		host:       "local",
-		splitRight: false,
+		open:      true,
+		targetID:  targetID,
+		agentID:   sel,
+		cwd:       cwd,
+		placement: "tab",
 	}
 	w.changed()
 }
@@ -904,6 +1349,26 @@ func (w *Workspace) SetFocusedPaneLabel(label string) {
 		return
 	}
 	w.RenameDaemonPane(t.Focused.DaemonHost, t.Focused.DaemonPaneID, label)
+}
+
+func resolvePOSIXCwd(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir == "" || dir == "~" {
+		return "~"
+	}
+	if runtime.GOOS == "windows" && len(dir) >= 2 && dir[1] == ':' && (('a' <= dir[0] && dir[0] <= 'z') || ('A' <= dir[0] && dir[0] <= 'Z')) {
+		drive := strings.ToLower(dir[:1])
+		rest := filepath.ToSlash(dir[2:])
+		return "/mnt/" + drive + rest
+	}
+	if strings.HasPrefix(dir, "//wsl") {
+		parts := strings.SplitN(strings.TrimPrefix(dir, "//"), "/", 3)
+		if len(parts) == 3 {
+			return "/" + strings.TrimLeft(parts[2], "/")
+		}
+		return "~"
+	}
+	return strings.ReplaceAll(dir, `\`, `/`)
 }
 
 func resolveLocalAgentCwd(dir string) string {

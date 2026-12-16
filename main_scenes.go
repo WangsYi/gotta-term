@@ -290,6 +290,8 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		settings.Current().Set(func(v *settings.Values) { v.Theme = name })
 	case a == "agent-dialog":
 		ws.OpenAgentLaunchDialog()
+	case a == "agents-page":
+		ws.OpenAgentsPage("")
 	case a == "daemon-pane":
 		ws.SpawnDaemonTab("local", "tests", "", "", nil)
 	case strings.HasPrefix(a, "setlabel:"):
