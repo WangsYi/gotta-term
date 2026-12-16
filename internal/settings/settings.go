@@ -92,6 +92,11 @@ type Values struct {
 	// PaletteRecents are command-palette recent action ids (Warp's
 	// selected_items store), private but kept in the file for simplicity.
 	PaletteRecents []string `key:"palette.recents"`
+	// Persistent Rex-style daemon & CLI agent defaults.
+	DaemonEnabled          bool   `key:"daemon.enabled"`
+	DaemonAutoResume       bool   `key:"daemon.auto_resume"`
+	RemoteDaemonAutoDeploy bool   `key:"daemon.remote_auto_deploy"`
+	DefaultAgent           string `key:"agent.default"`
 }
 
 // Default returns the settings a fresh file gets.
@@ -119,6 +124,7 @@ func Default() Values {
 		EditorFontName: "", EditorFontSize: fonts.DefaultEditorSize, EditorLineHeight: fonts.DefaultEditorLineHeight,
 		EditorTabSize: 4, EditorSoftWrap: false, EditorLineNumbers: true,
 		MuxTmux: true, MuxZellij: true,
+		DaemonEnabled: true, DaemonAutoResume: false, RemoteDaemonAutoDeploy: true,
 		KeyOverrides: map[string]string{},
 	}
 }
@@ -391,6 +397,10 @@ func applyParsed(v *Values, m map[string]string) {
 	b("git.follow_pinned", &v.GitFollowPinned)
 	b("mux.tmux", &v.MuxTmux)
 	b("mux.zellij", &v.MuxZellij)
+	b("daemon.enabled", &v.DaemonEnabled)
+	b("daemon.auto_resume", &v.DaemonAutoResume)
+	b("daemon.remote_auto_deploy", &v.RemoteDaemonAutoDeploy)
+	s("agent.default", &v.DefaultAgent)
 	// [keys] section: "tab:new" = "Ctrl+..." overrides.
 	for k, x := range m {
 		if strings.HasPrefix(k, "keys.") {
@@ -500,6 +510,14 @@ func (s *Store) marshal() string {
 	b.WriteString("\n[mux]\n")
 	w("", "tmux", strconv.FormatBool(v.MuxTmux))
 	w("", "zellij", strconv.FormatBool(v.MuxZellij))
+	b.WriteString("\n[daemon]\n")
+	w("", "enabled", strconv.FormatBool(v.DaemonEnabled))
+	w("", "auto_resume", strconv.FormatBool(v.DaemonAutoResume))
+	w("", "remote_auto_deploy", strconv.FormatBool(v.RemoteDaemonAutoDeploy))
+	if v.DefaultAgent != "" {
+		b.WriteString("\n[agent]\n")
+		w("", "default", q(v.DefaultAgent))
+	}
 	if len(v.KeyOverrides) > 0 {
 		b.WriteString("\n[keys]\n")
 		for k, c := range v.KeyOverrides {

@@ -705,6 +705,35 @@ func (c *Client) ExecStdin(script string, stdin []byte, timeout time.Duration) (
 	return outb.Bytes(), nil
 }
 
+// DialTCP opens a direct-tcpip tunnel over the shared SSH transport to addr
+// on the remote host (used to tunnel to remote gotta-daemon listeners).
+func (c *Client) DialTCP(ctx context.Context, addr string) (net.Conn, error) {
+	sc, err := c.getClient()
+	if err != nil {
+		return nil, err
+	}
+	type result struct {
+		conn net.Conn
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		conn, derr := sc.Dial("tcp", addr)
+		ch <- result{conn: conn, err: derr}
+	}()
+	select {
+	case res := <-ch:
+		return res.conn, res.err
+	case <-ctx.Done():
+		go func() {
+			if res := <-ch; res.conn != nil {
+				_ = res.conn.Close()
+			}
+		}()
+		return nil, ctx.Err()
+	}
+}
+
 // --- SFTP + exec-fallback filesystem (vfs.SSHBackend) ---------------------
 
 func (c *Client) sftp() (*sftp.Client, error) {

@@ -195,3 +195,29 @@ func TestAutoUpdateSettingsRoundTrip(t *testing.T) {
 		t.Fatalf("SkippedUpdateVersion = %q, want %q", got.SkippedUpdateVersion, "0.1.6")
 	}
 }
+
+func TestDaemonAndAgentSettingsRoundTrip(t *testing.T) {
+	dir := t.TempDir()
+	s := &Store{subs: map[int]func(Values){}}
+	if err := s.Init(dir); err != nil {
+		t.Fatal(err)
+	}
+	initV := s.Values()
+	if !initV.DaemonEnabled || initV.DaemonAutoResume || !initV.RemoteDaemonAutoDeploy || initV.DefaultAgent != "" {
+		t.Fatalf("unexpected fresh daemon/agent defaults: %+v", initV)
+	}
+	s.Set(func(v *Values) {
+		v.DaemonEnabled = false
+		v.DaemonAutoResume = true
+		v.RemoteDaemonAutoDeploy = false
+		v.DefaultAgent = "codex"
+	})
+	s2 := &Store{subs: map[int]func(Values){}}
+	if err := s2.Init(dir); err != nil {
+		t.Fatal(err)
+	}
+	got := s2.Values()
+	if got.DaemonEnabled || !got.DaemonAutoResume || got.RemoteDaemonAutoDeploy || got.DefaultAgent != "codex" {
+		t.Fatalf("roundtrip mismatch: %+v", got)
+	}
+}

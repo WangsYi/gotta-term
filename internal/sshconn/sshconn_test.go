@@ -109,16 +109,68 @@ func (s *fakeSSHServer) serveConn(nc net.Conn, cfg *ssh.ServerConfig) {
 	}()
 
 	for newChan := range chans {
-		if newChan.ChannelType() != "session" {
+		switch newChan.ChannelType() {
+		case "session":
+			ch, chReqs, err := newChan.Accept()
+			if err != nil {
+				continue
+			}
+			go s.serveSession(ch, chReqs)
+		case "direct-tcpip":
+			s.serveDirectTCPIP(newChan)
+		default:
 			_ = newChan.Reject(ssh.UnknownChannelType, "unknown")
-			continue
 		}
-		ch, chReqs, err := newChan.Accept()
-		if err != nil {
-			continue
-		}
-		go s.serveSession(ch, chReqs)
 	}
+}
+
+func (s *fakeSSHServer) serveDirectTCPIP(newChan ssh.NewChannel) {
+	var msg struct {
+		DestAddr   string
+		DestPort   uint32
+		OriginAddr string
+		OriginPort uint32
+	}
+	if err := ssh.Unmarshal(newChan.ExtraData(), &msg); err != nil {
+		_ = newChan.Reject(ssh.ConnectionFailed, err.Error())
+		return
+	}
+	target := net.JoinHostPort(msg.DestAddr, stringInt(int(msg.DestPort)))
+	remote, err := net.DialTimeout("tcp", target, 3*time.Second)
+	if err != nil {
+		_ = newChan.Reject(ssh.ConnectionFailed, err.Error())
+		return
+	}
+	ch, reqs, err := newChan.Accept()
+	if err != nil {
+		_ = remote.Close()
+		return
+	}
+	go ssh.DiscardRequests(reqs)
+	go func() {
+		defer ch.Close()
+		defer remote.Close()
+		_, _ = io.Copy(ch, remote)
+	}()
+	go func() {
+		defer ch.Close()
+		defer remote.Close()
+		_, _ = io.Copy(remote, ch)
+	}()
+}
+
+func stringInt(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var b [12]byte
+	i := len(b)
+	for n > 0 {
+		i--
+		b[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return string(b[i:])
 }
 
 func (s *fakeSSHServer) serveSession(ch ssh.Channel, reqs <-chan *ssh.Request) {
@@ -442,5 +494,51 @@ func TestResolveFallbackConfigFlags(t *testing.T) {
 	}
 	if cfg.Address() != "10.0.0.5:2222" {
 		t.Fatalf("Address = %q", cfg.Address())
+	}
+}
+
+func TestClientDialTCPTunnel(t *testing.T) {
+	srv := startFakeSSHServer(t, "alice", "pw")
+	kh := filepath.Join(t.TempDir(), "known_hosts")
+
+	echoLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer echoLn.Close()
+	go func() {
+		for {
+			c, err := echoLn.Accept()
+			if err != nil {
+				return
+			}
+			go func(nc net.Conn) {
+				defer nc.Close()
+				_, _ = io.Copy(nc, nc)
+			}(c)
+		}
+	}()
+
+	cli := testClientForServer(srv, "no", kh)
+	defer cli.Close()
+	if err := cli.Dial(context.Background(), NewStaticPasswordPrompter("pw")); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	conn, err := cli.DialTCP(ctx, echoLn.Addr().String())
+	if err != nil {
+		t.Fatalf("DialTCP: %v", err)
+	}
+	defer conn.Close()
+
+	if _, err := io.WriteString(conn, "ping-tunnel"); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 32)
+	n, err := conn.Read(buf)
+	if err != nil || string(buf[:n]) != "ping-tunnel" {
+		t.Fatalf("tunnel read = %q err=%v", buf[:n], err)
 	}
 }

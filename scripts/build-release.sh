@@ -84,7 +84,7 @@ EOF
 }
 
 cleanup_build() {
-	rm -rf build/.tmp-base "$shim_dir"
+	rm -rf build/.tmp-base "$shim_dir" resources/daemon
 }
 trap cleanup_build EXIT
 
@@ -95,8 +95,12 @@ else
 	echo "WARNING: no python3 on PATH; shipping the committed agent rules bundle"
 fi
 
-rm -rf build/.staging-* build/.tmp-base
-mkdir -p build/release
+rm -rf build/.staging-* build/.tmp-base resources/daemon
+mkdir -p build/release resources/daemon
+
+# Cross-compile standalone remote daemon assets for Linux SSH targets.
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 "$GO" build -ldflags="-s -w" -o resources/daemon/gotta-daemon-linux-amd64 ./cmd/gotta-daemon
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 "$GO" build -ldflags="-s -w" -o resources/daemon/gotta-daemon-linux-arm64 ./cmd/gotta-daemon
 
 has_shim=0
 if setup_makensis_shim; then
