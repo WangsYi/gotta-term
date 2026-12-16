@@ -158,6 +158,8 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 		w.sshAuthDialog(c)
 		w.textDialog(c)
 		w.updateDialog(c)
+		w.agentLaunchDialog(c)
+		w.remoteDaemonDialog(c)
 	})
 	// A live pane drag tracks the pointer from the root — the source
 	// leaf's own handlers die when a tab switch unmounts it mid-drag,
@@ -1085,6 +1087,16 @@ func (w *Workspace) newSessionMenu(m *ui.Menu) {
 		m.Submenu(i18n.T("gotta.split.current_pane"), func(sm *ui.Menu) {
 			w.splitEnvMenu(sm, at, at.Focused)
 		})
+	}
+	m.Separator()
+	if m.Item(i18n.T("gotta.agent.launch_title")).Chosen() {
+		w.OpenAgentLaunchDialog()
+	}
+	if m.Item(i18n.T("gotta.daemon.connect_ssh")).Chosen() {
+		w.OpenRemoteDaemonDialog()
+	}
+	if m.Item(i18n.T("gotta.daemon.new_persistent")).Chosen() {
+		w.SpawnDaemonTab("local", "", w.Shell, "", nil)
 	}
 	m.Separator()
 	if m.Item(i18n.T("workspace.new_session.reopen_closed_session")).Disabled(len(w.closed) == 0).Chosen() {

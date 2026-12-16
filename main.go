@@ -153,6 +153,7 @@ func openWindow(w *workspace.Workspace, sx, sy int32) {
 		// below, and a later window's close must still carry them.
 		closedTabs = append(closedTabs, workspace.PackTabs(w)...)
 		untrackWindow(w)
+		w.DetachDaemons()
 		for _, t := range w.Tabs {
 			for _, l := range t.Leaves() {
 				l.Leaf.Close()
@@ -264,6 +265,7 @@ func main() {
 	}
 	sceneInit(ws)
 	mygo.App.WhenReady(func() {
+		ws.StartDaemon()
 		newWindow(ws)
 		runScenes(ws)
 		if autoCheck.Load() && os.Getenv("GOTTA_NO_AUTO_UPDATE") == "" {

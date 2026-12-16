@@ -635,6 +635,51 @@ func (s *SettingsPane) featuresWidgets(v settings.Values) []widget {
 			s.toggleRow(c, i18n.T("gotta.features.mux_tmux"), &v, func(vv *settings.Values, b bool) { vv.MuxTmux = b }, v.MuxTmux)
 			s.toggleRow(c, i18n.T("gotta.features.mux_zellij"), &v, func(vv *settings.Values, b bool) { vv.MuxZellij = b }, v.MuxZellij)
 		}},
+		s.daemonAndSkillsWidget(v),
+	}
+}
+
+func (s *SettingsPane) daemonAndSkillsWidget(v settings.Values) widget {
+	return widget{
+		terms:  "daemon persistent background osc 7577 resume remote ssh cli agent skill setup claude codex gemini opencode pi 持久化 守护 技能",
+		header: i18n.T("gotta.features.category.daemon"),
+		render: func(c *ui.Context) {
+			t := c.Theme()
+			s.toggleRow(c, i18n.T("gotta.features.daemon_enabled"), &v, func(vv *settings.Values, b bool) { vv.DaemonEnabled = b }, v.DaemonEnabled)
+			s.toggleRow(c, i18n.T("gotta.features.daemon_auto_resume"), &v, func(vv *settings.Values, b bool) { vv.DaemonAutoResume = b }, v.DaemonAutoResume)
+			s.toggleRow(c, i18n.T("gotta.features.daemon_remote_deploy"), &v, func(vv *settings.Values, b bool) { vv.RemoteDaemonAutoDeploy = b }, v.RemoteDaemonAutoDeploy)
+
+			localUp, bgCount, remoteHosts, resumeCount := s.W.daemonStats()
+			statLine := i18n.T("gotta.daemon.status_offline")
+			if localUp {
+				dm := s.W.daemonMgrFor()
+				snap := dm.snaps["local"]
+				statLine = i18n.T("gotta.daemon.status_running", snap.Info.PID, bgCount, remoteHosts, resumeCount)
+			}
+			ui.Row(c).FillWidth().Padding(6, 0).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, statLine).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(t.TextMuted).Grow(1)
+				if ui.Button(c, i18n.T("gotta.skill.setup_btn")).Clicked() {
+					s.W.RunSkillSetup(nil)
+				}
+			})
+			dm := s.W.daemonMgrFor()
+			for _, st := range dm.skills {
+				tag := i18n.T("gotta.skill.missing")
+				col := t.TextMuted
+				if st.Current {
+					tag = i18n.T("gotta.skill.installed")
+					col = t.Success
+				} else if st.Installed {
+					tag = i18n.T("gotta.skill.outdated")
+					col = t.Warning
+				}
+				ui.Row(c).FillWidth().Padding(2, 0).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, st.Name).Width(130).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(t.Text)
+					ui.Text(c, tag).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(col).Width(72)
+					ui.Text(c, st.Path).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(t.TextMuted).SingleLine().Ellipsis("…").Grow(1)
+				})
+			}
+		},
 	}
 }
 

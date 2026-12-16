@@ -213,11 +213,29 @@ func (w *Workspace) navBlocks(c *ui.Context, u *ui.Theme) {
 	if q != "" && !w.navAnyHit(q) {
 		w.outlineHint(c, u, i18n.T("gotta.outline.no_match"))
 	}
+	w.navDaemon(c, u)
 }
 
-// navAnyHit reports whether the filter matches any visible space, tab, or pane.
+// navAnyHit reports whether the filter matches any visible space, tab, pane, or daemon entry.
 func (w *Workspace) navAnyHit(q string) bool {
-	return len(w.navVisibleSpaces(q)) > 0
+	if len(w.navVisibleSpaces(q)) > 0 {
+		return true
+	}
+	if w.daemon != nil {
+		for host, snap := range w.daemon.snaps {
+			for _, p := range snap.Panes {
+				if outlineHit(q, host, p.ID, p.Label, p.Title, p.Cwd) {
+					return true
+				}
+			}
+			for _, r := range snap.Resumes {
+				if outlineHit(q, host, r.Label, r.Cwd) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // navSpace renders one workspace group header and its tabs.
@@ -477,6 +495,7 @@ func (w *Workspace) navTab(c *ui.Context, u *ui.Theme, tint ui.Color, i int, q s
 						SingleLine().Shrink(3)
 				}
 				navEnvBadge(c, badge)
+				navDaemonLabelPill(c, sole.DaemonLabel)
 				if st.hover {
 					navAction(c, u, "+", i18n.T("gotta.outline.new_terminal"), func() {
 						w.Activate(i)
@@ -672,6 +691,7 @@ func (w *Workspace) navPane(c *ui.Context, u *ui.Theme, tint ui.Color, ti int, t
 						SingleLine().Shrink(3)
 				}
 				navEnvBadge(c, badge)
+				navDaemonLabelPill(c, n.DaemonLabel)
 				if hover {
 					navAction(c, u, "×", i18n.T("gotta.outline.close_pane"), func() {
 						w.requestClosePane(t, n)
@@ -682,6 +702,7 @@ func (w *Workspace) navPane(c *ui.Context, u *ui.Theme, tint ui.Color, ti int, t
 			ui.Text(c, n.paneLabel()).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(titleCol).SingleLine().
 				Ellipsis("…").Grow(1).Shrink(0.2).MinWidth(64)
 			navEnvBadge(c, badge)
+			navDaemonLabelPill(c, n.DaemonLabel)
 			if hover {
 				navAction(c, u, "×", i18n.T("gotta.outline.close_pane"), func() {
 					w.requestClosePane(t, n)
@@ -721,6 +742,15 @@ func (w *Workspace) navPaneMenu(m *ui.Menu, ti int, t *Tab, n *PaneNode) {
 		_ = t.Split(w, DirV, true)
 	}
 	w.splitEnvMenu(m, t, n)
+	if n != nil && n.DaemonPaneID != "" {
+		m.Separator()
+		if m.Item(i18n.T("gotta.daemon.set_label")).Chosen() {
+			w.PromptPaneLabel(t, n)
+		}
+		if m.Item(i18n.T("gotta.daemon.detach")).Chosen() {
+			w.post(func() { w.DetachPaneToBackground(t, n) })
+		}
+	}
 	m.Separator()
 	if m.Item(i18n.T("gotta.outline.close_pane")).Chosen() {
 		w.requestClosePane(t, n)

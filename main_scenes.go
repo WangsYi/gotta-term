@@ -280,6 +280,14 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 	case strings.HasPrefix(a, "theme:"):
 		name := strings.TrimPrefix(a, "theme:")
 		settings.Current().Set(func(v *settings.Values) { v.Theme = name })
+	case a == "agent-dialog":
+		ws.OpenAgentLaunchDialog()
+	case a == "daemon-pane":
+		ws.SpawnDaemonTab("local", "tests", "", "", nil)
+	case strings.HasPrefix(a, "setlabel:"):
+		ws.SetFocusedPaneLabel(strings.TrimPrefix(a, "setlabel:"))
+	case a == "skill-settings":
+		ws.OpenSettingsPage("Features")
 	case a == "confirm-tab":
 		settings.Current().Set(func(v *settings.Values) { v.ConfirmCloseSession = true })
 		if t := ws.ActiveTab(); t != nil && t.Focused != nil && t.Focused.Leaf != nil {

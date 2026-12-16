@@ -61,6 +61,7 @@ func (w *Workspace) statusBar(c *ui.Context, u *ui.Theme) {
 
 			// Right: live agent summary chip (if any agent is active).
 			w.statusAgentChip(c, u)
+			w.statusDaemonChip(c, u)
 
 			// Git branch chip (when a repo branch is known).
 			br := w.statusGitBranch()
@@ -199,6 +200,32 @@ func (w *Workspace) statusAgentChip(c *ui.Context, u *ui.Theme) {
 	}).Children(func() {
 		ui.Box(c).Size(6, 6).Radius(3).Background(col)
 		ui.Text(c, text).FontSize(fonts.SizeCaption).FontWeight(500).TextColor(col).SingleLine()
+	})
+}
+
+func (w *Workspace) statusDaemonChip(c *ui.Context, u *ui.Theme) {
+	localUp, bgCount, remoteHosts, _ := w.daemonStats()
+	if !localUp && bgCount == 0 && remoteHosts == 0 {
+		return
+	}
+	col := navTrayTint()
+	label := i18n.T("gotta.daemon.chip_running")
+	if bgCount > 0 {
+		label = i18n.T("gotta.daemon.chip_bg", bgCount)
+	}
+	if remoteHosts > 0 {
+		label += fmt.Sprintf(" · %d SSH", remoteHosts)
+	}
+	chip := ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(5).AlignItems(ui.Center).
+		Background(col.Alpha(0.14)).Border(1, col.Alpha(0.28)).Cursor(ui.CursorPointer)
+	if chip.Hovered() {
+		chip = chip.Background(col.Alpha(0.22))
+	}
+	chip.Tooltip(i18n.T("gotta.daemon.chip_tip")).OnClick(func() {
+		w.OutlineOpen()
+	}).Children(func() {
+		ui.Box(c).Size(6, 6).Radius(3).Background(col)
+		ui.Text(c, label).FontSize(fonts.SizeCaption).FontWeight(500).TextColor(col).SingleLine()
 	})
 }
 

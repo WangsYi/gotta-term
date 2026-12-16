@@ -54,7 +54,9 @@ type navAgentEntry struct {
 	where string
 	// screen marks a row whose agent and state came from reading the
 	// pane's own screen with agentrules, rather than from OSC 7501.
-	screen bool
+	screen       bool
+	daemonHost   string
+	daemonPaneID string
 }
 
 // navAgentRank orders the list: the state that needs a person first.
@@ -99,6 +101,52 @@ func (w *Workspace) navAgentEntries() []navAgentEntry {
 			})
 		}
 	}
+	if w.daemon != nil {
+		attached := map[string]bool{}
+		for _, t := range w.Tabs {
+			if t == nil {
+				continue
+			}
+			for _, n := range t.Leaves() {
+				if n != nil && n.DaemonPaneID != "" {
+					h := n.DaemonHost
+					if h == "" {
+						h = "local"
+					}
+					attached[h+"\x00"+n.DaemonPaneID] = true
+				}
+			}
+		}
+		for _, host := range w.daemon.hosts {
+			snap, ok := w.daemon.snaps[host]
+			if !ok {
+				continue
+			}
+			where := host
+			if host == "local" {
+				where = localSourceName()
+			}
+			for _, p := range snap.Panes {
+				if attached[host+"\x00"+p.ID] || p.Status.State == "" {
+					continue
+				}
+				name := p.Status.App
+				if name == "" {
+					name = p.Label
+				}
+				if name == "" {
+					name = p.Title
+				}
+				if name == "" || !outlineHit(q, name, p.Status.State, p.Status.Msg, where) {
+					continue
+				}
+				rows = append(rows, navAgentEntry{
+					name: name, state: p.Status.State, msg: p.Status.Msg,
+					where: where, daemonHost: host, daemonPaneID: p.ID,
+				})
+			}
+		}
+	}
 	sort.SliceStable(rows, func(i, j int) bool { return navAgentLess(rows[i], rows[j]) })
 	return rows
 }
@@ -132,6 +180,9 @@ func localSourceName() string {
 
 // navAgentWhere names the machine a plain pane's agent lives on.
 func navAgentWhere(n *PaneNode) string {
+	if n != nil && n.DaemonHost != "" && n.DaemonHost != "local" {
+		return n.DaemonHost
+	}
 	tp, ok := n.Leaf.(*termview.Pane)
 	if !ok || tp.Sess == nil {
 		return ""
@@ -225,6 +276,15 @@ func (w *Workspace) navAgentsHead(c *ui.Context, u *ui.Theme, rows []navAgentEnt
 				} else if len(rows) > 0 {
 					navCountChip(c, u, ui.Hex("#7d8794"), len(rows), false, "")
 				}
+				ab := ui.Row(c).Size(20, 20).Radius(4).Justify(ui.Center).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.agent.launch_title")).
+					Label(i18n.T("gotta.agent.launch_title")).Shrink(3)
+				if ab.Hovered() {
+					ab = ab.Background(u.Text.Alpha(0.1))
+				}
+				ab.PopoverMenuButton(w.agentsAddMenu).Children(func() {
+					ui.Icon(c, icons.Plus).Size(12, 12).TextColor(u.TextMuted)
+				})
 			},
 		})
 	})
@@ -293,6 +353,8 @@ func navAgentIcon(c *ui.Context, agentName, visibleTitle string, size float32, c
 func (w *Workspace) navAgentRow(c *ui.Context, u *ui.Theme, r navAgentEntry) {
 	activate := func() {
 		switch {
+		case r.daemonPaneID != "":
+			w.ReattachBackgroundPane(r.daemonHost, r.daemonPaneID)
 		case r.mux != nil && r.muxChild != nil:
 			w.muxJump(c, r.ti, r.tab, r.node, r.mux, *r.muxChild)
 		case r.tab != nil:
@@ -327,4 +389,26 @@ func (w *Workspace) navAgentRow(c *ui.Context, u *ui.Theme, r navAgentEntry) {
 			}
 		},
 	})
+}
+
+func (w *Workspace) agentsAddMenu(m *ui.Menu) {
+	dm := w.daemonMgrFor()
+	for _, a := range dm.agents {
+		if !a.Installed {
+			continue
+		}
+		id := a.Preset.ID
+		if m.Item(a.Preset.Name).Chosen() {
+			w.LaunchCLIAgent(id, "local", "", "", false, false)
+		}
+	}
+	if len(dm.agents) > 0 {
+		m.Separator()
+	}
+	if m.Item(i18n.T("gotta.agent.launch_title")).Chosen() {
+		w.OpenAgentLaunchDialog()
+	}
+	if m.Item(i18n.T("gotta.skill.setup_btn")).Chosen() {
+		w.RunSkillSetup(nil)
+	}
 }

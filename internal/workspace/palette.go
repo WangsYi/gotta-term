@@ -430,6 +430,49 @@ func paletteItems(w *Workspace) []paletteItem {
 			run: func(w *Workspace) { _ = w.SplitSSH(DirV, h.Alias); w.paletteOpen = false },
 		})
 	}
+	items = append(items,
+		paletteItem{
+			ID: "agent:launch", Title: i18n.T("gotta.palette.agent_launch"),
+			run: func(w *Workspace) { w.paletteOpen = false; w.OpenAgentLaunchDialog() },
+		},
+		paletteItem{
+			ID: "daemon:connect-ssh", Title: i18n.T("gotta.palette.daemon_ssh"),
+			run: func(w *Workspace) { w.paletteOpen = false; w.OpenRemoteDaemonDialog() },
+		},
+		paletteItem{
+			ID: "skill:setup", Title: i18n.T("gotta.palette.skill_setup"),
+			run: func(w *Workspace) { w.paletteOpen = false; w.RunSkillSetup(nil) },
+		},
+		paletteItem{
+			ID: "daemon:resume-all", Title: i18n.T("gotta.palette.daemon_resume"),
+			run: func(w *Workspace) {
+				w.paletteOpen = false
+				if w.daemon != nil {
+					for _, host := range w.daemon.hosts {
+						w.RestoreDaemonResumes(host, "")
+					}
+				}
+			},
+		},
+		paletteItem{
+			ID: "pane:set-label", Title: i18n.T("gotta.palette.pane_label"),
+			run: func(w *Workspace) {
+				w.paletteOpen = false
+				if at := w.ActiveTab(); at != nil && at.Focused != nil && at.Focused.DaemonPaneID != "" {
+					w.PromptPaneLabel(at, at.Focused)
+				}
+			},
+		},
+		paletteItem{
+			ID: "pane:detach", Title: i18n.T("gotta.palette.pane_detach"),
+			run: func(w *Workspace) {
+				w.paletteOpen = false
+				if at := w.ActiveTab(); at != nil && at.Focused != nil && at.Focused.DaemonPaneID != "" {
+					w.DetachPaneToBackground(at, at.Focused)
+				}
+			},
+		},
+	)
 	_ = v
 	return items
 }

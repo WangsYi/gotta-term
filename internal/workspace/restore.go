@@ -61,15 +61,18 @@ type TabState struct {
 // leaf carries its open file paths and the focused one; an SSH leaf
 // the connect spec and extra args so it reopens on the remote.
 type NodeState struct {
-	Cwd     string        `json:"cwd,omitempty"`
-	Shell   string        `json:"shell,omitempty"` // "pwsh", "wsl:<distro>"; "" is the default
-	SSHHost string        `json:"ssh_host,omitempty"`
-	SSHArgs []string      `json:"ssh_args,omitempty"`
-	Dir     int           `json:"dir,omitempty"`
-	Percent float32       `json:"percent,omitempty"`
-	Ch      [2]*NodeState `json:"ch,omitempty"`
-	Files   []string      `json:"files,omitempty"`
-	Active  string        `json:"active_file,omitempty"`
+	Cwd          string        `json:"cwd,omitempty"`
+	Shell        string        `json:"shell,omitempty"` // "pwsh", "wsl:<distro>"; "" is the default
+	SSHHost      string        `json:"ssh_host,omitempty"`
+	SSHArgs      []string      `json:"ssh_args,omitempty"`
+	DaemonHost   string        `json:"daemon_host,omitempty"`
+	DaemonPaneID string        `json:"daemon_pane_id,omitempty"`
+	DaemonLabel  string        `json:"daemon_label,omitempty"`
+	Dir          int           `json:"dir,omitempty"`
+	Percent      float32       `json:"percent,omitempty"`
+	Ch           [2]*NodeState `json:"ch,omitempty"`
+	Files        []string      `json:"files,omitempty"`
+	Active       string        `json:"active_file,omitempty"`
 }
 
 // restoreLogged says this launch has opened its log file already.
@@ -226,7 +229,12 @@ func packNode(n *PaneNode) *NodeState {
 		if ep, ok := n.Leaf.(*editorpane.Pane); ok {
 			return &NodeState{Files: ep.Paths(), Active: ep.ActivePath()}
 		}
-		st := &NodeState{Cwd: n.Leaf.CWD()}
+		st := &NodeState{
+			Cwd:          n.Leaf.CWD(),
+			DaemonHost:   n.DaemonHost,
+			DaemonPaneID: n.DaemonPaneID,
+			DaemonLabel:  n.DaemonLabel,
+		}
 		if tp, ok := n.Leaf.(*termview.Pane); ok {
 			st.Shell = tp.Sess.ShellID()
 			st.SSHHost = tp.Sess.SSHHost
@@ -337,6 +345,11 @@ func (w *Workspace) rebuild(n *NodeState) (*PaneNode, error) {
 				return nil, errEmpty // nothing left to restore
 			}
 			return &PaneNode{Leaf: ep}, nil
+		}
+		if n.DaemonPaneID != "" {
+			if node := w.tryRebuildDaemonLeaf(n); node != nil {
+				return node, nil
+			}
 		}
 		if n.SSHHost != "" {
 			pane, err := w.makeSSHPane(n.SSHHost, n.SSHArgs)

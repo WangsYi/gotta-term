@@ -52,16 +52,20 @@ const (
 // PaneNode is the split tree's node: a leaf (Leaf != nil) or a split of
 // two children with the first taking Percent of the space.
 type PaneNode struct {
-	Leaf     PaneContent
-	Dir      int
-	Percent  float32
-	Ch       [2]*PaneNode
-	menuOpen bool
-	split    splitState
-	hnd      ui.Handle // the leaf's element, for bounds/focus
-	dragH    ui.Handle // the pane-move strip's element
-	confKey  string    // applied settings signature, for lazy re-apply
-	entered  bool      // entrance fade's Jump ran; the pane fades in once
+	Leaf         PaneContent
+	Dir          int
+	Percent      float32
+	Ch           [2]*PaneNode
+	DaemonHost   string // "local" or SSH host when backed by daemon.AttachStream
+	DaemonPaneID string
+	DaemonLabel  string
+	detachOnly   bool // internal flag: DetachPaneToBackground skips KillPane
+	menuOpen     bool
+	split        splitState
+	hnd          ui.Handle // the leaf's element, for bounds/focus
+	dragH        ui.Handle // the pane-move strip's element
+	confKey      string    // applied settings signature, for lazy re-apply
+	entered      bool      // entrance fade's Jump ran; the pane fades in once
 }
 
 // Tab is one tab: a user rename/color over a pane tree.
@@ -215,6 +219,10 @@ type Workspace struct {
 	// thread, drained at the top of View (paneExited, tree loads).
 	uiWork chan func()
 	workMu sync.Mutex
+
+	daemon   *daemonMgr
+	agentAsk *agentLaunchAsk
+	remAsk   *remoteDaemonAsk
 }
 
 // New returns a workspace with one tab on the default shell in dir.
@@ -871,6 +879,7 @@ func (w *Workspace) CloseTab(i int) {
 	}
 	w.forgetSpaceTab(t)
 	for _, l := range t.Leaves() {
+		w.killDaemonLeaf(l)
 		l.Leaf.Close()
 	}
 	defer w.pruneSSHClients()
@@ -1183,7 +1192,9 @@ func (w *Workspace) focusCaptured() bool {
 		(w.ask != nil && w.ask.open) ||
 		(w.sshAsk != nil && w.sshAsk.open) ||
 		(w.sshAuthAsk != nil && w.sshAuthAsk.open) ||
-		(w.askText != nil && w.askText.open)
+		(w.askText != nil && w.askText.open) ||
+		(w.agentAsk != nil && w.agentAsk.open) ||
+		(w.remAsk != nil && w.remAsk.open)
 }
 
 // editTabName puts the tab strip's editor on the tab's name. A client
@@ -1333,6 +1344,10 @@ func (t *Tab) ClosePane(w *Workspace, n *PaneNode) {
 	if n == nil || n.Leaf == nil {
 		return
 	}
+	if !n.detachOnly {
+		w.killDaemonLeaf(n)
+	}
+	n.detachOnly = false
 	n.Leaf.Close()
 	if n == t.Root {
 		w.CloseTab(indexOf(w.Tabs, t))
