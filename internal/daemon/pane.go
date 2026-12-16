@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"fmt"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -455,13 +457,43 @@ func KeyBytes(key string) ([]byte, error) {
 }
 
 func startDir(dir string) string {
+	dir = strings.TrimSpace(dir)
 	if dir != "" {
-		return dir
+		if runtime.GOOS == "windows" {
+			if win := translateWSLDrivePath(dir); win != "" {
+				if st, err := os.Stat(win); err == nil && st.IsDir() {
+					return win
+				}
+			}
+		}
+		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+			return dir
+		}
 	}
 	if home, err := os.UserHomeDir(); err == nil {
 		return home
 	}
 	return ""
+}
+
+func translateWSLDrivePath(dir string) string {
+	if !strings.HasPrefix(dir, "/mnt/") || len(dir) < 6 {
+		return ""
+	}
+	d := dir[5]
+	if !(('a' <= d && d <= 'z') || ('A' <= d && d <= 'Z')) {
+		return ""
+	}
+	if len(dir) > 6 && dir[6] != '/' {
+		return ""
+	}
+	rest := ""
+	if len(dir) > 6 {
+		rest = filepath.FromSlash(dir[6:])
+	} else {
+		rest = `\`
+	}
+	return strings.ToUpper(string(d)) + ":" + rest
 }
 
 func buildPaneEnv(groups ...[]string) []string {

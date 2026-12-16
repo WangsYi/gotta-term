@@ -92,6 +92,20 @@ func (s *Session) ProgramStatus() ProgramStatus {
 	return s.status.rec
 }
 
+// CommandState returns whether OSC 133 prompt markers have been seen on the
+// session and whether a foreground command is currently executing.
+func (s *Session) CommandState() (hasMarks, inCommand bool) {
+	if s == nil {
+		return false, false
+	}
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	if s.status == nil {
+		return false, false
+	}
+	return s.status.prompt.seen, s.status.prompt.inCommand
+}
+
 // OscProgress returns the raw ConEmu/Windows Terminal OSC 9;4 payload ("4;...")
 // last emitted by the running program, or "" when none was seen or the program
 // exited.

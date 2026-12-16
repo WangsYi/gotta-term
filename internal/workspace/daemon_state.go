@@ -3,6 +3,8 @@ package workspace
 import (
 	"context"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -470,6 +472,9 @@ func (w *Workspace) LaunchCLIAgent(agentID, host, cwd, prompt string, yolo, spli
 	if cwd == "" {
 		cwd = w.FocusedCWD()
 	}
+	if host == "local" {
+		cwd = resolveLocalAgentCwd(cwd)
+	}
 	argv := agentcli.BuildCommand(det.Preset, det.Path, agentcli.LaunchOptions{
 		Yolo:   yolo,
 		Prompt: prompt,
@@ -899,6 +904,32 @@ func (w *Workspace) SetFocusedPaneLabel(label string) {
 		return
 	}
 	w.RenameDaemonPane(t.Focused.DaemonHost, t.Focused.DaemonPaneID, label)
+}
+
+func resolveLocalAgentCwd(dir string) string {
+	dir = strings.TrimSpace(dir)
+	if dir != "" {
+		if runtime.GOOS == "windows" && strings.HasPrefix(dir, "/mnt/") && len(dir) >= 6 {
+			d := dir[5]
+			if (('a' <= d && d <= 'z') || ('A' <= d && d <= 'Z')) && (len(dir) == 6 || dir[6] == '/') {
+				rest := `\`
+				if len(dir) > 6 {
+					rest = filepath.FromSlash(dir[6:])
+				}
+				win := strings.ToUpper(string(d)) + ":" + rest
+				if st, err := os.Stat(win); err == nil && st.IsDir() {
+					return win
+				}
+			}
+		}
+		if st, err := os.Stat(dir); err == nil && st.IsDir() {
+			return dir
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil {
+		return home
+	}
+	return ""
 }
 
 var _ = (*sshconn.Client)(nil)

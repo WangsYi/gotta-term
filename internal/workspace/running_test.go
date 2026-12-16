@@ -3,11 +3,16 @@
 package workspace
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"strings"
 	"testing"
 	"time"
+
+	"gotta/internal/session"
+	"gotta/internal/termview"
+	"gotta/internal/theme"
 )
 
 // A plain-terminal pane reports a running command by its shell's child
@@ -63,7 +68,10 @@ func hasName(names map[string]bool, want string) bool {
 // The shell itself never counts as its own command, and the console
 // host is what an idle shell owns — neither says "a command is running".
 func TestConsolePlumbingAndSelfAreNotCommands(t *testing.T) {
-	for _, n := range []string{"conhost.exe", "OpenConsole.exe", "CONPTY.EXE"} {
+	for _, n := range []string{
+		"conhost.exe", "OpenConsole.exe", "CONPTY.EXE",
+		"wslhost.exe", "WSLRELAY.EXE", "wslservice.exe", "wsl.exe",
+	} {
 		if !consolePlumbing(n) {
 			t.Fatalf("%q should count as console plumbing", n)
 		}
@@ -76,6 +84,63 @@ func TestConsolePlumbingAndSelfAreNotCommands(t *testing.T) {
 	if hasName(procsUnderFrom(os.Getpid(), false), selfName()) {
 		t.Fatal("procsUnderFrom counted the process itself")
 	}
+}
+
+type mockPromptStream struct {
+	r    *io.PipeReader
+	w    *io.PipeWriter
+	done chan struct{}
+}
+
+func newMockPromptStream() *mockPromptStream {
+	pr, pw := io.Pipe()
+	return &mockPromptStream{r: pr, w: pw, done: make(chan struct{})}
+}
+
+func (m *mockPromptStream) Read(p []byte) (int, error)             { return m.r.Read(p) }
+func (m *mockPromptStream) Write(p []byte) (int, error)            { return len(p), nil }
+func (m *mockPromptStream) Resize(cols, rows, w, h int) error      { return nil }
+func (m *mockPromptStream) Exited() <-chan struct{}                { return m.done }
+func (m *mockPromptStream) Close() error {
+	select {
+	case <-m.done:
+	default:
+		close(m.done)
+	}
+	_ = m.w.Close()
+	return m.r.Close()
+}
+func (m *mockPromptStream) Pid() int { return 0 }
+
+func TestCommandRunningUsesPromptMarksForBareShell(t *testing.T) {
+	ms := newMockPromptStream()
+	sess, err := session.NewStream(ms, 80, 24)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { sess.Close() })
+	tp, err := termview.NewOn(sess, theme.Dark)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if commandRunning(tp) {
+		t.Fatal("fresh stream without prompt marks or pid should not count as running")
+	}
+
+	writeSeq := func(seq string, wantRunning bool) {
+		_, _ = ms.w.Write([]byte(seq))
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			if got := commandRunning(tp); got == wantRunning {
+				return
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		t.Fatalf("after %q, commandRunning = %v, want %v", seq, commandRunning(tp), wantRunning)
+	}
+	writeSeq("\x1b]133;A\x07", false)
+	writeSeq("\x1b]133;C\x07", true)
+	writeSeq("\x1b]133;D;0\x07", false)
 }
 
 func selfName() string {

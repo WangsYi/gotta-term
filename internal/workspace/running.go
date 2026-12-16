@@ -16,16 +16,31 @@ import (
 // consolePlumbing names what a shell owns while it is idle.
 func consolePlumbing(name string) bool {
 	switch strings.ToLower(name) {
-	case "conhost.exe", "openconsole.exe", "conpty.exe", "conptysrv.exe":
+	case "conhost.exe", "openconsole.exe", "conpty.exe", "conptysrv.exe",
+		"wslhost.exe", "wslrelay.exe", "wslservice.exe", "wsl.exe":
 		return true
 	}
 	return false
 }
 
-// commandRunning reports whether a bare pane's shell holds a live child
-// process — the only "a command is running" signal a plain terminal has.
+// commandRunning reports whether a bare pane's shell holds a live foreground
+// command — combining alt-screen, OSC 7501, OSC 133 prompt markers (reliable
+// across WSL bash/zsh), and child-process inspection for local shells.
 func commandRunning(tp *termview.Pane) bool {
 	if tp == nil || !tp.Sess.Bare() || tp.Sess.Exited() {
+		return false
+	}
+	if tp.Sess.Alt() {
+		return true
+	}
+	ps := tp.Sess.ProgramStatus()
+	if ps.State == "working" || ps.State == "blocked" {
+		return true
+	}
+	if hasMarks, inCmd := tp.Sess.CommandState(); hasMarks {
+		return inCmd
+	}
+	if strings.HasPrefix(strings.ToLower(tp.Sess.ShellID()), "wsl:") {
 		return false
 	}
 	return liveChild(tp.Sess.Pid())

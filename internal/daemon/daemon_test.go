@@ -407,3 +407,28 @@ func TestEnsureLocalSpawnsDetachedDaemon(t *testing.T) {
 	}
 	_ = cli.Close()
 }
+
+func TestStartDirFallbackOnInvalidPath(t *testing.T) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid := t.TempDir()
+	if got := startDir(valid); got != valid {
+		t.Fatalf("startDir(valid) = %q, want %q", got, valid)
+	}
+	if got := startDir("/home/wangs"); got != home {
+		t.Fatalf("startDir(/home/wangs) = %q, want home %q", got, home)
+	}
+	if got := startDir(filepath.Join(valid, "missing-dir")); got != home {
+		t.Fatalf("startDir(missing) = %q, want home %q", got, home)
+	}
+	if runtime.GOOS == "windows" && len(valid) >= 3 && valid[1] == ':' {
+		drive := strings.ToLower(valid[:1])
+		rest := filepath.ToSlash(valid[2:])
+		mnt := "/mnt/" + drive + rest
+		if got := startDir(mnt); !strings.EqualFold(got, valid) {
+			t.Fatalf("startDir(%q) = %q, want %q", mnt, got, valid)
+		}
+	}
+}
