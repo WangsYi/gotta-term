@@ -335,14 +335,14 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 					})
 				}
 
-				// Kettu Composer Card
+				// Minimalist Delta x Kettu Composer Card
 				ui.Column(c).FillWidth().Radius(14).Background(theme.ComposerBg(u)).
-					Border(1, theme.ComposerBorder(u)).Padding(14, 16, 12, 16).Gap(12).Children(func() {
+					Border(1, theme.ComposerBorder(u)).Padding(14, 16, 10, 16).Gap(10).Children(func() {
 					promptHint := i18n.T("gotta.newsession.prompt_agent")
 					if ns.AgentID == "" {
 						promptHint = i18n.T("gotta.newsession.prompt_shell")
 					}
-					inp := ui.TextInput(c, &ns.Prompt).FillWidth().Height(36).
+					inp := ui.TextInput(c, &ns.Prompt).FillWidth().Height(40).
 						FontSize(fonts.Scale(fonts.SizeItem)).
 						Placeholder(promptHint).Background(ui.Transparent).Border(0, ui.Transparent).
 						OnSubmit(func() {
@@ -353,119 +353,9 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 						ns.wantFocus = false
 					}
 
-					// Composer Bottom Controls Bar
-					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-						// Permission / YOLO toggle
-						if ns.AgentID != "" {
-							perm := ui.Row(c).Height(28).Padding(0, 9).Gap(5).Radius(7).
-								AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-							permFg := u.TextMuted
-							if ns.Yolo {
-								perm = perm.Background(theme.StatusBlocked(u).Alpha(0.15)).Border(1, theme.StatusBlocked(u).Alpha(0.45))
-								permFg = theme.StatusBlocked(u)
-							} else {
-								perm = perm.Background(theme.InputBg(u)).Border(1, theme.CardBorder(u))
-								if perm.Hovered() {
-									perm = perm.Background(theme.PillHover(u))
-									permFg = u.Text
-								}
-							}
-							permLabel := i18n.T("gotta.composer.ask_short")
-							if ns.Yolo {
-								permLabel = i18n.T("gotta.composer.yolo_short")
-							}
-							perm.Tooltip(i18n.T("gotta.newsession.ask_mode")).OnClick(func() {
-								ns.Yolo = !ns.Yolo
-								w.changed()
-							}).Children(func() {
-								ui.Icon(c, icons.Lock).Size(12, 12).TextColor(permFg)
-								ui.Text(c, permLabel).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).
-									TextColor(permFg).SingleLine()
-							})
-						}
-
-						// Optional label toggle
-						lblBtn := ui.Row(c).Height(28).Padding(0, 9).Gap(5).Radius(7).
-							AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
-							Background(theme.InputBg(u)).Border(1, theme.CardBorder(u))
-						lblFg := u.TextMuted
-						if ns.showLabel || ns.Label != "" {
-							lblBtn = lblBtn.Background(theme.PillActive(u)).Border(1, theme.PillActiveBorder(u))
-							lblFg = u.Text
-						} else if lblBtn.Hovered() {
-							lblBtn = lblBtn.Background(theme.PillHover(u))
-							lblFg = u.Text
-						}
-						lblText := i18n.T("gotta.newsession.label_btn")
-						if ns.Label != "" {
-							lblText = ns.Label
-						}
-						lblBtn.OnClick(func() {
-							ns.showLabel = !ns.showLabel
-							w.changed()
-						}).Children(func() {
-							ui.Text(c, lblText).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(lblFg).SingleLine()
-						})
-
-						ui.Spacer(c)
-
-						// Segmented toggle: Native Structured Protocol (ACP/RPC) vs Interactive CLI
-						var curPreset agentcli.Preset
-						var hasPreset bool
-						if ns.AgentID != "" {
-							curPreset, hasPreset = agentcli.FindPreset(ns.AgentID)
-						}
-						if hasPreset && curPreset.SupportsStructured() {
-							ui.Row(c).Height(28).Padding(2, 2).Gap(2).Radius(7).Shrink(0).
-								Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
-								AlignItems(ui.Center).Children(func() {
-								nativeActive := !ns.UseCLI
-								natBg := ui.Transparent
-								natFg := u.TextMuted
-								if nativeActive {
-									natBg = theme.PillActive(u)
-									natFg = u.Accent
-								}
-								natBtn := ui.Row(c).Height(22).Padding(0, 8).Radius(5).
-									Background(natBg).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-								if !nativeActive && natBtn.Hovered() {
-									natBtn = natBtn.Background(theme.PillHover(u))
-								}
-								natBtn.OnClick(func() {
-									ns.UseCLI = false
-									w.changed()
-								}).Children(func() {
-									ui.Text(c, i18n.T("gotta.proto.mode_native", curPreset.ProtocolBadge())).
-										FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
-										TextColor(natFg).SingleLine()
-								})
-
-								cliActive := ns.UseCLI
-								cliBg := ui.Transparent
-								cliFg := u.TextMuted
-								if cliActive {
-									cliBg = theme.PillActive(u)
-									cliFg = u.Text
-								}
-								cliBtn := ui.Row(c).Height(22).Padding(0, 8).Radius(5).
-									Background(cliBg).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-								if !cliActive && cliBtn.Hovered() {
-									cliBtn = cliBtn.Background(theme.PillHover(u))
-								}
-								cliBtn.OnClick(func() {
-									ns.UseCLI = true
-									w.changed()
-								}).Children(func() {
-									ui.Text(c, i18n.T("gotta.proto.mode_cli")).
-										FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
-										TextColor(cliFg).SingleLine()
-								})
-							})
-						} else {
-							ui.Box(c).Size(0, 0)
-						}
-
-						// Kettu-style Agent & Version PopoverMenuButton
+					// Composer Bottom Controls Bar: Left ghost agent+mode, Right ask/yolo + single primary Start pill
+					ui.Row(c).FillWidth().Height(28).Gap(6).AlignItems(ui.Center).Children(func() {
+						// 1. Borderless Ghost Agent & Version PopoverMenuButton
 						agentIcon := icons.Terminal
 						agentTitle := i18n.T("gotta.env.plain_shell")
 						agentVer := ""
@@ -478,9 +368,8 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 								agentVer = i18n.T("gotta.newsession.not_installed")
 							}
 						}
-						agPick := ui.Row(c).Height(28).Padding(0, 10).Gap(6).Radius(7).
-							AlignItems(ui.Center).Cursor(ui.CursorPointer).
-							Background(theme.InputBg(u)).Border(1, theme.CardBorder(u))
+						agPick := ui.Row(c).Height(26).Padding(0, 8).Gap(6).Radius(7).
+							AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
 						if agPick.Hovered() {
 							agPick = agPick.Background(theme.PillHover(u))
 						}
@@ -523,18 +412,103 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 								w.OpenAgentsPage(ns.TargetID)
 							}
 						}).Children(func() {
-							ui.Icon(c, agentIcon).Size(13, 13).TextColor(u.Accent)
+							ui.Icon(c, agentIcon).Size(13, 13).TextColor(u.Accent).Shrink(0)
 							ui.Text(c, agentTitle).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).
-								TextColor(u.Text).SingleLine()
+								TextColor(u.Text).SingleLine().Ellipsis("…")
 							if agentVer != "" {
 								ui.Text(c, agentVer).FontSize(fonts.Scale(fonts.SizeBadge)).
-									TextColor(u.TextMuted).SingleLine()
+									TextColor(u.TextMuted).SingleLine().Shrink(0)
 							}
-							ui.Icon(c, icons.ChevDown).Size(11, 11).TextColor(u.TextMuted)
+							ui.Icon(c, icons.ChevDown).Size(10, 10).TextColor(u.TextMuted).Shrink(0)
 						})
 
-						// Primary Launch Button
-						goBtn := ui.Row(c).Height(28).Padding(0, 12).Gap(5).Radius(14).
+						// 2. Hairline divider + Light borderless segmented mode switcher
+						var curPreset agentcli.Preset
+						var hasPreset bool
+						if ns.AgentID != "" {
+							curPreset, hasPreset = agentcli.FindPreset(ns.AgentID)
+						}
+						if hasPreset && curPreset.SupportsStructured() {
+							ui.Box(c).Size(1, 14).Background(theme.ChromeDivider(u))
+							ui.Row(c).Height(24).Padding(2, 2).Gap(2).Radius(7).Shrink(0).
+								Background(u.Text.Alpha(0.05)).AlignItems(ui.Center).Children(func() {
+								nativeActive := !ns.UseCLI
+								natBg := ui.Transparent
+								natFg := u.TextMuted
+								if nativeActive {
+									natBg = theme.PillActive(u)
+									natFg = u.Accent
+								}
+								natBtn := ui.Row(c).Height(20).Padding(0, 8).Radius(5).
+									Background(natBg).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+								if !nativeActive && natBtn.Hovered() {
+									natBtn = natBtn.Background(theme.PillHover(u))
+								}
+								natBtn.OnClick(func() {
+									ns.UseCLI = false
+									w.changed()
+								}).Children(func() {
+									ui.Text(c, i18n.T("gotta.proto.mode_native", curPreset.ProtocolBadge())).
+										FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+										TextColor(natFg).SingleLine()
+								})
+
+								cliActive := ns.UseCLI
+								cliBg := ui.Transparent
+								cliFg := u.TextMuted
+								if cliActive {
+									cliBg = theme.PillActive(u)
+									cliFg = u.Text
+								}
+								cliBtn := ui.Row(c).Height(20).Padding(0, 8).Radius(5).
+									Background(cliBg).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+								if !cliActive && cliBtn.Hovered() {
+									cliBtn = cliBtn.Background(theme.PillHover(u))
+								}
+								cliBtn.OnClick(func() {
+									ns.UseCLI = true
+									w.changed()
+								}).Children(func() {
+									ui.Text(c, i18n.T("gotta.proto.mode_cli")).
+										FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+										TextColor(cliFg).SingleLine()
+								})
+							})
+						} else {
+							ui.Box(c).Size(0, 0)
+							ui.Box(c).Size(0, 0)
+						}
+
+						ui.Spacer(c)
+
+						// 3. Permission ghost toggle (borderless unless active YOLO)
+						if ns.AgentID != "" {
+							perm := ui.Row(c).Height(26).Padding(0, 8).Gap(4).Radius(6).
+								AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+							permFg := u.TextMuted
+							permLabel := i18n.T("gotta.composer.ask_short")
+							if ns.Yolo {
+								perm = perm.Background(theme.StatusBlocked(u).Alpha(0.14))
+								permFg = theme.StatusBlocked(u)
+								permLabel = i18n.T("gotta.composer.yolo_short")
+							} else if perm.Hovered() {
+								perm = perm.Background(theme.PillHover(u))
+								permFg = u.Text
+							}
+							perm.Tooltip(i18n.T("gotta.newsession.ask_mode")).OnClick(func() {
+								ns.Yolo = !ns.Yolo
+								w.changed()
+							}).Children(func() {
+								ui.Icon(c, icons.Lock).Size(11, 11).TextColor(permFg).Shrink(0)
+								ui.Text(c, permLabel).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+									TextColor(permFg).SingleLine()
+							})
+						} else {
+							ui.Box(c).Size(0, 0)
+						}
+
+						// 4. Primary Launch Button
+						goBtn := ui.Row(c).Height(28).Padding(0, 14).Gap(5).Radius(14).
 							Background(u.Accent).Justify(ui.Center).AlignItems(ui.Center).
 							Cursor(ui.CursorPointer).Shrink(0)
 						if goBtn.Hovered() {
@@ -568,9 +542,9 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 					}
 				})
 
-				// Kettu Context Strip right underneath Composer Card (Machine + Folder + Placement)
-				ui.Row(c).FillWidth().Padding(0, 4).Gap(8).AlignItems(ui.Center).Children(func() {
-					// Machine / Environment picker
+				// Spacious Context Strip underneath Composer Card (Machine + Directory + Resume + Overflow)
+				ui.Row(c).FillWidth().Padding(0, 4).Gap(6).AlignItems(ui.Center).Children(func() {
+					// 1. Machine / Environment picker (full name, no clipping)
 					machIcon := icons.Monitor
 					switch sel.Kind {
 					case agentcli.EnvWSL:
@@ -578,8 +552,8 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 					case agentcli.EnvSSH:
 						machIcon = icons.Globe
 					}
-					machBtn := ui.Row(c).Height(28).Padding(0, 9).Gap(6).Radius(7).
-						AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					machBtn := ui.Row(c).Height(26).Padding(0, 8).Gap(6).Radius(7).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
 					if machBtn.Hovered() {
 						machBtn = machBtn.Background(theme.PillHover(u))
 					}
@@ -609,19 +583,19 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 							w.OpenAgentsPage(ns.TargetID)
 						}
 					}).Children(func() {
-						ui.Icon(c, machIcon).Size(12, 12).TextColor(u.TextMuted)
+						ui.Icon(c, machIcon).Size(12, 12).TextColor(u.TextMuted).Shrink(0)
 						ui.Text(c, sel.Name).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(500).
 							TextColor(u.Text).SingleLine()
-						ui.Icon(c, icons.ChevDown).Size(10, 10).TextColor(u.TextMuted)
+						ui.Icon(c, icons.ChevDown).Size(10, 10).TextColor(u.TextMuted).Shrink(0)
 					})
 
-					// Project / Working Directory picker
+					// 2. Project / Working Directory picker
 					dirDisplay := shortHeaderPath(ns.Cwd)
 					if dirDisplay == "" {
 						dirDisplay = "~"
 					}
-					dirBtn := ui.Row(c).Height(28).Padding(0, 9).Gap(6).Radius(7).
-						AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					dirBtn := ui.Row(c).Height(26).Padding(0, 8).Gap(6).Radius(7).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(1).MinWidth(100)
 					if dirBtn.Hovered() {
 						dirBtn = dirBtn.Background(theme.PillHover(u))
 					}
@@ -649,14 +623,17 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 							w.changed()
 						}
 					}).Children(func() {
-						ui.Icon(c, icons.FolderOpen).Size(12, 12).TextColor(u.Accent)
+						ui.Icon(c, icons.FolderOpen).Size(12, 12).TextColor(u.Accent).Shrink(0)
 						ui.Text(c, dirDisplay).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(500).
-							TextColor(u.Text).SingleLine()
-						ui.Icon(c, icons.ChevDown).Size(10, 10).TextColor(u.TextMuted)
+							TextColor(u.Text).SingleLine().Ellipsis("…")
+						ui.Icon(c, icons.ChevDown).Size(10, 10).TextColor(u.TextMuted).Shrink(0)
 					})
 
+					ui.Spacer(c)
+
+					// 3. Resume session ghost button
 					if ns.AgentID != "" {
-						resBtn := ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(7).
+						resBtn := ui.Row(c).Height(26).Padding(0, 8).Gap(5).Radius(7).
 							AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
 						if resBtn.Hovered() {
 							resBtn = resBtn.Background(theme.PillHover(u))
@@ -685,7 +662,7 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 								}
 							}
 						}).Children(func() {
-							ui.Icon(c, icons.History).Size(12, 12).TextColor(u.TextMuted)
+							ui.Icon(c, icons.History).Size(12, 12).TextColor(u.TextMuted).Shrink(0)
 							ui.Text(c, i18n.T("gotta.composer.resume")).FontSize(fonts.Scale(fonts.SizeCaption)).
 								FontWeight(500).TextColor(u.TextMuted).SingleLine()
 						})
@@ -693,9 +670,7 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 						ui.Box(c).Size(0, 0)
 					}
 
-					ui.Spacer(c)
-
-					// Placement selector when there are other non-utility tabs
+					// 4. Overflow menu: Label toggle + Placement + Probe status + Refresh
 					var hasLiveTabs bool
 					for _, tb := range w.Tabs {
 						if tb != nil && !isUtilityTab(tb) {
@@ -703,52 +678,49 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 							break
 						}
 					}
-					if hasLiveTabs {
-						placeLabel := i18n.T("gotta.newsession.open_here")
-						switch ns.Placement {
-						case "split-right":
-							placeLabel = i18n.T("gotta.env.place_right")
-						case "split-below":
-							placeLabel = i18n.T("gotta.env.place_below")
-						}
-						plBtn := ui.Row(c).Height(26).Padding(0, 8).Gap(4).Radius(6).
-							AlignItems(ui.Center).Cursor(ui.CursorPointer)
-						if plBtn.Hovered() {
-							plBtn = plBtn.Background(theme.PillHover(u))
-						}
-						plBtn.PopoverMenuButton(func(m *ui.Menu) {
-							for _, opt := range []struct{ id, key string }{
-								{"replace", "gotta.newsession.open_here"},
-								{"split-right", "gotta.env.place_right"},
-								{"split-below", "gotta.env.place_below"},
-							} {
-								opt := opt
-								if m.Item(i18n.T(opt.key)).Checked(ns.Placement == opt.id || (ns.Placement == "" && opt.id == "replace")).Chosen() {
-									ns.Placement = opt.id
-									w.changed()
-								}
-							}
-						}).Children(func() {
-							ui.Text(c, placeLabel).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
-							ui.Icon(c, icons.ChevDown).Size(10, 10).TextColor(u.TextMuted)
-						})
+					placeLabel := i18n.T("gotta.newsession.open_here")
+					switch ns.Placement {
+					case "split-right":
+						placeLabel = i18n.T("gotta.env.place_right")
+					case "split-below":
+						placeLabel = i18n.T("gotta.env.place_below")
 					}
-
-					// Compact Probe status + 1-click refresh
 					probeTxt := i18n.T("gotta.newsession.probing")
 					if sel.Probed {
 						probeTxt = i18n.T("gotta.newsession.detected_count", len(installedAgents))
 					}
-					ui.Text(c, probeTxt).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
-					ref := ui.Row(c).Size(24, 24).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
-						Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.env.refresh"))
-					if ref.Hovered() {
-						ref = ref.Background(theme.PillHover(u))
+					moreBtn := ui.Row(c).Size(26, 26).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+						Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.newsession.more_opts"))
+					if moreBtn.Hovered() {
+						moreBtn = moreBtn.Background(theme.PillHover(u))
 					}
-					ref.OnClick(func() {
-						w.ProbeEnvironment(ns.TargetID)
+					moreBtn.PopoverMenuButton(func(m *ui.Menu) {
+						if m.Item(i18n.T("gotta.newsession.label_btn")).Checked(ns.showLabel || ns.Label != "").Chosen() {
+							ns.showLabel = !ns.showLabel
+							w.changed()
+						}
+						if hasLiveTabs {
+							m.Submenu(placeLabel, func(sm *ui.Menu) {
+								for _, opt := range []struct{ id, key string }{
+									{"replace", "gotta.newsession.open_here"},
+									{"split-right", "gotta.env.place_right"},
+									{"split-below", "gotta.env.place_below"},
+								} {
+									opt := opt
+									if sm.Item(i18n.T(opt.key)).Checked(ns.Placement == opt.id || (ns.Placement == "" && opt.id == "replace")).Chosen() {
+										ns.Placement = opt.id
+										w.changed()
+									}
+								}
+							})
+						}
+						m.Separator()
+						m.Item(probeTxt).Disabled(true)
+						if m.Item(i18n.T("gotta.env.refresh")).Chosen() {
+							w.ProbeEnvironment(ns.TargetID)
+						}
 					}).Children(func() {
-						ui.Icon(c, icons.Refresh).Size(12, 12).TextColor(u.TextMuted)
+						ui.Icon(c, icons.More).Size(13, 13).TextColor(u.TextMuted)
 					})
 				})
 
