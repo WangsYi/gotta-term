@@ -516,6 +516,23 @@ var messages = map[string][2]string{
 	"gotta.palette.daemon_resume":          {"Daemon: Resume All Saved Programs (OSC 7577)", "守护进程：恢复全部已保存程序 (OSC 7577)"},
 	"gotta.palette.pane_label":             {"Pane: Set Rex Label…", "窗格：设置 Rex 标签…"},
 	"gotta.palette.pane_detach":            {"Pane: Detach to Background Daemon", "窗格：分离到后台守护进程"},
+	"gotta.inspector.files":                {"Files", "文件"},
+	"gotta.inspector.git":                  {"Git", "Git"},
+	"gotta.inspector.toggle":               {"Toggle inspector drawer", "切换右侧检视面板"},
+	"gotta.sidebar.new_workspace":          {"New workspace", "新建工作区"},
+	"gotta.sidebar.search":                 {"Search", "搜索"},
+	"gotta.sidebar.new_agent":              {"+ Agent", "+ 代理"},
+	"gotta.pane.maximize":                  {"Maximize pane", "最大化窗格"},
+	"gotta.pane.restore":                   {"Restore pane", "还原窗格"},
+	"gotta.palette.tab_all":                {"All", "全部"},
+	"gotta.palette.tab_agents":             {"Agents", "代理"},
+	"gotta.palette.tab_workspaces":         {"Workspaces", "工作区"},
+	"gotta.palette.tab_actions":            {"Actions", "操作"},
+	"gotta.palette.tab_files":              {"Files", "文件"},
+	"gotta.palette.top_hit":                {"Top hit", "最佳匹配"},
+	"gotta.palette.agents_section":         {"Agents", "代理"},
+	"gotta.palette.workspaces_section":     {"Workspaces & Panes", "工作区与窗格"},
+	"gotta.palette.legend":                 {"↑↓ Navigate · ↵ Open · Tab Filter · Esc Close", "↑↓ 选择 · ↵ 打开 · Tab 切换分类 · Esc 关闭"},
 
 	// Gotta's own UI strings (authored; everything above the fold is
 	// the app's message table).

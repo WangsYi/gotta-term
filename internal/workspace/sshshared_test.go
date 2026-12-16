@@ -182,9 +182,8 @@ func TestExplorerSharesSSHPasswordConnection(t *testing.T) {
 	w.pushTab(pane, "ssh "+target)
 
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
-	w.explorerOpen = true
-	w.sideView = sideExplorer
-	tt.Advance(300 * time.Millisecond) // let the sidebar slide open
+	w.OpenFilesDrawer()
+	tt.Advance(300 * time.Millisecond) // let the drawer slide open
 	e := w.explorerFor()
 	e.auto = true
 	tt.Frame()
@@ -290,9 +289,8 @@ func TestExplorerInlineSSHOffersPasswordAuthAndConnects(t *testing.T) {
 	w.ActiveTab().Focused.Leaf = p
 
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
-	w.explorerOpen = true
-	w.sideView = sideExplorer
-	tt.Advance(300 * time.Millisecond) // let the sidebar slide open
+	w.OpenFilesDrawer()
+	tt.Advance(300 * time.Millisecond) // let the drawer slide open
 	e := w.explorerFor()
 	e.auto = true
 	tt.Frame()

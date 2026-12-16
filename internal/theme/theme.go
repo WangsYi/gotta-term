@@ -114,51 +114,97 @@ func DividerDefault(t *Theme) ui.Color {
 	return blend(t.Foreground, 0.14, t.Background)
 }
 
-// ChromeDivider returns a quiet hairline for window chrome and sidebars
-// (sidebar splitters, section hairlines, subtle separators), soft enough
-// that structural edges guide the eye without wireframe clutter.
+// ChromeDivider returns a crisp architectural hairline for window seams
+// (top bar, 3-column edges, pane headers, section hairlines).
 func ChromeDivider(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.RGBA(255, 255, 255, 0.045)
+		return ui.RGBA(255, 255, 255, 0.08)
 	}
-	fg := u.Text
-	if !u.Dark {
-		fg = ui.Hex("#000000")
+	if u.Dark {
+		return blend(u.Text, 0.075, u.Background)
 	}
-	return blend(fg, 0.05, u.Background)
+	return blend(ui.Hex("#000000"), 0.085, u.Background)
 }
 
-// Canvas returns the deep obsidian outer window recess and status-bar backdrop
-// behind the elevated floating rounded cards.
+// Canvas returns the base window frame backdrop behind flush panels and
+// top chrome.
 func Canvas(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.Hex("#121419")
+		return ui.Hex("#13151B")
 	}
 	if u.Dark {
-		return blend(ui.Hex("#000000"), 0.34, u.Background)
+		return blend(ui.Hex("#000000"), 0.28, u.Background)
 	}
-	return blend(ui.Hex("#000000"), 0.065, u.Background)
+	return blend(ui.Hex("#000000"), 0.05, u.Background)
 }
 
-// SidebarBg returns the floating sidebar card surface — twinned with the main
-// workspace card so both islands float cleanly over the darker outer Canvas.
+// ChromeBg returns the elevated architectural strip surface for the top tab
+// bar and secondary toolbars.
+func ChromeBg(u *ui.Theme) ui.Color {
+	if u == nil {
+		return ui.Hex("#15181F")
+	}
+	if u.Dark {
+		return blend(ui.Hex("#000000"), 0.24, u.Background)
+	}
+	return blend(ui.Hex("#000000"), 0.04, u.Background)
+}
+
+// SidebarBg returns the calm Orchbee-inspired left sidebar backdrop, slightly
+// recessed from the center terminal canvas so panes read forward.
 func SidebarBg(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.Hex("#1B1E25")
-	}
-	return u.Background
-}
-
-// CardBorder returns the whisper-subtle 1px rim framing floating rounded
-// islands, dialogs, menus and recessed controls.
-func CardBorder(u *ui.Theme) ui.Color {
-	if u == nil {
-		return ui.Hex("#242730")
+		return ui.Hex("#16181F")
 	}
 	if u.Dark {
-		return blend(u.Text, 0.045, u.Background)
+		return blend(ui.Hex("#000000"), 0.22, u.Background)
 	}
-	return blend(ui.Hex("#000000"), 0.08, u.Background)
+	return blend(ui.Hex("#000000"), 0.04, u.Background)
+}
+
+// DrawerBg returns the right inspector drawer backdrop (Files & Git) so it
+// sits cleanly between sidebar chrome and active editor/terminal canvas.
+func DrawerBg(u *ui.Theme) ui.Color {
+	if u == nil {
+		return ui.Hex("#181A22")
+	}
+	if u.Dark {
+		return blend(ui.Hex("#000000"), 0.16, u.Background)
+	}
+	return blend(ui.Hex("#000000"), 0.025, u.Background)
+}
+
+// PaneHeaderBg returns the Rex-style 28px per-pane header strip background,
+// gently highlighting the currently focused pane in split layouts.
+func PaneHeaderBg(u *ui.Theme, focused bool) ui.Color {
+	if u == nil {
+		if focused {
+			return ui.Hex("#1E212B")
+		}
+		return ui.Hex("#161820")
+	}
+	if u.Dark {
+		if focused {
+			return blend(u.Text, 0.035, u.Background)
+		}
+		return blend(ui.Hex("#000000"), 0.18, u.Background)
+	}
+	if focused {
+		return u.Background
+	}
+	return blend(ui.Hex("#000000"), 0.03, u.Background)
+}
+
+// CardBorder returns a crisp 1px rim framing dialogs, menus, and recessed
+// controls without heavy wireframe contrast.
+func CardBorder(u *ui.Theme) ui.Color {
+	if u == nil {
+		return ui.Hex("#272B36")
+	}
+	if u.Dark {
+		return blend(u.Text, 0.09, u.Background)
+	}
+	return blend(ui.Hex("#000000"), 0.11, u.Background)
 }
 
 // TrayBg returns the subtly recessed capsule background behind segmented
@@ -170,7 +216,7 @@ func TrayBg(u *ui.Theme) ui.Color {
 	if u.Dark {
 		return blend(ui.Hex("#000000"), 0.24, u.Background)
 	}
-	return blend(ui.Hex("#000000"), 0.05, u.Background)
+	return blend(ui.Hex("#000000"), 0.055, u.Background)
 }
 
 // TrayChip returns the lifted neutral chip surface for the active item inside
@@ -180,21 +226,21 @@ func TrayChip(u *ui.Theme) ui.Color {
 		return ui.Hex("#2B303C")
 	}
 	if u.Dark {
-		return blend(u.Text, 0.085, u.Background)
+		return blend(u.Text, 0.09, u.Background)
 	}
 	return u.Background
 }
 
 // PillActive returns the velvety accent-tinted surface for active pill tabs
-// and selected rows (designed to read cleanly without heavy borders).
+// and selected rows.
 func PillActive(u *ui.Theme) ui.Color {
 	if u == nil {
 		return ui.Hex("#223045")
 	}
 	if u.Dark {
-		return blend(u.Accent, 0.16, u.Background)
+		return blend(u.Accent, 0.15, u.Background)
 	}
-	return blend(u.Accent, 0.12, u.Background)
+	return blend(u.Accent, 0.10, u.Background)
 }
 
 // PillActiveBorder returns a soft subtle edge for active pills where a crisp
@@ -203,10 +249,7 @@ func PillActiveBorder(u *ui.Theme) ui.Color {
 	if u == nil {
 		return ui.Hex("#2D405C")
 	}
-	if u.Dark {
-		return blend(u.Accent, 0.22, u.Background)
-	}
-	return blend(u.Accent, 0.22, u.Background)
+	return blend(u.Accent, 0.24, u.Background)
 }
 
 // PillHover returns a gentle theme-aware hover wash for icon buttons, inactive
@@ -216,9 +259,39 @@ func PillHover(u *ui.Theme) ui.Color {
 		return ui.Hex("#232730")
 	}
 	if u.Dark {
-		return blend(u.Text, 0.045, u.Background)
+		return blend(u.Text, 0.055, u.Background)
 	}
 	return blend(ui.Hex("#000000"), 0.045, u.Background)
+}
+
+// Semantic agent/process status colors tuned for editorial legibility on both
+// dark and light surfaces.
+func StatusWorking(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#2563EB")
+	}
+	return ui.Hex("#60A5FA")
+}
+
+func StatusBlocked(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#D97706")
+	}
+	return ui.Hex("#FBBF24")
+}
+
+func StatusDone(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#16A34A")
+	}
+	return ui.Hex("#34D399")
+}
+
+func StatusError(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#DC2626")
+	}
+	return ui.Hex("#F87171")
 }
 
 // InputBg returns the recessed fill for search and inline text inputs.

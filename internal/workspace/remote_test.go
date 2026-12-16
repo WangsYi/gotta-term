@@ -62,7 +62,7 @@ func TestExplorerRootMenu(t *testing.T) {
 	w := realWS(t)
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
-	w.explorerOpen = true
+	w.OpenFilesDrawer()
 	tt.Advance(300 * time.Millisecond) // let the slide finish
 	// The root label is a chip in the header — clicking it drops the menu.
 	r, ok := tt.Find(w.explorer.fs().Base(w.explorer.root))
@@ -103,7 +103,7 @@ func TestExplorerSelection(t *testing.T) {
 	w := realWS(t)
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
-	w.explorerOpen = true
+	w.OpenFilesDrawer()
 	tt.Advance(300 * time.Millisecond) // let the slide finish
 	e := w.explorerFor()
 	wait := time.Now().Add(5 * time.Second)
@@ -240,7 +240,7 @@ func TestExplorerRightSelect(t *testing.T) {
 	w.mountExplorerTree(fs, "/home/u", "ssh:prod")
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
-	w.explorerOpen = true
+	w.OpenFilesDrawer()
 	tt.Advance(300 * time.Millisecond)
 	e := w.Explorer()
 	for i := 0; i < 40; i++ {
@@ -380,7 +380,7 @@ func TestExplorerDropUpload(t *testing.T) {
 	w.mountExplorerTree(fs, "/home/u", "ssh:prod")
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
-	w.explorerOpen = true
+	w.OpenFilesDrawer()
 	tt.Advance(300 * time.Millisecond) // let the slide finish
 	e := w.Explorer()
 	wait := time.Now().Add(5 * time.Second)

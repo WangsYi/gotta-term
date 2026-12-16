@@ -159,23 +159,12 @@ func TestPaneToolsMenuDetachesEditorEvenWithoutFocus(t *testing.T) {
 	if r.W == 0 {
 		t.Fatalf("editor bounds missing")
 	}
-	// Moving inside the editor body must not expand the top-center pull-tab.
-	tt.Move(r.X+r.W/2, r.Y+r.H/2)
-	tt.Frame()
-	if _, ok := tt.Find(i18n.T("gotta.pane.menu")); ok {
-		t.Fatalf("body hover unexpectedly expanded pane tools")
-	}
-	// Hovering the top-center pull-tab expands ⋯ (without clicking to focus).
-	tt.Move(r.X+r.W/2, r.Y+8)
-	tt.Frame()
-	moreR, ok := tt.Find(i18n.T("gotta.pane.menu"))
-	if !ok {
-		t.Fatalf("pane menu icon not found: %v", tt.Texts())
-	}
-	tt.ClickAt(moreR.X+moreR.W/2, moreR.Y+moreR.H/2)
+	// Every pane renders its 28px header bar with ⋯ and ×; click the unfocused
+	// editor pane's header ⋯ button on the top-right of r without focusing first.
+	tt.ClickAt(r.X+r.W-36, r.Y+14)
 	tt.Frame()
 	if !tt.HasText(i18n.T("gotta.editor.move_to_window")) {
-		t.Fatalf("pane chip menu missing move_to_window: %v", tt.Texts())
+		t.Fatalf("pane header menu missing move_to_window: %v", tt.Texts())
 	}
 	if err := tt.Click(i18n.T("gotta.editor.move_to_window")); err != nil {
 		t.Fatalf("click move_to_window: %v", err)
@@ -218,16 +207,10 @@ func TestPaneToolsMenuDetachesEditorAtZoom(t *testing.T) {
 	r := t1.bounds[edNode]
 	// r is in content DIPs; pointer events to Tester take window DIPs (content * zoom).
 	z := float32(1.2)
-	tt.Move((r.X+r.W/2)*z, (r.Y+8)*z)
-	tt.Frame()
-	moreR, ok := tt.Find(i18n.T("gotta.pane.menu"))
-	if !ok {
-		t.Fatalf("pane menu icon not found: %v", tt.Texts())
-	}
-	tt.ClickAt(moreR.X+moreR.W/2, moreR.Y+moreR.H/2)
+	tt.ClickAt((r.X+r.W-36)*z, (r.Y+14)*z)
 	tt.Frame()
 	if !tt.HasText(i18n.T("gotta.editor.move_to_window")) {
-		t.Fatalf("menu missing move_to_window at zoom 1.2: %v (moreR=%+v)", tt.Texts(), moreR)
+		t.Fatalf("menu missing move_to_window at zoom 1.2: %v (r=%+v)", tt.Texts(), r)
 	}
 	mvR, _ := tt.Find(i18n.T("gotta.editor.move_to_window"))
 	tt.ClickAt(mvR.X+mvR.W/2, mvR.Y+mvR.H/2)

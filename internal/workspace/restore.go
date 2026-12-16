@@ -32,7 +32,10 @@ type WinState struct {
 	// save that has the field false is one from before the sidebar
 	// opened by itself, and restoring it would start the window with
 	// the navigator hidden for no reason the person gave.
-	ExplorerSet bool `json:"explorer_set,omitempty"`
+	ExplorerSet bool    `json:"explorer_set,omitempty"`
+	RightOpen   bool    `json:"right_open,omitempty"`
+	RightPage   int     `json:"right_page,omitempty"`
+	RightW      float32 `json:"right_w,omitempty"`
 }
 
 // SpaceState is one normal workspace as saved: the machine it sits on,
@@ -155,6 +158,9 @@ func SaveWindows(closed []TabState, wss []*Workspace) error {
 			if first.explorer != nil {
 				out.ExplorerW = first.explorer.width
 			}
+			out.RightOpen = first.rightOpen
+			out.RightPage = first.rightPage
+			out.RightW = first.rightWidth
 			// The space the strip shows, not just the field it is kept
 			// in: a window that never switched spaces has it empty, and
 			// restore would then land wherever the tabs happen to be.
@@ -306,6 +312,17 @@ func (w *Workspace) Apply(s *WinState) {
 	}
 	w.explorerOpen = !s.ExplorerSet || s.Explorer
 	w.sideView = sideOutline
+	w.rightOpen = s.RightOpen
+	if s.RightPage == rightGit {
+		w.rightPage = rightGit
+	} else {
+		w.rightPage = rightFiles
+	}
+	if s.RightW > 10 && s.RightW < 60 {
+		w.rightWidth = s.RightW
+	} else if w.rightWidth == 0 {
+		w.rightWidth = 26
+	}
 	restoreLog("apply: %d tabs, active=%d explorer=%v", len(w.Tabs), w.Active, w.explorerOpen)
 	for i, t := range w.Tabs {
 		restoreLog("  tab %d: %q leaves=%d", i, t.Title(), len(t.Leaves()))

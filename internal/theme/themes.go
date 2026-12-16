@@ -41,7 +41,7 @@ var (
 // Builtins is every bundled theme, in picker order.
 var Builtins = []*ThemeDef{
 	{Name: "Dark", DarkDetails: true, Background: solid(ui.Hex("#1B1E25")), Foreground: ui.Hex("#E2E8F0"), Accent: solid(ui.Hex("#5B9CF6")), Normal: darkNormal, Bright: darkBright},
-	{Name: "Light", Background: solid(ui.Hex("#ffffff")), Foreground: ui.RGBA(17, 17, 17, 1), Accent: solid(ui.Hex("#00C2FF")), Normal: lightNormal, Bright: lightBright},
+	{Name: "Light", Background: solid(ui.Hex("#ffffff")), Foreground: ui.RGBA(17, 17, 17, 1), Accent: solid(ui.Hex("#2563EB")), Normal: lightNormal, Bright: lightBright},
 	{Name: "Dracula", DarkDetails: true, Background: solid(ui.Hex("#282A36")), Foreground: ui.Hex("#F8F8F2"), Accent: solid(ui.Hex("#FF79C6")), Normal: draculaNormal, Bright: draculaBright},
 	{Name: "Solarized Light", Background: solid(ui.Hex("#FDF6E3")), Foreground: ui.Hex("#586E75"), Accent: solid(ui.Hex("#66B5A9")), Normal: solLtNormal, Bright: solLtBright},
 	{Name: "Solarized Dark", DarkDetails: true, Background: solid(ui.Hex("#002B36")), Foreground: ui.Hex("#F8F8F2"), Accent: solid(ui.Hex("#CB4B16")), Normal: solDarkNormal, Bright: solDarkBright},

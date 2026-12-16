@@ -84,13 +84,16 @@ func (w *Workspace) statusBar(c *ui.Context, u *ui.Theme) {
 }
 
 func (w *Workspace) toggleSidePage(page int) {
-	if w.explorerOpen && w.sideView == page {
-		w.explorerOpen = false
-	} else {
-		w.sideView = page
-		w.explorerOpen = true
+	switch page {
+	case sideExplorer:
+		w.ToggleExplorer()
+	case sideGit:
+		w.ToggleGit()
+	default:
+		w.sideView = sideOutline
+		w.explorerOpen = !w.explorerOpen
+		w.changed()
 	}
-	w.changed()
 }
 
 func (w *Workspace) statusEnv(u *ui.Theme) (label string, col ui.Color, path string) {

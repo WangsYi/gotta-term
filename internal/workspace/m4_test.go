@@ -23,9 +23,9 @@ func TestExplorerToggleOpen(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
 	w.ToggleExplorer()
-	tt.Advance(300 * time.Millisecond) // let the slide finish
-	if !w.explorerOpen {
-		t.Fatal("explorer closed")
+	tt.Advance(300 * time.Millisecond) // let the drawer slide finish
+	if !w.rightOpen || w.rightPage != rightFiles {
+		t.Fatal("right inspector explorer closed")
 	}
 	e := w.explorerFor()
 	waitFor(t, tt, func() bool {
@@ -34,7 +34,7 @@ func TestExplorerToggleOpen(t *testing.T) {
 		return root != nil && root.Loaded
 	}, "tree loaded")
 	tt.Frame()
-	if !tt.HasText(i18n.T("gotta.explorer.title")) {
+	if !tt.HasText(i18n.T("gotta.inspector.files")) {
 		t.Fatalf("no explorer: %v", tt.Texts())
 	}
 	if !tt.HasText("internal") || !tt.HasText("main.go") {

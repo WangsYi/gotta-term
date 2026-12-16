@@ -307,8 +307,8 @@ func (w *Workspace) openExplorerAtFocused() {
 	if e.svc == (ui.Services{}) && w.svc != (ui.Services{}) {
 		e.svc = w.svc
 	}
-	w.sideView = sideExplorer
-	w.explorerOpen = true
+	w.rightPage = rightFiles
+	w.rightOpen = true
 	e.lastReveal = ""
 	w.followFocusedPaneMode(e, true)
 	w.changed()

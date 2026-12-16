@@ -21,6 +21,9 @@ type splitOpts struct {
 func uiSplitPercent(c *ui.Context, pct *float32, st *splitState, opts splitOpts, first, second func()) ui.Element {
 	u := c.Theme()
 	minPane := u.Space(10)
+	if opts.vertical && minPane < 72 {
+		minPane = 72
+	}
 	divW := opts.width
 	if divW <= 0 {
 		divW = 1

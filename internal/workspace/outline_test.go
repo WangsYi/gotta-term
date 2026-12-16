@@ -49,15 +49,15 @@ func TestOutlinePanel(t *testing.T) {
 		t.Fatalf("row click: active=%d", w.Active)
 	}
 
-	// Clicking the sidebar header's Explorer icon switches to Files.
-	exBtn, ok := tt.Find(i18n.T("gotta.explorer.title"))
+	// Clicking the top bar's Inspector toggle opens the right Files/Git drawer.
+	exBtn, ok := tt.Find(i18n.T("gotta.inspector.toggle"))
 	if !ok {
-		t.Fatalf("explorer header button missing: %v", tt.Texts())
+		t.Fatalf("inspector toggle button missing: %v", tt.Texts())
 	}
 	tt.ClickAt(exBtn.X+exBtn.W/2, exBtn.Y+exBtn.H/2)
 	tt.Frame()
-	if w.sideView != sideExplorer || !w.explorerOpen {
-		t.Fatalf("explorer switch: sideView=%d open=%v", w.sideView, w.explorerOpen)
+	if !w.rightOpen {
+		t.Fatalf("inspector drawer toggle did not open right drawer")
 	}
 
 	// Clicking the sidebar collapse toggle collapses the sidebar cleanly.

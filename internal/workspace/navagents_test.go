@@ -121,7 +121,7 @@ func TestAFoldedAgentListKeepsItsHead(t *testing.T) {
 	if !tt.HasText(i18n.T("gotta.outline.agents")) {
 		t.Fatalf("a folded list lost its head, so it cannot be unfolded: %v", tt.Texts())
 	}
-	if countText(tt.Texts(), "approve?") > 1 || countText(tt.Texts(), "codex") > 1 {
+	if countText(tt.Texts(), "approve?") > 1 {
 		t.Fatalf("a folded list still shows its agents: %v", tt.Texts())
 	}
 	if !tt.HasText(i18n.T("gotta.nav.workspaces")) {

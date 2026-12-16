@@ -579,20 +579,24 @@ func (g *gitPanel) rowActions(c *ui.Context, u *ui.Theme, ch gitcmd.Change, kind
 // commitArea is the message field plus Commit / ⋯ (amend, push).
 func (g *gitPanel) commitArea(c *ui.Context, u *ui.Theme) {
 	ui.Box(c).Height(1).FillWidth().Background(theme.ChromeDivider(u))
-	ui.Column(c).Padding(8, 10).Gap(6).Children(func() {
-		ui.TextArea(c, &g.msg).Height(56).Placeholder(i18n.T("gotta.git.msg_placeholder")).FontSize(fonts.Scale(fonts.SizeItem))
+	ui.Column(c).Padding(10, 10).Gap(8).Children(func() {
+		ui.Box(c).FillWidth().Radius(7).Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).Padding(4).Children(func() {
+			ui.TextArea(c, &g.msg).FillWidth().Height(54).
+				Placeholder(i18n.T("gotta.git.msg_placeholder")).FontSize(fonts.Scale(fonts.SizeItem))
+		})
 		if n := len(g.checkedPaths()); n > 0 {
-			ui.Button(c, fmt.Sprintf(i18n.T("gotta.git.commit_checked"), n)).Grow(1).
+			ui.Button(c, fmt.Sprintf(i18n.T("gotta.git.commit_checked"), n)).FillWidth().
 				OnClick(func() { g.commitChecked(g.msg, false) })
 		}
-		ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 			canCommit := g.st != nil && (len(stagedOf(g.st)) > 0 || g.st.OID != "")
 			ui.PrimaryButton(c, i18n.T("gotta.git.commit")).Grow(1).
 				Disabled(!canCommit || g.busy > 0).
 				OnClick(func() { g.commit(false, false) })
-			more := ui.Row(c).Padding(4).Radius(4).Cursor(ui.CursorPointer)
+			more := ui.Row(c).Size(28, 28).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+				Border(1, theme.CardBorder(u)).Cursor(ui.CursorPointer)
 			if more.Hovered() {
-				more = more.Background(u.Accent.Alpha(0.18))
+				more = more.Background(theme.PillHover(u))
 			}
 			more.Children(func() {
 				ui.Icon(c, icons.More).Size(14, 14).TextColor(u.TextMuted)

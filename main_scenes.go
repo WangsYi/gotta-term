@@ -186,6 +186,14 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		ws.EnterFilesMode()
 	case a == "explorer":
 		ws.ToggleExplorer()
+	case a == "right-files":
+		ws.OpenFilesDrawer()
+	case a == "right-git":
+		ws.OpenGitDrawer()
+	case a == "split-demo":
+		if tb := ws.ActiveTab(); tb != nil {
+			_ = tb.Split(ws, workspace.DirH, true)
+		}
 	case strings.HasPrefix(a, "cmd:"):
 		// Type into the pane a scene just made, once its shell is up: the
 		// way to put a running program — an agent, a ping — in front of the

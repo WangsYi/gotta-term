@@ -158,9 +158,18 @@ type Workspace struct {
 	tabScroll    int
 	tabScrollFor int
 
-	// explorer is the left file panel (Alt+1); explorerOpen persists.
+	// explorerOpen tracks whether the left Navigator sidebar is expanded;
+	// explorer holds the file-tree state and left sidebar split width.
 	explorer     *explorer
 	explorerOpen bool
+	// rightOpen / rightPage / rightWidth drive the collapsible Right
+	// Inspector Drawer (rightFiles | rightGit).
+	rightOpen  bool
+	rightPage  int
+	rightWidth float32
+	rightFrac  float32
+	rightSeen  bool
+	rightSplit splitState
 	// git is the sidebar's git page (Alt+2); askText the generic
 	// one-field modal it shares. gitClientFor is the tests' fake
 	// runner seam (nil → real git).
@@ -228,7 +237,7 @@ type Workspace struct {
 // New returns a workspace with one tab on the default shell in dir.
 // New is a workspace with one tab in dir, as the app opens a window.
 func New(newPane NewPaneFunc, dir string) (*Workspace, error) {
-	w := &Workspace{NewPane: newPane, Active: -1}
+	w := &Workspace{NewPane: newPane, Active: -1, rightWidth: 26}
 	// The outline is the window's navigator — its spaces drive the tab
 	// group — so a fresh window opens on it, first item on the rail.
 	w.sideView = sideOutline
@@ -1325,15 +1334,39 @@ func (t *Tab) Split(w *Workspace, dir int, second bool) error {
 	return nil
 }
 
-// ToggleExplorer shows the left file panel (Alt+1), switching to it
-// when another sidebar page is active and hiding the sidebar when it is
-// already showing the file explorer.
+const (
+	rightFiles = 0
+	rightGit   = 1
+)
+
+// ToggleRightDrawer opens or collapses the right inspector drawer (Files | Git).
+func (w *Workspace) ToggleRightDrawer() {
+	w.rightOpen = !w.rightOpen
+	w.changed()
+}
+
+// OpenFilesDrawer opens the right inspector drawer on the Files tab.
+func (w *Workspace) OpenFilesDrawer() {
+	w.rightPage = rightFiles
+	w.rightOpen = true
+	w.changed()
+}
+
+// OpenGitDrawer opens the right inspector drawer on the Git tab.
+func (w *Workspace) OpenGitDrawer() {
+	w.rightPage = rightGit
+	w.rightOpen = true
+	w.changed()
+}
+
+// ToggleExplorer shows the right inspector drawer on the Files tab (Alt+1),
+// hiding it when already open on Files.
 func (w *Workspace) ToggleExplorer() {
-	if w.explorerOpen && w.sideView == sideExplorer {
-		w.explorerOpen = false
+	if w.rightOpen && w.rightPage == rightFiles {
+		w.rightOpen = false
 	} else {
-		w.sideView = sideExplorer
-		w.explorerOpen = true
+		w.rightPage = rightFiles
+		w.rightOpen = true
 	}
 	w.changed()
 }

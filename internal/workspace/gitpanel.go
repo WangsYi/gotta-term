@@ -1133,22 +1133,22 @@ func (w *Workspace) openMergeFS(fsys vfs.FS, absPath, rel, text string) {
 	reveal()
 }
 
-// ToggleGit opens the sidebar on the git page (Alt+2), closing it when
-// already there — the activity item's behavior.
+// ToggleGit opens the right inspector drawer on the git page (Alt+2),
+// closing it when already showing Git.
 func (w *Workspace) ToggleGit() {
-	if w.explorerOpen && w.sideView == sideGit {
-		w.explorerOpen = false
+	if w.rightOpen && w.rightPage == rightGit {
+		w.rightOpen = false
 	} else {
-		w.sideView = sideGit
-		w.explorerOpen = true
+		w.rightPage = rightGit
+		w.rightOpen = true
 	}
 	w.changed()
 }
 
-// GitOpen is the scene hook's entry: sidebar on the git page.
+// GitOpen opens the right inspector drawer on the git page (scene hook).
 func (w *Workspace) GitOpen() {
-	w.sideView = sideGit
-	w.explorerOpen = true
+	w.rightPage = rightGit
+	w.rightOpen = true
 	w.changed()
 }
 

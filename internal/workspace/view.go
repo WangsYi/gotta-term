@@ -142,14 +142,13 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 	}
 	u := th.UI()
 	w.sideInputFocused = false
-	root := ui.Column(c).Fill().Background(theme.Canvas(u)).Children(func() {
-		// Floating rounded-card workstation: optional Sidebar Card on the left
-		// and primary full-height Terminal/Split Card on the right, resting on
-		// the deep outer Canvas above the compact workstation status bar.
+	root := ui.Column(c).Fill().Background(u.Background).Children(func() {
+		// Flush 3-column workstation: collapsible Left Navigator Sidebar,
+		// Right Area (unified top Tab Bar above Center Workspace + collapsible
+		// Right Inspector Drawer).
 		ui.Row(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
 			w.sideSplit(c, th)
 		})
-		w.statusBar(c, u)
 		if w.paletteOpen {
 			Palette(c, w, th)
 		}
@@ -302,7 +301,7 @@ func (w *Workspace) content(c *ui.Context, th *theme.Theme) {
 		w.emptySpacePage(c, th)
 		return
 	}
-	ui.Box(c).Grow(1).FillWidth().Children(func() {
+	ui.Box(c).Fill().MinWidth(0).MinHeight(0).Children(func() {
 		if t.Maxed {
 			w.leafView(c, th, t, t.Focused, true)
 			return
@@ -338,18 +337,15 @@ func captionInnerHeight(c *ui.Context) float32 {
 	return h
 }
 
-// sideSplit lays out two elevated floating rounded cards side-by-side over the
-// darker obsidian Canvas — matching the architectural floating-island rhythm
-// while keeping the terminal canvas full-height and primary.
+// sideSplit lays out the flush 3-column Orchbee+Rex shell:
+// Left Navigator Sidebar | Right Area (TabBar over Center Canvas | Right Inspector Drawer).
 func (w *Workspace) sideSplit(c *ui.Context, th *theme.Theme) {
 	u := th.UI()
-	mainCard := func(padLeft float32) {
-		ui.Box(c).Grow(1).Shrink(1).MinWidth(0).Fill().Padding(cardInset, cardInset, 0, padLeft).Children(func() {
-			ui.Column(c).Fill().Background(u.Background).
-				Radius(10).Border(1, theme.CardBorder(u)).Clip().Children(func() {
-				w.tabBar(c, th)
-				w.content(c, th)
-			})
+	rightArea := func() {
+		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Fill().Background(u.Background).Children(func() {
+			w.tabBar(c, th)
+			ui.Box(c).Height(1).FillWidth().Background(theme.ChromeDivider(u))
+			w.bodySplit(c, th)
 		})
 	}
 	var e *explorer
@@ -357,7 +353,7 @@ func (w *Workspace) sideSplit(c *ui.Context, th *theme.Theme) {
 		e = w.explorerFor()
 	}
 	if e == nil || (!w.explorerOpen && e.frac <= 0.01) {
-		mainCard(cardInset)
+		rightArea()
 		return
 	}
 	row := ui.Row(c).Grow(1).Shrink(1).MinWidth(0).FillHeight()
@@ -372,29 +368,84 @@ func (w *Workspace) sideSplit(c *ui.Context, th *theme.Theme) {
 	frac := row.AnimateTo("sw", target, ui.Animation{Duration: 200 * time.Millisecond})
 	e.frac = frac
 	if !w.explorerOpen && frac <= 0.01 {
-		e.seen = false // closed: the next open re-jumps
+		e.seen = false
 	}
 	row.Children(func() {
 		if frac <= 0.01 {
-			mainCard(cardInset)
+			rightArea()
 			return
 		}
 		sp := e.width * frac
-		leftCard := func() {
-			ui.Box(c).Fill().Padding(cardInset, 2, 0, cardInset).Children(func() {
-				ui.Column(c).Fill().Background(theme.SidebarBg(u)).
-					Radius(10).Border(1, theme.CardBorder(u)).Clip().Children(func() {
-					w.sideCardHeader(c, u)
-					w.sidePanelView(c, u)
-				})
+		leftCol := func() {
+			ui.Column(c).Fill().Background(theme.SidebarBg(u)).Children(func() {
+				w.sideCardHeader(c, u)
+				w.sidePanelView(c, u)
 			})
 		}
 		uiSplitPercent(c, &sp, &e.split, splitOpts{
 			width: 1,
-			color: ui.Transparent,
-		}, leftCard, func() { mainCard(2) }).MinWidth(0).Fill()
+			color: theme.ChromeDivider(u),
+		}, leftCol, rightArea).MinWidth(0).Fill()
 		if frac >= 0.99 {
-			e.width = sp // the divider binds through once settled
+			e.width = sp
+		}
+	})
+}
+
+func (w *Workspace) bodySplit(c *ui.Context, th *theme.Theme) {
+	u := th.UI()
+	if w.rightWidth <= 4 {
+		w.rightWidth = 26
+	}
+	if !w.rightOpen && w.rightFrac <= 0.01 {
+		ui.Row(c).Grow(1).Shrink(1).MinHeight(0).Fill().AlignItems(ui.Stretch).Children(func() {
+			w.content(c, th)
+		})
+		return
+	}
+	row := ui.Row(c).Grow(1).Shrink(1).MinHeight(0).Fill().AlignItems(ui.Stretch)
+	if !w.rightSeen {
+		row.Jump("rw", w.rightFrac)
+		w.rightSeen = true
+	}
+	target := float32(0)
+	if w.rightOpen {
+		target = 1
+	}
+	frac := row.AnimateTo("rw", target, ui.Animation{Duration: 180 * time.Millisecond})
+	w.rightFrac = frac
+	if !w.rightOpen && frac <= 0.01 {
+		w.rightSeen = false
+	}
+	row.Children(func() {
+		if frac <= 0.01 {
+			w.content(c, th)
+			return
+		}
+		drawerPct := w.rightWidth * frac
+		centerPct := 100 - drawerPct
+		if centerPct < 40 {
+			centerPct = 40
+		}
+		uiSplitPercent(c, &centerPct, &w.rightSplit, splitOpts{
+			width: 1,
+			color: theme.ChromeDivider(u),
+		}, func() {
+			ui.Row(c).Fill().MinWidth(0).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
+				w.content(c, th)
+			})
+		}, func() {
+			w.rightInspector(c, u)
+		}).MinWidth(0).MinHeight(0).Fill()
+		if frac >= 0.99 {
+			dw := 100 - centerPct
+			if dw < 16 {
+				dw = 16
+			}
+			if dw > 48 {
+				dw = 48
+			}
+			w.rightWidth = dw
 		}
 	})
 }
@@ -437,25 +488,21 @@ func (w *Workspace) leafView(c *ui.Context, th *theme.Theme, t *Tab, n *PaneNode
 		ep.ApplyFont(edFontFamily(v), v.EditorFontSize, v.EditorLineHeight)
 		ep.ApplyOptions(v.EditorTabSize, v.EditorSoftWrap, v.EditorLineNumbers)
 	}
-	box := ui.Box(c).Fill().Clip()
+	box := ui.Column(c).Fill().Clip()
 	if !n.entered {
 		box.Jump("in", 0.35)
 		n.entered = true
 	}
 	box = box.Opacity(box.AnimateTo("in", 1, easeIn))
-	hov := box.Hovered()
+	_, isSettings := p.(*SettingsPane)
 	box = box.Children(func() {
-		p.View(c)
-		w.dropZones(c, n)
-		// Per-pane controls: one top-center pull-tab shown when the
-		// pointer is over the pane (or while dragging / while its menu
-		// is open). Collapsed, it shows only the bare grip icon; hovering
-		// the cue expands symmetrically into split, grip, ⋯ and ×.
-		dragging := w.paneDrag != nil && w.paneDrag.src == n
-		menuOpen := n.menuOpen
-		if !solo && (hov || dragging || menuOpen) {
-			w.paneTools(c, t, n, dragging, menuOpen)
+		if !isSettings {
+			w.paneHeader(c, th, t, n, solo)
 		}
+		ui.Box(c).Grow(1).Shrink(1).MinHeight(0).Fill().Clip().Children(func() {
+			p.View(c)
+			w.dropZones(c, n)
+		})
 	})
 	box.HandleInput(func(ev ui.InputEvent) bool {
 		if ev.Kind == ui.InputPointerDown {
@@ -482,10 +529,10 @@ func (w *Workspace) leafView(c *ui.Context, th *theme.Theme, t *Tab, n *PaneNode
 
 func (w *Workspace) tabBar(c *ui.Context, th *theme.Theme) {
 	t := c.Theme()
-	barH, capH := tabBarInnerHeight(c), captionInnerHeight(c)
+	barH, capH := tabBarHeight(c), captionBarHeight(c)
 	var h ui.Handle
 	bar := ui.Row(c).Height(barH).FillWidth().MinWidth(0).Bind(&h).DragWindow().Clip()
-	bar = bar.Background(bar.AnimateColor("bg", t.Background, easeTheme))
+	bar = bar.Background(bar.AnimateColor("bg", theme.ChromeBg(t), easeTheme))
 	bar = bar.HandleInput(func(ev ui.InputEvent) bool {
 		// The strip scrolls like Windows Terminal's: the wheel walks the
 		// space's tabs while they overflow.
@@ -510,20 +557,12 @@ func (w *Workspace) tabBar(c *ui.Context, th *theme.Theme) {
 		return false
 	})
 	bar.Children(func() {
-		// The strip's room, from the window's current size: the bar's own
-		// committed bounds are a frame behind, which on a resize or the
-		// sidebar's slide laid tabs out over the buttons beside them.
 		avail := h.Bounds(c).W
 		if winW, _ := c.Size(); winW > 0 {
-			row := winW
-			avail = row - 2*cardOuterEdge
+			avail = winW
 			if e := w.explorer; e != nil && (w.explorerOpen || e.frac > 0.01) {
-				// The sidebar takes its percentage of the row, sliding
-				// in with frac, plus the 1 DIP split divider.
-				avail = row - row*(e.width/100)*e.frac - 1 - cardOuterEdge - 3
+				avail = winW - winW*(e.width/100)*e.frac - 1
 			}
-			// SplitPercent enforces a minimum pane width on the sidebar, so
-			// last frame's laid-out bar width may be narrower than row*frac.
 			if bW := h.Bounds(c).W; bW > 0 && bW < avail {
 				avail = bW
 			}
@@ -531,14 +570,12 @@ func (w *Workspace) tabBar(c *ui.Context, th *theme.Theme) {
 		if avail <= 0 {
 			avail = 1100 // first frame
 		}
-		// What the tabs must leave alone: the + and the app menu, and the
-		// room the native window buttons take — the engine measures it.
-		reserved := 82 + max(c.TitleBar().Right-cardOuterEdge, 0)
+		// Reserve space for +, right drawer toggle, menu button, and native window controls.
+		reserved := 112 + max(c.TitleBar().Right, 0)
 		if w.updateBadgeShown(updater.Default().Snapshot()) {
 			reserved += 86
 		}
 		if w.switcherShown() {
-			// Sidebar expand toggle + space chip + connection + button.
 			reserved += 36 + spaceChip + 12 + 28
 		}
 		// The strip shows one space's tabs: the work area the sidebar
@@ -657,22 +694,39 @@ func (w *Workspace) tabBar(c *ui.Context, th *theme.Theme) {
 		})
 		ui.Row(c).Height(capH).AlignSelf(ui.Start).Shrink(0).AlignItems(ui.Center).Children(func() {
 			ui.Box(c).Width(6).Shrink(0)
+			w.rightDrawerToggleButton(c, t)
+			ui.Box(c).Width(2).Shrink(0)
 			w.updateBadge(c, th)
 			w.menuButton(c, th)
-			// TitleBarHidden's native min/max/close buttons sit at the window's
-			// right edge; offset by cardOuterEdge so menuButton stays exactly
-			// 6 DIPs left of the native caption strip at every zoom level.
 			capRight := c.TitleBar().Right
 			if capRight > 0 {
-				pad := capRight + 6 - cardOuterEdge
+				pad := capRight + 6
 				if pad < 0 {
 					pad = 0
 				}
 				ui.Box(c).Width(pad).Height(capH).Shrink(0)
 			} else {
-				ui.Box(c).Width(4).Shrink(0)
+				ui.Box(c).Width(6).Shrink(0)
 			}
 		})
+	})
+}
+
+func (w *Workspace) rightDrawerToggleButton(c *ui.Context, u *ui.Theme) {
+	btn := ui.Row(c).Size(28, 28).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+		Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.inspector.toggle")).Label(i18n.T("gotta.inspector.toggle"))
+	icCol := u.TextMuted
+	if w.rightOpen {
+		btn = btn.Background(theme.PillActive(u))
+		icCol = u.Accent
+	} else if btn.Hovered() {
+		btn = btn.Background(theme.PillHover(u))
+		icCol = u.Text
+	}
+	btn.OnClick(func() {
+		w.ToggleRightDrawer()
+	}).Children(func() {
+		ui.Icon(c, icons.PanelRight).Size(14, 14).TextColor(icCol)
 	})
 }
 
@@ -854,7 +908,7 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 		}
 	})
 	if active {
-		el = el.Background(theme.PillActive(t))
+		el = el.Background(t.Background).Border(1, theme.CardBorder(t))
 	} else if hov {
 		el = el.Background(theme.PillHover(t))
 	}
@@ -1039,9 +1093,9 @@ func (w *Workspace) newTabButtons(c *ui.Context, th *theme.Theme) {
 // here, as Warp's app menu does.
 func (w *Workspace) menuButton(c *ui.Context, th *theme.Theme) {
 	t := c.Theme()
-	capIn := captionInnerHeight(c)
-	btnH := min(float32(26), capIn)
-	el := ui.Row(c).Height(capIn).AlignSelf(ui.Start).Shrink(0).Padding(0, 4).AlignItems(ui.Center)
+	capH := captionBarHeight(c)
+	btnH := min(float32(28), capH)
+	el := ui.Row(c).Height(capH).AlignSelf(ui.Start).Shrink(0).Padding(0, 4).AlignItems(ui.Center)
 	hov := el.Hovered()
 	el.Children(func() {
 		btn := ui.Row(c).Size(28, btnH).Radius(6).Justify(ui.Center).AlignItems(ui.Center)
