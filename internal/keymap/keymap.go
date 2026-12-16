@@ -46,6 +46,8 @@ type Binding struct {
 // above for the matches; bindings Warp gives only on macOS are "".
 var Defaults = []Binding{
 	{Action: "tab:new", Desc: "Create new tab", Win: "Ctrl+Shift+T", I18N: "workspace.binding.create_new_tab", Group: GroupTabs},
+	{Action: "session:new", Desc: "New session", Win: "Ctrl+N", I18N: "gotta.newsession.title", Group: GroupTabs},
+	{Action: "workspace:overview", Desc: "Open overview", Win: "", I18N: "gotta.overview.title", Group: GroupGeneral},
 	{Action: "session:close", Desc: "Close pane", Win: "Ctrl+Shift+W", I18N: "settings.keybinding.close_current_session", Group: GroupPanes},
 	{Action: "tab:next", Desc: "Activate next tab", Win: "Ctrl+PageDown", I18N: "workspace.binding.activate_next_tab", Group: GroupTabs},
 	{Action: "tab:prev", Desc: "Activate previous tab", Win: "Ctrl+PageUp", I18N: "workspace.binding.activate_prev_tab", Group: GroupTabs},

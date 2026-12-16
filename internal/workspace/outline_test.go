@@ -21,6 +21,7 @@ func TestOutlinePanel(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.Tabs[0].Rename = "first"
+	w.Tabs[1].Rename = "second"
 	w.Active = 0
 	w.explorerOpen = false
 
@@ -34,14 +35,14 @@ func TestOutlinePanel(t *testing.T) {
 	if w.sideView != sideOutline || !w.explorerOpen {
 		t.Fatalf("navigator toggle: sideView=%d open=%v", w.sideView, w.explorerOpen)
 	}
-	if !tt.HasText("first") || !tt.HasText("two") {
+	if !tt.HasText("first") || !tt.HasText("second") {
 		t.Fatalf("outline rows: %v", tt.Texts())
 	}
 
 	// A tab row click activates its tab.
-	row, ok := tt.Find("two")
+	row, ok := tt.Find("second")
 	if !ok {
-		t.Fatal("no two row")
+		t.Fatal("no second row")
 	}
 	tt.ClickAt(row.X+row.W/2, row.Y+row.H/2)
 	tt.Frame()

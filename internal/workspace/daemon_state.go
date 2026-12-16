@@ -710,14 +710,16 @@ func (w *Workspace) SpawnDaemonTab(host, label, sh, cwd string, cmd []string) {
 // LaunchAgentRequest configures launching a coding agent or interactive shell
 // across Local, WSL, or SSH environments.
 type LaunchAgentRequest struct {
-	TargetID   string // "local", "wsl:<distro>", "ssh:<host>"
-	AgentID    string // "" = plain shell, else agentcli preset ID
-	BinaryPath string // optional resolved path from probe
-	Cwd        string
-	Label      string
-	Prompt     string
-	Yolo       bool
-	Placement  string // "tab", "split-right", "split-below"
+	TargetID    string // "local", "wsl:<distro>", "ssh:<host>"
+	AgentID     string // "" = plain shell, else agentcli preset ID
+	BinaryPath  string // optional resolved path from probe
+	Cwd         string
+	Label       string
+	Prompt      string
+	Yolo        bool
+	Placement   string    // "replace", "tab", "split-right", "split-below"
+	ReplaceTab  *Tab      // when Placement == "replace", target tab holding ReplaceNode
+	ReplaceNode *PaneNode // when Placement == "replace", leaf to morph in-place
 }
 
 // LaunchAgent starts the requested agent (or plain shell when AgentID=="") on
@@ -762,10 +764,21 @@ func (w *Workspace) LaunchAgent(req LaunchAgentRequest) {
 		}
 	}
 
+	var replaceTab *Tab
+	var replaceNode *PaneNode
 	var targetTab *Tab
 	var targetNode *PaneNode
 	dir := DirH
 	switch req.Placement {
+	case "replace":
+		replaceTab = req.ReplaceTab
+		replaceNode = req.ReplaceNode
+		if replaceTab == nil || replaceNode == nil {
+			if at := w.ActiveTab(); at != nil && at.Focused != nil {
+				replaceTab = at
+				replaceNode = at.Focused
+			}
+		}
 	case "split-right":
 		targetTab = w.ActiveTab()
 		if targetTab != nil {
@@ -780,6 +793,16 @@ func (w *Workspace) LaunchAgent(req LaunchAgentRequest) {
 		dir = DirV
 	}
 
+	mountOpts := launchMountOpts{
+		targetID:    targetID,
+		label:       label,
+		replaceTab:  replaceTab,
+		replaceNode: replaceNode,
+		splitTab:    targetTab,
+		splitNode:   targetNode,
+		dir:         dir,
+	}
+
 	switch {
 	case targetID == "local":
 		cwd := req.Cwd
@@ -788,6 +811,7 @@ func (w *Workspace) LaunchAgent(req LaunchAgentRequest) {
 		}
 		cwd = resolveLocalAgentCwd(cwd)
 		dm.recordRecentDir(targetID, cwd)
+		mountOpts.projectDir = cwd
 
 		cli := w.daemonClient("local")
 		if cli == nil {
@@ -805,11 +829,7 @@ func (w *Workspace) LaunchAgent(req LaunchAgentRequest) {
 					}()
 				}
 			}
-			if targetTab != nil {
-				w.mountSplitPane(targetTab, targetNode, p, "", "", label, dir, true)
-			} else {
-				w.pushTabIn(p, label, w.curSpaceKey())
-			}
+			w.mountLaunchedPane(p, "", "", mountOpts)
 			return
 		}
 		go func() {
@@ -826,18 +846,18 @@ func (w *Workspace) LaunchAgent(req LaunchAgentRequest) {
 				w.post(func() { w.say(err.Error()) })
 				return
 			}
-			w.attachAndMountPane(cli, "local", info, targetTab, targetNode, dir, true)
+			w.attachAndMountPaneWithOpts(cli, "local", info, mountOpts)
 		}()
 
 	case strings.HasPrefix(targetID, "wsl:"):
 		distro := strings.TrimPrefix(targetID, "wsl:")
 		wslCwd := resolvePOSIXCwd(req.Cwd)
 		dm.recordRecentDir(targetID, wslCwd)
+		mountOpts.projectDir = wslCwd
 
 		var cmd []string
 		shArg := targetID
 		if len(argv) > 0 {
-			posixCmd := agentcli.BuildPosixShellLine(argv)
 			shArg = ""
 			cmd = []string{"wsl.exe", "-d", distro}
 			if wslCwd != "" && wslCwd != "~" {
@@ -845,36 +865,27 @@ func (w *Workspace) LaunchAgent(req LaunchAgentRequest) {
 			} else {
 				cmd = append(cmd, "--cd", "~")
 			}
-			cmd = append(cmd, "--", "sh", "-lic", posixCmd)
+			cmd = append(cmd, "--")
+			cmd = append(cmd, agentcli.WrapPosixLoginShell(argv)...)
 		}
 
 		cli := w.daemonClient("local")
 		if cli == nil {
-			if len(cmd) == 0 {
-				if targetTab != nil {
-					_ = w.SplitShell(dir, targetID)
-				} else {
-					_ = w.AddTabShell(targetID, wslCwd)
-				}
-				return
-			}
 			p, err := w.newPaneIn(targetID, wslCwd)
 			if err != nil {
 				w.say(err.Error())
 				return
 			}
-			line := agentcli.BuildPosixShellLine(argv)
-			if tp, ok := p.(*termview.Pane); ok && tp.Sess != nil {
-				go func() {
-					time.Sleep(600 * time.Millisecond)
-					tp.Sess.SendInput([]byte(line + "\r"))
-				}()
+			if len(argv) > 0 {
+				line := agentcli.BuildPosixShellLine(argv)
+				if tp, ok := p.(*termview.Pane); ok && tp.Sess != nil {
+					go func() {
+						time.Sleep(600 * time.Millisecond)
+						tp.Sess.SendInput([]byte(line + "\r"))
+					}()
+				}
 			}
-			if targetTab != nil {
-				w.mountSplitPane(targetTab, targetNode, p, "", "", label, dir, true)
-			} else {
-				w.pushTabIn(p, label, w.curSpaceKey())
-			}
+			w.mountLaunchedPane(p, "", "", mountOpts)
 			return
 		}
 		go func() {
@@ -892,13 +903,19 @@ func (w *Workspace) LaunchAgent(req LaunchAgentRequest) {
 				w.post(func() { w.say(err.Error()) })
 				return
 			}
-			w.attachAndMountPane(cli, "local", info, targetTab, targetNode, dir, true)
+			w.attachAndMountPaneWithOpts(cli, "local", info, mountOpts)
 		}()
 
 	case strings.HasPrefix(targetID, "ssh:"):
 		host := strings.TrimPrefix(targetID, "ssh:")
 		sshCwd := resolvePOSIXCwd(req.Cwd)
 		dm.recordRecentDir(targetID, sshCwd)
+		mountOpts.projectDir = sshCwd
+
+		remoteCmd := argv
+		if len(argv) > 0 {
+			remoteCmd = agentcli.WrapPosixLoginShell(argv)
+		}
 
 		go func() {
 			cli := w.daemonClient(host)
@@ -929,7 +946,7 @@ func (w *Workspace) LaunchAgent(req LaunchAgentRequest) {
 			defer cancel()
 			info, err := cli.CreatePane(ctx, daemon.CreatePaneRequest{
 				Label:   label,
-				Command: argv,
+				Command: remoteCmd,
 				Cwd:     sshCwd,
 				Cols:    120,
 				Rows:    32,
@@ -938,9 +955,20 @@ func (w *Workspace) LaunchAgent(req LaunchAgentRequest) {
 				w.post(func() { w.say(err.Error()) })
 				return
 			}
-			w.attachAndMountPane(cli, host, info, targetTab, targetNode, dir, true)
+			w.attachAndMountPaneWithOpts(cli, host, info, mountOpts)
 		}()
 	}
+}
+
+type launchMountOpts struct {
+	targetID    string
+	projectDir  string
+	label       string
+	replaceTab  *Tab
+	replaceNode *PaneNode
+	splitTab    *Tab
+	splitNode   *PaneNode
+	dir         int
 }
 
 // LaunchCLIAgent runs a coding-agent preset inside a persistent daemon pane
@@ -1070,6 +1098,15 @@ func (w *Workspace) RestoreDaemonResumes(host, id string) {
 }
 
 func (w *Workspace) attachAndMountPane(cli *daemon.Client, host string, info *daemon.PaneInfo, splitTab *Tab, splitNode *PaneNode, dir int, focus bool) {
+	w.attachAndMountPaneWithOpts(cli, host, info, launchMountOpts{
+		label:     info.Label,
+		splitTab:  splitTab,
+		splitNode: splitNode,
+		dir:       dir,
+	})
+}
+
+func (w *Workspace) attachAndMountPaneWithOpts(cli *daemon.Client, host string, info *daemon.PaneInfo, opts launchMountOpts) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	st, pInfo, err := cli.Attach(ctx, info.ID, 120, 32, true)
 	cancel()
@@ -1097,27 +1134,59 @@ func (w *Workspace) attachAndMountPane(cli *daemon.Client, host string, info *da
 	if pInfo != nil {
 		info = pInfo
 	}
-	title := info.Label
-	if title == "" {
-		title = info.Title
+	if opts.label == "" {
+		opts.label = info.Label
 	}
-	if title == "" && len(info.Command) > 0 {
-		title = info.Command[0]
+	if opts.label == "" {
+		opts.label = info.Title
+	}
+	if opts.label == "" && len(info.Command) > 0 {
+		opts.label = info.Command[0]
 	}
 
 	w.post(func() {
-		if splitTab != nil && indexOf(w.Tabs, splitTab) >= 0 {
-			w.mountSplitPane(splitTab, splitNode, tp, host, info.ID, info.Label, dir, focus)
-		} else {
-			tb := w.pushTabIn(tp, title, w.curSpaceKey())
-			if tb != nil && tb.Focused != nil {
-				tb.Focused.DaemonHost = host
-				tb.Focused.DaemonPaneID = info.ID
-				tb.Focused.DaemonLabel = info.Label
-			}
-		}
+		w.mountLaunchedPane(tp, host, info.ID, opts)
 		w.refreshDaemonHost(host)
 	})
+}
+
+func (w *Workspace) mountLaunchedPane(pane PaneContent, host, paneID string, opts launchMountOpts) {
+	if opts.replaceTab != nil && opts.replaceNode != nil && indexOf(w.Tabs, opts.replaceTab) >= 0 && opts.replaceTab.rootHas(opts.replaceNode) {
+		if opts.replaceNode.Leaf != nil {
+			opts.replaceNode.Leaf.Close()
+		}
+		opts.replaceNode.Leaf = pane
+		opts.replaceNode.DaemonHost = host
+		opts.replaceNode.DaemonPaneID = paneID
+		opts.replaceNode.DaemonLabel = opts.label
+		opts.replaceNode.confKey = ""
+		opts.replaceNode.entered = false
+		tab := opts.replaceTab
+		pane.OnExit(func() { w.post(func() { w.paneExited(tab, pane) }) })
+		tab.Focused = opts.replaceNode
+		w.Activate(indexOf(w.Tabs, tab))
+		if opts.projectDir != "" {
+			w.AddProject(opts.targetID, opts.projectDir)
+		}
+		w.changed()
+		return
+	}
+	if opts.splitTab != nil && indexOf(w.Tabs, opts.splitTab) >= 0 {
+		w.mountSplitPane(opts.splitTab, opts.splitNode, pane, host, paneID, opts.label, opts.dir, true)
+		if opts.projectDir != "" {
+			w.AddProject(opts.targetID, opts.projectDir)
+		}
+		return
+	}
+	tb := w.pushTabIn(pane, opts.label, w.curSpaceKey())
+	if tb != nil && tb.Focused != nil {
+		tb.Focused.DaemonHost = host
+		tb.Focused.DaemonPaneID = paneID
+		tb.Focused.DaemonLabel = opts.label
+	}
+	if opts.projectDir != "" {
+		w.AddProject(opts.targetID, opts.projectDir)
+	}
 }
 
 func (w *Workspace) mountSplitPane(t *Tab, target *PaneNode, pane PaneContent, host, paneID, label string, dir int, focus bool) {
@@ -1299,26 +1368,10 @@ func (w *Workspace) daemonStats() (localUp bool, bgCount, remoteHosts, resumeCou
 	return localUp, bgCount, remoteHosts, resumeCount
 }
 
-// OpenAgentLaunchDialog opens the redesigned Machine+Agent+Directory launch sheet
-// pre-seeded with the currently focused environment and directory.
+// OpenAgentLaunchDialog opens Kettu's inline New Session Canvas pre-seeded with
+// the currently focused environment and directory.
 func (w *Workspace) OpenAgentLaunchDialog() {
-	targetID, _ := w.focusedEnvAndCwd()
-	if _, ok := w.daemonMgrFor().envProbes[targetID]; !ok {
-		w.ProbeEnvironment(targetID)
-	}
-	sel := settings.Current().Values().DefaultAgent
-	if sel == "" {
-		sel = "claude"
-	}
-	_, cwd := w.suggestedCwdForTarget(targetID)
-	w.agentAsk = &agentLaunchAsk{
-		open:      true,
-		targetID:  targetID,
-		agentID:   sel,
-		cwd:       cwd,
-		placement: "tab",
-	}
-	w.changed()
+	w.OpenNewSession("", "")
 }
 
 // OpenRemoteDaemonDialog opens the modal for connecting a remote SSH daemon (`-S <host>`).

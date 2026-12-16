@@ -93,14 +93,14 @@ func TestRedesignedLaunchModalShowsMachineAgentDirectory(t *testing.T) {
 	tt.Frame()
 
 	for _, want := range []string{
-		i18n.T("gotta.env.target_label"),
-		i18n.T("gotta.env.agent_label"),
-		i18n.T("gotta.env.cwd_label"),
-		i18n.T("gotta.env.manage_link"),
+		i18n.T("gotta.newsession.title"),
+		"This PC (Local)",
+		"Claude Code",
 		"v2.3.4",
+		i18n.T("gotta.newsession.start"),
 	} {
 		if !tt.HasText(want) {
-			t.Fatalf("launch modal missing %q: %v", want, tt.Texts())
+			t.Fatalf("inline new-session canvas missing %q: %v", want, tt.Texts())
 		}
 	}
 }
@@ -111,8 +111,11 @@ func TestRedesignedSidebarOmitsDuplicateSearchAndCompactsIdleAgents(t *testing.T
 	tt := frameOutline(w)
 	tt.Frame()
 
-	// New sidebar shows unified Search action and Agents & Machines hub link.
-	if !tt.HasText(i18n.T("gotta.env.sidebar_hub")) || !tt.HasText(i18n.T("gotta.agent.new_action")) {
+	// Kettu sidebar shows New Session, Overview, Agents & Machines, and Projects.
+	if !tt.HasText(i18n.T("gotta.env.sidebar_hub")) ||
+		!tt.HasText(i18n.T("gotta.newsession.title")) ||
+		!tt.HasText(i18n.T("gotta.overview.title")) ||
+		!tt.HasText(i18n.T("gotta.sidebar.projects")) {
 		t.Fatalf("redesigned sidebar missing core actions: %v", tt.Texts())
 	}
 	// Legacy duplicate outline filter input is hidden at rest, and idle Agents

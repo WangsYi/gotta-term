@@ -124,7 +124,7 @@ func TestAFoldedAgentListKeepsItsHead(t *testing.T) {
 	if countText(tt.Texts(), "approve?") > 1 {
 		t.Fatalf("a folded list still shows its agents: %v", tt.Texts())
 	}
-	if !tt.HasText(i18n.T("gotta.nav.workspaces")) {
+	if !tt.HasText(i18n.T("gotta.sidebar.projects")) {
 		t.Fatalf("folding the list took the tree with it: %v", tt.Texts())
 	}
 }

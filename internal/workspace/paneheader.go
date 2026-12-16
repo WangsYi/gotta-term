@@ -14,7 +14,7 @@ import (
 	"gotta/internal/theme"
 )
 
-const paneHeaderHeight = float32(28)
+const paneHeaderHeight = float32(34)
 
 func semanticStatusColor(u *ui.Theme, state string) (ui.Color, bool) {
 	switch state {
@@ -70,21 +70,23 @@ func (w *Workspace) paneHeader(c *ui.Context, th *theme.Theme, t *Tab, n *PaneNo
 				ui.Icon(c, icons.GripHorizontal).Size(12, 12).TextColor(u.TextMuted.Alpha(gripAlpha))
 
 				if ag != nil {
+					ui.Icon(c, icons.ForAgent(ag.name)).Size(14, 14).TextColor(u.Accent).Shrink(0)
 					if dotCol, ok := semanticStatusColor(u, ag.state); ok {
 						ui.Box(c).Size(7, 7).Radius(4).Background(dotCol).Shrink(0)
-					} else {
-						ui.Box(c).Size(7, 7).Radius(4).Background(u.Accent).Shrink(0)
 					}
 				} else if n.DaemonPaneID != "" {
+					if agID, ok := findPresetOrAlias(n.DaemonLabel); ok {
+						ui.Icon(c, icons.ForAgent(agID)).Size(14, 14).TextColor(u.Accent).Shrink(0)
+					}
 					ui.Box(c).Size(7, 7).Radius(4).Background(u.Accent).Shrink(0)
 				} else if isEd {
-					ui.Icon(c, icons.File).Size(12, 12).TextColor(u.TextMuted)
+					ui.Icon(c, icons.File).Size(13, 13).TextColor(u.TextMuted)
 				} else {
 					icCol := u.TextMuted
 					if focused {
 						icCol = u.Accent
 					}
-					ui.Icon(c, icons.Terminal).Size(12, 12).TextColor(icCol)
+					ui.Icon(c, icons.Terminal).Size(13, 13).TextColor(icCol)
 				}
 
 				titleCol := u.TextMuted
@@ -161,9 +163,6 @@ func (w *Workspace) paneHeader(c *ui.Context, th *theme.Theme, t *Tab, n *PaneNo
 		})
 
 		bottomCol := theme.ChromeDivider(u)
-		if focused && t.LeafCount() > 1 {
-			bottomCol = u.Accent.Alpha(0.55)
-		}
 		ui.Box(c).Height(1).FillWidth().Background(bottomCol)
 	})
 }

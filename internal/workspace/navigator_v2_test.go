@@ -8,48 +8,42 @@ import (
 	"gotta/internal/i18n"
 )
 
-// Clicking a space group row activates that space and never creates another.
+// Clicking a session row under a project activates that session cleanly.
 func TestMachineRowEntersItsFirstSpace(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
-	sp := w.addOwnSpace("", "second")
-	w.pushTabIn(&fakePane{title: "tab-2"}, "tab-2", sp.Key)
-	first := w.normalSpaces("")[0].Key
-	before := len(w.normalSpaces(""))
-	w.useSpace(sp.Key)
+	w.Tabs[0].Rename = "first-sess"
+	w.pushTabIn(&fakePane{title: "tab-2", cwd: `d:\two`}, "tab-2", w.curSpaceKey())
+	w.Activate(1)
 
 	tt := frameOutline(w)
-	row, ok := tt.Find(w.normalSpaces("")[0].Name)
+	row, ok := tt.Find("first-sess")
 	if !ok {
-		t.Fatalf("no group row for default space: %v", tt.Texts())
+		t.Fatalf("no session row for first-sess: %v", tt.Texts())
 	}
 	tt.ClickAt(row.X+row.W/2, row.Y+row.H/2)
 	tt.Frame()
 
-	if got := w.curSpaceKey(); got != first {
-		t.Fatalf("space row landed in %q, want %q", got, first)
-	}
-	if got := len(w.normalSpaces("")); got != before {
-		t.Fatalf("clicking a space created another: %d spaces, want %d", got, before)
+	if w.Active != 0 {
+		t.Fatalf("clicking session landed on %d, want 0", w.Active)
 	}
 }
 
-// The connection + sits in the navigator's head: with no machine listed
-// before it is connected, that is the only door in.
+// The header + button opens Kettu's inline New Session Canvas.
 func TestNavigatorHeadCarriesTheConnectionButton(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
 	tt := frameOutline(w)
 	tt.Frame()
 
-	r, ok := tt.Find(i18n.T("gotta.conn.new"))
+	r, ok := tt.Find(i18n.T("gotta.newsession.title"))
 	if !ok {
-		t.Fatalf("no connection + in the navigator: %v", tt.Texts())
+		t.Fatalf("no New Session button in navigator: %v", tt.Texts())
 	}
 	tt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
 	tt.Frame()
-	if !tt.HasText(i18n.T("gotta.menu.ssh")) {
-		t.Fatalf("the + did not open the connection menu: %v", tt.Texts())
+	if !tt.HasText(i18n.T("gotta.newsession.start")) {
+		t.Fatalf("clicking New Session did not open composer: %v", tt.Texts())
 	}
 }
 
@@ -95,51 +89,40 @@ func TestSpaceActionsStayInTheirSpace(t *testing.T) {
 	}
 }
 
-// The strip's chip is where a machine is connected while the navigator
-// is away, so it shows whenever the sidebar does — even with a single
-// space, where switching alone would not need it.
+// Collapsing the sidebar exposes its expand button in the top context bar.
 func TestSpaceChipShowsWheneverTheSidebarIsAway(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
-	w.explorerOpen = true
-	if w.switcherShown() {
-		t.Fatal("the chip is drawn with the sidebar open")
-	}
 	w.explorerOpen = false
-	if !w.switcherShown() {
-		t.Fatal("no chip with the sidebar closed and one space")
-	}
-	// The + beside it opens the same menu the navigator's does.
+
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
-	r, ok := tt.Find(i18n.T("gotta.conn.new"))
+	r, ok := tt.Find(i18n.T("gotta.sidebar.toggle"))
 	if !ok {
-		t.Fatalf("no connection + beside the chip: %v", tt.Texts())
+		t.Fatalf("no sidebar expand button when sidebar is collapsed: %v", tt.Texts())
 	}
 	tt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
 	tt.Frame()
-	if !tt.HasText(i18n.T("gotta.menu.ssh")) {
-		t.Fatalf("the chip's + did not open the connection menu: %v", tt.Texts())
+	if !w.explorerOpen {
+		t.Fatal("clicking top bar toggle did not reopen sidebar")
 	}
 }
 
-// Each visible group row shows its tab count chip whether expanded or collapsed.
+// Projects section shows its project count chip whether expanded or folded.
 func TestMachineCountShowsOnlyWhenFolded(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
-	sp := w.addOwnSpace("", "remote")
-	w.pushTabIn(&fakePane{title: "box", cwd: "~"}, "ssh box", sp.Key)
-	w.useSpace(spaceKey("", localSpaceID))
+	w.pushTabIn(&fakePane{title: "box", cwd: "~"}, "ssh box", w.curSpaceKey())
 
 	tt := frameOutline(w)
 	tt.Frame()
-	if got := countText(tt.Texts(), "1"); got != 2 {
-		t.Fatalf("group counts: count(\"1\") = %d in %v, want 2 (default + remote)", got, tt.Texts())
+	if !tt.HasText("2") {
+		t.Fatalf("project count chip missing when unfolded: %v", tt.Texts())
 	}
 
-	w.setFold("space:"+sp.Key, false)
+	w.setFold("section:projects", false)
 	tt.Frame()
-	if got := countText(tt.Texts(), "1"); got != 2 {
-		t.Fatalf("folded group lost its summary count: count(\"1\") = %d in %v, want 2", got, tt.Texts())
+	if !tt.HasText("2") {
+		t.Fatalf("folded Projects section lost its summary count: %v", tt.Texts())
 	}
 }

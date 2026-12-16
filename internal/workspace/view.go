@@ -142,10 +142,14 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 	}
 	u := th.UI()
 	w.sideInputFocused = false
+	for _, tab := range w.Tabs {
+		if tab != nil {
+			tab.stripBounds = ui.Rect{}
+		}
+	}
 	root := ui.Column(c).Fill().Background(u.Background).Children(func() {
-		// Flush 3-column workstation: collapsible Left Navigator Sidebar,
-		// Right Area (unified top Tab Bar above Center Workspace + collapsible
-		// Right Inspector Drawer).
+		// Kettu workstation: collapsible Left Project Sidebar + Canvas holding
+		// minimal Top Context Bar and elevated multi-pane / right workbench cards.
 		ui.Row(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
 			w.sideSplit(c, th)
 		})
@@ -157,7 +161,6 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 		w.sshAuthDialog(c)
 		w.textDialog(c)
 		w.updateDialog(c)
-		w.agentLaunchDialog(c)
 		w.remoteDaemonDialog(c)
 	})
 	// A live pane drag tracks the pointer from the root — the source
@@ -342,10 +345,12 @@ func captionInnerHeight(c *ui.Context) float32 {
 func (w *Workspace) sideSplit(c *ui.Context, th *theme.Theme) {
 	u := th.UI()
 	rightArea := func() {
-		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Fill().Background(u.Background).Children(func() {
-			w.tabBar(c, th)
+		ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Fill().Background(theme.Canvas(u)).Children(func() {
+			w.workspaceTopBar(c, th)
 			ui.Box(c).Height(1).FillWidth().Background(theme.ChromeDivider(u))
-			w.bodySplit(c, th)
+			ui.Box(c).Grow(1).Shrink(1).MinHeight(0).Fill().Padding(6, 6, 6, 6).Children(func() {
+				w.bodySplit(c, th)
+			})
 		})
 	}
 	var e *explorer
@@ -429,13 +434,15 @@ func (w *Workspace) bodySplit(c *ui.Context, th *theme.Theme) {
 		}
 		uiSplitPercent(c, &centerPct, &w.rightSplit, splitOpts{
 			width: 1,
-			color: theme.ChromeDivider(u),
+			color: ui.Transparent,
 		}, func() {
-			ui.Row(c).Fill().MinWidth(0).MinHeight(0).AlignItems(ui.Stretch).Children(func() {
+			ui.Row(c).Fill().MinWidth(0).MinHeight(0).Padding(0, 6, 0, 0).AlignItems(ui.Stretch).Children(func() {
 				w.content(c, th)
 			})
 		}, func() {
-			w.rightInspector(c, u)
+			ui.Box(c).Fill().MinWidth(0).MinHeight(0).Padding(0, 0, 0, 6).Children(func() {
+				w.rightInspector(c, u)
+			})
 		}).MinWidth(0).MinHeight(0).Fill()
 		if frac >= 0.99 {
 			dw := 100 - centerPct
@@ -488,214 +495,167 @@ func (w *Workspace) leafView(c *ui.Context, th *theme.Theme, t *Tab, n *PaneNode
 		ep.ApplyFont(edFontFamily(v), v.EditorFontSize, v.EditorLineHeight)
 		ep.ApplyOptions(v.EditorTabSize, v.EditorSoftWrap, v.EditorLineNumbers)
 	}
-	box := ui.Column(c).Fill().Clip()
-	if !n.entered {
-		box.Jump("in", 0.35)
-		n.entered = true
+	u := th.UI()
+	focused := (n == t.Focused || solo) && !w.focusCaptured()
+	pad := float32(0)
+	if t.LeafCount() > 1 {
+		pad = 2
 	}
-	box = box.Opacity(box.AnimateTo("in", 1, easeIn))
-	_, isSettings := p.(*SettingsPane)
-	_, isAgents := p.(*AgentsPane)
-	box = box.Children(func() {
-		if !isSettings && !isAgents {
-			w.paneHeader(c, th, t, n, solo)
+	cardBorder := theme.PaneCardBorder(u)
+	if t.LeafCount() > 1 && focused {
+		cardBorder = u.Accent.Alpha(0.48)
+	}
+	outer := ui.Box(c).Fill().Padding(pad, pad, pad, pad).Bind(&n.hnd)
+	outer.Children(func() {
+		box := ui.Column(c).Fill().Radius(10).Background(theme.PaneCardBg(u)).Border(1, cardBorder).Clip()
+		if !n.entered {
+			box.Jump("in", 0.35)
+			n.entered = true
 		}
-		ui.Box(c).Grow(1).Shrink(1).MinHeight(0).Fill().Clip().Children(func() {
-			p.View(c)
-			w.dropZones(c, n)
+		box = box.Opacity(box.AnimateTo("in", 1, easeIn))
+		hideHdr := t.LeafCount() == 1 && isUtilityLeaf(p)
+		box = box.Children(func() {
+			if !hideHdr {
+				w.paneHeader(c, th, t, n, solo)
+			}
+			ui.Box(c).Grow(1).Shrink(1).MinHeight(0).Fill().Clip().Children(func() {
+				p.View(c)
+				w.dropZones(c, n)
+			})
 		})
-	})
-	box.HandleInput(func(ev ui.InputEvent) bool {
-		if ev.Kind == ui.InputPointerDown {
-			if n != t.Focused {
-				// Focus on press like a real terminal does, but without
-				// invalidating: a rebuild between down and up would abort
-				// a selection drag the press started. The terminal's own
-				// repaint invalidations apply the focus change.
-				t.Focused = n
-				if _, isTerm := p.(*termview.Pane); !isTerm {
-					w.changed()
+		box.HandleInput(func(ev ui.InputEvent) bool {
+			if ev.Kind == ui.InputPointerDown {
+				if n != t.Focused {
+					// Focus on press like a real terminal does, but without
+					// invalidating: a rebuild between down and up would abort
+					// a selection drag the press started. The terminal's own
+					// repaint invalidations apply the focus change.
+					t.Focused = n
+					if _, isTerm := p.(*termview.Pane); !isTerm {
+						w.changed()
+					}
 				}
 			}
-		}
-		return false
+			return false
+		})
 	})
-	box.Bind(&n.hnd)
 	if b := n.hnd.Bounds(c); b.W > 0 {
 		t.bounds[n] = b
 	}
 }
 
-// --- tab bar ---------------------------------------------------------------
+// --- Kettu top context bar --------------------------------------------------
 
-func (w *Workspace) tabBar(c *ui.Context, th *theme.Theme) {
-	t := c.Theme()
+func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
+	u := c.Theme()
 	barH, capH := tabBarHeight(c), captionBarHeight(c)
-	var h ui.Handle
-	bar := ui.Row(c).Height(barH).FillWidth().MinWidth(0).Bind(&h).DragWindow().Clip()
-	bar = bar.Background(bar.AnimateColor("bg", theme.ChromeBg(t), easeTheme))
-	bar = bar.HandleInput(func(ev ui.InputEvent) bool {
-		// The strip scrolls like Windows Terminal's: the wheel walks the
-		// space's tabs while they overflow.
-		if ev.Kind != ui.InputScroll {
-			return false
-		}
-		if n := len(w.spaceTabs(w.curSpaceKey())); n > 0 {
-			if ev.DY > 0 {
-				w.tabScroll++
-			} else if ev.DY < 0 {
-				w.tabScroll--
-			}
-			if w.tabScroll < 0 {
-				w.tabScroll = 0
-			}
-			if w.tabScroll > n-1 {
-				w.tabScroll = n - 1
-			}
-			w.changed()
-			return true
-		}
-		return false
-	})
+	bar := ui.Row(c).Height(barH).FillWidth().MinWidth(0).DragWindow().Clip().
+		Background(theme.ChromeBg(u))
+	at := w.ActiveTab()
+
 	bar.Children(func() {
-		avail := h.Bounds(c).W
-		if winW, _ := c.Size(); winW > 0 {
-			avail = winW
-			if e := w.explorer; e != nil && (w.explorerOpen || e.frac > 0.01) {
-				avail = winW - winW*(e.width/100)*e.frac - 1
-			}
-			if bW := h.Bounds(c).W; bW > 0 && bW < avail {
-				avail = bW
-			}
-		}
-		if avail <= 0 {
-			avail = 1100 // first frame
-		}
-		// Reserve space for +, right drawer toggle, menu button, and native window controls.
-		reserved := 112 + max(c.TitleBar().Right, 0)
-		if w.updateBadgeShown(updater.Default().Snapshot()) {
-			reserved += 86
-		}
-		if w.switcherShown() {
-			reserved += 36 + spaceChip + 12 + 28
-		}
-		// The strip shows one space's tabs: the work area the sidebar
-		// switched to. Another space's tabs wait under their space, the
-		// Clear stripBounds on all tabs so tabs outside the current space
-		// (or scrolled off-strip) never carry stale hit rects.
-		for _, tab := range w.Tabs {
-			if tab != nil {
-				tab.stripBounds = ui.Rect{}
-			}
-		}
-		// way herdr-app keeps a machine's screens apart.
-		vis := w.spaceTabs(w.curSpaceKey())
-		n := len(vis)
-		room := avail - reserved
-		// Overflow, Windows Terminal style: every tab shrinks toward the
-		// min width first; once even that no longer fits, the strip
-		// scrolls behind a pair of end arrows (and the wheel).
-		scrolling := n > 0 && float32(n)*tabMinWidth > room
-		fit, width := n, float32(tabMaxWidth)
-		if n > 0 {
-			if room < float32(n)*tabMaxWidth {
-				width = room / float32(n)
-			}
-			if width < tabMinWidth {
-				scrolling = true
-				fit = int((room - 2*tabScrollArrowW) / tabMinWidth)
-				if fit < 1 {
-					fit = 1
-				}
-				width = tabMinWidth
-			}
-		}
-		if !scrolling {
-			fit = n
-			w.tabScroll = 0
-			w.tabScrollFor = w.Active
-		} else {
-			// The visible window follows the tab the person is in — when
-			// the active tab changes, not while they are scrolling.
-			if w.tabScrollFor != w.Active {
-				w.tabScrollFor = w.Active
-				for k, gi := range vis {
-					if gi == w.Active {
-						if k < w.tabScroll {
-							w.tabScroll = k
-						}
-						if k >= w.tabScroll+fit {
-							w.tabScroll = k - fit + 1
-						}
-						break
-					}
-				}
-			}
-			if w.tabScroll > n-fit {
-				w.tabScroll = n - fit
-			}
-			if w.tabScroll < 0 {
-				w.tabScroll = 0
-			}
-		}
-		// Keep the scrollable/animating left strip in a shrinking, clipped
-		// flex container so overflowing tabs or a sliding sidebar can never
-		// shove the pinned app menu into the native window controls.
-		ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(barH).Padding(0, 0, 0, 6).AlignItems(ui.Center).Clip().Children(func() {
-			if w.switcherShown() {
-				// Compact sidebar expand toggle when the sidebar is collapsed.
+		// Left cluster: expand sidebar toggle (when collapsed) + active context breadcrumb.
+		ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(barH).Padding(0, 8, 0, 10).Gap(8).
+			AlignItems(ui.Center).Clip().Children(func() {
+			if !w.explorerOpen {
 				sb := ui.Row(c).Size(26, 26).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.sidebar.toggle")).Label(i18n.T("gotta.sidebar.toggle"))
 				if sb.Hovered() {
-					sb = sb.Background(theme.PillHover(t))
+					sb = sb.Background(theme.PillHover(u))
 				}
 				sb.OnClick(func() {
 					w.explorerOpen = true
 					w.changed()
 				}).Children(func() {
-					ui.Icon(c, icons.PanelLeftOpen).Size(15, 15).TextColor(t.TextMuted)
+					ui.Icon(c, icons.PanelLeftOpen).Size(15, 15).TextColor(u.TextMuted)
 				})
-				ui.Box(c).Width(4)
-				w.spaceSwitcher(c, th)
-				// The connection + sits on the chip's right: the pair is
-				// "where I am" and "somewhere else to be".
-				ui.Box(c).Width(4)
-				w.newConnButton(c, th)
-				ui.Box(c).Width(8)
 			}
-			// The arrows mount always and animate their width: mounting them
-			// only when the strip overflows would shift every tab's position
-			// id, snapping in-flight width animations — the "jump".
-			w.tabScrollArrow(c, th, true, scrolling, w.tabScroll > 0, func() {
-				if w.tabScroll > 0 {
-					w.tabScroll--
-					w.changed()
-				}
-			})
-			for k := w.tabScroll; k < w.tabScroll+fit && k < n; k++ {
-				if k > w.tabScroll {
-					// Mount unconditionally so tab activation/drag never shifts sibling IDs.
-					sepCol := theme.ChromeDivider(t)
-					if vis[k] == w.Active || vis[k-1] == w.Active {
-						sepCol = ui.Transparent
+
+			if at != nil && at.Focused != nil && at.Focused.Leaf != nil {
+				switch at.Focused.Leaf.(type) {
+				case *NewSessionPane:
+					ui.Icon(c, icons.Plus).Size(13, 13).TextColor(u.Accent)
+					ui.Text(c, i18n.T("gotta.newsession.title")).FontSize(fonts.Scale(fonts.SizeItem)).
+						FontWeight(600).TextColor(u.Text).SingleLine()
+				case *OverviewPane:
+					ui.Icon(c, icons.ListTree).Size(13, 13).TextColor(u.Accent)
+					ui.Text(c, i18n.T("gotta.overview.title")).FontSize(fonts.Scale(fonts.SizeItem)).
+						FontWeight(600).TextColor(u.Text).SingleLine()
+				case *AgentsPane:
+					ui.Icon(c, icons.Monitor).Size(13, 13).TextColor(u.Accent)
+					ui.Text(c, i18n.T("gotta.agents_hub.title")).FontSize(fonts.Scale(fonts.SizeItem)).
+						FontWeight(600).TextColor(u.Text).SingleLine()
+				case *SettingsPane:
+					ui.Icon(c, icons.Settings).Size(13, 13).TextColor(u.Accent)
+					ui.Text(c, i18n.T("menu.settings")).FontSize(fonts.Scale(fonts.SizeItem)).
+						FontWeight(600).TextColor(u.Text).SingleLine()
+				default:
+					targetID, dir := w.leafTargetAndDir(at.Focused)
+					projName := projectDisplayName(targetID, dir)
+					envLbl := shortProjectEnvLabel(targetID)
+					sessTitle := strings.TrimSpace(at.Title())
+
+					ui.Row(c).Gap(6).AlignItems(ui.Center).Tooltip(dir).Children(func() {
+						ui.Icon(c, icons.Folder).Size(13, 13).TextColor(u.TextMuted)
+						ui.Text(c, projName).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
+							TextColor(u.Text).SingleLine().Ellipsis("…")
+					})
+					if sessTitle != "" && !strings.EqualFold(sessTitle, projName) {
+						ui.Text(c, "/").FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted).SingleLine()
+						ui.Text(c, sessTitle).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(500).
+							TextColor(u.TextMuted).SingleLine().Ellipsis("…").Shrink(1)
 					}
-					ui.Box(c).Size(1, 13).Background(sepCol).Shrink(0)
+					if envLbl != "" {
+						bg := theme.PillActive(u)
+						fg := u.Accent
+						if strings.HasPrefix(envLbl, "@") {
+							fg = theme.BadgeTeal(u)
+							bg = fg.Alpha(0.14)
+						}
+						ui.Row(c).Padding(2, 7).Radius(5).Background(bg).Shrink(0).Children(func() {
+							ui.Text(c, envLbl).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+								TextColor(fg).SingleLine()
+						})
+					}
+					if cnt := at.LeafCount(); cnt > 1 {
+						ui.Row(c).Padding(2, 6).Radius(5).Background(theme.InputBg(u)).
+							Border(1, theme.CardBorder(u)).Shrink(0).Children(func() {
+							ui.Text(c, fmt.Sprintf("%d panes", cnt)).FontSize(fonts.Scale(fonts.SizeBadge)).
+								TextColor(u.TextMuted).SingleLine()
+						})
+					}
 				}
-				w.tabItem(c, th, vis[k], width)
 			}
-			w.tabScrollArrow(c, th, false, scrolling, w.tabScroll+fit < n, func() {
-				if w.tabScroll+fit < n {
-					w.tabScroll++
-					w.changed()
-				}
-			})
-			// The + rides the strip's end — beside the last tab, where the
-			// next one goes; the app menu stays pinned at the bar's right end.
-			w.newTabButtons(c, th)
 		})
+
+		// Right cluster: layout splits, workbench drawer toggle, update badge, main menu, OS caption spacer.
 		ui.Row(c).Height(capH).AlignSelf(ui.Start).Shrink(0).AlignItems(ui.Center).Children(func() {
-			ui.Box(c).Width(6).Shrink(0)
-			w.rightDrawerToggleButton(c, t)
+			if at != nil && at.Focused != nil && !isUtilityLeaf(at.Focused.Leaf) {
+				splitR := ui.Row(c).Size(28, 28).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Tooltip(i18n.T("terminal.menu.split_pane_right")).Label(i18n.T("terminal.menu.split_pane_right"))
+				if splitR.Hovered() {
+					splitR = splitR.Background(theme.PillHover(u))
+				}
+				splitR.OnClick(func() {
+					_ = at.Split(w, DirH, true)
+				}).Children(func() {
+					ui.Icon(c, icons.PanelRight).Size(13, 13).TextColor(u.TextMuted)
+				})
+
+				splitD := ui.Row(c).Size(28, 28).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Tooltip(i18n.T("terminal.menu.split_pane_down")).Label(i18n.T("terminal.menu.split_pane_down"))
+				if splitD.Hovered() {
+					splitD = splitD.Background(theme.PillHover(u))
+				}
+				splitD.OnClick(func() {
+					_ = at.Split(w, DirV, true)
+				}).Children(func() {
+					ui.Icon(c, icons.PanelBottom).Size(13, 13).TextColor(u.TextMuted)
+				})
+				ui.Box(c).Width(4).Shrink(0)
+			}
+
+			w.rightDrawerToggleButton(c, u)
 			ui.Box(c).Width(2).Shrink(0)
 			w.updateBadge(c, th)
 			w.menuButton(c, th)
@@ -712,6 +672,14 @@ func (w *Workspace) tabBar(c *ui.Context, th *theme.Theme) {
 		})
 	})
 }
+
+func (w *Workspace) tabBar(c *ui.Context, th *theme.Theme) {
+	w.workspaceTopBar(c, th)
+}
+
+// Keep legacy tab-bar width helper referenced cleanly while browser tabs are retired.
+var _ = arrowWidth
+var _ = arrowOpacity
 
 func (w *Workspace) rightDrawerToggleButton(c *ui.Context, u *ui.Theme) {
 	btn := ui.Row(c).Size(28, 28).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
@@ -1335,6 +1303,10 @@ func (w *Workspace) Run(action string) {
 			n = t.Focused
 		}
 		_ = w.addTabLike(n)
+	case "session:new":
+		w.OpenNewSession("", "")
+	case "workspace:overview":
+		w.OpenOverviewPage()
 	case "session:close":
 		w.closePaneAction(t)
 	case "terminal:paste":

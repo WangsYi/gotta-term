@@ -63,9 +63,13 @@ func TestSidebarSplitsIgnorePaneDividerSetting(t *testing.T) {
 	}
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
-	baseTabX := w.Tabs[0].stripBounds.X
-	if baseTabX <= 33 {
-		t.Fatalf("expected sidebar open before tab strip, got tab X = %v", baseTabX)
+	leaves := w.Tabs[0].Leaves()
+	if len(leaves) != 2 {
+		t.Fatalf("leaves = %d, want 2", len(leaves))
+	}
+	baseX := w.Tabs[0].bounds[leaves[0]].X
+	if baseX <= 33 {
+		t.Fatalf("expected sidebar open before workspace canvas, got leaf X = %v", baseX)
 	}
 
 	st.Set(func(v *settings.Values) {
@@ -73,15 +77,11 @@ func TestSidebarSplitsIgnorePaneDividerSetting(t *testing.T) {
 		v.PaneDividerWidth = 8
 	})
 	tt.Frame()
-	// Sidebar divider stays 1 DIP wide so the right workspace strip does not shift.
-	if got := w.Tabs[0].stripBounds.X; math.Abs(float64(got-baseTabX)) > 0.5 {
-		t.Fatalf("sidebar split shifted right edge from %v to %v under PaneDividerWidth=8", baseTabX, got)
+	// Sidebar divider stays 1 DIP wide so the workspace left edge does not shift.
+	if got := w.Tabs[0].bounds[leaves[0]].X; math.Abs(float64(got-baseX)) > 0.5 {
+		t.Fatalf("sidebar split shifted right edge from %v to %v under PaneDividerWidth=8", baseX, got)
 	}
 	// Meanwhile the two split leaves inside the tab carry the configured 8-DIP gap.
-	leaves := w.Tabs[0].Leaves()
-	if len(leaves) != 2 {
-		t.Fatalf("leaves = %d, want 2", len(leaves))
-	}
 	b0, b1 := w.Tabs[0].bounds[leaves[0]], w.Tabs[0].bounds[leaves[1]]
 	if gap := b1.X - (b0.X + b0.W); math.Abs(float64(gap-8)) > 0.5 {
 		t.Fatalf("pane split gap = %v, want 8 (b0=%+v b1=%+v)", gap, b0, b1)

@@ -28,19 +28,20 @@ func TestAGroupWearsItsOwnColour(t *testing.T) {
 	if want := w.colorFor("green"); got != want {
 		t.Fatalf("group colour = %v, want the palette's %v", got, want)
 	}
-	// The tree paints it, coloured or not, without complaint.
-	if err := w.AddTab("d:\two"); err != nil {
+	// The project tree renders cleanly whether spaces are coloured or uncoloured.
+	if err := w.AddTab(`d:\two`); err != nil {
 		t.Fatal(err)
 	}
+	w.Tabs[1].Rename = "api"
 	tt := frameOutline(w)
 	tt.Frame()
 	if !tt.HasText("api") {
-		t.Fatalf("the group left the tree: %v", tt.Texts())
+		t.Fatalf("session left the tree: %v", tt.Texts())
 	}
 	w.setOwnSpaceColour("", sp.ID, "")
 	tt.Frame()
 	if !tt.HasText("api") {
-		t.Fatalf("an uncoloured group left the tree: %v", tt.Texts())
+		t.Fatalf("session missing after clearing space colour: %v", tt.Texts())
 	}
 }
 

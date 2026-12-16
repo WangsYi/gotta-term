@@ -126,40 +126,85 @@ func ChromeDivider(u *ui.Theme) ui.Color {
 	return blend(ui.Hex("#000000"), 0.085, u.Background)
 }
 
-// Canvas returns the base window frame backdrop behind flush panels and
-// top chrome.
+// Canvas returns the outer frame backdrop behind elevated Kettu pane cards.
 func Canvas(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.Hex("#13151B")
+		return ui.Hex("#111113")
+	}
+	if u.Dark {
+		return blend(ui.Hex("#000000"), 0.34, u.Background)
+	}
+	return blend(ui.Hex("#000000"), 0.065, u.Background)
+}
+
+// ChromeBg returns the elevated architectural strip surface for secondary
+// toolbars and top window context chrome.
+func ChromeBg(u *ui.Theme) ui.Color {
+	if u == nil {
+		return ui.Hex("#141416")
 	}
 	if u.Dark {
 		return blend(ui.Hex("#000000"), 0.28, u.Background)
 	}
-	return blend(ui.Hex("#000000"), 0.05, u.Background)
+	return blend(ui.Hex("#000000"), 0.045, u.Background)
 }
 
-// ChromeBg returns the elevated architectural strip surface for the top tab
-// bar and secondary toolbars.
-func ChromeBg(u *ui.Theme) ui.Color {
-	if u == nil {
-		return ui.Hex("#15181F")
-	}
-	if u.Dark {
-		return blend(ui.Hex("#000000"), 0.24, u.Background)
-	}
-	return blend(ui.Hex("#000000"), 0.04, u.Background)
-}
-
-// SidebarBg returns the calm Orchbee-inspired left sidebar backdrop, slightly
-// recessed from the center terminal canvas so panes read forward.
+// SidebarBg returns the Kettu-inspired left navigator backdrop (#141416 on
+// dark, #F3F3F5 on light).
 func SidebarBg(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.Hex("#16181F")
+		return ui.Hex("#141416")
 	}
 	if u.Dark {
-		return blend(ui.Hex("#000000"), 0.22, u.Background)
+		return blend(ui.Hex("#000000"), 0.25, u.Background)
 	}
-	return blend(ui.Hex("#000000"), 0.04, u.Background)
+	return blend(ui.Hex("#000000"), 0.045, u.Background)
+}
+
+// PaneCardBg returns the elevated rounded pane card surface over Canvas.
+func PaneCardBg(u *ui.Theme) ui.Color {
+	if u == nil {
+		return ui.Hex("#1B1B1E")
+	}
+	if u.Dark {
+		return u.Background
+	}
+	return ui.Hex("#FFFFFF")
+}
+
+// PaneCardBorder returns the crisp 1px edge framing elevated pane cards and
+// the right workbench card.
+func PaneCardBorder(u *ui.Theme) ui.Color {
+	if u == nil {
+		return ui.RGBA(255, 255, 255, 0.08)
+	}
+	if u.Dark {
+		return blend(u.Text, 0.085, u.Background)
+	}
+	return blend(ui.Hex("#000000"), 0.09, u.Background)
+}
+
+// ComposerBg returns the slightly lifted rounded surface for Kettu's inline
+// New Session composer box.
+func ComposerBg(u *ui.Theme) ui.Color {
+	if u == nil {
+		return ui.Hex("#202024")
+	}
+	if u.Dark {
+		return blend(u.Text, 0.032, u.Background)
+	}
+	return blend(ui.Hex("#000000"), 0.018, ui.Hex("#FFFFFF"))
+}
+
+// ComposerBorder returns the border framing the New Session composer box.
+func ComposerBorder(u *ui.Theme) ui.Color {
+	if u == nil {
+		return ui.RGBA(255, 255, 255, 0.12)
+	}
+	if u.Dark {
+		return blend(u.Text, 0.12, u.Background)
+	}
+	return blend(ui.Hex("#000000"), 0.11, u.Background)
 }
 
 // DrawerBg returns the right inspector drawer backdrop (Files & Git) so it
@@ -270,21 +315,21 @@ func StatusWorking(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
 		return ui.Hex("#2563EB")
 	}
-	return ui.Hex("#60A5FA")
+	return ui.Hex("#4D9BF5")
 }
 
 func StatusBlocked(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#D97706")
+		return ui.Hex("#D9681A")
 	}
-	return ui.Hex("#FBBF24")
+	return ui.Hex("#F07C2E")
 }
 
 func StatusDone(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
 		return ui.Hex("#16A34A")
 	}
-	return ui.Hex("#34D399")
+	return ui.Hex("#3CC47C")
 }
 
 func StatusError(u *ui.Theme) ui.Color {

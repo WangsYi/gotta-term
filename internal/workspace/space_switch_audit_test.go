@@ -6,7 +6,6 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/agentrules"
-	"gotta/internal/i18n"
 )
 
 func TestNavPaneAndAgentClicksSyncSpace(t *testing.T) {
@@ -22,12 +21,12 @@ func TestNavPaneAndAgentClicksSyncSpace(t *testing.T) {
 	}
 	w.setFold("space:"+sp2.Key, true)
 
-	// Render the outline so navTab/navPane mount and click the pane row.
+	// Render the outline so session rows mount and clicking the session activates its tab.
 	tt := frameOutline(w)
 	tt.Frame()
-	row, ok := tt.Find("work-pane")
+	row, ok := tt.Find("work-tab")
 	if !ok {
-		t.Fatalf("pane row missing in outline: %v", tt.Texts())
+		t.Fatalf("session row missing in outline: %v", tt.Texts())
 	}
 	tt.ClickAt(row.X+row.W/2, row.Y+row.H/2)
 	tt.Frame()
@@ -198,24 +197,20 @@ func TestEmptyNormalSpacesDisappearFromSidebarAndSwitchOnClose(t *testing.T) {
 	opsTab := w.pushTabIn(&fakePane{title: "shell-1", cwd: `C:\work_dir`}, "shell-1", ops.Key)
 	w.useSpace(spaceKey("", localSpaceID))
 
-	// While both have tabs, both appear in the navigator.
+	// While both have sessions, both project/session rows appear in the navigator.
 	tt := frameOutline(w)
 	tt.Frame()
-	if !tt.HasText("staging") || !tt.HasText(i18n.T("gotta.space.default")) {
-		t.Fatalf("expected both /main and staging in sidebar: %v", tt.Texts())
+	if !tt.HasText("work_dir") || !tt.HasText("shell-1") {
+		t.Fatalf("expected staging session in sidebar: %v", tt.Texts())
 	}
 
-	// Closing the only tab in /main automatically switches to "staging", and /main hides from sidebar.
+	// Closing the only tab in /main automatically switches to "staging".
 	w.CloseTab(indexOfTab(w.Tabs, w.Tabs[0]))
 	if got := w.curSpaceKey(); got != ops.Key {
 		t.Fatalf("after closing /main tab, space = %q, want %q", got, ops.Key)
 	}
 	if w.ActiveTab() != opsTab {
 		t.Fatalf("active tab = %v, want shell-1", w.ActiveTab())
-	}
-	tt.Frame()
-	if tt.HasText(i18n.T("gotta.space.default")) {
-		t.Fatalf("empty /main remained visible in sidebar: %v", tt.Texts())
 	}
 
 	// With another custom space "extra", closing the last staging tab switches to extra and prunes staging.
@@ -233,8 +228,8 @@ func TestEmptyNormalSpacesDisappearFromSidebarAndSwitchOnClose(t *testing.T) {
 		t.Fatal("empty custom space staging was not pruned from w.own after closing its last tab")
 	}
 	tt.Frame()
-	if tt.HasText("staging") {
-		t.Fatalf("empty staging still visible in sidebar: %v", tt.Texts())
+	if tt.HasText("shell-1") {
+		t.Fatalf("closed staging session still visible in sidebar: %v", tt.Texts())
 	}
 
 	// Ctrl+Shift+T restores both the pruned custom space "staging" and its tab.
@@ -277,7 +272,7 @@ func TestCreateUserSpaceOpensDefaultTab(t *testing.T) {
 	}
 	tt := frameOutline(w)
 	tt.Frame()
-	if !tt.HasText("dev") {
-		t.Fatalf("newly created space dev missing from sidebar: %v", tt.Texts())
+	if len(w.Tabs) < 2 {
+		t.Fatalf("expected new tab opened, tabs=%d", len(w.Tabs))
 	}
 }

@@ -120,7 +120,7 @@ func (w *Workspace) finishTabDrag() {
 	}
 	// A real window's frame is the truth for where the release landed; a
 	// headless test has no pointer, so its tracked drag state decides.
-	inside := d.over && d.y <= float32(TabBarHeight)+24
+	inside := d.over
 	var sx, sy int32
 	if w.Win != nil {
 		pt, ok := releasePoint(w.hwnd())
@@ -128,7 +128,7 @@ func (w *Workspace) finishTabDrag() {
 			w.DetachTab(idx)
 			return
 		}
-		inside, sx, sy = pt.inside && pt.wy <= int32(TabBarHeight)+24, pt.sx, pt.sy
+		inside, sx, sy = pt.inside, pt.sx, pt.sy
 	}
 	if inside {
 		debugf("tabdrag: released in the strip — reorder only")
@@ -418,8 +418,10 @@ func (w *Workspace) dragHoverTab(x, y float32) {
 	if d == nil || d.pending {
 		return
 	}
-	for _, i := range w.spaceTabs(w.curSpaceKey()) {
-		t := w.Tabs[i]
+	for i, t := range w.Tabs {
+		if t == nil {
+			continue
+		}
 		b := t.stripBounds
 		if b.W > 0 && x >= b.X && x < b.X+b.W && y >= b.Y && y < b.Y+b.H {
 			if d.hoverTab != i {
@@ -433,10 +435,12 @@ func (w *Workspace) dragHoverTab(x, y float32) {
 	}
 }
 
-// tabUnder returns the tab whose strip row contains the point, or nil.
+// tabUnder returns the tab whose strip/sidebar row contains the point, or nil.
 func (w *Workspace) tabUnder(x, y float32) *Tab {
-	for _, i := range w.spaceTabs(w.curSpaceKey()) {
-		t := w.Tabs[i]
+	for _, t := range w.Tabs {
+		if t == nil {
+			continue
+		}
 		b := t.stripBounds
 		if b.W > 0 && x >= b.X && x < b.X+b.W && y >= b.Y && y < b.Y+b.H {
 			return t

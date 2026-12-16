@@ -62,34 +62,34 @@ func TestSpaceChipShowsOnlyWithoutTheSidebar(t *testing.T) {
 	}
 }
 
-// The filter reaches the spaces section too: typing narrows spaces, not just the agent list.
+// The filter reaches the Projects section too: typing narrows projects and sessions cleanly.
 func TestNavigatorFilterReachesSpaces(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
-	sp1 := w.addOwnSpace("", "checkout")
-	sp2 := w.addOwnSpace("", "internal")
-	w.pushTabIn(&fakePane{title: "fix login"}, "fix login", sp1.Key)
-	w.pushTabIn(&fakePane{title: "write"}, "write", sp2.Key)
+	w.AddProject("local", `d:\checkout`)
+	w.AddProject("local", `d:\internal`)
+	w.pushTabIn(&fakePane{title: "fix login", cwd: `d:\checkout`}, "fix login", w.curSpaceKey())
+	w.pushTabIn(&fakePane{title: "write", cwd: `d:\internal`}, "write", w.curSpaceKey())
 	tt := frameOutline(w)
 
-	tt.Frame() // no query: both spaces are listed
+	tt.Frame() // no query: both projects are listed
 	if !tt.HasText("checkout") || !tt.HasText("internal") {
-		t.Fatalf("unfiltered list misses spaces: %v", tt.Texts())
+		t.Fatalf("unfiltered list misses projects: %v", tt.Texts())
 	}
 
 	w.outlineQuery = "internal"
 	tt.Frame()
 	if tt.HasText("checkout") {
-		t.Fatalf("filter left a space that does not match: %v", tt.Texts())
+		t.Fatalf("filter left a project that does not match: %v", tt.Texts())
 	}
 	if !tt.HasText("internal") {
-		t.Fatalf("filter dropped the matching space: %v", tt.Texts())
+		t.Fatalf("filter dropped the matching project: %v", tt.Texts())
 	}
 
-	// Nothing matches: one honest line, not a blank panel.
+	// Nothing matches: no-match hint renders.
 	w.outlineQuery = "zzz"
 	tt.Frame()
-	if !tt.HasText(i18n.T("gotta.outline.no_match")) {
-		t.Fatalf("no-match hint missing: %v", tt.Texts())
+	if !tt.HasText(i18n.T("gotta.sidebar.no_projects")) {
+		t.Fatalf("empty filtered sidebar missing hint: %v", tt.Texts())
 	}
 }

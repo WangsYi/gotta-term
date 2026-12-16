@@ -6,16 +6,16 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-// dragTabTo drags the tab row at b and releases below the strip.
-func dragTabTo(tt *ui.Tester, b ui.Rect, y float32) {
+// dragTabOut drags the sidebar session row at b off the left edge of the window.
+func dragTabTo(tt *ui.Tester, b ui.Rect, x float32) {
 	gx, gy := b.X+10, b.Y+b.H/2
 	tt.Press(gx, gy)
 	tt.Frame()
 	for i := 1; i <= 6; i++ {
-		tt.Move(gx, gy+(y-gy)*float32(i)/6)
+		tt.Move(gx+(x-gx)*float32(i)/6, gy)
 		tt.Frame()
 	}
-	tt.Release(gx, y)
+	tt.Release(x, gy)
 	tt.Frame()
 }
 
@@ -24,6 +24,8 @@ func dragTabTo(tt *ui.Tester, b ui.Rect, y float32) {
 func TestTabDragTearsOut(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
+	w.OutlineOpen()
+	w.explorerFor().frac = 1
 	if err := w.AddTab(`d:\two`); err != nil {
 		t.Fatal(err)
 	}
@@ -43,7 +45,7 @@ func TestTabDragTearsOut(t *testing.T) {
 	if b.W == 0 {
 		t.Fatal("tab row has no bounds")
 	}
-	dragTabTo(tt, b, b.Y+b.H+120)
+	dragTabTo(tt, b, -40)
 
 	if torn == nil {
 		t.Fatalf("no tear-off: %d tabs suggest it reordered", len(w.Tabs))
@@ -67,6 +69,8 @@ func TestTabDragTearsOut(t *testing.T) {
 func TestTabDragTearsOutOnlyTab(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
+	w.OutlineOpen()
+	w.explorerFor().frac = 1
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
 	tab := w.Tabs[0]
@@ -75,7 +79,7 @@ func TestTabDragTearsOutOnlyTab(t *testing.T) {
 	w.OnLastTabClosed = func() { closed++ }
 	w.OnTearOff = func(t *Tab, sx, sy int32) { torn = t }
 	b := tab.stripBounds
-	dragTabTo(tt, b, b.Y+b.H+120)
+	dragTabTo(tt, b, -40)
 	if torn != tab {
 		t.Fatal("the only tab was not torn off")
 	}
@@ -92,11 +96,13 @@ func TestTabDragTearsOutOnlyTab(t *testing.T) {
 func TestTabDragOnlyTabKeepsWindowWithoutCloseHook(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
+	w.OutlineOpen()
+	w.explorerFor().frac = 1
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
 	tab := w.Tabs[0]
 	w.OnTearOff = func(t *Tab, sx, sy int32) {}
-	dragTabTo(tt, tab.stripBounds, tab.stripBounds.Y+tab.stripBounds.H+120)
+	dragTabTo(tt, tab.stripBounds, -40)
 	if len(w.Tabs) != 1 || w.Tabs[0] == tab {
 		t.Fatalf("source window has %d tabs, want one fresh", len(w.Tabs))
 	}
@@ -106,6 +112,8 @@ func TestTabDragOnlyTabKeepsWindowWithoutCloseHook(t *testing.T) {
 func TestTabDragInStripKeepsTab(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
+	w.OutlineOpen()
+	w.explorerFor().frac = 1
 	if err := w.AddTab(`d:\two`); err != nil {
 		t.Fatal(err)
 	}
@@ -114,7 +122,7 @@ func TestTabDragInStripKeepsTab(t *testing.T) {
 	torn := 0
 	w.OnTearOff = func(t *Tab, sx, sy int32) { torn++ }
 	b := w.Tabs[1].stripBounds
-	dragTabTo(tt, b, b.Y+b.H/2)
+	dragTabTo(tt, b, b.X+14)
 	if torn != 0 {
 		t.Fatal("a click in the strip tore the tab out")
 	}
@@ -128,6 +136,8 @@ func TestTabDragInStripKeepsTab(t *testing.T) {
 func TestTabDropMovesToOtherWindow(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
+	w.OutlineOpen()
+	w.explorerFor().frac = 1
 	if err := w.AddTab(`d:\two`); err != nil {
 		t.Fatal(err)
 	}
@@ -148,7 +158,7 @@ func TestTabDropMovesToOtherWindow(t *testing.T) {
 		return true
 	}
 	w.OnTearOff = func(t *Tab, sx, sy int32) { tears++ }
-	dragTabTo(tt, tab.stripBounds, tab.stripBounds.Y+tab.stripBounds.H+120)
+	dragTabTo(tt, tab.stripBounds, -40)
 
 	if drops != 1 || tears != 0 {
 		t.Fatalf("drops=%d tears=%d, want the other window to take it", drops, tears)
@@ -165,13 +175,15 @@ func TestTabDropMovesToOtherWindow(t *testing.T) {
 func TestTabDropWithoutTargetTearsOut(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
+	w.OutlineOpen()
+	w.explorerFor().frac = 1
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
 	tab := w.Tabs[0]
 	tears := 0
 	w.OnDropTab = func(t *Tab, sx, sy int32) bool { return false }
 	w.OnTearOff = func(t *Tab, sx, sy int32) { tears++ }
-	dragTabTo(tt, tab.stripBounds, tab.stripBounds.Y+tab.stripBounds.H+120)
+	dragTabTo(tt, tab.stripBounds, -40)
 	if tears != 1 {
 		t.Fatalf("tears=%d, want 1", tears)
 	}

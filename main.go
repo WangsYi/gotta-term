@@ -271,9 +271,18 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	var hadSaved bool
 	if settings.Current().Values().RestoreSession {
 		if saved := workspace.Load(); saved != nil {
+			hadSaved = len(saved.Tabs) > 0
 			ws.Apply(saved)
+		}
+	}
+	if os.Getenv("GOTTA_DEMO") == "" && os.Getenv("GOTTA_SCENE") == "" {
+		if !hadSaved {
+			ws.OpenNewSessionReplacingEmpty()
+		} else {
+			ws.OpenNewSession("", "")
 		}
 	}
 	sceneInit(ws)

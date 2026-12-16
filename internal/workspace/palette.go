@@ -561,8 +561,16 @@ func paletteItems(w *Workspace) []paletteItem {
 	}
 	items = append(items,
 		paletteItem{
+			ID: "session:new", Title: i18n.T("gotta.newsession.title"),
+			run: func(w *Workspace) { w.paletteOpen = false; w.OpenNewSession("", "") },
+		},
+		paletteItem{
+			ID: "workspace:overview", Title: i18n.T("gotta.palette.overview"),
+			run: func(w *Workspace) { w.paletteOpen = false; w.OpenOverviewPage() },
+		},
+		paletteItem{
 			ID: "agent:launch", Title: i18n.T("gotta.palette.agent_launch"),
-			run: func(w *Workspace) { w.paletteOpen = false; w.OpenAgentLaunchDialog() },
+			run: func(w *Workspace) { w.paletteOpen = false; w.OpenNewSession("", "") },
 		},
 		paletteItem{
 			ID: "agents:manage", Title: i18n.T("gotta.palette.agents_manage"),

@@ -244,6 +244,8 @@ func TestPaneTearOffClosesTheEmptiedWindow(t *testing.T) {
 func TestLonePaneDragsIntoAnotherTab(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
+	w.OutlineOpen()
+	w.explorerFor().frac = 1
 	if err := w.AddTab(`d:/two`); err != nil {
 		t.Fatal(err)
 	}

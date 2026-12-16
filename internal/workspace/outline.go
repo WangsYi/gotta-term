@@ -24,42 +24,47 @@ const (
 	sideGit
 )
 
-// sideCardHeader is Zone 1 of the Left Sidebar: 40px flush header aligned with
-// the main TabBar, holding the collapse toggle, workspace identity, and a single +
-// session/connection trigger.
+// sideCardHeader is Zone 1 of the Left Sidebar: Kettu utility strip aligned with
+// the workspace top bar, holding Collapse, [< >] history, Search, and New Session.
 func (w *Workspace) sideCardHeader(c *ui.Context, u *ui.Theme) {
+	iconBtn := func(ic *ui.SVG, tip string, enabled bool, onClick func(), rMenu func(*ui.Menu)) {
+		b := ui.Row(c).Size(24, 24).Radius(6).Justify(ui.Center).AlignItems(ui.Center).Tooltip(tip).Label(tip)
+		fg := u.TextMuted
+		if !enabled {
+			fg = u.TextMuted.Alpha(0.32)
+		} else {
+			b = b.Cursor(ui.CursorPointer)
+			if b.Hovered() {
+				b = b.Background(theme.PillHover(u))
+				fg = u.Text
+			}
+			b.OnClick(onClick)
+		}
+		if rMenu != nil {
+			b.ContextMenu(rMenu)
+		}
+		b.Children(func() {
+			ui.Icon(c, ic).Size(13, 13).TextColor(fg)
+		})
+	}
+
 	ui.Column(c).FillWidth().Shrink(0).Background(theme.SidebarBg(u)).Children(func() {
 		ui.Row(c).Height(tabBarHeight(c)).FillWidth().
-			Padding(0, 8, 0, 10).Gap(6).
+			Padding(0, 8, 0, 8).Gap(2).
 			AlignItems(ui.Center).DragWindow().Children(func() {
-			colBtn := ui.Row(c).Size(24, 24).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
-				Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.sidebar.toggle")).Label(i18n.T("gotta.sidebar.toggle"))
-			colFg := u.TextMuted
-			if colBtn.Hovered() {
-				colBtn = colBtn.Background(theme.PillHover(u))
-				colFg = u.Text
-			}
-			colBtn.OnClick(func() {
+			iconBtn(icons.PanelLeftClose, i18n.T("gotta.sidebar.toggle"), true, func() {
 				w.explorerOpen = false
 				w.changed()
-			}).Children(func() {
-				ui.Icon(c, icons.PanelLeftClose).Size(14, 14).TextColor(colFg)
-			})
+			}, nil)
+			iconBtn(icons.ChevStart, i18n.T("gotta.sidebar.back"), w.canNavBack(), w.navBack, nil)
+			iconBtn(icons.ChevEnd, i18n.T("gotta.sidebar.forward"), w.canNavForward(), w.navForward, nil)
 
-			ui.Text(c, "Gotta").FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
-				TextColor(u.Text).SingleLine().Grow(1)
+			ui.Spacer(c)
 
-			// Single New Connection / Session (+) trigger.
-			connBtn := ui.Row(c).Size(24, 24).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
-				Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.conn.new")).Label(i18n.T("gotta.conn.new"))
-			connFg := u.TextMuted
-			if connBtn.Hovered() {
-				connBtn = connBtn.Background(theme.PillHover(u))
-				connFg = u.Text
-			}
-			connBtn.PopoverMenuButton(w.newSessionMenu).Children(func() {
-				ui.Icon(c, icons.Plus).Size(14, 14).TextColor(connFg)
-			})
+			iconBtn(icons.Search, i18n.T("gotta.sidebar.search"), true, w.OpenPalette, nil)
+			iconBtn(icons.Plus, i18n.T("gotta.newsession.title"), true, func() {
+				w.OpenNewSession("", "")
+			}, w.newSessionMenu)
 		})
 		ui.Box(c).Height(1).FillWidth().Background(theme.ChromeDivider(u))
 	})
@@ -77,13 +82,7 @@ func (w *Workspace) OutlineOpen() {
 	w.changed()
 }
 
-// outlineView is the window's navigator: one tree of what this window
-// holds — its tabs, and inside them either local panes or, for a client
-// tab, the herdr core's terminals — plus the agent list underneath.
-//
-// One tree, not two: a tab is the top level whatever it holds, so the
-// shape of the sidebar never changes under the user. A client tab says
-// so with a badge, and everything below that badge belongs to herdr.
+// outlineView renders Kettu's Project-first left navigator plus the live agent drawer.
 func (w *Workspace) outlineView(c *ui.Context, u *ui.Theme) {
 	ui.Box(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().Clip().Background(theme.SidebarBg(u)).Children(func() {
 		ui.Column(c).Fill().Children(func() {
@@ -91,7 +90,7 @@ func (w *Workspace) outlineView(c *ui.Context, u *ui.Theme) {
 			if w.outlineQuery != "" {
 				w.outlineActiveFilterChip(c, u)
 			}
-			w.navAgentsSplit(c, u, func() { w.navBlocks(c, u) })
+			w.navAgentsSplit(c, u, func() { w.navProjectsTree(c, u) })
 			w.outlineFooter(c, u)
 			w.sidebarFooter(c, u)
 			w.maybeMuxPoll()
@@ -99,8 +98,8 @@ func (w *Workspace) outlineView(c *ui.Context, u *ui.Theme) {
 	})
 }
 
-// outlineQuickActions is Zone 2: calm Orchbee flat borderless ghost action
-// rows (New agent, Agents & Machines Hub, Unified Search).
+// outlineQuickActions is Kettu's top flat primary navigation:
+// New session (Ctrl+N), Overview (with live orange blocked badge), Hosts & Agents.
 func (w *Workspace) outlineQuickActions(c *ui.Context, u *ui.Theme) {
 	installedCnt := 0
 	if dm := w.daemon; dm != nil {
@@ -118,36 +117,81 @@ func (w *Workspace) outlineQuickActions(c *ui.Context, u *ui.Theme) {
 			}
 		}
 	}
-	ghostRow := func(ic *ui.SVG, icCol ui.Color, label, trail string, onClick func()) {
-		r := ui.Row(c).FillWidth().Height(28).Padding(0, 8).Gap(8).Radius(6).
+	entries := w.navAgentEntries()
+	blockedCnt, workingCnt := 0, 0
+	for _, e := range entries {
+		switch e.state {
+		case "blocked":
+			blockedCnt++
+		case "working":
+			workingCnt++
+		}
+	}
+	_, bgCount, _, _ := w.daemonStats()
+
+	at := w.ActiveTab()
+	isNewSess := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*NewSessionPane); return ok }()
+	isOverview := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*OverviewPane); return ok }()
+	isAgents := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*AgentsPane); return ok }()
+
+	navItem := func(ic *ui.SVG, label string, active bool, badge int, badgeAlert bool, trail string, onClick func()) {
+		r := ui.Row(c).FillWidth().Height(29).Padding(0, 9).Gap(8).Radius(7).
 			AlignItems(ui.Center).Cursor(ui.CursorPointer)
-		fg := u.Text.Alpha(0.86)
-		if r.Hovered() {
+		fg := u.Text.Alpha(0.84)
+		icCol := u.TextMuted
+		weight := 500
+		if active {
+			r = r.Background(theme.PillActive(u))
+			fg = u.Text
+			icCol = u.Accent
+			weight = 600
+		} else if r.Hovered() {
 			r = r.Background(theme.PillHover(u))
 			fg = u.Text
+			icCol = u.Text
 		}
 		r.OnClick(onClick).Children(func() {
-			ui.Icon(c, ic).Size(13, 13).TextColor(icCol).Shrink(0)
-			ui.Text(c, label).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(500).
+			ui.Icon(c, ic).Size(14, 14).TextColor(icCol).Shrink(0)
+			ui.Text(c, label).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(weight).
 				TextColor(fg).SingleLine().Ellipsis("…").Grow(1).MinWidth(48)
-			if trail != "" {
+			if badge > 0 {
+				bgCol := theme.InputBg(u)
+				txtCol := u.TextMuted
+				if badgeAlert {
+					bgCol = theme.StatusBlocked(u)
+					txtCol = u.AccentText
+				}
+				ui.Row(c).Height(18).MinWidth(18).Padding(0, 5).Radius(9).Background(bgCol).
+					Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Children(func() {
+					ui.Text(c, fmt.Sprintf("%d", badge)).FontSize(fonts.Scale(fonts.SizeBadge)).
+						FontWeight(600).TextColor(txtCol).SingleLine()
+				})
+			} else if trail != "" {
 				ui.Text(c, trail).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine().Shrink(0)
 			}
 		})
 	}
+
+	overviewBadge := workingCnt + bgCount
+	overviewAlert := false
+	if blockedCnt > 0 {
+		overviewBadge = blockedCnt
+		overviewAlert = true
+	}
+	hubTrail := ""
+	if installedCnt > 0 {
+		hubTrail = fmt.Sprintf("%d", installedCnt)
+	}
+
 	ui.Column(c).FillWidth().Shrink(0).Padding(8, 8, 4, 8).Gap(2).Children(func() {
-		ghostRow(icons.Plus, u.Accent, i18n.T("gotta.agent.new_action"), "", func() {
-			w.OpenAgentLaunchDialog()
+		navItem(icons.Plus, i18n.T("gotta.newsession.title"), isNewSess, 0, false, "Ctrl+N", func() {
+			w.OpenNewSession("", "")
 		})
-		hubCount := ""
-		if installedCnt > 0 {
-			hubCount = fmt.Sprintf("%d", installedCnt)
-		}
-		ghostRow(icons.Monitor, u.TextMuted, i18n.T("gotta.env.sidebar_hub"), hubCount, func() {
+		navItem(icons.ListTree, i18n.T("gotta.overview.title"), isOverview, overviewBadge, overviewAlert, "", func() {
+			w.OpenOverviewPage()
+		})
+		navItem(icons.Monitor, i18n.T("gotta.env.sidebar_hub"), isAgents, 0, false, hubTrail, func() {
 			w.OpenAgentsPage("")
-		})
-		ghostRow(icons.Search, u.TextMuted, i18n.T("gotta.sidebar.search"), "Ctrl+K", func() {
-			w.OpenPalette()
 		})
 	})
 }
@@ -205,7 +249,7 @@ func (w *Workspace) sidebarFooter(c *ui.Context, u *ui.Theme) {
 			dBtn = dBtn.Background(theme.PillHover(u))
 		}
 		dBtn.OnClick(func() {
-			w.OpenAgentsPage("")
+			w.OpenOverviewPage()
 		}).Children(func() {
 			ui.Box(c).Size(6, 6).Radius(3).Background(dotCol)
 			ui.Text(c, chipLabel).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()

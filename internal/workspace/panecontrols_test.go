@@ -14,6 +14,7 @@ import (
 func TestPaneControls(t *testing.T) {
 	testStore(t)
 	w := realWS(t)
+	w.OutlineOpen()
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
 	tb := w.ActiveTab()
@@ -61,6 +62,7 @@ func TestPaneControls(t *testing.T) {
 func TestPinTab(t *testing.T) {
 	testStore(t)
 	w := realWS(t)
+	w.OutlineOpen()
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
 	if err := w.AddTab(""); err != nil {
@@ -85,6 +87,7 @@ func TestPinTab(t *testing.T) {
 func TestReopenClosedSession(t *testing.T) {
 	testStore(t)
 	w := realWS(t)
+	w.OutlineOpen()
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
 	tb := w.ActiveTab()
@@ -117,6 +120,8 @@ func TestReopenClosedSession(t *testing.T) {
 func TestTabMenu(t *testing.T) {
 	testStore(t)
 	w := realWS(t)
+	w.OutlineOpen()
+	w.explorerFor().frac = 1
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
 	if err := w.AddTab(""); err != nil {
@@ -143,6 +148,7 @@ func TestTabMenu(t *testing.T) {
 func TestSyncInputs(t *testing.T) {
 	testStore(t)
 	w := realWS(t)
+	w.OutlineOpen()
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
 	tb := w.ActiveTab()

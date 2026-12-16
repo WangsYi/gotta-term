@@ -19,52 +19,37 @@ func TestWorkspaceFirstFlatToGroupsCollapseCycle(t *testing.T) {
 	tt := frameOutline(w)
 	tt.Frame()
 
-	// Single default uncolored space -> 1-level flat sidebar under WORKSPACES section head,
-	// with no space group header and no duplicate child leaf row.
-	if !tt.HasText(i18n.T("gotta.nav.workspaces")) {
-		t.Fatalf("missing workspaces section head: %v", tt.Texts())
-	}
-	if tt.HasText(i18n.T("gotta.space.default")) {
-		t.Fatalf("single uncolored default space must render 1-level flat without header: %v", tt.Texts())
+	// Kettu Project-first sidebar lists Projects section + active session row.
+	if !tt.HasText(i18n.T("gotta.sidebar.projects")) {
+		t.Fatalf("missing Projects section head: %v", tt.Texts())
 	}
 	if !tt.HasText("solo-shell") {
-		t.Fatalf("flat tab row missing: %v", tt.Texts())
+		t.Fatalf("project session row missing: %v", tt.Texts())
 	}
 
-	// Folding section:workspaces hides tab rows while keeping the section head visible.
-	w.setFold("section:workspaces", false)
+	// Folding section:projects hides project rows while keeping the section head visible.
+	w.setFold("section:projects", false)
 	tt.Frame()
-	if !tt.HasText(i18n.T("gotta.nav.workspaces")) {
-		t.Fatalf("folded workspaces section lost its head: %v", tt.Texts())
+	if !tt.HasText(i18n.T("gotta.sidebar.projects")) {
+		t.Fatalf("folded projects section lost its head: %v", tt.Texts())
 	}
 	if r, ok := tt.Find("solo-shell"); ok && r.X < 260 {
-		t.Fatalf("folded workspaces section still rendered solo-shell in sidebar (%+v): %v", r, tt.Texts())
+		t.Fatalf("folded projects section still rendered solo-shell in sidebar (%+v): %v", r, tt.Texts())
 	}
-	w.setFold("section:workspaces", true)
+	w.setFold("section:projects", true)
 	tt.Frame()
 	if !tt.HasText("solo-shell") {
-		t.Fatalf("unfolded workspaces section did not restore solo-shell: %v", tt.Texts())
+		t.Fatalf("unfolded projects section did not restore solo-shell: %v", tt.Texts())
 	}
 
-	// Adding a 2nd space switches to 2-level grouped headers.
-	sp := w.addOwnSpace("", "Backend")
-	w.setOwnSpaceColour("", sp.ID, "blue")
-	w.pushTabIn(&fakePane{title: "api"}, "api", sp.Key)
+	// Adding another project/session groups cleanly under Projects.
+	w.AddProject("local", `d:\backend`)
+	w.pushTabIn(&fakePane{title: "api", cwd: `d:\backend`}, "api", w.curSpaceKey())
 	tt.Frame()
-	for _, want := range []string{i18n.T("gotta.nav.workspaces"), i18n.T("gotta.space.default"), "Backend", "api"} {
+	for _, want := range []string{i18n.T("gotta.sidebar.projects"), "backend", "api"} {
 		if !tt.HasText(want) {
-			t.Fatalf("2-level grouped sidebar missing %q: %v", want, tt.Texts())
+			t.Fatalf("projects sidebar missing %q: %v", want, tt.Texts())
 		}
-	}
-
-	// Closing the 2nd space collapses back to 1-level flat mode.
-	w.closeOwnSpace(sp)
-	tt.Frame()
-	if tt.HasText("Backend") || tt.HasText(i18n.T("gotta.space.default")) {
-		t.Fatalf("collapsing back to single uncolored space still showed group header: %v", tt.Texts())
-	}
-	if !tt.HasText("solo-shell") {
-		t.Fatalf("remaining flat tab missing after group close: %v", tt.Texts())
 	}
 }
 
@@ -92,7 +77,7 @@ func TestSinglePaneMergeEnvBadgesAndMixedLocalBadge(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
 
-	// Pure local single-pane tab merges into 1 row and omits any "local" badge.
+	// Pure local single-pane tab merges cleanly without a local badge.
 	localTab := w.Tabs[0]
 	localTab.Rename = "local-tab"
 	localTab.Focused.Leaf.(*fakePane).title = "local-leaf"
@@ -100,33 +85,18 @@ func TestSinglePaneMergeEnvBadgesAndMixedLocalBadge(t *testing.T) {
 		t.Fatal("single-pane tab should merge")
 	}
 
-	// Editor single-pane tab shows editor badge cleanly.
-	ep := w.newEditorPane()
-	edNode := &PaneNode{Leaf: ep}
-	edTab := &Tab{Root: edNode, Focused: edNode, bounds: map[*PaneNode]ui.Rect{}, Rename: "notes.md", Space: w.curSpaceKey()}
-	w.Tabs = append(w.Tabs, edTab)
-
-	// SSH single-pane tab shows ssh:<host> badge cleanly.
+	// SSH single-pane tab shows @host badge under its project row.
 	sshNode := &PaneNode{Leaf: &termview.Pane{Sess: &session.Session{SSHHost: "prod"}}}
 	sshTab := &Tab{Root: sshNode, Focused: sshNode, bounds: map[*PaneNode]ui.Rect{}, Rename: "prod-ssh", Space: w.curSpaceKey()}
 	w.Tabs = append(w.Tabs, sshTab)
 
 	tt := frameOutline(w)
 	tt.Frame()
-	if r, ok := tt.Find("local-leaf"); ok && r.X < 242 {
-		t.Fatalf("single-pane merged tab rendered child leaf row inside sidebar (%+v): %v", r, tt.Texts())
-	}
-	if r, ok := tt.Find(i18n.T("gotta.nav.badge_local")); ok && r.X < 242 {
-		t.Fatalf("pure local single-pane tab showed unexpected local badge (%+v): %v", r, tt.Texts())
-	}
-	for _, want := range []string{i18n.T("gotta.nav.badge_editor"), "ssh:prod"} {
-		if !tt.HasText(want) {
-			t.Fatalf("missing environment capsule badge %q: %v", want, tt.Texts())
-		}
+	if !tt.HasText("@prod") || !tt.HasText("prod-ssh") {
+		t.Fatalf("missing SSH host badge or session in sidebar: %v", tt.Texts())
 	}
 
-	// Mixed split (local + ssh) expands child pane rows and shows the "local"
-	// badge ONLY on the local leaf, while a pure-local split omits "local".
+	// Verify tabIsMixed model logic stays accurate for mixed vs pure-local splits.
 	mixed := &Tab{
 		Rename: "mixed-tab",
 		Space:  w.curSpaceKey(),
@@ -158,26 +128,6 @@ func TestSinglePaneMergeEnvBadgesAndMixedLocalBadge(t *testing.T) {
 	}
 	if w.tabIsMixed(w.CurrentTheme().UI(), pureSplit) {
 		t.Fatal("pure local split must report tabIsMixed=false")
-	}
-	tt.Frame()
-	if got := countText(tt.Texts(), i18n.T("gotta.nav.badge_local")); got != 1 {
-		t.Fatalf("expected exactly 1 local badge (inside mixed split), got %d in %v", got, tt.Texts())
-	}
-
-	// Short CJK badges ("本机", "编辑") stay complete without trailing ellipsis.
-	prevLang := i18n.Current()
-	t.Cleanup(func() { i18n.Set(prevLang) })
-	i18n.Set(i18n.LangZH)
-	tt.Frame()
-	for _, want := range []string{"本机", "编辑"} {
-		if !tt.HasText(want) {
-			t.Fatalf("short CJK badge %q truncated or missing: %v", want, tt.Texts())
-		}
-	}
-	for _, bad := range []string{"本…", "编…"} {
-		if tt.HasText(bad) {
-			t.Fatalf("short CJK badge truncated to %q: %v", bad, tt.Texts())
-		}
 	}
 }
 

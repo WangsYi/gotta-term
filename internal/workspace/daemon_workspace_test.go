@@ -70,7 +70,7 @@ func TestWorkspaceDaemonDetachReattachLabelSplitAndAgents(t *testing.T) {
 
 	tt := frameOutline(w)
 	tt.Frame()
-	if !tt.HasText("bg-agent") || !tt.HasText(i18n.T("gotta.daemon.background_title")) {
+	if !tt.HasText("bg-agent") || !tt.HasText(i18n.T("gotta.sidebar.bg_badge")) {
 		t.Fatalf("navigator missing background daemon row: %v", tt.Texts())
 	}
 
@@ -139,12 +139,12 @@ func TestDaemonAndSkillModalsAndSettingsRender(t *testing.T) {
 	})
 	w := newWS(t)
 
-	// Open Launch CLI Agent modal and verify preset labels render.
+	// Open inline New Session Canvas and verify composer controls render.
 	w.OpenAgentLaunchDialog()
 	tt := frameOutline(w)
 	tt.Frame()
-	if !tt.HasText("Claude Code") || !tt.HasText("Codex CLI") || !tt.HasText(i18n.T("gotta.agent.launch_btn")) {
-		t.Fatalf("agent launch dialog missing presets: %v", tt.Texts())
+	if !tt.HasText(i18n.T("gotta.newsession.title")) || !tt.HasText(i18n.T("gotta.newsession.start")) || !tt.HasText("This PC (Local)") {
+		t.Fatalf("new-session canvas missing composer controls: %v", tt.Texts())
 	}
 
 	// Open Settings -> Features and verify Daemon & Agent Skills section renders.

@@ -138,8 +138,16 @@ func probeLocalBinaryVersion(ctx context.Context, bin string) string {
 // installed catalog agents, versions, and SKILL.md states in a single roundtrip.
 func PosixProbeScript() string {
 	var b strings.Builder
-	b.WriteString(`PATH="$PATH:$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.cargo/bin:$HOME/.agy/bin:$HOME/.nvm/current/bin:/opt/homebrew/bin:/usr/local/bin"; `)
-	b.WriteString(`if [ -d "$HOME/.nvm/versions/node" ]; then for d in "$HOME"/.nvm/versions/node/*/bin; do [ -d "$d" ] && PATH="$PATH:$d"; done; fi; `)
+	// Pull the user's login interactive shell PATH (nvm/fnm/mise/volta/custom RC)
+	// wrapped in sentinels so banner/motd output on noisy profiles never pollutes PATH.
+	b.WriteString(`if [ -n "$SHELL" ] && [ -x "$SHELL" ]; then `)
+	b.WriteString(`if command -v timeout >/dev/null 2>&1; then _sp=$(timeout 2 "$SHELL" -lic 'printf "__GOTTA_P0__%s__GOTTA_P1__" "$PATH"' </dev/null 2>/dev/null || true); `)
+	b.WriteString(`else _sp=$("$SHELL" -lic 'printf "__GOTTA_P0__%s__GOTTA_P1__" "$PATH"' </dev/null 2>/dev/null || true); fi; `)
+	b.WriteString(`case "$_sp" in *__GOTTA_P0__*__GOTTA_P1__*) _sp="${_sp#*__GOTTA_P0__}"; _sp="${_sp%%__GOTTA_P1__*}"; [ -n "$_sp" ] && PATH="$_sp:$PATH";; esac; `)
+	b.WriteString(`fi; `)
+	b.WriteString(`PATH="$PATH:$HOME/.pi/agent/bin:$HOME/.agy/bin:$HOME/.opencode/bin:$HOME/.claude/local:$HOME/.kimi-code/bin:$HOME/.bun/bin:$HOME/.volta/bin:$HOME/.local/share/pnpm:$HOME/.local/share/mise/shims:$HOME/.local/share/fnm/aliases/default/bin:$HOME/.asdf/shims:$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"; `)
+	b.WriteString(`for d in "$HOME"/.nvm/versions/node/*/bin /usr/share/nvm/versions/node/*/bin "$HOME"/.local/share/fnm/node-versions/*/installation/bin; do [ -d "$d" ] && PATH="$PATH:$d"; done; `)
+	b.WriteString(`export PATH; `)
 	b.WriteString(`printf 'META\t%s\t%s\t%s\n' "$HOME" "$(uname -s 2>/dev/null)" "$(uname -m 2>/dev/null)"; `)
 	for _, p := range Catalog() {
 		bin := ""
@@ -225,10 +233,13 @@ func ProbeWSL(ctx context.Context, distro string) EnvProbeResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(pctx, "wsl.exe", "-d", distro, "--", "sh", "-lc", PosixProbeScript())
+	// Pipe PosixProbeScript over stdin (`sh -s`) so wsl.exe never mangles nested
+	// quotes, globs, or backslash escapes across Windows CreateProcess -> Linux.
+	cmd := exec.CommandContext(pctx, "wsl.exe", "-d", distro, "--", "sh", "-s")
+	cmd.Stdin = strings.NewReader(PosixProbeScript() + "\n")
 	hideWindow(cmd)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -322,9 +333,10 @@ func SetupWSLSkills(ctx context.Context, distro string, agents []string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	pctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	pctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(pctx, "wsl.exe", "-d", distro, "--", "sh", "-lc", SetupPosixSkillsScript(agents))
+	cmd := exec.CommandContext(pctx, "wsl.exe", "-d", distro, "--", "sh", "-s")
+	cmd.Stdin = strings.NewReader(SetupPosixSkillsScript(agents) + "\n")
 	hideWindow(cmd)
 	out, err := cmd.CombinedOutput()
 	if err != nil {

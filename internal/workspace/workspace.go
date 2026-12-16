@@ -233,6 +233,12 @@ type Workspace struct {
 	daemon   *daemonMgr
 	agentAsk *agentLaunchAsk
 	remAsk   *remoteDaemonAsk
+
+	// Kettu Project-first navigation & session history.
+	projects    []ProjectRef
+	navHistory  []*Tab
+	navCursor   int
+	navSuppress bool
 }
 
 // New returns a workspace with one tab on the default shell in dir.
@@ -827,6 +833,7 @@ func (w *Workspace) Activate(i int) {
 	}
 	w.Active = i
 	w.rememberSpaceTab(w.Tabs[i])
+	w.recordNavVisit(w.Tabs[i])
 	w.changed()
 }
 
@@ -1224,6 +1231,9 @@ func (w *Workspace) editTabName(t *Tab) {
 	if idx := indexOfTab(w.Tabs, t); idx >= 0 && (idx != w.Active || w.tabSpace(t) != w.curSpaceKey()) {
 		w.Activate(idx)
 	}
+	w.explorerOpen = true
+	w.sideView = sideOutline
+	w.explorerFor().frac = 1
 	t.editing = true
 	t.editFocus = true
 	if t.Rename != "" {

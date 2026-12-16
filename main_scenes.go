@@ -186,7 +186,15 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		ws.EnterFilesMode()
 	case a == "explorer":
 		ws.ToggleExplorer()
-	case a == "right-files":
+	case a == "newsession":
+		ws.OpenNewSession("", "")
+	case strings.HasPrefix(a, "newsession:"):
+		ws.OpenNewSession(strings.TrimPrefix(a, "newsession:"), "")
+	case a == "overview":
+		ws.OpenOverviewPage()
+	case a == "agentshub":
+		ws.OpenAgentsPage("")
+	case a == "right-files" || a == "rightopen":
 		ws.OpenFilesDrawer()
 	case a == "right-git":
 		ws.OpenGitDrawer()

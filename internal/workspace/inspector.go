@@ -11,10 +11,11 @@ import (
 	"gotta/internal/theme"
 )
 
-// rightInspector renders the collapsible right drawer hosting Files and Git
-// source control tabs with an underline switcher matching Orchbee/Rex styling.
+// rightInspector renders Kettu's unified right workbench card hosting Files
+// and Git source control tabs in a matching elevated rounded container.
 func (w *Workspace) rightInspector(c *ui.Context, u *ui.Theme) {
-	ui.Column(c).Fill().MinWidth(0).Background(theme.DrawerBg(u)).Children(func() {
+	ui.Column(c).Fill().MinWidth(0).Radius(10).Background(theme.PaneCardBg(u)).
+		Border(1, theme.PaneCardBorder(u)).Clip().Children(func() {
 		w.rightInspectorHeader(c, u)
 		ui.Box(c).Height(1).FillWidth().Background(theme.ChromeDivider(u))
 		ui.Column(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
@@ -33,7 +34,7 @@ func (w *Workspace) rightInspectorHeader(c *ui.Context, u *ui.Theme) {
 	if g := w.git; g != nil && g.st != nil {
 		gitCount = len(g.st.Changes)
 	}
-	ui.Row(c).Height(36).FillWidth().Padding(0, 8, 0, 10).Gap(4).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).Height(paneHeaderHeight).FillWidth().Padding(0, 8, 0, 10).Gap(4).AlignItems(ui.Center).Children(func() {
 		w.inspectorTab(c, u, icons.FolderOpen, i18n.T("gotta.inspector.files"), rightFiles, 0)
 		w.inspectorTab(c, u, icons.GitBranch, i18n.T("gotta.inspector.git"), rightGit, gitCount)
 		ui.Spacer(c)
@@ -61,7 +62,7 @@ func (w *Workspace) inspectorTab(c *ui.Context, u *ui.Theme, icon *ui.SVG, label
 		col = u.Text
 		weight = 600
 	}
-	btn := ui.Column(c).Height(36).Padding(0, 8).Justify(ui.Center).Cursor(ui.CursorPointer)
+	btn := ui.Column(c).Height(paneHeaderHeight).Padding(0, 8).Justify(ui.Center).Cursor(ui.CursorPointer)
 	hov := btn.Hovered()
 	if !active && hov {
 		col = u.Text

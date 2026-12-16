@@ -32,10 +32,11 @@ type WinState struct {
 	// save that has the field false is one from before the sidebar
 	// opened by itself, and restoring it would start the window with
 	// the navigator hidden for no reason the person gave.
-	ExplorerSet bool    `json:"explorer_set,omitempty"`
-	RightOpen   bool    `json:"right_open,omitempty"`
-	RightPage   int     `json:"right_page,omitempty"`
-	RightW      float32 `json:"right_w,omitempty"`
+	ExplorerSet bool         `json:"explorer_set,omitempty"`
+	RightOpen   bool         `json:"right_open,omitempty"`
+	RightPage   int          `json:"right_page,omitempty"`
+	RightW      float32      `json:"right_w,omitempty"`
+	Projects    []ProjectRef `json:"projects,omitempty"`
 }
 
 // SpaceState is one normal workspace as saved: the machine it sits on,
@@ -136,6 +137,9 @@ func PackTabs(w *Workspace) []TabState {
 	}
 	out := make([]TabState, 0, len(w.Tabs))
 	for _, t := range w.Tabs {
+		if isUtilityTab(t) {
+			continue
+		}
 		out = append(out, packTab(w, t))
 	}
 	return out
@@ -161,6 +165,7 @@ func SaveWindows(closed []TabState, wss []*Workspace) error {
 			out.RightOpen = first.rightOpen
 			out.RightPage = first.rightPage
 			out.RightW = first.rightWidth
+			out.Projects = append(out.Projects, first.projects...)
 			// The space the strip shows, not just the field it is kept
 			// in: a window that never switched spaces has it empty, and
 			// restore would then land wherever the tabs happen to be.
@@ -180,6 +185,9 @@ func SaveWindows(closed []TabState, wss []*Workspace) error {
 			continue
 		}
 		for _, t := range ws.Tabs {
+			if isUtilityTab(t) {
+				continue
+			}
 			// The first window's active tab is the one restore shows.
 			if ws == wss[0] && t == ws.ActiveTab() {
 				out.Active = len(out.Tabs)
@@ -209,7 +217,7 @@ func Load() *WinState {
 		restoreLog("load %s: %v", p, err)
 		return nil
 	}
-	if len(s.Tabs) == 0 {
+	if len(s.Tabs) == 0 && len(s.Projects) == 0 {
 		restoreLog("load %s: no tabs", p)
 		return nil
 	}
@@ -312,6 +320,9 @@ func (w *Workspace) Apply(s *WinState) {
 	}
 	w.explorerOpen = !s.ExplorerSet || s.Explorer
 	w.sideView = sideOutline
+	for _, pr := range s.Projects {
+		w.AddProject(pr.TargetID, pr.Dir)
+	}
 	w.rightOpen = s.RightOpen
 	if s.RightPage == rightGit {
 		w.rightPage = rightGit
