@@ -1,8 +1,11 @@
 package main
 
 import (
+	"context"
 	_ "embed"
 	"encoding/json"
+	"flag"
+	"fmt"
 	"log"
 	"os"
 	"path/filepath"
@@ -16,6 +19,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/config"
+	"gotta/internal/daemon"
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/session"
@@ -197,6 +201,9 @@ func windowAtPoint(src *workspace.Workspace, sx, sy int32) *workspace.Workspace 
 
 func main() {
 	initRuntimeVersion()
+	if maybeRunDaemon(os.Args[1:]) {
+		return
+	}
 	go updater.CleanupLeftovers()
 	fonts.Register()
 	fonts.Warm()         // list the system's fonts off the UI thread for the picker
@@ -261,6 +268,30 @@ func main() {
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func maybeRunDaemon(args []string) bool {
+	if len(args) == 0 || args[0] != "--daemon" {
+		return false
+	}
+	fs := flag.NewFlagSet("gotta --daemon", flag.ContinueOnError)
+	stateDir := fs.String("state-dir", "", "daemon state directory")
+	host := fs.String("host", "local", "host label")
+	autoResume := fs.Bool("auto-resume", false, "auto-resume saved programs")
+	if err := fs.Parse(args[1:]); err != nil {
+		os.Exit(2)
+	}
+	err := daemon.RunForeground(context.Background(), daemon.Options{
+		StateDir:   *stateDir,
+		Host:       *host,
+		Version:    config.CurrentVersion(),
+		AutoResume: *autoResume,
+	})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	return true
 }
 
 // watchForCrashes keeps evidence of a crash. gotta is started from
