@@ -49,16 +49,9 @@ func (w *Workspace) DetachEditor(ep *editorpane.Pane) {
 
 // pullLeaf removes n from t's split tree so its leaf can move elsewhere.
 // An only-leaf local tab gets a fresh shell pane so the window keeps a
-// live tab; an hc/herdr only-leaf tab clears its root cleanly; a split
-// leaf's sibling takes its space.
+// live tab; a split leaf's sibling takes its space.
 func (w *Workspace) pullLeaf(t *Tab, n *PaneNode) bool {
 	if n == t.Root {
-		if w.hcTabState(t) != nil || w.herdrTabState(t) != nil {
-			t.Root = nil
-			t.Focused = nil
-			t.Maxed = false
-			return true
-		}
 		p, err := w.newPaneIn(w.Shell, n.Leaf.CWD())
 		if err != nil {
 			return false // no spare pane to hold the tab: keep the leaf put
@@ -382,30 +375,14 @@ func (w *Workspace) DropTabAt(i int, sx, sy int32) bool {
 	return w.tearOffTab(i, sx, sy, true)
 }
 
-func (w *Workspace) isHerdrTab(t *Tab) bool {
-	if t == nil {
-		return false
-	}
-	for _, n := range t.Leaves() {
-		if n.Source != "" {
-			return true
-		}
-	}
-	return false
-}
-
 // tearOffTab takes tab i out of the strip and gives it away: to the
 // window it was dropped on when the app reports one, else to a window of
-// its own. Herdr-backed tabs stay in their workspace: a new workspace
-// cannot safely take over the source and its live pane hooks.
+// its own.
 func (w *Workspace) tearOffTab(i int, sx, sy int32, atPoint bool) bool {
 	if i < 0 || i >= len(w.Tabs) {
 		return false
 	}
 	t := w.Tabs[i]
-	if w.isHerdrTab(t) {
-		return false
-	}
 	if atPoint && w.OnDropTab != nil && w.OnDropTab(t, sx, sy) {
 		w.removeTab(i)
 		return true

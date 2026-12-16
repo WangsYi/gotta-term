@@ -20,7 +20,6 @@ import (
 	"gotta/internal/editorpane"
 	"gotta/internal/filetree"
 	"gotta/internal/fonts"
-	"gotta/internal/hc"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
 	"gotta/internal/session"
@@ -298,140 +297,8 @@ func (w *Workspace) explorerFor() *explorer {
 	return e
 }
 
-// hcFocusedCWD resolves the herdr terminal behind a focused pane to the
-// folder the explorer should follow. The pane streams through an attach
-// client whose own cwd is gotta's folder, so the shell's cwd has to
-// come from the core's terminal record (or the core account's home).
-// A pane dragged into another tab still knows its terminal, so the
-// owning client is found in the clients' pane maps rather than assumed
-// to be the tab in front.
-func (w *Workspace) hcFocusedCWD(p PaneContent) (*hcUI, string) {
-	if p == nil {
-		return nil, ""
-	}
-	var owner *hcUI
-	addr := ""
-	for _, hu := range w.hcs {
-		if a := hu.ids[p]; a != "" {
-			owner, addr = hu, a
-			break
-		}
-	}
-	if addr == "" {
-		if tp, ok := p.(*termview.Pane); ok {
-			addr = tp.HCTerminal
-		}
-	}
-	if addr == "" {
-		return nil, ""
-	}
-	// Several clients may be open with overlapping short addresses;
-	// the one holding this pane is the one whose core reports its cwd.
-	if owner != nil && owner.sub != nil {
-		if t := owner.sub.Get(addr); t != nil {
-			return owner, hcFollowCWD(owner, termCWD(t))
-		}
-	}
-	for _, hu := range w.hcs {
-		if hu == owner || hu.sub == nil {
-			continue
-		}
-		if t := hu.sub.Get(addr); t != nil {
-			return hu, hcFollowCWD(hu, termCWD(t))
-		}
-	}
-	return nil, ""
-}
-
-// hcFollowCWD is the folder to follow: the core's cwd, or its home
-// before the terminal has reported one.
-func hcFollowCWD(hu *hcUI, cwd string) string {
-	if cwd != "" {
-		return cwd
-	}
-	return hu.home
-}
-
-// sourceFocusedCWD resolves a pane that streams a machine's terminal —
-// a herdr space's pane — to the folder the explorer follows: the
-// source keeps the terminal records the core reports, and the machine's
-// options say which filesystem that folder is on. A pane the source has
-// no record for answers "" and the tree keeps its root: guessing
-// "local" would root a remote machine's pane in this machine's files.
-func (w *Workspace) sourceFocusedCWD(p PaneContent) (*herdrSource, string) {
-	if p == nil {
-		return nil, ""
-	}
-	_, n := w.tabOfPane(p)
-	if n == nil || n.Source == "" {
-		return nil, ""
-	}
-	hs, ok := w.srcs.get(n.Source).(*herdrSource)
-	if !ok {
-		return nil, ""
-	}
-	if t := hs.Terminal(hcPaneAddr(p)); t != nil {
-		return hs, termCWD(t)
-	}
-	return hs, ""
-}
-
-// autoMountSource roots the explorer on a herdr machine's folder. The
-// machine the core runs on decides the filesystem — a distro, an ssh
-// hop, or this machine — the one mount every consumer shares.
-func (w *Workspace) autoMountSource(e *explorer, hs *herdrSource, cwd string) {
-	w.mountSourceFS(e, hs.opts, cwd)
-}
-
-// autoMountHC roots the explorer on a herdr terminal's folder. The core
-// may be local, in a WSL distro, over ssh, or on a machine the local
-// core reaches; each needs its own filesystem, and a WSL cwd under
-// /mnt is really a Windows drive.
-func (w *Workspace) autoMountHC(e *explorer, hu *hcUI, cwd string) {
-	if cwd == "" {
-		return // keep the mounted root until the core says where
-	}
-	w.mountSourceFS(e, hu.opts, cwd)
-}
-
-// mountSourceFS dispatches the shared mount to the explorer's own
-// followers: which filesystem to mount is sourceMount's one answer,
-// how to follow a cwd into it stays the explorer's business.
-func (w *Workspace) mountSourceFS(e *explorer, opts hc.Options, cwd string) {
-	w.mountSourceFSMode(e, opts, cwd, false)
-}
-
-func (w *Workspace) mountSourceFSMode(e *explorer, opts hc.Options, cwd string, jump bool) {
-	switch m := sourceMount(opts); m.kind {
-	case machineWSL:
-		w.autoMountWSLCWD(e, m.host, cwd)
-	case machineSSH:
-		// A core on another machine: its name is usually an ssh target
-		// too. When it is not, the failed mount is shown instead of a
-		// tree this machine cannot read.
-		w.autoMountSSHAt(e, m.host, nil, cwd, nil, jump)
-	default:
-		if cwd != "" {
-			w.autoMountHCLocal(e, cwd)
-		} else {
-			w.autoLocal(e)
-		}
-	}
-}
-
-// autoMountHCLocal maps a local core's cwd onto this machine: a
-// /mnt/<drive>/… path is the Windows drive that WSL mounts it as.
-func (w *Workspace) autoMountHCLocal(e *explorer, cwd string) {
-	if drive, rest, ok := mntDrive(cwd); ok {
-		w.autoLocalRoot(e, drive+`:\`+rest)
-		return
-	}
-	w.autoLocalRoot(e, filepath.FromSlash(cwd))
-}
-
 // openExplorerAtFocused switches the sidebar to Files and jumps the tree to
-// the focused pane's current working directory (including remote SSH / SSH
-// herdr targets when auto-sync is off).
+// the focused pane's current working directory.
 func (w *Workspace) openExplorerAtFocused() {
 	if w.explorer == nil {
 		w.explorer = w.newExplorer()
@@ -457,25 +324,6 @@ func (w *Workspace) followFocusedPane(e *explorer) {
 
 func (w *Workspace) followFocusedPaneMode(e *explorer, jump bool) {
 	if tp := w.focusedTerm(); tp != nil {
-		// A pane of a herdr space streams a machine's terminal: the
-		// source, not this window's session, knows where it stands.
-		if hs, cwd := w.sourceFocusedCWD(tp); hs != nil {
-			if cwd == "" && !jump {
-				return // the machine has not reported one: keep the root
-			}
-			w.mountSourceFSMode(e, hs.opts, cwd, jump)
-			return
-		}
-		// A herdr pane is an attach client: its session's cwd is
-		// gotta's own folder, not the shell's. The core reports the
-		// real one, and the client knows which filesystem it lives on.
-		if hu, cwd := w.hcFocusedCWD(tp); hu != nil {
-			if cwd == "" && !jump {
-				return
-			}
-			w.mountSourceFSMode(e, hu.opts, cwd, jump)
-			return
-		}
 		if ih := tp.Sess.InlineSSH(); ih != nil {
 			var cur *vfs.SSHFS
 			if tp.Sess.SSHFS != nil && tp.Sess.SSHFS.Host == ih.Host {
@@ -961,36 +809,7 @@ func (w *Workspace) cdFocused(dir string) {
 	if !ok || tp.Sess == nil {
 		return
 	}
-	if hu, _ := w.hcFocusedCWD(tp); hu != nil {
-		// A herdr pane is a raw attach client: Submit builds a shell
-		// block, which raw sessions ignore. Writing to the pty goes
-		// through hc attach into the core's own shell.
-		tp.Sess.SendInput([]byte("cd " + shellQuote(hcCDPath(hu, dir)) + "\r"))
-		return
-	}
 	tp.Sess.Submit("cd " + shellQuote(dir))
-}
-
-// hcCDPath turns a path the explorer can read into one the herdr shell
-// can cd to. A WSL distro sees /mnt/<drive> and its UNC root as /…;
-// an ssh core already uses posix paths; a local core wants its Windows
-// path unchanged.
-func hcCDPath(hu *hcUI, dir string) string {
-	if hu == nil || hu.opts.Wsl == "" {
-		return dir
-	}
-	d := hu.opts.Wsl
-	p := strings.ReplaceAll(dir, `\`, "/")
-	for _, prefix := range []string{"//wsl.localhost/" + d + "/", "//wsl$/" + d + "/"} {
-		if rest, ok := strings.CutPrefix(p, prefix); ok {
-			return "/" + rest
-		}
-	}
-	if len(dir) > 2 && dir[1] == ':' {
-		return "/mnt/" + strings.ToLower(dir[:1]) + "/" +
-			strings.ReplaceAll(strings.TrimLeft(dir[2:], `\/`), `\`, "/")
-	}
-	return dir
 }
 
 func shellQuote(p string) string {

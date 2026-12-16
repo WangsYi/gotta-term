@@ -1,8 +1,6 @@
 package workspace
 
 import (
-	"strings"
-
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/fonts"
@@ -78,17 +76,6 @@ func (w *Workspace) newConnButton(c *ui.Context, th *theme.Theme) {
 	})
 }
 
-// machineLabel formats a machine/source key into a human label.
-func (w *Workspace) machineLabel(source string) string {
-	if source == "" || source == KeyLocal {
-		return localSourceName()
-	}
-	if src := w.srcs.get(source); src != nil {
-		return src.Name()
-	}
-	return strings.TrimPrefix(strings.TrimPrefix(source, "wsl:"), "ssh:")
-}
-
 // spaceMenu lists every visible workspace group as a flat radio menu and
 // switches to the chosen space.
 func (w *Workspace) spaceMenu(m *ui.Menu) {
@@ -96,7 +83,6 @@ func (w *Workspace) spaceMenu(m *ui.Menu) {
 	for _, sp := range w.navVisibleSpaces("") {
 		sp := sp
 		if m.Item(sp.Name).Radio(sp.Key == cur).Chosen() {
-			w.restoreSpace = ""
 			w.enterSpace(sp.Key)
 		}
 	}
@@ -107,18 +93,4 @@ func (w *Workspace) spaceMenu(m *ui.Menu) {
 	if m.Item(i18n.T("gotta.space.show_sidebar")).Chosen() {
 		w.OutlineOpen()
 	}
-}
-
-// hasSourcePane says whether any tab streams a machine's terminal: the
-// window then has spaces beyond this machine's own, which is what makes
-// the navigator worth opening by itself.
-func (w *Workspace) hasSourcePane() bool {
-	for _, t := range w.Tabs {
-		for _, n := range t.Leaves() {
-			if n.Source != "" {
-				return true
-			}
-		}
-	}
-	return false
 }

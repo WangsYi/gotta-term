@@ -16,12 +16,10 @@ import (
 // space or "/main-<n>" for user-created spaces.
 type WSpace struct {
 	Key    string
-	Source string // always ""; retained on struct for legacy callers/tests
 	ID     string // "main" for default, "main-N" for user groups
 	Name   string
 	Folder string
 	Color  string // "", or one of TabColors' IDs
-	Herdr  bool
 }
 
 // localSpaceID is the id of the window's default space.
@@ -34,13 +32,6 @@ func splitSpaceKey(key string) (machine, id string) {
 	}
 	return key, ""
 }
-
-// isHerdrSpace reports false under Workspace-First + Plan A: spaces are
-// local project containers and never belong to a remote herdr document.
-func (w *Workspace) isHerdrSpace(WSpace) bool { return false }
-
-// isHerdrSpaceKey reports false under Workspace-First + Plan A.
-func (w *Workspace) isHerdrSpaceKey(string) bool { return false }
 
 // normalDefaultSpace is the implicit floor space of the window.
 func normalDefaultSpace(_ string) WSpace {
@@ -189,6 +180,21 @@ func (w *Workspace) ungroupSpace(sp WSpace) {
 	w.closeOwnSpace(sp)
 }
 
+// confirmCloseSpace asks before a space goes. Closing one closes every tab in it.
+func (w *Workspace) confirmCloseSpace(sp WSpace) {
+	w.ask = &confirmAsk{
+		open:    true,
+		title:   i18n.T("gotta.space.close_title"),
+		message: i18n.T("gotta.space.close_own_msg", sp.Name),
+		confirm: i18n.T("gotta.space.close_confirm"),
+		danger:  true,
+		onYes: func() {
+			w.closeOwnSpace(sp)
+		},
+	}
+	w.changed()
+}
+
 // closeOwnSpace closes the tabs of sp and removes user-made groups from the window.
 func (w *Workspace) closeOwnSpace(sp WSpace) {
 	closedTabs := 0
@@ -304,23 +310,10 @@ func (w *Workspace) enterSpace(key string) {
 	w.useSpace(key)
 }
 
-func (w *Workspace) hasHeldInSpace(key string) bool {
-	for _, ts := range w.held {
-		sp := ts.Space
-		if sp == "" {
-			sp = spaceKey("", localSpaceID)
-		}
-		if sp == key {
-			return true
-		}
-	}
-	return false
-}
-
 // navSpaceVisible reports whether sp should appear in the navigator and switcher:
-// spaces with 0 open (and 0 held) tabs hide automatically.
+// spaces with 0 open tabs hide automatically.
 func (w *Workspace) navSpaceVisible(sp WSpace) bool {
-	return len(w.spaceTabs(sp.Key)) > 0 || w.hasHeldInSpace(sp.Key)
+	return len(w.spaceTabs(sp.Key)) > 0
 }
 
 // navVisibleSpaces returns visible spaces optionally narrowed by filter q.
@@ -423,25 +416,6 @@ func (w *Workspace) splitInSpace(sp WSpace, dir int) {
 	_ = t.Split(w, dir, true)
 }
 
-// openSpecAsTab mounts a source's PaneSpec as a new tab in the current space.
-func (w *Workspace) openSpecAsTab(src Source, spec *PaneSpec, name string) *Tab {
-	root, err := w.nodeForSpec(spec)
-	if err != nil {
-		w.srcErr = "open: " + err.Error()
-		w.changed()
-		return nil
-	}
-	w.srcErr = ""
-	t := &Tab{Root: root, Focused: firstLeaf(root), bounds: map[*PaneNode]ui.Rect{}, Space: w.curSpaceKey()}
-	if name != "" {
-		t.Rename, t.named = name, true
-	}
-	w.wireSpecExit(t, root)
-	w.Tabs = append(w.Tabs, t)
-	w.Activate(len(w.Tabs) - 1)
-	return t
-}
-
 // spaceTabsRightOf counts the tabs of t's space after it.
 func (w *Workspace) spaceTabsRightOf(t *Tab) int {
 	sp := w.tabSpace(t)
@@ -513,7 +487,6 @@ func (w *Workspace) dropTabOnSpace(from int, sp WSpace) {
 	if oldSp != sp.Key && len(w.spaceTabs(oldSp)) == 0 {
 		w.pruneOwnSpace(oldSp)
 	}
-	w.srcErr = ""
 	w.useSpace(sp.Key)
 	w.Activate(indexOfTab(w.Tabs, t))
 }
@@ -543,7 +516,6 @@ func (w *Workspace) movePaneToSpace(src *PaneNode, sp WSpace) {
 	t := &Tab{Root: src, Focused: src, bounds: map[*PaneNode]ui.Rect{}, Space: sp.Key}
 	w.wireLeaf(t, src)
 	w.Tabs = append(w.Tabs, t)
-	w.srcErr = ""
 	w.closeIfEmpty(home)
 	if oldSp != sp.Key && len(w.spaceTabs(oldSp)) == 0 {
 		w.pruneOwnSpace(oldSp)

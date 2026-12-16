@@ -142,8 +142,6 @@ func TestPaneToolsMenuDetachesEditorEvenWithoutFocus(t *testing.T) {
 	}
 	t1 := w.ActiveTab()
 	t1.Focused = t1.Leaves()[0] // leave focus on the sibling terminal pane
-	// Also simulate an hc-backed tab so blankPaneMenu cannot swallow editor actions.
-	w.hcSet(t1, &hcUI{on: t1})
 	_, ep := t1.editorLeaf()
 	if ep == nil {
 		t.Fatal("no editor leaf")

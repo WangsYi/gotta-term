@@ -1,14 +1,12 @@
 package workspace
 
 import (
-	"fmt"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/editorpane"
 	"gotta/internal/fonts"
-	"gotta/internal/hc"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
 	"gotta/internal/termview"
@@ -123,7 +121,6 @@ func navRow(c *ui.Context, s navRowSpec) {
 // Edge-style colored space groups.
 func (w *Workspace) navBlocks(c *ui.Context, u *ui.Theme) {
 	q := w.outlineQ()
-	trayShown := w.navConnectionsTray(c, u, q)
 	vis := w.navVisibleSpaces(q)
 	tint := navDefaultTint()
 	flat := len(vis) == 1 && vis[0].ID == localSpaceID && vis[0].Color == ""
@@ -213,276 +210,14 @@ func (w *Workspace) navBlocks(c *ui.Context, u *ui.Theme) {
 			}
 		}
 	}
-	if w.srcErr != "" {
-		w.outlineHint(c, u, w.srcErr)
-		return
-	}
-	if q != "" && !trayShown && !w.navAnyHit(q) {
+	if q != "" && !w.navAnyHit(q) {
 		w.outlineHint(c, u, i18n.T("gotta.outline.no_match"))
 	}
 }
 
-// navConnectionsTray renders the collapsible top card for herdr cores (online,
-// connecting, or offline) plus expandable unmounted background terminals.
-func (w *Workspace) navConnectionsTray(c *ui.Context, u *ui.Theme, q string) bool {
-	srcs := w.herdrSources()
-	if len(srcs) == 0 {
-		return false
-	}
-	var show []*herdrSource
-	for _, src := range srcs {
-		hit := q == "" || outlineHit(q, src.Name(), src.Key())
-		if !hit {
-			for _, term := range w.unmountedSourceTerms(src) {
-				if outlineHit(q, term.DisplayName(), term.AgentName(), term.StatusMsg()) {
-					hit = true
-					break
-				}
-			}
-		}
-		if hit {
-			show = append(show, src)
-		}
-	}
-	if len(show) == 0 {
-		return false
-	}
-	tint := navTrayTint()
-	trayKey := "tray:connections"
-	folded := !w.foldOpen(trayKey, true)
-	ui.Box(c).FillWidth().Padding(3, 6).Children(func() {
-		ui.Column(c).FillWidth().Radius(7).Clip().
-			Background(tint.Alpha(navWBlock)).
-			Border(1, tint.Alpha(navWBorder)).
-			Children(func() {
-				navRow(c, navRowSpec{
-					height: navRowHHead,
-					bg:     func(navRowState) ui.Color { return tint.Alpha(navWHead) },
-					click:  func() { w.toggleOutlineFold(trayKey, true) },
-					build: func(navRowState) {
-						navCaret(c, u, !folded, func() { w.toggleOutlineFold(trayKey, true) })
-						ui.Text(c, i18n.T("gotta.nav.connections")).FontSize(fonts.Scale(fonts.SizeCaption)).
-							FontWeight(700).LetterSpacing(.4).TextColor(tint).SingleLine().Width(136)
-						ui.Spacer(c)
-						navCountChip(c, u, tint, len(srcs), false, "")
-					},
-				})
-				if folded {
-					return
-				}
-				for _, src := range show {
-					w.navConnectionRow(c, u, tint, src, q)
-				}
-			})
-	})
-	return true
-}
-
-func (w *Workspace) navConnectionRow(c *ui.Context, u *ui.Theme, tint ui.Color, src *herdrSource, q string) {
-	if src == nil {
-		return
-	}
-	status := src.Status()
-	orphans := w.unmountedSourceTerms(src)
-	orphKey := "tray-orphans:" + src.Key()
-	srcMatch := q == "" || outlineHit(q, src.Name(), src.Key())
-	orphOpen := w.foldOpen(orphKey, false)
-	if !srcMatch && len(orphans) > 0 {
-		orphOpen = true
-	}
-	dotCol := ui.Hex("#e05561")
-	nameCol := ui.Hex("#e05561")
-	switch status {
-	case SourceOnline:
-		dotCol = ui.Hex("#52b788")
-		nameCol = u.Text.Alpha(0.92)
-	case SourceConnecting:
-		dotCol = ui.Hex("#e5c07b")
-		nameCol = u.Text.Alpha(0.85)
-	}
-	navRow(c, navRowSpec{
-		height: navRowHTab,
-		indent: navIndentSpace,
-		bg: func(s navRowState) ui.Color {
-			if s.hover {
-				return tint.Alpha(navWHover)
-			}
-			return tint.Alpha(navWTab)
-		},
-		click: func() {
-			switch status {
-			case SourceOffline:
-				w.hcDialSourceWith(src.opts, src.Name(), "", false)
-			case SourceOnline:
-				if !w.focusFirstSourcePane(src) && len(orphans) > 0 {
-					w.toggleOutlineFold(orphKey, false)
-				}
-			}
-		},
-		menu: func(m *ui.Menu) { w.navConnectionMenu(m, src, orphans) },
-		build: func(st navRowState) {
-			ui.Box(c).Size(7, 7).Radius(4).Background(dotCol).Shrink(0)
-			ui.Text(c, src.Name()).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
-				TextColor(nameCol).SingleLine().Ellipsis("…").Grow(1).Shrink(0.2).MinWidth(64)
-			if stText := w.navLinkState(src.Key()); stText != "" {
-				ui.Text(c, stText).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted.Alpha(0.75)).
-					SingleLine().Shrink(3)
-			} else if len(orphans) > 0 {
-				pill := ui.Row(c).Height(18).Padding(0, 6).Radius(4).
-					Justify(ui.Center).AlignItems(ui.Center).
-					Background(tint.Alpha(0.16)).Border(1, tint.Alpha(0.32)).
-					Cursor(ui.CursorPointer).Shrink(3).
-					Label(i18n.T("gotta.conn.orphans_chip", len(orphans)))
-				pill.HandleInput(func(ev ui.InputEvent) bool {
-					switch ev.Kind {
-					case ui.InputPointerDown:
-						return true
-					case ui.InputPointerUp:
-						w.toggleOutlineFold(orphKey, false)
-						return true
-					}
-					return false
-				}).Children(func() {
-					ui.Text(c, i18n.T("gotta.conn.orphans_chip", len(orphans))).
-						FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).
-						TextColor(tint).SingleLine()
-				})
-			}
-			if st.hover {
-				switch status {
-				case SourceOnline:
-					navAction(c, u, "+", i18n.T("gotta.conn.new_remote_tab", src.Name()), func() {
-						w.newHerdrTab(src)
-					})
-					navActionIcon(c, u, icons.PanelRight, i18n.T("gotta.conn.split_remote", src.Name()), func() {
-						_ = w.SplitHerdrNew(DirH, src.Key())
-					})
-				case SourceOffline:
-					navAction(c, u, "↻", i18n.T("gotta.outline.reconnect"), func() {
-						w.hcDialSourceWith(src.opts, src.Name(), "", false)
-					})
-				}
-				navAction(c, u, "×", i18n.T("gotta.conn.disconnect"), func() {
-					w.disconnectSource(src)
-				})
-			}
-		},
-	})
-	if !orphOpen || status != SourceOnline {
-		return
-	}
-	for _, term := range orphans {
-		if !srcMatch && !outlineHit(q, term.DisplayName(), term.AgentName(), term.StatusMsg()) {
-			continue
-		}
-		term := term
-		name, state, msg, hasAg := reportedAgent(&term)
-		title := term.DisplayName()
-		rowCol := u.Text.Alpha(0.86)
-		dot := u.TextMuted.Alpha(0.55)
-		tip := ""
-		if hasAg {
-			title = navAgentTitle(msg, term.DisplayName(), name)
-			dot = navAgentColor(state)
-			rowCol = dot
-			tip = navAgentTooltip(name, state, "", msg)
-		}
-		navRow(c, navRowSpec{
-			height: navRowHPane,
-			indent: navIndentSpace + navStepMux,
-			tip:    tip,
-			bg: func(s navRowState) ui.Color {
-				if s.hover {
-					return tint.Alpha(navWHover)
-				}
-				return tint.Alpha(navWPane)
-			},
-			click: func() {
-				w.openSpecAsTab(src, &PaneSpec{Source: src.Key(), Term: term.Address}, term.DisplayName())
-			},
-			menu: func(m *ui.Menu) {
-				if m.Item(i18n.T("gotta.conn.open_in_space")).Chosen() {
-					w.openSpecAsTab(src, &PaneSpec{Source: src.Key(), Term: term.Address}, term.DisplayName())
-				}
-				if m.Item(i18n.T("gotta.conn.split_remote", term.DisplayName())).Chosen() {
-					_ = w.SplitHerdrTerm(DirH, src.Key(), term.Address)
-				}
-				if m.Item(i18n.T("gotta.conn.split_remote_down", term.DisplayName())).Chosen() {
-					_ = w.SplitHerdrTerm(DirV, src.Key(), term.Address)
-				}
-				m.Separator()
-				if m.Item(i18n.T("gotta.outline.close_pane")).Chosen() {
-					go func() {
-						_ = src.KillTerm(term.Address)
-						w.post(func() { w.changed() })
-					}()
-				}
-			},
-			build: func(st navRowState) {
-				ui.Box(c).Size(6, 6).Radius(3).Background(dot).Shrink(0)
-				ui.Text(c, title).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(rowCol).
-					SingleLine().Ellipsis("…").Grow(1).Shrink(0.2).MinWidth(64)
-				if st.hover {
-					navActionIcon(c, u, icons.PanelRight, i18n.T("gotta.conn.split_remote", term.DisplayName()), func() {
-						_ = w.SplitHerdrTerm(DirH, src.Key(), term.Address)
-					})
-					navAction(c, u, "×", i18n.T("gotta.outline.close_pane"), func() {
-						go func() {
-							_ = src.KillTerm(term.Address)
-							w.post(func() { w.changed() })
-						}()
-					})
-				}
-			},
-		})
-	}
-}
-
-func (w *Workspace) navConnectionMenu(m *ui.Menu, src *herdrSource, orphans []hc.Terminal) {
-	status := src.Status()
-	if status == SourceOnline {
-		if m.Item(i18n.T("gotta.conn.new_remote_tab", src.Name())).Chosen() {
-			w.newHerdrTab(src)
-		}
-		if m.Item(i18n.T("gotta.conn.split_remote", src.Name())).Chosen() {
-			_ = w.SplitHerdrNew(DirH, src.Key())
-		}
-		if m.Item(i18n.T("gotta.conn.split_remote_down", src.Name())).Chosen() {
-			_ = w.SplitHerdrNew(DirV, src.Key())
-		}
-		if len(orphans) > 0 {
-			if m.Item(i18n.T("gotta.conn.adopt_all")).Chosen() {
-				w.hcAdoptOnConnect(src, false)
-			}
-		}
-	} else if status == SourceOffline {
-		if m.Item(i18n.T("gotta.outline.reconnect")).Chosen() {
-			w.hcDialSourceWith(src.opts, src.Name(), "", false)
-		}
-	}
-	m.Separator()
-	if m.Item(i18n.T("gotta.conn.disconnect")).Chosen() {
-		w.disconnectSource(src)
-	}
-}
-
-// navAnyHit reports whether the filter matches any visible space, tab, pane, or
-// connection entry.
+// navAnyHit reports whether the filter matches any visible space, tab, or pane.
 func (w *Workspace) navAnyHit(q string) bool {
-	if len(w.navVisibleSpaces(q)) > 0 {
-		return true
-	}
-	for _, src := range w.herdrSources() {
-		if outlineHit(q, src.Name(), src.Key()) {
-			return true
-		}
-		for _, term := range w.unmountedSourceTerms(src) {
-			if outlineHit(q, term.DisplayName(), term.AgentName(), term.StatusMsg()) {
-				return true
-			}
-		}
-	}
-	return false
+	return len(w.navVisibleSpaces(q)) > 0
 }
 
 // navSpace renders one workspace group header and its tabs.
@@ -502,7 +237,6 @@ func (w *Workspace) navSpace(c *ui.Context, u *ui.Theme, tint ui.Color, sp WSpac
 		indent: indent,
 		tip:    tip,
 		click: func() {
-			w.restoreSpace = ""
 			w.enterSpace(sp.Key)
 		},
 		menu: func(m *ui.Menu) { w.spaceRowMenu(m, sp) },
@@ -575,42 +309,8 @@ func (w *Workspace) navGroupTint(fallback ui.Color, sp WSpace) ui.Color {
 	return w.colorFor(sp.Color)
 }
 
-// navLinkState is a machine's link state in one word while connecting or offline.
-func (w *Workspace) navLinkState(machine string) string {
-	src := w.srcs.get(machine)
-	if src == nil {
-		return ""
-	}
-	switch src.Status() {
-	case SourceConnecting:
-		return i18n.T("gotta.outline.connecting")
-	case SourceOffline:
-		return i18n.T("gotta.space.offline_short")
-	}
-	return ""
-}
-
-func (w *Workspace) maybeRedialLeafSource(n *PaneNode) {
-	if n == nil || n.Source == "" {
-		return
-	}
-	if hs, ok := w.srcs.get(n.Source).(*herdrSource); ok && hs.Status() == SourceOffline {
-		w.hcDialSourceWith(hs.opts, hs.Name(), "", true)
-	}
-}
-
-func (w *Workspace) maybeRedialTabSources(t *Tab) {
-	if t == nil {
-		return
-	}
-	seen := map[string]bool{}
-	for _, n := range t.Leaves() {
-		if n.Source != "" && !seen[n.Source] {
-			seen[n.Source] = true
-			w.maybeRedialLeafSource(n)
-		}
-	}
-}
+// navLinkState is kept empty when no external link is active.
+func (w *Workspace) navLinkState(string) string { return "" }
 
 // tabSingleLeaf returns the sole leaf when t holds one pane with no mux children.
 func (w *Workspace) tabSingleLeaf(t *Tab) *PaneNode {
@@ -649,15 +349,6 @@ func (w *Workspace) tabIsMixed(u *ui.Theme, t *Tab) bool {
 func (w *Workspace) paneEnvBadge(u *ui.Theme, n *PaneNode, showLocal bool) navBadge {
 	if n == nil || n.Leaf == nil {
 		return navBadge{}
-	}
-	if n.Source != "" {
-		name := n.Source
-		if src := w.srcs.get(n.Source); src != nil && src.Name() != "" {
-			name = src.Name()
-		} else {
-			name = strings.TrimPrefix(strings.TrimPrefix(name, "wsl:"), "ssh:")
-		}
-		return navBadge{label: "hc:" + name, col: ui.Hex("#9b7ee0")}
 	}
 	if _, ok := n.Leaf.(*editorpane.Pane); ok {
 		return navBadge{label: i18n.T("gotta.nav.badge_editor"), col: ui.Hex("#d19a66")}
@@ -727,12 +418,10 @@ func (w *Workspace) navTab(c *ui.Context, u *ui.Theme, tint ui.Color, i int, q s
 			indent: indent,
 			tip:    tip,
 			click: func() {
-				w.restoreSpace = ""
 				w.Activate(i)
 				t.Focused = sole
 				sole.hnd.Focus(c)
 				w.changed()
-				w.maybeRedialLeafSource(sole)
 			},
 			dbl:       func() { w.editTabName(t) },
 			menu:      func(m *ui.Menu) { w.outlineTabMenu(m, i, t) },
@@ -792,10 +481,6 @@ func (w *Workspace) navTab(c *ui.Context, u *ui.Theme, tint ui.Color, i int, q s
 					navAction(c, u, "+", i18n.T("gotta.outline.new_terminal"), func() {
 						w.Activate(i)
 						t.Focused = sole
-						if sole.Source != "" {
-							_ = w.SplitHerdrNew(DirH, sole.Source)
-							return
-						}
 						_ = t.Split(w, DirH, true)
 					})
 					navAction(c, u, "×", i18n.T("gotta.outline.close_tab"), func() {
@@ -814,9 +499,7 @@ func (w *Workspace) navTab(c *ui.Context, u *ui.Theme, tint ui.Color, i int, q s
 		height: navRowHTab,
 		indent: indent,
 		click: func() {
-			w.restoreSpace = ""
 			w.Activate(i)
-			w.maybeRedialTabSources(t)
 		},
 		dbl:  func() { w.editTabName(t) },
 		menu: func(m *ui.Menu) { w.outlineTabMenu(m, i, t) },
@@ -854,10 +537,6 @@ func (w *Workspace) navTab(c *ui.Context, u *ui.Theme, tint ui.Color, i int, q s
 			if hover {
 				navAction(c, u, "+", i18n.T("gotta.outline.new_terminal"), func() {
 					w.Activate(i)
-					if t.Focused != nil && t.Focused.Source != "" {
-						_ = w.SplitHerdrNew(DirH, t.Focused.Source)
-						return
-					}
 					_ = t.Split(w, DirH, true)
 				})
 				navAction(c, u, "×", i18n.T("gotta.outline.close_tab"), func() {
@@ -932,12 +611,10 @@ func (w *Workspace) navPane(c *ui.Context, u *ui.Theme, tint ui.Color, ti int, t
 		indent: indent,
 		tip:    tip,
 		click: func() {
-			w.restoreSpace = ""
 			w.Activate(ti)
 			t.Focused = n
 			n.hnd.Focus(c)
 			w.changed()
-			w.maybeRedialLeafSource(n)
 		},
 		menu:      func(m *ui.Menu) { w.navPaneMenu(m, ti, t, n) },
 		active:    focused,
@@ -1175,184 +852,22 @@ func navAgentColor(state string) ui.Color {
 	return ui.Hex("#7d8590").Alpha(0.7)
 }
 
-// shellForegrounds are the foreground programs that mean "a prompt", not
-// "a program reporting work". A terminal back at one of these has no
-// agent in it whatever its status record says: the record outlives the
-// program that wrote it, so without this filter a run that exited keeps
-// its name and its state on the row for ever.
-var shellForegrounds = map[string]bool{
-	"sh": true, "ash": true, "dash": true, "bash": true, "zsh": true,
-	"fish": true, "ksh": true, "xonsh": true, "elvish": true, "nu": true,
-	"pwsh": true, "pwsh.exe": true, "powershell": true, "powershell.exe": true,
-	"cmd": true, "cmd.exe": true,
-}
-
-// reportedAgent reads a core's record for what a terminal is running: the
-// agent's name, its state and its detail line, and whether the record names
-// an agent at all. A program that named itself in its status is the better
-// witness — a herdr terminal's foreground is its integrated shell (pwsh,
-// bash) the whole time an agent runs inside it — so the foreground decides
-// only when the status names nobody, and a shell sitting there is a command
-// running in a shell, nobody's agent. One rule here, read by the tree row
-// and the list alike: the two disagreeing is how a pane read "Shell" under
-// a list row that said "pi".
-func reportedAgent(term *hc.Terminal) (name, state, msg string, ok bool) {
-	return reportedAgentWithTask(term, "")
-}
-
-func reportedAgentWithTask(term *hc.Terminal, screenTask string) (name, state, msg string, ok bool) {
-	if term == nil || term.StatusWord() == "" {
-		return "", "", "", false
-	}
-	fg := ""
-	if term.Foreground != nil {
-		fg = term.Foreground.Name
-	}
-	if (term.Status == nil || term.Status.App == "") && shellForegrounds[fg] {
-		return "", "", "", false
-	}
-	name, state = term.AgentName(), term.StatusWord()
-	if name == "" {
-		name = term.DisplayName()
-	}
-	if name == "" && state == "" {
-		return "", "", "", false
-	}
-	return name, state, reportedAgentDetail(term, name, fg, screenTask), true
-}
-
-// reportedAgentDetail picks the line shown under a reported agent's name:
-// its explicit status note, its status title, the live activity or prompt
-// extracted from its screen (so multi-turn agents like Codex show what
-// they are doing now instead of sticking on the first-turn title), what a
-// blocked agent waits on, the terminal's own OSC title, or a custom name
-// — followed by the percentage when reported.
-func reportedAgentDetail(term *hc.Terminal, name, fg, screenTask string) string {
-	detail := term.StatusMsg()
-	if detail == "" {
-		detail = term.StatusTitle()
-	}
-	if detail == "" && screenTask != "" {
-		detail = screenTask
-	}
-	if detail == "" && term.Status != nil && term.Status.Kind != nil {
-		detail = *term.Status.Kind
-	}
-	if detail == "" {
-		detail = usefulTermTitle(term.Title, name, fg)
-	}
-	if detail == "" && term.Name != nil {
-		if n := strings.TrimSpace(*term.Name); n != "" && !strings.EqualFold(n, name) {
-			detail = n
-		}
-	}
-	if term.Status != nil && term.Status.Progress != nil {
-		if detail == "" {
-			detail = fmt.Sprintf("%d%%", *term.Status.Progress)
-		} else {
-			detail = fmt.Sprintf("%s · %d%%", detail, *term.Status.Progress)
-		}
-	}
-	return detail
-}
-
-// usefulTermTitle returns raw when it carries a real title rather than
-// repeating the agent's own binary name or the hosting shell executable.
-func usefulTermTitle(raw, agent, fg string) string {
-	title := strings.TrimSpace(raw)
-	if title == "" {
-		return ""
-	}
-	leaf := pathLeaf(title)
-	if strings.EqualFold(title, agent) || sameProgram(leaf, agent) {
-		return ""
-	}
-	if shellForegrounds[strings.ToLower(leaf)] || (fg != "" && sameProgram(leaf, fg)) {
-		return ""
-	}
-	return title
-}
-
 // navAgentFor reports the agent a pane is running, nil when the pane is
-// still a plain shell. Four sources tell, in order of how much they know:
-// a herdr terminal reports its own program, state and message; a
-// multiplexer's snapshot names the agents under the pane and the state of
-// its focused one; the program said what it is and what it is doing
-// (OSC 7501, kept by the terminal); and last, a pane nobody reported is
-// known by what its screen shows, read with the same rules herdr
-// publishes. Being told beats being read: a guess that disagrees with the
-// program about its own work is the guess that is wrong.
-func navCoreOwnsPane(term *hc.Terminal) bool {
-	return term != nil && (term.StatusWord() != "" || term.Reported || term.State != "live")
-}
-
+// still a plain shell.
 func (w *Workspace) navAgentFor(t *Tab, n *PaneNode) *navAgent {
-	if srcKey, term := w.navTermWithSource(t, n); term != nil {
-		if term.StatusWord() == "" {
-			if navCoreOwnsPane(term) {
-				// The core owns this terminal and actively cleared/ended its
-				// status (e.g. Ctrl+C left Reported=true, Status=nil): never
-				// resurrect stale OSC 7501 or screen-rule guesses.
-				return nil
-			}
-		} else {
-			// The core speaks for this pane. If it named an agent, that is the
-			// row; if it did not, the pane is a plain shell as far as the tree
-			// knows — reading its screen instead would put a second truth over
-			// the one the core owns. The program's own report is not a second
-			// truth: the core and this terminal read the same bytes, and a core
-			// old enough to have dropped the record is no reason to say nothing.
-			task := w.paneTask[n]
-			if task == "" && srcKey != "" {
-				task = w.hcTask[hcTaskKey(srcKey, term.Address)]
-			}
-			if name, state, msg, ok := reportedAgentWithTask(term, task); ok {
-				if msg == "" {
-					if a, ok2 := toldAgent(w.paneTold[n], name); ok2 && a.msg != "" {
-						msg = a.msg
-					}
-				}
-				return &navAgent{name: name, state: state, msg: msg, told: true}
-			}
-			if a, ok := toldAgent(w.paneTold[n], ""); ok {
-				if a.msg == "" {
-					a.msg = w.paneTask[n]
-				}
-				return a
-			}
-			return nil
-		}
-	}
 	if st := w.muxStates[n]; st != nil {
-		if st.Kind == "herdr" {
-			if ch, ok := bestMuxAgent(st.Children); ok {
-				return &navAgent{name: muxAgentDisplayName(ch), state: ch.State, msg: ch.Msg, told: true}
-			}
-			// herdr mux owns the surface inside this pane; don't let local
-			// screen heuristics guess over its multiplexer chrome when no agent runs.
-			return nil
-		}
 		for _, ch := range st.Children {
 			if ch.Kind == "agent" && ch.State != "" {
 				return &navAgent{name: ch.Label, state: ch.State, msg: ch.Msg, told: true}
 			}
 		}
 	}
-	// The program's own word, before anyone reads its screen for it. Where
-	// it named no one, a rule's name fills the subject — it is the pane's
-	// screen that says this is codex, and codex's own record that says what
-	// codex is doing.
 	if a, ok := toldAgent(w.paneTold[n], w.paneRule[n].Agent); ok {
 		if a.msg == "" {
 			a.msg = w.paneTask[n]
 		}
 		return a
 	}
-	// Last, the screen. herdr's published rules read what a person sees —
-	// a spinner, a permission footer, a status border — so a pane running
-	// an agent nobody reports still says which one and what it is doing.
-	// A rule that only identifies an agent (state "unknown") says its name
-	// and leaves the colour neutral: an unidentified state is not a claim.
 	if h, ok := w.paneRule[n]; ok {
 		state := h.State
 		if state == "unknown" {
@@ -1371,98 +886,6 @@ func muxAgentDisplayName(ch muxChild) string {
 		return ch.ID
 	}
 	return ch.Label
-}
-
-func bestMuxAgent(children []muxChild) (muxChild, bool) {
-	var best muxChild
-	found := false
-	for _, ch := range children {
-		if (ch.Kind != "agent" && ch.Agent == "") || ch.State == "" {
-			continue
-		}
-		if !found {
-			best, found = ch, true
-			continue
-		}
-		rb := navAgentRank(navAgentEntry{state: best.State})
-		rc := navAgentRank(navAgentEntry{state: ch.State})
-		if rc < rb || (rc == rb && ch.Focused && !best.Focused) {
-			best = ch
-		}
-	}
-	return best, found
-}
-
-// navTermFor is the core terminal a pane streams: what the client tab
-// remembers for this leaf, read back from the subscription. A pane of an
-// ordinary shell, and a client whose stream is down, answer nil — the row
-// then says "pane", not "agent".
-func (w *Workspace) navTermFor(t *Tab, n *PaneNode) *hc.Terminal {
-	term := w.navTermAny(t, n)
-	if term == nil || term.StatusWord() == "" {
-		return nil
-	}
-	return term
-}
-
-// navTermAny is the terminal a pane streams, whether or not it has
-// anything to say: the row wants the state, the screen pass wants the
-// title the core holds for it.
-func (w *Workspace) navTermAny(t *Tab, n *PaneNode) *hc.Terminal {
-	_, term := w.navTermWithSource(t, n)
-	return term
-}
-
-func (w *Workspace) navTermWithSource(t *Tab, n *PaneNode) (string, *hc.Terminal) {
-	if n == nil || n.Leaf == nil {
-		return "", nil
-	}
-	hu := w.hcTabState(t)
-	// The pane carries its own terminal: hcBridgePane stamps it there, so
-	// the pairing survives a drag, a split and the save file. Reading only
-	// the tab client's map made every pane restored from the save look
-	// like a plain shell — it streams a core terminal but was never bound
-	// into that map — and the same agent then appeared twice in the list,
-	// once told by the core and once read off its own screen.
-	addr := hcPaneAddr(n.Leaf)
-	if addr == "" && hu != nil {
-		addr = hu.ids[n.Leaf]
-	}
-	if addr == "" {
-		return "", nil
-	}
-	if hu != nil && hu.sub != nil {
-		if term := hu.sub.Get(addr); term != nil {
-			return n.Source, term
-		}
-	}
-	return w.navSrcTermWithSource(n.Source, addr)
-}
-
-// navSrcTerm finds a terminal by address in the core a pane names, and
-// failing that in any core the window holds: an address is unique inside
-// one core, and a pane restored from the save names its source.
-func (w *Workspace) navSrcTerm(source, addr string) *hc.Terminal {
-	_, term := w.navSrcTermWithSource(source, addr)
-	return term
-}
-
-func (w *Workspace) navSrcTermWithSource(source, addr string) (string, *hc.Terminal) {
-	if hs, ok := w.srcs.get(source).(*herdrSource); ok {
-		if term := hs.Terminal(addr); term != nil {
-			return hs.Key(), term
-		}
-	}
-	for _, s := range w.srcs.all() {
-		hs, ok := s.(*herdrSource)
-		if !ok {
-			continue
-		}
-		if term := hs.Terminal(addr); term != nil {
-			return hs.Key(), term
-		}
-	}
-	return "", nil
 }
 
 // navTabState is the state a tab speaks for: its most urgent agent's, or

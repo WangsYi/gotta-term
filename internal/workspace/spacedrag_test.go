@@ -2,8 +2,6 @@ package workspace
 
 import (
 	"testing"
-
-	"gotta/internal/hc"
 )
 
 // Dropping a tab on another of this machine's spaces re-keys it: the
@@ -38,9 +36,6 @@ func TestDropTabRefusesAnotherMachine(t *testing.T) {
 
 	w.dropTabOnSpace(0, box)
 
-	if w.srcErr != "" {
-		t.Fatalf("unexpected drop error: %s", w.srcErr)
-	}
 	if w.tabSpace(w.Tabs[0]) != box.Key {
 		t.Fatalf("tab space = %q, want %q", w.tabSpace(w.Tabs[0]), box.Key)
 	}
@@ -110,37 +105,17 @@ func TestTabMachineReadsTheSpaceKey(t *testing.T) {
 	}
 }
 
-// Spaces are unbound from machines: setting legacy space keys or adding a
-// herdr source creates no per-machine WSpace copies.
+// Spaces are unbound from machines: setting legacy space keys creates no
+// per-machine WSpace copies.
 func TestSpacesListOnlyMachinesInUse(t *testing.T) {
 	w := newWS(t)
 	w.Tabs[0].Space = "ssh:box/main"
 
-	machines := spaceMachines(w.allSpaces())
-	if len(machines) != 1 || machines[0] != "" {
-		t.Fatalf("spaces list machines %v, want single unbound workspace", machines)
+	if got := len(w.allSpaces()); got != 1 {
+		t.Fatalf("allSpaces = %d, want single unbound default workspace", got)
 	}
 	_ = w.addOwnSpace("", "work")
 	if got := len(w.allSpaces()); got != 2 {
 		t.Fatalf("allSpaces = %d, want default + work", got)
 	}
-}
-
-func TestSpacesSkipMachinesAHerdrConnectionAnswers(t *testing.T) {
-	w := newWS(t)
-	w.srcs.add(newHerdrSource(hc.Options{Wsl: "Ubuntu"}, nil, nil))
-	w.Tabs[0].Space = "wsl:Ubuntu/ab12"
-
-	machines := spaceMachines(w.allSpaces())
-	if len(machines) != 1 || machines[0] != "" {
-		t.Fatalf("spaces list machines %v, want unbound local spaces only", machines)
-	}
-}
-
-func spaceMachines(spaces []WSpace) []string {
-	out := make([]string, len(spaces))
-	for i, sp := range spaces {
-		out[i] = sp.Source
-	}
-	return out
 }

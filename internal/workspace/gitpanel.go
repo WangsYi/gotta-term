@@ -13,7 +13,6 @@ import (
 
 	"gotta/internal/filetree"
 	"gotta/internal/gitcmd"
-	"gotta/internal/hc"
 	"gotta/internal/i18n"
 	"gotta/internal/session"
 	"gotta/internal/settings"
@@ -186,22 +185,6 @@ func (t *gitTarget) fsOf(root string) (vfs.FS, string) {
 // leaves don't yank the panel back to local, like the explorer's rule.
 func (w *Workspace) gitTarget() *gitTarget {
 	if tp := w.focusedTerm(); tp != nil {
-		// A herdr space's pane runs its program on a machine: git runs
-		// where the terminal stands, not here. With no cwd from the
-		// machine there is nothing honest to bind, so keep the repo the
-		// panel already shows.
-		if hs, cwd := w.sourceFocusedCWD(tp); hs != nil {
-			if cwd == "" {
-				return nil
-			}
-			return w.sourceGitTarget(hs, cwd)
-		}
-		if hu, cwd := w.hcFocusedCWD(tp); hu != nil {
-			if cwd == "" {
-				return nil
-			}
-			return optsGitTarget(hu.opts, cwd)
-		}
 		s := tp.Sess
 		if ih := s.InlineSSH(); ih != nil {
 			var cur *vfs.SSHFS
@@ -244,31 +227,6 @@ func (w *Workspace) gitTarget() *gitTarget {
 		return &gitTarget{kind: "local", dir: w.focusedCWD()}
 	}
 	return nil
-}
-
-// sourceGitTarget is a herdr machine's folder as a repo context: git
-// runs where the terminal does — on the mount the explorer and pastes
-// share: inside the distro, over the ssh hop, or here when the core is
-// this machine's own.
-func (w *Workspace) sourceGitTarget(hs *herdrSource, cwd string) *gitTarget {
-	return optsGitTarget(hs.opts, cwd)
-}
-
-func optsGitTarget(opts hc.Options, cwd string) *gitTarget {
-	switch m := sourceMount(opts); m.kind {
-	case machineWSL:
-		if drv, rest, ok := mntDrive(cwd); ok {
-			return &gitTarget{kind: "local", dir: drv + `:\` + rest}
-		}
-		return &gitTarget{kind: "wsl", distro: m.host, dir: cwd}
-	case machineSSH:
-		sh, _ := m.fs.(*vfs.SSHFS)
-		return &gitTarget{kind: "ssh", host: m.host, sh: sh, dir: cwd}
-	}
-	if drv, rest, ok := mntDrive(cwd); ok {
-		return &gitTarget{kind: "local", dir: drv + `:\` + rest}
-	}
-	return &gitTarget{kind: "local", dir: filepath.FromSlash(cwd)}
 }
 
 // dirFS renders t.dir in the fs path space (UNC for WSL, remote abs

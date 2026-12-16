@@ -10,9 +10,7 @@ import (
 	"time"
 
 	"github.com/egoist/mygo/ui"
-	"gotta/internal/hc"
 	"gotta/internal/i18n"
-	"gotta/internal/termview"
 )
 
 // runGit runs real git in dir, failing the test on error.
@@ -116,7 +114,7 @@ func (g *gitPanel) debugState() string {
 		g.key, g.cli != nil, g.st != nil, g.resolving, g.notRepo, g.noGit, g.resErr, g.stErr, g.out, g.outErr)
 }
 
-func TestGitPanelRightClickMenuOpensFileAndDiffOnHerdrPane(t *testing.T) {
+func TestGitPanelRightClickMenuOpensFileAndDiff(t *testing.T) {
 	testStore(t)
 	dir := t.TempDir()
 	runGit(t, dir, "init", "-b", "main")
@@ -141,18 +139,9 @@ func TestGitPanelRightClickMenuOpensFileAndDiffOnHerdrPane(t *testing.T) {
 	}
 
 	w := realWS(t)
-	src := newHerdrSource(hc.Options{}, nil, &fakeHC{terms: []hc.Terminal{
-		{Address: "t1", State: "live", Cwd: dir},
-	}})
-	w.srcs.add(src)
 	if err := w.AddTabShell("", dir); err != nil {
 		t.Fatal(err)
 	}
-	tab := w.ActiveTab()
-	tab.Space = spaceKey(src.Key(), "sp1")
-	tab.Focused.Source = src.Key()
-	tp, _ := tab.Focused.Leaf.(*termview.Pane)
-	tp.HCTerminal = "t1"
 
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
@@ -161,7 +150,7 @@ func TestGitPanelRightClickMenuOpensFileAndDiffOnHerdrPane(t *testing.T) {
 	g := w.gitPanelFor()
 	waitFor(t, tt, func() bool {
 		return g.st != nil && len(g.st.Changes) == 2
-	}, "herdr repo status "+g.debugState())
+	}, "repo status "+g.debugState())
 	tt.Frame()
 
 	// Right-click a.txt -> "Open file"
@@ -181,8 +170,8 @@ func TestGitPanelRightClickMenuOpensFileAndDiffOnHerdrPane(t *testing.T) {
 		return ep != nil && ep.Active() != nil && ep.Active().Diff == nil
 	}, "open file tab")
 	leaves := w.ActiveTab().Leaves()
-	if len(leaves) < 2 || leaves[0].Source != src.Key() {
-		t.Fatalf("SplitContent lost source on herdr leaf: %+v", leaves)
+	if len(leaves) < 2 {
+		t.Fatalf("SplitContent did not open editor pane: %+v", leaves)
 	}
 
 	// Right-click b.go -> "Show diff"

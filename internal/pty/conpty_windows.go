@@ -94,7 +94,6 @@ func conptyDir() string {
 }
 
 // EnsureConPTYLayout ensures dir holds Windows Terminal's ConPTY binaries in
-// the layout herdr-core (x64) expects beside hc.exe:
 // <dir>/conpty/conpty.dll and <dir>/conpty/x64/OpenConsole.exe.
 // Existing non-empty files are left untouched.
 func EnsureConPTYLayout(dir string) error {

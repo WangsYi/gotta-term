@@ -1,7 +1,6 @@
 package workspace
 
 import (
-	"path/filepath"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -15,11 +14,6 @@ import (
 
 func testStore(t *testing.T) *settings.Store {
 	t.Helper()
-	// Saved connections and the hc choice live in the user's config
-	// dir: point them at the test's own files, so a connection dialed
-	// in a test does not show up in the person's menu.
-	t.Setenv("GOTTA_HC_CONNS", filepath.Join(t.TempDir(), "herdr-connections.json"))
-	t.Setenv("GOTTA_HC_PREF", filepath.Join(t.TempDir(), "herdr-hc.json"))
 	s := &settings.Store{}
 	old := settings.Current()
 	settings.SetCurrent(s)

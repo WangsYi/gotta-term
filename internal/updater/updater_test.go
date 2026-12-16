@@ -38,18 +38,13 @@ func TestCompareVersions(t *testing.T) {
 }
 
 func TestParseSHA256Sums(t *testing.T) {
-	sumA := strings.Repeat("a", 64)
 	sumB := strings.Repeat("B", 64)
 	sumC := strings.Repeat("c", 64)
 	text := "# comment\n" +
-		sumA + " *gotta-setup-0.1.6-amd64-with-hc.exe\r\n" +
 		sumB + "  build/release/gotta-setup-0.1.6-amd64.exe\n" +
 		"not-a-hash  ignored.exe\n" +
 		sumC + "  gotta.exe\n"
 	got := ParseSHA256Sums(text)
-	if got["gotta-setup-0.1.6-amd64-with-hc.exe"] != sumA {
-		t.Fatalf("with-hc hash = %q", got["gotta-setup-0.1.6-amd64-with-hc.exe"])
-	}
 	if got["gotta-setup-0.1.6-amd64.exe"] != strings.ToLower(sumB) {
 		t.Fatalf("standalone hash = %q", got["gotta-setup-0.1.6-amd64.exe"])
 	}
@@ -66,12 +61,8 @@ func TestSelectAsset(t *testing.T) {
 		{Name: "SHA256SUMS.txt", URL: "https://github.com/a/b/SHA256SUMS.txt"},
 		{Name: "gotta.exe", URL: "https://github.com/a/b/gotta.exe"},
 		{Name: "gotta-setup-0.2.0-amd64.exe", URL: "https://github.com/a/b/gotta-setup-0.2.0-amd64.exe"},
-		{Name: "gotta-setup-0.2.0-amd64-with-hc.exe", URL: "https://github.com/a/b/gotta-setup-0.2.0-amd64-with-hc.exe"},
 	}
 
-	if a, err := SelectAsset(assets, ModeInstallerWithHC); err != nil || a.Name != "gotta-setup-0.2.0-amd64-with-hc.exe" {
-		t.Fatalf("with-hc got %+v err=%v", a, err)
-	}
 	if a, err := SelectAsset(assets, ModeInstallerStandalone); err != nil || a.Name != "gotta-setup-0.2.0-amd64.exe" {
 		t.Fatalf("standalone got %+v err=%v", a, err)
 	}
@@ -125,7 +116,7 @@ func TestClientCheckLatestAndRateLimitFallback(t *testing.T) {
 				HTMLURL: srv.URL + "/WangsYi/gotta-term/releases/tag/v0.2.0",
 				Assets: []ghAsset{
 					{Name: "SHA256SUMS.txt", BrowserDownloadURL: srv.URL + "/dl/SHA256SUMS.txt"},
-					{Name: "gotta-setup-0.2.0-amd64-with-hc.exe", Size: 100, BrowserDownloadURL: srv.URL + "/dl/with-hc.exe"},
+					{Name: "gotta-setup-0.2.0-amd64.exe", Size: 100, BrowserDownloadURL: srv.URL + "/dl/setup.exe"},
 					{Name: "gotta.exe", Size: 50, BrowserDownloadURL: srv.URL + "/dl/gotta.exe"},
 				},
 			})
@@ -154,11 +145,11 @@ func TestClientCheckLatestAndRateLimitFallback(t *testing.T) {
 	}
 
 	// Newer version resolves matching asset.
-	rel, err = cl.CheckLatest(context.Background(), "0.1.5", ModeInstallerWithHC, false)
+	rel, err = cl.CheckLatest(context.Background(), "0.1.5", ModeInstallerStandalone, false)
 	if err != nil || rel == nil {
 		t.Fatalf("CheckLatest err=%v rel=%+v", err, rel)
 	}
-	if rel.Version != "0.2.0" || rel.Asset.Name != "gotta-setup-0.2.0-amd64-with-hc.exe" {
+	if rel.Version != "0.2.0" || rel.Asset.Name != "gotta-setup-0.2.0-amd64.exe" {
 		t.Fatalf("unexpected release: %+v", rel)
 	}
 

@@ -9,7 +9,6 @@ import (
 	"unicode/utf8"
 
 	"gotta/internal/agentrules"
-	"gotta/internal/hc"
 	"gotta/internal/session"
 	"gotta/internal/termview"
 )
@@ -32,21 +31,8 @@ import (
 // the title its program chose. An unmounted or dead pane has neither, and
 // an empty Screen means the rules have nothing to read — which is an
 // unknown, not an idle.
-//
-// term is the core terminal a client pane streams, nil for a pane the
-// window runs. It is here for its title: an attach client sets the console
-// title by API, not by OSC, so our emulator holds the shell's title while
-// the agent's own words sit in the core's record (that is where
-// `π - gotta` lives). herdr's codex rules hang on that title — every
-// screen rule it has needs prompt markers we cannot see, so osc_title is
-// all that is left — and reading the wrong title is the difference between
-// a row that says "codex" and one that says what it is doing.
-func paneScreen(tp *termview.Pane, term *hc.Terminal) agentrules.Screen {
-	title := ""
-	if term != nil {
-		title = term.Title
-	}
-	return paneScreenFromTitle(tp, title)
+func paneScreen(tp *termview.Pane) agentrules.Screen {
+	return paneScreenFromTitle(tp, "")
 }
 
 func paneScreenFromTitle(tp *termview.Pane, remoteTitle string) agentrules.Screen {
@@ -127,18 +113,6 @@ func readPaneScreen(tp *termview.Pane) paneScreenSnapshot {
 func paneScreenTexts(tp *termview.Pane) (visible, recent, title string, fullscreen bool) {
 	sd := readPaneScreen(tp)
 	return sd.visible, sd.recent, sd.title, sd.fullscreen
-}
-
-// screenTitle is the title the rules read: the core's for a pane streaming
-// a core terminal, the emulator's otherwise. An attach client sets the
-// console title by API rather than by OSC, so our emulator keeps the
-// shell's title while the agent's own words — the ones codex's surviving
-// rules are written against — sit in the core's record.
-func screenTitle(local string, term *hc.Terminal) string {
-	if term != nil && term.Title != "" {
-		return term.Title
-	}
-	return local
 }
 
 // programSaid is the pane's program speaking for itself: the record it
@@ -240,26 +214,12 @@ func (w *Workspace) keepTold(screened []*PaneNode, told map[*PaneNode]session.Pr
 }
 
 type panePollHint struct {
-	srcKey     string
-	addr       string
 	termTitle  string
 	reported   bool
 	agent      string
 	state      string
 	needsTask  bool
 	skipScreen bool
-}
-
-type hcTaskTarget struct {
-	src    *herdrSource
-	srcKey string
-	addr   string
-	agent  string
-	state  string
-}
-
-func hcTaskKey(srcKey, addr string) string {
-	return srcKey + "\x00" + addr
 }
 
 // collectPaneAgentInfo gathers screen-rule matches, OSC 7501 reports and
@@ -269,14 +229,10 @@ func collectPaneAgentInfo(ns []*PaneNode, hints map[*PaneNode]panePollHint) (
 	hits map[*PaneNode]agentrules.Hit,
 	told map[*PaneNode]session.ProgramStatus,
 	tasks map[*PaneNode]string,
-	hcTasks map[string]string,
-	covered map[string]bool,
 ) {
 	hits = map[*PaneNode]agentrules.Hit{}
 	told = map[*PaneNode]session.ProgramStatus{}
 	tasks = map[*PaneNode]string{}
-	hcTasks = map[string]string{}
-	covered = map[string]bool{}
 	parent, procNames := snapshotProcs()
 	for _, n := range ns {
 		if n == nil {
@@ -343,20 +299,14 @@ func collectPaneAgentInfo(ns []*PaneNode, hints map[*PaneNode]panePollHint) (
 		case matchOK:
 			agent, state, needsTask = h.Agent, h.State, true
 		}
-		if hint.srcKey != "" && hint.addr != "" && visible != "" {
-			covered[hcTaskKey(hint.srcKey, hint.addr)] = true
-		}
 		if !needsTask || agent == "" {
 			continue
 		}
 		if task := extractAgentTask(visible, recent, agent, state); task != "" {
 			tasks[n] = task
-			if hint.srcKey != "" && hint.addr != "" {
-				hcTasks[hcTaskKey(hint.srcKey, hint.addr)] = task
-			}
 		}
 	}
-	return hits, told, tasks, hcTasks, covered
+	return hits, told, tasks
 }
 
 var (

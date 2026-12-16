@@ -94,22 +94,6 @@ func (w *Workspace) toggleSidePage(page int) {
 
 func (w *Workspace) statusEnv(u *ui.Theme) (label string, col ui.Color, path string) {
 	if tp := w.focusedTerm(); tp != nil && tp.Sess != nil {
-		if hs, cwd := w.sourceFocusedCWD(tp); hs != nil {
-			return "HERDR: " + hs.name, u.Accent, cwd
-		}
-		if hu, cwd := w.hcFocusedCWD(tp); hu != nil {
-			name := hu.opts.Machine
-			if name == "" {
-				name = hu.opts.Via
-			}
-			if name == "" {
-				name = hu.opts.Wsl
-			}
-			if name == "" {
-				name = "herdr"
-			}
-			return "HERDR: " + name, u.Accent, cwd
-		}
 		if ih := tp.Sess.InlineSSH(); ih != nil && ih.Host != "" {
 			return "SSH: " + ih.Host, theme.BadgeTeal(u), tp.Sess.CWD()
 		}

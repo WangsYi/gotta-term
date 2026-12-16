@@ -11,8 +11,6 @@ import (
 
 	"gotta/internal/editorpane"
 	"gotta/internal/fonts"
-	"gotta/internal/hc"
-	"gotta/internal/herdr"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
 
@@ -110,7 +108,6 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 	if !w.setSubbed {
 		w.setSubbed = true
 		settings.Current().Subscribe(func(settings.Values) {
-			syncHCConfig()
 			w.changed()
 		})
 		mygo.Theme.OnUpdated(func() { w.changed() })
@@ -119,7 +116,6 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 		w.updateSubbed = true
 		updater.Default().Subscribe(func(updater.Snapshot) { w.changed() })
 	}
-	w.ensureHCCoreSubscribed()
 	w.shortcuts(c)
 	if w.paletteOpen {
 		w.paletteKeys(c)
@@ -160,15 +156,8 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 		w.confirmDialog(c)
 		w.sshDialog(c)
 		w.sshAuthDialog(c)
-		w.herdrDialog(c)
-		w.hcMachineDialog(c)
-		w.hcConnDialog(c)
-		w.hcVerDialog(c)
-		w.hcNoBinDialog(c)
-		w.hcDeployDialog(c)
 		w.textDialog(c)
 		w.updateDialog(c)
-		w.hcCoreDialog(c)
 	})
 	// A live pane drag tracks the pointer from the root — the source
 	// leaf's own handlers die when a tab switch unmounts it mid-drag,
@@ -316,27 +305,12 @@ func (w *Workspace) content(c *ui.Context, th *theme.Theme) {
 			w.leafView(c, th, t, t.Focused, true)
 			return
 		}
-		// A tab mirroring a herdr server owns the whole session, so it
-		// carries a navigator: the server's workspaces above, that
-		// workspace's tabs beside them, the active tab's panes below.
-		if hu := w.herdrTabState(t); hu != nil {
-			ui.Column(c).Fill().Children(func() {
-				w.herdrBar(c, th, hu)
-				ui.Box(c).Grow(1).FillWidth().Children(func() { w.tabBody(c, th, t) })
-			})
-			return
-		}
 		w.tabBody(c, th, t)
 	})
 }
 
-// tabBody is a tab's content area: the normal pane tree, or a herdr
-// client's stream with its bar.
+// tabBody renders the tab's pane tree.
 func (w *Workspace) tabBody(c *ui.Context, th *theme.Theme, t *Tab) {
-	if hu := w.hcTabState(t); hu != nil {
-		w.hcBody(c, th, t, hu)
-		return
-	}
 	w.nodeView(c, th, t, t.Root)
 }
 
@@ -801,22 +775,7 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 		if tab.Color != "" {
 			ui.Box(c).Size(8, 8).Radius(4).Background(w.colorFor(tab.Color))
 		}
-		// A client tab says so in the strip too: the glyph is the mode,
-		// its colour is the state, so a blocked agent is visible without
-		// opening the sidebar.
-		if hu := w.hcTabState(tab); hu != nil {
-			mark := t.Accent
-			tip := i18n.T("gotta.outline.herdr_badge", 0)
-			switch {
-			case hu.connecting:
-				mark = t.TextMuted
-			case hu.offline || hu.sub == nil:
-				mark = ui.Hex("#e05561")
-			case hu.blocked > 0:
-				mark = ui.Hex("#e05561")
-			}
-			ui.Icon(c, icons.Terminal).Size(12, 12).TextColor(mark).Tooltip(tip)
-		} else if tab.Color == "" {
+		if tab.Color == "" {
 			ic := icons.Terminal
 			icCol := t.TextMuted
 			if active {
@@ -892,9 +851,6 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 			})
 		}
 	})
-	if name := w.tabSourceName(tab); name != "" {
-		el = el.Tooltip(i18n.T("gotta.outline.from_machine", name))
-	}
 	if active {
 		el = el.Background(theme.PillActive(t))
 	} else if hov {
@@ -929,7 +885,6 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 					w.finishTabDrag()
 				}
 			})
-			w.restoreSpace = ""
 			w.Activate(i)
 			if fp := tab.Focused; fp != nil && fp.Leaf != nil {
 				if foc, ok2 := fp.Leaf.(interface{ Focus() }); ok2 {
@@ -1003,7 +958,7 @@ func (w *Workspace) tabMenu(m *ui.Menu, i int) {
 		w.MoveTab(i, vis[pos-1])
 	}
 	m.Separator()
-	if m.Item(i18n.T("workspace.tab.move_to_window")).Disabled(w.isHerdrTab(t)).Chosen() {
+	if m.Item(i18n.T("workspace.tab.move_to_window")).Chosen() {
 		w.DetachTab(i)
 	}
 	m.Separator()
@@ -1099,59 +1054,8 @@ func (w *Workspace) menuButton(c *ui.Context, th *theme.Theme) {
 
 // newSessionMenu lists the shells a new tab can start, SSH hosts from
 // ~/.ssh/config, plus reopening the last closed session. The connection +
-// and the app menu share it. Herdr connections get their own submenu:
-// this machine, the saved ones, and what this machine offers without
-// asking — every WSL distro and every ssh config host.
+// and the app menu share it.
 func (w *Workspace) newSessionMenu(m *ui.Menu) {
-	m.Submenu(i18n.T("gotta.hc.menu"), func(sm *ui.Menu) {
-		// This machine opens its own core: no picker behind the one
-		// row that names it already.
-		if sm.Item(i18n.T("gotta.hc.local")).Chosen() {
-			w.hcOpen(hc.Options{}, "")
-		}
-		if conns := LoadHCConns(); len(conns) > 0 {
-			sm.Separator()
-			for _, cn := range conns {
-				cn := cn
-				if sm.Item(cn.Label()).Chosen() {
-					w.hcOpenConn(cn)
-				}
-			}
-		}
-		if wsls := hcAutoWsl(); len(wsls) > 0 {
-			sm.Submenu("WSL", func(wm *ui.Menu) {
-				for _, cn := range wsls {
-					cn := cn
-					if wm.Item(cn.Name).Chosen() {
-						w.hcOpenConn(cn)
-					}
-				}
-			})
-		}
-		if hosts := hcAutoSSH(); len(hosts) > 0 {
-			sm.Submenu(i18n.T("gotta.hc.auto_ssh"), func(hm *ui.Menu) {
-				for _, cn := range hosts {
-					cn := cn
-					if hm.Item(cn.Name).Chosen() {
-						w.hcOpenConn(cn)
-					}
-				}
-			})
-		}
-		sm.Separator()
-		if sm.Item(i18n.T("gotta.hc.custom")).Chosen() {
-			w.connAsk = &hcConnAsk{open: true}
-			w.changed()
-		}
-		if sm.Item(i18n.T("gotta.hc.manage")).Chosen() {
-			w.connAsk = &hcConnAsk{open: true, manage: true}
-			w.changed()
-		}
-		if sm.Item(i18n.T("gotta.hc.core_manage")).Chosen() {
-			w.OpenHCCoreManager()
-		}
-	})
-	m.Separator()
 	for _, sh := range shell.Available() {
 		if m.Item(sh.Name).Chosen() {
 			dir := ""
@@ -1162,11 +1066,6 @@ func (w *Workspace) newSessionMenu(m *ui.Menu) {
 		}
 	}
 	m.Submenu(i18n.T("gotta.menu.ssh"), func(sm *ui.Menu) {
-		// The herdr client is gated: hidden while it is not usable.
-		if herdrEnabled && sm.Item(i18n.T("gotta.herdr.connect_action")).Chosen() {
-			w.herdrAsk = &herdrAsk{open: true}
-			w.changed()
-		}
 		if sm.Item(i18n.T("gotta.ssh.custom")).Chosen() {
 			w.sshAsk = &sshAsk{open: true, save: true}
 			w.changed()
@@ -1261,33 +1160,10 @@ func (w *Workspace) appMenu(m *ui.Menu) {
 	}
 }
 
-// closePaneAction closes the focused pane of t the way its tab needs:
-// a client tab's pane is a stream of a core terminal, so closing it
-// ends that terminal on the core; a mirrored tab's pane lives on the
-// server; a local pane is only this window's. Every close — the
+// closePaneAction closes the focused pane of t. Every close — the
 // shortcut, the pane menu — goes through here.
 func (w *Workspace) closePaneAction(t *Tab) {
 	if t == nil {
-		return
-	}
-	// An editor pane is always local to this window even when split into an
-	// hc or herdr tab, so closing it never asks the remote core/server.
-	if t.Focused != nil {
-		if _, isEd := t.Focused.Leaf.(*editorpane.Pane); isEd {
-			w.requestClosePane(t, t.Focused)
-			return
-		}
-	}
-	if hu := w.hcTabState(t); hu != nil {
-		w.hcClosePane(t, hu)
-		return
-	}
-	if hu := w.herdrTabState(t); hu != nil {
-		// A mirrored tab's panes live on the server: closing one here
-		// has to close it there, or the mirror drifts.
-		if id := hu.focusedPaneID(w); id != "" {
-			w.herdrOp(func(c *herdr.Client) error { return c.ClosePane(id) })
-		}
 		return
 	}
 	w.requestClosePane(t, t.Focused)
@@ -1297,12 +1173,6 @@ func (w *Workspace) closePaneAction(t *Tab) {
 // settings gate: unsaved editor changes and running commands.
 func (w *Workspace) requestClosePane(t *Tab, n *PaneNode) {
 	if n == nil || n.Leaf == nil {
-		return
-	}
-	// A pane streaming a machine is not this window's process: closing
-	// it means ending the terminal out there, then taking the pane away.
-	if n.Source != "" {
-		w.requestCloseSourcePane(t, n)
 		return
 	}
 	if ep, ok := n.Leaf.(*editorpane.Pane); ok && ep.HasDirty() {
@@ -1379,9 +1249,6 @@ func (w *Workspace) shortcuts(c *ui.Context) {
 			continue
 		}
 		action := b.Action
-		if !actionEnabled(action) {
-			continue
-		}
 		c.OnShortcut(mods, key, func() { w.Run(action) })
 	}
 }
@@ -1390,13 +1257,6 @@ func (w *Workspace) shortcuts(c *ui.Context) {
 func (w *Workspace) Run(action string) {
 	t := w.ActiveTab()
 	switch action {
-	case "hc:open":
-		w.openHCClient()
-	case "herdr:connect":
-		if herdrEnabled {
-			w.herdrAsk = &herdrAsk{open: true}
-			w.changed()
-		}
 	case "tab:new":
 		var n *PaneNode
 		if t != nil {
@@ -1471,8 +1331,6 @@ func (w *Workspace) Run(action string) {
 		w.OpenSettingsPage("Appearance")
 	case "app:check-updates":
 		w.CheckForUpdates()
-	case "hc:manage-core":
-		w.OpenHCCoreManager()
 	case "explorer:toggle":
 		w.ToggleExplorer()
 	case "git:toggle":

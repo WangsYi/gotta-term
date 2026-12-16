@@ -30,16 +30,13 @@ import (
 type InstallMode int
 
 const (
-	ModeInstallerWithHC InstallMode = iota
-	ModeInstallerStandalone
+	ModeInstallerStandalone InstallMode = iota
 	ModePortable
 )
 
 // String returns a short identifier for the install mode.
 func (m InstallMode) String() string {
 	switch m {
-	case ModeInstallerWithHC:
-		return "installer-with-hc"
 	case ModeInstallerStandalone:
 		return "installer-standalone"
 	case ModePortable:
@@ -253,9 +250,6 @@ func SelectAsset(assets []Asset, mode InstallMode) (Asset, error) {
 		}
 		return Asset{}, false
 	}
-	isWithHC := func(a Asset) bool {
-		return strings.HasSuffix(a.Name, "-with-hc.exe")
-	}
 	isStandalone := func(a Asset) bool {
 		return strings.Contains(a.Name, "-setup-") && strings.HasSuffix(a.Name, ".exe") && !strings.HasSuffix(a.Name, "-with-hc.exe")
 	}
@@ -264,16 +258,6 @@ func SelectAsset(assets []Asset, mode InstallMode) (Asset, error) {
 	}
 
 	switch mode {
-	case ModeInstallerWithHC:
-		if a, ok := find(isWithHC); ok {
-			return a, nil
-		}
-		if a, ok := find(isStandalone); ok {
-			return a, nil
-		}
-		if a, ok := find(isPortable); ok {
-			return a, nil
-		}
 	case ModeInstallerStandalone:
 		if a, ok := find(isStandalone); ok {
 			return a, nil
@@ -533,8 +517,6 @@ func defaultAssetName(ver string, mode InstallMode) string {
 		arch = "amd64"
 	}
 	switch mode {
-	case ModeInstallerWithHC:
-		return fmt.Sprintf("gotta-setup-%s-%s-with-hc.exe", ver, arch)
 	case ModeInstallerStandalone:
 		return fmt.Sprintf("gotta-setup-%s-%s.exe", ver, arch)
 	default:

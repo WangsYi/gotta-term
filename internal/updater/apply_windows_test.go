@@ -14,14 +14,6 @@ import (
 )
 
 func TestDetectInstallMode(t *testing.T) {
-	dirWithHC := t.TempDir()
-	_ = os.WriteFile(filepath.Join(dirWithHC, "gotta.exe"), []byte("x"), 0o644)
-	_ = os.WriteFile(filepath.Join(dirWithHC, "Uninstall.exe"), []byte("u"), 0o644)
-	_ = os.WriteFile(filepath.Join(dirWithHC, "hc.exe"), []byte("h"), 0o644)
-	if got := DetectInstallMode(filepath.Join(dirWithHC, "gotta.exe")); got != ModeInstallerWithHC {
-		t.Fatalf("with-hc dir mode = %v, want %v", got, ModeInstallerWithHC)
-	}
-
 	dirStd := t.TempDir()
 	_ = os.WriteFile(filepath.Join(dirStd, "gotta.exe"), []byte("x"), 0o644)
 	_ = os.WriteFile(filepath.Join(dirStd, "Uninstall.exe"), []byte("u"), 0o644)

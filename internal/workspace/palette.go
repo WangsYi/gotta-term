@@ -362,9 +362,6 @@ func paletteItems(w *Workspace) []paletteItem {
 		if b.Action == "terminal:copy" {
 			continue // no selection API to copy through; Ctrl+C does it
 		}
-		if !actionEnabled(b.Action) {
-			continue // a gated feature: not offered while it is off
-		}
 		items = append(items, paletteItem{
 			ID: b.Action, Title: b.Label(), Hint: keymap.Display(w.EffectiveChord(b.Action)),
 			run: func(w *Workspace) { w.Run(b.Action); w.paletteOpen = false },
@@ -431,21 +428,6 @@ func paletteItems(w *Workspace) []paletteItem {
 		items = append(items, paletteItem{
 			ID: "split-down:" + lbl, Title: i18n.T("gotta.palette.split_down_env", lbl),
 			run: func(w *Workspace) { _ = w.SplitSSH(DirV, h.Alias); w.paletteOpen = false },
-		})
-	}
-	for _, hs := range w.herdrSources() {
-		if hs.Status() != SourceOnline {
-			continue
-		}
-		hs := hs
-		lbl := i18n.T("gotta.split.herdr_item", hs.Name())
-		items = append(items, paletteItem{
-			ID: "split-right:hc:" + hs.Key(), Title: i18n.T("gotta.palette.split_right_env", lbl),
-			run: func(w *Workspace) { _ = w.SplitHerdrNew(DirH, hs.Key()); w.paletteOpen = false },
-		})
-		items = append(items, paletteItem{
-			ID: "split-down:hc:" + hs.Key(), Title: i18n.T("gotta.palette.split_down_env", lbl),
-			run: func(w *Workspace) { _ = w.SplitHerdrNew(DirV, hs.Key()); w.paletteOpen = false },
 		})
 	}
 	_ = v

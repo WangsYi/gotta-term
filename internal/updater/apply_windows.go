@@ -31,16 +31,13 @@ func allowSetForegroundWindow() {
 }
 
 // DetectInstallMode inspects exePath's directory to identify whether Gotta was
-// installed via the -with-hc installer, standalone installer, or portable exe.
+// installed via the NSIS installer or is running as a portable exe.
 func DetectInstallMode(exePath string) InstallMode {
 	if real, err := filepath.EvalSymlinks(exePath); err == nil {
 		exePath = real
 	}
 	dir := filepath.Dir(exePath)
 	if fileExists(filepath.Join(dir, "Uninstall.exe")) {
-		if fileExists(filepath.Join(dir, "hc.exe")) || fileExists(filepath.Join(dir, "herdr-core")) {
-			return ModeInstallerWithHC
-		}
 		return ModeInstallerStandalone
 	}
 	return ModePortable

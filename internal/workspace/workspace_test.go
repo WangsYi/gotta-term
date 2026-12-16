@@ -7,13 +7,11 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo/ui"
-	"gotta/internal/hc"
 )
 
 // fakePane is a PaneContent for model tests — no session, no terminal.
 type fakePane struct {
 	title, cwd string
-	hc         string // the core terminal it streams, "" for a shell
 	blank      func(*ui.Menu)
 	exited     bool
 	closed     bool
@@ -33,8 +31,6 @@ func (p *fakePane) Close()          { p.closed = true }
 func (p *fakePane) Exited() bool    { return p.exited }
 func (p *fakePane) OnExit(f func()) { p.onExit = f }
 
-// HCTerminalAddr is what a pane dragged between windows carries.
-func (p *fakePane) HCTerminalAddr() string { return p.hc }
 func (p *fakePane) exit() {
 	p.exited = true
 	if p.onExit != nil {
@@ -61,6 +57,15 @@ func newWS(t *testing.T) *Workspace {
 		t.Fatal(err)
 	}
 	return w
+}
+
+func frameOutline(w *Workspace) *ui.Tester {
+	w.sideView = sideOutline
+	w.explorerOpen = true
+	w.explorerFor().frac = 1
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
+	tt.Frame()
+	return tt
 }
 
 func TestSplitAndCloseCollapse(t *testing.T) {
@@ -205,21 +210,7 @@ func TestClosingLastTabOfOneWorkspaceKeepsWindowOpenWhileOtherWorkspacesExist(t 
 		t.Fatalf("closeOwnSpace quit or stayed on deleted space: closed=%d space=%q", closed, w.curSpaceKey())
 	}
 
-	// 2. A connected herdr source workspace exists while local/main has 0 tabs:
-	// closing the herdr space's last tab keeps the window open.
-	w2 := newWS(t)
-	closed2 := 0
-	w2.OnLastTabClosed = func() { closed2++ }
-	src := newHerdrSource(hc.Options{Machine: "box-01"}, nil, &fakeHC{terms: boxTerms()})
-	w2.srcs.add(src)
-	w2.pushTabIn(&fakePane{title: "hc-tab", cwd: "~"}, "", spaceKey(src.Key(), "_"))
-	w2.CloseTab(0) // close default tab
-	w2.CloseTab(0) // close last tab of herdr workspace
-	if closed2 != 0 {
-		t.Fatalf("emptying herdr workspace quit while default workspace exists: closed=%d", closed2)
-	}
-
-	// 3. Closing the last tab of one Workspace-First group while another group
+	// 2. Closing the last tab of one Workspace-First group while another group
 	// still has tabs switches to the remaining group instead of quitting.
 	w3 := newWS(t)
 	closed3 := 0

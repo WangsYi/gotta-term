@@ -5,7 +5,6 @@ import (
 	"os"
 	"time"
 
-	"gotta/internal/hc"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
 
@@ -203,28 +202,8 @@ func (w *Workspace) paneTools(c *ui.Context, t *Tab, n *PaneNode, dragging, menu
 			chip = chip.Height(16).Padding(0, 10)
 		}
 		chip.Children(func() {
-			// Split right and split down ask whoever owns the pane: a
-			// local tab splits here, a client tab asks the core, a herdr
-			// tab asks the server.
 			split := func(dir int) {
 				t.Focused = n
-				if hu := w.herdrTabState(t); hu != nil {
-					side := "right"
-					if dir == DirV {
-						side = "down"
-					}
-					if id := hu.ids[n.Leaf]; id != "" {
-						w.herdrSplitPane(id, side)
-					}
-					return
-				}
-				if hu := w.hcTabState(t); hu != nil {
-					if id := hu.ids[n.Leaf]; id != "" {
-						w.hcSelect(hu, id)
-						w.hcSplit(hu, dir)
-					}
-					return
-				}
 				_ = t.Split(w, dir, true)
 			}
 			toolBtn := func(key string, ic *ui.SVG, label string, danger bool, onClick func(), menu func(*ui.Menu)) {
@@ -418,8 +397,6 @@ func (w *Workspace) dropPane(src, target *PaneNode, zone int) {
 	}
 	if zone == dropCenter {
 		src.Leaf, target.Leaf = target.Leaf, src.Leaf
-		src.Source, target.Source = target.Source, src.Source
-		src.healed, target.healed = target.healed, src.healed
 		w.swapNodeMeta(src, target)
 		w.wireLeaf(t, src)
 		w.wireLeaf(t, target)
@@ -525,12 +502,6 @@ func (w *Workspace) detachLeafWindow(src *PaneNode, sx, sy int32) {
 	if home == nil || (w.OnTearOff == nil && w.OnDropTab == nil) {
 		return
 	}
-	leaf := src.Leaf
-	// The pane leaves this tab's client: the pairing is rebuilt by the
-	// window that takes it, from the terminal the pane carries.
-	if hu := w.hcs[home]; hu != nil {
-		hu.unbind(leaf)
-	}
 	if src == home.Root {
 		home.Root = nil
 	} else if parent, which := home.parentOf(src); parent != nil {
@@ -544,30 +515,9 @@ func (w *Workspace) detachLeafWindow(src *PaneNode, sx, sy int32) {
 			home.Focused = parent
 		}
 	}
-	// The node travels, not a fresh one built from its leaf: a pane
-	// thrown into another window keeps its name and the machine its
-	// stream comes from.
 	n := *src
 	n.hnd, n.dragH, n.confKey = ui.Handle{}, ui.Handle{}, ""
-	// A client tab's pane carries its core with it: the window that takes
-	// this leaf dials the same core and adopts the stream, which only
-	// works if the tab still says which core — and which machine — it
-	// came from.
-	var opts *hc.Options
-	if home.HCOpts != nil {
-		o := *home.HCOpts
-		opts = &o
-	} else if src.Source != "" {
-		// A source pane carries its machine the same way: the dial it
-		// needs is the source's own.
-		if s := w.srcs.get(src.Source); s != nil {
-			if d, ok := s.(interface{ Dial() hc.Options }); ok {
-				o := d.Dial()
-				opts = &o
-			}
-		}
-	}
-	t := &Tab{Root: &n, Focused: &n, bounds: map[*PaneNode]ui.Rect{}, HCOpts: opts}
+	t := &Tab{Root: &n, Focused: &n, bounds: map[*PaneNode]ui.Rect{}}
 	w.closeIfEmpty(home)
 	w.changed()
 	if w.OnDropTab != nil && w.OnDropTab(t, sx, sy) {

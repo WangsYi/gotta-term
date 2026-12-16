@@ -85,14 +85,8 @@ type Values struct {
 	GitFollowPinned bool `key:"git.follow_pinned"`
 	// Mux* gate the outline's multiplexer probes and jump integration —
 	// each off kind is skipped entirely (no exec, no rows).
-	MuxHerdr  bool `key:"mux.herdr"`
 	MuxTmux   bool `key:"mux.tmux"`
 	MuxZellij bool `key:"mux.zellij"`
-	// HerdrCoreMode picks how Gotta locates `hc` ("auto", "system", "managed",
-	// or "custom"), and HerdrCorePath holds the user-selected executable when
-	// HerdrCoreMode is "custom".
-	HerdrCoreMode string `key:"herdr.core_mode"`
-	HerdrCorePath string `key:"herdr.core_path"`
 	// KeyOverrides maps a keymap action id to a user chord.
 	KeyOverrides map[string]string `key:"keys.overrides"`
 	// PaletteRecents are command-palette recent action ids (Warp's
@@ -124,8 +118,7 @@ func Default() Values {
 		EditorShowHiddenFiles: true, EditorShowFileSizes: true,
 		EditorFontName: "", EditorFontSize: fonts.DefaultEditorSize, EditorLineHeight: fonts.DefaultEditorLineHeight,
 		EditorTabSize: 4, EditorSoftWrap: false, EditorLineNumbers: true,
-		MuxHerdr: true, MuxTmux: true, MuxZellij: true,
-		HerdrCoreMode: "auto",
+		MuxTmux: true, MuxZellij: true,
 		KeyOverrides: map[string]string{},
 	}
 }
@@ -396,11 +389,8 @@ func applyParsed(v *Values, m map[string]string) {
 	b("code.editor.line_numbers", &v.EditorLineNumbers)
 	b("explorer.auto_sync", &v.ExplorerAutoSync)
 	b("git.follow_pinned", &v.GitFollowPinned)
-	b("mux.herdr", &v.MuxHerdr)
 	b("mux.tmux", &v.MuxTmux)
 	b("mux.zellij", &v.MuxZellij)
-	s("herdr.core_mode", &v.HerdrCoreMode)
-	s("herdr.core_path", &v.HerdrCorePath)
 	// [keys] section: "tab:new" = "Ctrl+..." overrides.
 	for k, x := range m {
 		if strings.HasPrefix(k, "keys.") {
@@ -508,18 +498,8 @@ func (s *Store) marshal() string {
 	b.WriteString("\n[git]\n")
 	w("", "follow_pinned", strconv.FormatBool(v.GitFollowPinned))
 	b.WriteString("\n[mux]\n")
-	w("", "herdr", strconv.FormatBool(v.MuxHerdr))
 	w("", "tmux", strconv.FormatBool(v.MuxTmux))
 	w("", "zellij", strconv.FormatBool(v.MuxZellij))
-	b.WriteString("\n[herdr]\n")
-	coreMode := v.HerdrCoreMode
-	if coreMode == "" {
-		coreMode = "auto"
-	}
-	w("", "core_mode", q(coreMode))
-	if v.HerdrCorePath != "" {
-		w("", "core_path", q(v.HerdrCorePath))
-	}
 	if len(v.KeyOverrides) > 0 {
 		b.WriteString("\n[keys]\n")
 		for k, c := range v.KeyOverrides {

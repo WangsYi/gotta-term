@@ -13,7 +13,6 @@ import (
 	"github.com/egoist/mygo"
 
 	"gotta/internal/editorpane"
-	"gotta/internal/hc"
 	"gotta/internal/session"
 	"gotta/internal/settings"
 	"gotta/internal/sshconfig"
@@ -160,11 +159,6 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		if err := ws.SplitSSH(dir, host); err != nil {
 			fmt.Printf("  SplitSSH: %v\n", err)
 		}
-	case strings.HasPrefix(a, "splitherdr:"):
-		dir, key := sceneSplitArg(strings.TrimPrefix(a, "splitherdr:"))
-		if err := ws.SplitHerdrNew(dir, key); err != nil {
-			fmt.Printf("  SplitHerdrNew: %v\n", err)
-		}
 	case strings.HasPrefix(a, "group:"):
 		// A coloured group with the active tab in it: group:<name>[:<colour>].
 		// The navigator's Edge-style drawers, put on screen without a
@@ -175,10 +169,6 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 			name, color = rest[:i], rest[i+1:]
 		}
 		ws.GroupDemo(name, color)
-	case strings.HasPrefix(a, "hcsession:"):
-		// A named hc session: its own core, its own document — a scene
-		// can show a machine's spaces without touching anyone's.
-		ws.ConnectHC(hc.Options{Session: strings.TrimPrefix(a, "hcsession:")}, "hc scene")
 	case strings.HasPrefix(a, "wait:"):
 		// A scene-side pause: dials and shells land between actions.
 		if ms, err := strconv.Atoi(strings.TrimPrefix(a, "wait:")); err == nil {

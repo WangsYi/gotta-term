@@ -3,7 +3,6 @@ package workspace
 import (
 	"testing"
 
-	"gotta/internal/hc"
 	"gotta/internal/i18n"
 )
 
@@ -46,17 +45,12 @@ func TestRestoreKeepsAClosedSidebar(t *testing.T) {
 	}
 }
 
-// The chip shows while the sidebar is away and there is somewhere to go;
-// open, the sidebar lists the spaces and a second list would be noise.
+// The chip shows while the sidebar is away; open, the sidebar lists the spaces.
 func TestSpaceChipShowsOnlyWithoutTheSidebar(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
-	src := newHerdrSource(hc.Options{Machine: "box-01"}, nil, &fakeHC{terms: hcTerms()})
-	src.layout = hc.Layout{Spaces: []hc.Space{
-		{ID: "sp1", Name: "checkout"},
-		{ID: "sp2", Name: "internal"},
-	}}
-	w.srcs.add(src)
+	_ = w.addOwnSpace("", "checkout")
+	_ = w.addOwnSpace("", "internal")
 
 	w.explorerOpen = true
 	if w.switcherShown() {
@@ -68,9 +62,7 @@ func TestSpaceChipShowsOnlyWithoutTheSidebar(t *testing.T) {
 	}
 }
 
-// The filter reaches the spaces section too: typing narrows machines
-// and their spaces, not just the agent list. A machine that matches
-// keeps all of its spaces; a query that matches nothing says so.
+// The filter reaches the spaces section too: typing narrows spaces, not just the agent list.
 func TestNavigatorFilterReachesSpaces(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
@@ -78,14 +70,11 @@ func TestNavigatorFilterReachesSpaces(t *testing.T) {
 	sp2 := w.addOwnSpace("", "internal")
 	w.pushTabIn(&fakePane{title: "fix login"}, "fix login", sp1.Key)
 	w.pushTabIn(&fakePane{title: "write"}, "write", sp2.Key)
-	src := newHerdrSource(hc.Options{Machine: "box-01"}, &hc.Conn{}, nil)
-	src.name = "box-01"
-	w.srcs.add(src)
 	tt := frameOutline(w)
 
-	tt.Frame() // no query: both spaces and Connections tray are listed
-	if !tt.HasText("checkout") || !tt.HasText("internal") || !tt.HasText("box-01") {
-		t.Fatalf("unfiltered list misses spaces or connection: %v", tt.Texts())
+	tt.Frame() // no query: both spaces are listed
+	if !tt.HasText("checkout") || !tt.HasText("internal") {
+		t.Fatalf("unfiltered list misses spaces: %v", tt.Texts())
 	}
 
 	w.outlineQuery = "internal"
@@ -95,12 +84,6 @@ func TestNavigatorFilterReachesSpaces(t *testing.T) {
 	}
 	if !tt.HasText("internal") {
 		t.Fatalf("filter dropped the matching space: %v", tt.Texts())
-	}
-
-	w.outlineQuery = "box"
-	tt.Frame()
-	if !tt.HasText("box-01") {
-		t.Fatalf("connection query dropped matching connection: %v", tt.Texts())
 	}
 
 	// Nothing matches: one honest line, not a blank panel.

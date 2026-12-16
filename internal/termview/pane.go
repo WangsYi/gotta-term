@@ -34,13 +34,6 @@ type Pane struct {
 	Hist *history.History
 	Th   *theme.Theme
 
-	// HCTerminal is the herdr-core terminal this pane streams, when it is
-	// an attach client rather than a local shell ("" otherwise). The
-	// pane carries it so a pane dragged to another tab or window still
-	// knows which terminal it belongs to — the layout may be rearranged,
-	// the program is still the same one.
-	HCTerminal string
-
 	ed     *editor.State
 	scroll ui.ScrollState
 	inputH ui.Handle
@@ -220,9 +213,6 @@ func NewOn(sess *session.Session, th *theme.Theme) (*Pane, error) {
 // Panes run bare — the shell's own readline owns the input — so the
 // block-mode input editor never mounts here: there is no input position
 // to set, no PS1 to honor and no completion popup to drive.
-// HCTerminalAddr is the core terminal this pane streams, "" when it
-// runs a local shell.
-func (p *Pane) HCTerminalAddr() string { return p.HCTerminal }
 
 // monoFont returns the pane's active monospace font stack.
 func (p *Pane) monoFont() string {

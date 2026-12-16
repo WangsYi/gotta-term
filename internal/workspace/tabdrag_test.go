@@ -4,8 +4,6 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo/ui"
-
-	"gotta/internal/hc"
 )
 
 // dragTabTo drags the tab row at b and releases below the strip.
@@ -176,47 +174,6 @@ func TestTabDropWithoutTargetTearsOut(t *testing.T) {
 	dragTabTo(tt, tab.stripBounds, tab.stripBounds.Y+tab.stripBounds.H+120)
 	if tears != 1 {
 		t.Fatalf("tears=%d, want 1", tears)
-	}
-}
-
-func TestHerdrTabCannotBeDraggedToAnotherWindowOrTornOff(t *testing.T) {
-	testStore(t)
-	w := newWS(t)
-	w.srcs.add(newHerdrSource(hc.Options{Machine: "box-01"}, nil, nil))
-	node := &PaneNode{Leaf: &fakePane{title: "remote"}, Source: "box-01"}
-	tab := &Tab{
-		Root:    node,
-		Focused: node,
-		Space:   spaceKey("box-01", "_"),
-		bounds:  map[*PaneNode]ui.Rect{},
-	}
-	w.Tabs = append(w.Tabs, tab)
-	w.useSpace(tab.Space)
-
-	drops, tears := 0, 0
-	w.OnDropTab = func(*Tab, int32, int32) bool {
-		drops++
-		return false
-	}
-	w.OnTearOff = func(*Tab, int32, int32) { tears++ }
-
-	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
-	tt.Frame()
-	dragTabTo(tt, tab.stripBounds, tab.stripBounds.Y+tab.stripBounds.H+120)
-
-	if drops != 0 || tears != 0 {
-		t.Fatalf("drops=%d tears=%d, want both routes blocked", drops, tears)
-	}
-	if indexOfTab(w.Tabs, tab) < 0 {
-		t.Fatal("the Herdr tab left its source workspace")
-	}
-
-	if w.DropTabAt(indexOfTab(w.Tabs, tab), 100, 100) {
-		t.Fatal("DropTabAt accepted the Herdr tab")
-	}
-	w.DetachTab(indexOfTab(w.Tabs, tab))
-	if drops != 0 || tears != 0 || indexOfTab(w.Tabs, tab) < 0 {
-		t.Fatal("DetachTab moved the Herdr tab")
 	}
 }
 

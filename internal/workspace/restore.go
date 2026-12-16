@@ -6,7 +6,6 @@ import (
 	"time"
 
 	"gotta/internal/editorpane"
-	"gotta/internal/hc"
 	"gotta/internal/termview"
 	"os"
 	"path/filepath"
@@ -23,11 +22,8 @@ import (
 type WinState struct {
 	Tabs   []TabState `json:"tabs"`
 	Active int        `json:"active"`
-	// Sources are the machines the saved tabs streamed from: a pane is
-	// a stream of one terminal, so those connections come back first.
-	Sources []SourceState `json:"sources,omitempty"`
-	// Spaces are the normal work areas the user made (a herdr machine's
-	// come from its document), and Cur is the one the strip showed.
+	// Spaces are the normal work areas the user made, and Cur is the one
+	// the strip showed.
 	Spaces    []SpaceState `json:"spaces,omitempty"`
 	Cur       string       `json:"cur,omitempty"`
 	Explorer  bool         `json:"explorer,omitempty"`
@@ -48,47 +44,16 @@ type SpaceState struct {
 	Color   string `json:"color,omitempty"`
 }
 
-// TabState is a tab's rename, color, pin and pane tree. A herdr client
-// tab carries its core instead of a tree: its panes are streams of that
-// core's terminals, and dialing it again lays them out from what the
-// core still has.
+// TabState is a tab's rename, color, pin and pane tree.
 type TabState struct {
-	Rename string      `json:"rename,omitempty"`
-	Named  bool        `json:"named,omitempty"` // the person named the tab
-	Color  string      `json:"color,omitempty"`
-	Pinned     bool        `json:"pinned,omitempty"`
-	Space      string      `json:"space,omitempty"` // the work area the tab belongs to
-	SpaceName  string      `json:"-"`
-	SpaceColor string      `json:"-"`
-	Root       *NodeState  `json:"root,omitempty"`
-	HC     *HCTabState `json:"hc,omitempty"`
-}
-
-// HCTabState is the core a client tab was showing: the options a dial
-// needs, so a restart comes back to the same machine by the same way in.
-type HCTabState struct {
-	Label   string `json:"label,omitempty"`
-	Machine string `json:"machine,omitempty"`
-	Via     string `json:"via,omitempty"`
-	Wsl     string `json:"wsl,omitempty"`
-	Session string `json:"session,omitempty"`
-	Bin     string `json:"bin,omitempty"`
-	// Groups are this client's herdr tabs, in strip order. The core
-	// keeps terminals, not layouts, so a tab's identity is the core
-	// terminals it held when the window closed: dialing the core again
-	// finds them by address and the grouping comes back with them.
-	Groups []HCTabGroup `json:"groups,omitempty"`
-	Cur    int          `json:"cur,omitempty"`
-	Next   int          `json:"next_num,omitempty"`
-}
-
-// HCTabGroup is one herdr tab as saved: the name a person gave it (or
-// none, which means it is called by its number), that number, and the
-// core terminals it held in layout order.
-type HCTabGroup struct {
-	Name  string   `json:"name,omitempty"`
-	Num   int      `json:"num,omitempty"`
-	Addrs []string `json:"addrs,omitempty"`
+	Rename     string     `json:"rename,omitempty"`
+	Named      bool       `json:"named,omitempty"` // the person named the tab
+	Color      string     `json:"color,omitempty"`
+	Pinned     bool       `json:"pinned,omitempty"`
+	Space      string     `json:"space,omitempty"` // the work area the tab belongs to
+	SpaceName  string     `json:"-"`
+	SpaceColor string     `json:"-"`
+	Root       *NodeState `json:"root,omitempty"`
 }
 
 // NodeState is a persisted PaneNode: a leaf (Ch empty) carries the
@@ -96,15 +61,10 @@ type HCTabGroup struct {
 // leaf carries its open file paths and the focused one; an SSH leaf
 // the connect spec and extra args so it reopens on the remote.
 type NodeState struct {
-	Cwd     string   `json:"cwd,omitempty"`
-	Shell   string   `json:"shell,omitempty"` // "pwsh", "wsl:<distro>"; "" is the default
-	SSHHost string   `json:"ssh_host,omitempty"`
-	SSHArgs []string `json:"ssh_args,omitempty"`
-	// Source and Term are a pane that streams a machine's terminal: the
-	// source it belongs to and the address to attach to. A pane with a
-	// source is not a shell, and must not come back as one.
-	Source  string        `json:"source,omitempty"`
-	Term    string        `json:"term,omitempty"`
+	Cwd     string        `json:"cwd,omitempty"`
+	Shell   string        `json:"shell,omitempty"` // "pwsh", "wsl:<distro>"; "" is the default
+	SSHHost string        `json:"ssh_host,omitempty"`
+	SSHArgs []string      `json:"ssh_args,omitempty"`
 	Dir     int           `json:"dir,omitempty"`
 	Percent float32       `json:"percent,omitempty"`
 	Ch      [2]*NodeState `json:"ch,omitempty"`
@@ -206,17 +166,9 @@ func SaveWindows(closed []TabState, wss []*Workspace) error {
 	// already packed, and restore flattens everything into one window
 	// anyway.
 	out.Tabs = append(out.Tabs, closed...)
-	seen := map[string]bool{}
 	for _, ws := range wss {
 		if ws == nil {
 			continue
-		}
-		for _, ss := range ws.sourceStates() {
-			if seen[ss.Key] {
-				continue
-			}
-			seen[ss.Key] = true
-			out.Sources = append(out.Sources, ss)
 		}
 		for _, t := range ws.Tabs {
 			// The first window's active tab is the one restore shows.
@@ -225,9 +177,6 @@ func SaveWindows(closed []TabState, wss []*Workspace) error {
 			}
 			out.Tabs = append(out.Tabs, packTab(ws, t))
 		}
-		// Held tabs belong to offline remote sources that did not finish
-		// coming back before quit; keep them so the next launch still has them.
-		out.Tabs = append(out.Tabs, ws.held...)
 	}
 	b, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
@@ -257,42 +206,14 @@ func Load() *WinState {
 	}
 	restoreLog("load %s: %d tabs, active=%d", p, len(s.Tabs), s.Active)
 	for i, t := range s.Tabs {
-		where := "local"
-		if t.HC != nil {
-			where = fmt.Sprintf("client wsl=%q machine=%q via=%q", t.HC.Wsl, t.HC.Machine, t.HC.Via)
-		}
-		restoreLog("  saved %d: %q (%s)", i, t.Rename, where)
+		restoreLog("  saved %d: %q", i, t.Rename)
 	}
 	return &s
 }
 
-// packTab is a tab's saved form. A client tab's panes are the core's
-// terminals, not this window's shells: saving them as cwds would reopen
-// a pile of local shells on restart, so a client keeps the core it was
-// watching instead, and finds the terminals again by dialing it.
-func packTab(ws *Workspace, t *Tab) TabState {
+// packTab is a tab's saved form.
+func packTab(_ *Workspace, t *Tab) TabState {
 	st := TabState{Rename: t.Rename, Named: t.named, Color: t.Color, Pinned: t.Pinned, Space: t.Space}
-	if hu := ws.hcTabState(t); hu != nil {
-		st.HC = &HCTabState{
-			Label:   hu.label,
-			Machine: hu.opts.Machine,
-			Via:     hu.opts.Via,
-			Wsl:     hu.opts.Wsl,
-			Session: hu.opts.Session,
-			Bin:     hu.opts.Bin,
-		}
-		hu.ensureTabs()
-		hu.stash()
-		for _, g := range hu.tabs {
-			grp := HCTabGroup{Name: g.name, Num: g.num}
-			for _, term := range hu.tabTerms(g) {
-				grp.Addrs = append(grp.Addrs, term.Address)
-			}
-			st.HC.Groups = append(st.HC.Groups, grp)
-		}
-		st.HC.Cur, st.HC.Next = hu.cur, hu.nextNum
-		return st
-	}
 	st.Root = packNode(t.Root)
 	return st
 }
@@ -305,14 +226,7 @@ func packNode(n *PaneNode) *NodeState {
 		if ep, ok := n.Leaf.(*editorpane.Pane); ok {
 			return &NodeState{Files: ep.Paths(), Active: ep.ActivePath()}
 		}
-		st := &NodeState{Cwd: n.Leaf.CWD(), Source: n.Source}
-		if n.Source != "" {
-			// A source pane is a stream: the shell it runs here is an
-			// attach client, and saving that as the pane's shell would
-			// reopen it as a local one.
-			st.Term = hcPaneAddr(n.Leaf)
-			return st
-		}
+		st := &NodeState{Cwd: n.Leaf.CWD()}
 		if tp, ok := n.Leaf.(*termview.Pane); ok {
 			st.Shell = tp.Sess.ShellID()
 			st.SSHHost = tp.Sess.SSHHost
@@ -354,42 +268,18 @@ func (w *Workspace) Apply(s *WinState) {
 		}
 		return spaceKey("", localSpaceID)
 	}
-	// The machines come first: a tab of their panes cannot be rebuilt
-	// until there is something to attach to.
-	for _, ss := range s.Sources {
-		if w.srcs.get(ss.Key) == nil {
-			w.restoreSource(ss)
-		}
-	}
 	for _, ts := range s.Tabs {
-		if ts.HC != nil {
-			w.restoreLegacyHC = true
-			continue
-		}
 		if ts.Root == nil {
 			continue
 		}
 		ts.Space = migrateSpace(ts.Space)
-		// A tab whose machine is not up yet waits for it: rebuilding it
-		// now would make local shells of its panes.
-		held := false
-		for _, key := range tabSourceKeys(ts.Root) {
-			if !sourceReady(w.srcs.get(key)) {
-				w.holdTab(ts)
-				held = true
-				break
-			}
-		}
-		if held {
-			continue
-		}
 		root, err := w.rebuild(ts.Root)
 		if err != nil {
 			continue
 		}
 		t := &Tab{Rename: ts.Rename, Color: ts.Color, Pinned: ts.Pinned, Space: ts.Space, Root: root, Focused: firstLeaf(root), bounds: map[*PaneNode]ui.Rect{}}
 		t.Space = w.spaceForTab(t.Space, t)
-		w.wireSpecExit(t, root)
+		w.wireExit(t, root)
 		w.Tabs = append(w.Tabs, t)
 	}
 	if len(w.Tabs) > keep {
@@ -399,12 +289,6 @@ func (w *Workspace) Apply(s *WinState) {
 			}
 		}
 		w.Tabs = w.Tabs[keep:]
-		w.startupTabs = 0
-	} else if len(w.held) > 0 {
-		// The startup tab waits for the tabs still on their way: they
-		// replace it when they arrive, and dropping it now would leave
-		// an empty window in the meantime.
-		w.startupTabs = keep
 	}
 	if s.Cur != "" {
 		cur := migrateSpace(s.Cur)
@@ -412,22 +296,8 @@ func (w *Workspace) Apply(s *WinState) {
 			w.useSpace(cur)
 		}
 	}
-	// The navigator is where a window starts: its spaces drive the strip,
-	// so it comes up open on the outline — unless the person closed it
-	// and the save says so, in which case the strip's own space chip is
-	// the way back. A save from before that choice was recorded opens
-	// the sidebar, which is what "first use" means here.
 	w.explorerOpen = !s.ExplorerSet || s.Explorer
 	w.sideView = sideOutline
-	// A client tab is navigated from the outline and from nowhere else:
-	// restoring one with the sidebar away leaves a window that says
-	// "herdr" and shows nowhere to look.
-	for _, t := range w.Tabs {
-		if w.hcTabState(t) != nil {
-			w.explorerOpen = true
-			break
-		}
-	}
 	restoreLog("apply: %d tabs, active=%d explorer=%v", len(w.Tabs), w.Active, w.explorerOpen)
 	for i, t := range w.Tabs {
 		restoreLog("  tab %d: %q leaves=%d", i, t.Title(), len(t.Leaves()))
@@ -474,24 +344,6 @@ func (w *Workspace) rebuild(n *NodeState) (*PaneNode, error) {
 				return nil, err
 			}
 			return &PaneNode{Leaf: pane}, nil
-		}
-		if n.Source != "" {
-			src := w.srcs.get(n.Source)
-			dial, ok := src.(interface{ Dial() hc.Options })
-			if src == nil || !ok || n.Term == "" {
-				return nil, errEmpty
-			}
-			// A saved pane whose terminal went away while the window
-			// was closed comes back as its place, not as hc's error:
-			// it fills itself with a terminal where it sat.
-			if hs, ok := src.(*herdrSource); ok && hs.Missing(n.Term) {
-				return &PaneNode{Leaf: w.newMissingPane(hs, n.Term, n.Cwd), Source: n.Source}, nil
-			}
-			p, err := hcBridgePane(w, dial.Dial(), n.Term, 0, 0)
-			if err != nil {
-				return nil, err
-			}
-			return &PaneNode{Leaf: p, Source: n.Source}, nil
 		}
 		sh := n.Shell
 		if sh == "" {

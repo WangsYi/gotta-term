@@ -20,7 +20,6 @@ import (
 	"gotta/internal/agentrules"
 	"gotta/internal/editorpane"
 	"gotta/internal/gitcmd"
-	"gotta/internal/hc"
 	"gotta/internal/i18n"
 	"gotta/internal/session"
 	"gotta/internal/sshconfig"
@@ -53,20 +52,10 @@ const (
 // PaneNode is the split tree's node: a leaf (Leaf != nil) or a split of
 // two children with the first taking Percent of the space.
 type PaneNode struct {
-	Leaf PaneContent
-	// Source is where this leaf's stream comes from: "" for a pane the
-	// window runs itself, a source key for one streaming a machine's
-	// terminal. It travels with the leaf so a pane knows where it lives
-	// after it is dragged, and so the outline can say whose it is.
-	Source  string
-	Dir     int
-	Percent float32
-	Ch      [2]*PaneNode
-
-	// healed marks a source pane whose stream was already remade once:
-	// a second death is not a lost link, and must not spawn a third
-	// attach per event.
-	healed   bool
+	Leaf     PaneContent
+	Dir      int
+	Percent  float32
+	Ch       [2]*PaneNode
 	menuOpen bool
 	split    splitState
 	hnd      ui.Handle // the leaf's element, for bounds/focus
@@ -78,14 +67,8 @@ type PaneNode struct {
 // Tab is one tab: a user rename/color over a pane tree.
 type Tab struct {
 	Rename string
-	// Space is the work area the tab belongs to: "local:<id>" for this
-	// machine's own, "<source key>/<space id>" for a herdr machine's.
-	// "" reads as the local default. The strip shows one space's tabs.
-	Space string
-	// HCOpts is the core a client tab came from. It travels with the
-	// tab so another window can dial the same core and adopt the
-	// streams this tab's panes are already running.
-	HCOpts    *hc.Options
+	// Space is the work area the tab belongs to. "" reads as the local default.
+	Space     string
 	Color     string // "", or one of TabColors' IDs
 	Pinned    bool   // pinned tabs shrink to an icon and stay leftmost
 	Root      *PaneNode
@@ -95,12 +78,10 @@ type Tab struct {
 	editFocus bool
 	editBuf   string
 	editOrig  string
-	// named marks a title the user gave: a client tab otherwise names
-	// itself after its mode and machine on every change.
-	named       bool
-	entered     bool                  // tab-bar entrance anim's Jump ran
-	lastZoom    float32               // UI zoom at last width jump
-	bounds      map[*PaneNode]ui.Rect // leaf bounds of the last frame
+	named     bool
+	entered   bool                  // tab-bar entrance anim's Jump ran
+	lastZoom  float32               // UI zoom at last width jump
+	bounds    map[*PaneNode]ui.Rect // leaf bounds of the last frame
 	stripBounds ui.Rect               // tab row's rect, for drag-over hit tests
 }
 
@@ -115,14 +96,9 @@ type Workspace struct {
 	own           []WSpace
 	spMu          sync.Mutex
 	spaceLastTab  map[string]*Tab
-	sourcesClosed bool
-	// restoreSpace is the space a restored window showed when no space
-	// answers to it yet: a machine's space is only known once its
-	// document arrives, so the strip lands there after that read.
-	restoreSpace    string
-	restoreLegacyHC bool
-	Shell           string // new sessions' shell ("" = default), the menu's choice
-	NewPane         NewPaneFunc
+	// Space/restore fields
+	Shell   string // new sessions' shell ("" = default), the menu's choice
+	NewPane NewPaneFunc
 
 	// OnLastTabClosed fires when the last tab closes (Warp closes the
 	// window); OnNewWindow opens another window; OnTearOff gives a tab
@@ -146,10 +122,6 @@ type Workspace struct {
 	setSubbed       bool
 	updateSubbed    bool
 	updateModalOpen bool
-	hcCoreSubMgr    *hc.CoreManager
-	hcCoreUnsub     func()
-	hcCoreModalOpen bool
-	hcCoreUI        hcCoreUIState
 	paletteOpen     bool
 	pal             paletteState
 	// Win is the window holding this workspace; the window-buttons theme
@@ -164,40 +136,8 @@ type Workspace struct {
 	sshAuthAsk *sshAuthAsk
 	sshPool    *sshconn.Pool
 	sshPoolMu  sync.Once
-	herdrAsk   *herdrAsk     // the connect-to-herdr dialog
-	machineAsk *hcMachineAsk // the pick-one-machine dialog
-	connAsk    *hcConnAsk    // the herdr connection editor
-	verAsk     *hcVerAsk     // two hcs, different versions: which one
-	noBinAsk   *hcNoBinAsk   // no hc anywhere: how to install one
-	deployAsk  *hcDeployAsk  // a hop's far machine has no hc: install there
-	// herdr is the server a tab mirrors: one tab holds the whole
-	// session, the navigator on top of its panes switching around it.
-	herdr *herdrUI
-	// hcs holds each client tab's view of its core: the terminals, the
-	// panes streaming them, and where the user is. A window may hold
-	// more than one — a pane dragged in from another window brings its
-	// own client along.
-	hcs map[*Tab]*hcUI
-	// srcs are where tabs can come from, behind the Source interface: a
-	// herdr machine's spaces, and anything else added later. The window
-	// owns tabs; a source only says what there is to open.
-	srcs sources
-	// srcErr is the last failure opening from a source: a space that
-	// could not be read, a machine that is not there. It is shown in the
-	// sources list itself, where the action was taken.
-	srcErr string
-	// notice is a transient line for the window as a whole — a pane
-	// closed while its program kept running, a split that landed. It
-	// fades on its own; srcErr is the lasting one.
-	notice   string
-	noticeAt time.Time
-	// held are the restored tabs waiting for a machine to come back:
-	// their panes are streams, and a stream with no connection would be
-	// rebuilt as a local shell.
-	held []TabState
-	// startupTabs is how many tabs a fresh window opened before a
-	// restore: they go once a held tab arrives in their place.
-	startupTabs    int
+	notice     string
+	noticeAt   time.Time
 	closeConfirmed bool
 	// detached holds editor panes popped out into windows of their own.
 	detached []*detached
@@ -262,7 +202,6 @@ type Workspace struct {
 	// OSC 7501 status has no msg/title (and whose window title stays pinned
 	// to its first prompt) still reflects the task it is working on now.
 	paneTask     map[*PaneNode]string
-	hcTask       map[string]string
 	muxStates    map[*PaneNode]*muxState
 	muxCollapsed map[*PaneNode]bool
 	muxMiss      map[*PaneNode]time.Time
@@ -313,29 +252,13 @@ func (w *Workspace) Adopt(t *Tab) {
 	for _, n := range t.Leaves() {
 		w.wireLeaf(t, n)
 	}
-	// A herdr pane brought its machine with it: this window dials the
-	// same core, so a pane dragged here keeps healing the way the one
-	// it left did.
-	if t.HCOpts != nil {
-		w.hcAdopt(t, *t.HCOpts)
-	}
 	w.Activate(len(w.Tabs) - 1)
 }
 
 // wireLeaf points a leaf's hooks at this workspace — for panes that
-// arrive from another window (Adopt) or move between tabs (a drag). A
-// pane of a machine is not one this window runs: its exit asks the
-// machine, the way a source pane's always does.
+// arrive from another window (Adopt) or move between tabs (a drag).
 func (w *Workspace) wireLeaf(t *Tab, n *PaneNode) {
 	if n == nil || n.Leaf == nil {
-		return
-	}
-	if mp, ok := n.Leaf.(*missingPane); ok {
-		mp.tab, mp.node = t, n
-		return
-	}
-	if n.Source != "" {
-		w.watchSourcePane(t, n, n.Leaf)
 		return
 	}
 	switch p := n.Leaf.(type) {
@@ -376,19 +299,6 @@ func (w *Workspace) AddTabShell(sh, dir string) error {
 
 // addTabLike opens a tab in the focused pane's context within the current space.
 func (w *Workspace) addTabLike(n *PaneNode) error {
-	if n != nil && n.Source != "" {
-		cwd := ""
-		if n.Leaf != nil {
-			cwd = n.Leaf.CWD()
-		}
-		if hs, ok := w.srcs.get(n.Source).(*herdrSource); ok {
-			if c := termCWD(hs.Terminal(hcPaneAddr(n.Leaf))); c != "" {
-				cwd = c
-			}
-		}
-		w.newHerdrTabInCurrentSpace(n.Source, cwd)
-		return nil
-	}
 	if tp, ok := leafTerm(n); ok && tp.Sess.SSHHost != "" {
 		p, err := w.makeSSHPane(tp.Sess.SSHHost, tp.Sess.SSHArgs)
 		if err != nil {
@@ -713,15 +623,21 @@ func (w *Workspace) paneMenuFor(p PaneContent, m *ui.Menu) {
 	}
 	if n != nil {
 		t.Focused = n
-		// A client tab's menu acts on the selection rather than on the
-		// tree's focus: point both at the pane that was clicked.
-		if hu := w.hcs[t]; hu != nil {
-			if addr := hu.ids[p]; addr != "" {
-				hu.sel = addr
-			}
-		}
 	}
 	w.blankPaneMenu(m)
+}
+
+// nodeOfPane finds the leaf holding p in t's split tree.
+func nodeOfPane(t *Tab, p PaneContent) *PaneNode {
+	if t == nil || p == nil {
+		return nil
+	}
+	for _, n := range t.Leaves() {
+		if n.Leaf == p {
+			return n
+		}
+	}
+	return nil
 }
 
 // tabOfPane finds the tab and leaf holding a pane.
@@ -734,11 +650,9 @@ func (w *Workspace) tabOfPane(p PaneContent) (*Tab, *PaneNode) {
 	return nil, nil
 }
 
-// focusPaneOf moves the keyboard to the pane holding p, and — in a
-// herdr client tab — the selection to that pane's terminal, so the tree
-// and the chips follow the click. It deliberately does not repaint: the
-// press that got here may be the start of a selection drag, and a
-// rebuild now would end it where it began. The release repaints.
+// focusPaneOf moves the keyboard to the pane holding p. It deliberately
+// does not repaint: the press that got here may be the start of a
+// selection drag, and a rebuild now would end it where it began.
 func (w *Workspace) focusPaneOf(p PaneContent) {
 	t := w.ActiveTab()
 	if t == nil || p == nil {
@@ -749,11 +663,6 @@ func (w *Workspace) focusPaneOf(p PaneContent) {
 			continue
 		}
 		t.Focused = n
-		if hu := w.hcTabState(t); hu != nil {
-			if addr := hu.ids[p]; addr != "" {
-				hu.sel = addr
-			}
-		}
 		return
 	}
 }
@@ -785,29 +694,12 @@ func (w *Workspace) blankPaneMenu(m *ui.Menu) {
 	if t == nil {
 		return
 	}
-	// An editor pane is always local to this window — offer its detach
-	// and close actions even when it lives inside an hc or herdr tab.
 	if n := t.Focused; n != nil {
 		if ep, ok := n.Leaf.(*editorpane.Pane); ok {
 			w.editorPaneMenu(m, t, n, ep)
 			return
 		}
 	}
-	// A tab that mirrors a herdr server has server panes in it: its
-	// splits and closes belong to the server, not to this window.
-	if hu := w.herdrTabState(t); hu != nil {
-		w.herdrPaneMenu(m, hu)
-		return
-	}
-	// A client tab's panes are streams of the core's terminals: the same
-	// menu, but every item asks the core.
-	if hu := w.hcTabState(t); hu != nil {
-		w.hcPaneMenu(m, hu)
-		return
-	}
-	// The section's rule is the caller's: the menus that have items of
-	// their own above put one there, and the pane controls (⋯) start
-	// with the splits rather than with a line across nothing.
 	w.localPaneSplitItems(m, t)
 	w.splitEnvMenu(m, t, t.Focused)
 	if tp := w.focusedTerm(); tp != nil {
@@ -824,14 +716,6 @@ func (w *Workspace) blankPaneMenu(m *ui.Menu) {
 	m.Separator()
 	if m.Item(i18n.T("terminal.menu.close_pane")).Chosen() {
 		w.closePaneAction(t)
-	}
-	// A pane streaming a machine keeps its program when it closes: that
-	// is what a core is for. Ending the program is a separate, named
-	// command, because it is the one that loses work.
-	if n := t.Focused; n != nil && n.Source != "" {
-		if m.Item(i18n.T("gotta.outline.end_terminal")).Chosen() {
-			w.endSourcePane(t, n)
-		}
 	}
 }
 
@@ -850,22 +734,11 @@ func (w *Workspace) localPaneSplitItems(m *ui.Menu, t *Tab) {
 	}
 }
 
-// editorPaneMenu builds the pane menu for a local code/diff editor leaf
-// (whether in a local tab or split alongside an hc/herdr terminal).
+// editorPaneMenu builds the pane menu for a local code/diff editor leaf.
 func (w *Workspace) editorPaneMenu(m *ui.Menu, t *Tab, n *PaneNode, ep *editorpane.Pane) {
-	if hu := w.hcTabState(t); hu != nil {
-		if m.Item(i18n.T("terminal.menu.split_pane_right")).Chosen() {
-			w.hcSplit(hu, DirH)
-		}
-		if m.Item(i18n.T("terminal.menu.split_pane_down")).Chosen() {
-			w.hcSplit(hu, DirV)
-		}
-		m.Separator()
-	} else if w.herdrTabState(t) == nil {
-		w.localPaneSplitItems(m, t)
-		w.splitEnvMenu(m, t, n)
-		m.Separator()
-	}
+	w.localPaneSplitItems(m, t)
+	w.splitEnvMenu(m, t, n)
+	m.Separator()
 	if m.Item(i18n.T("gotta.editor.move_to_window")).Chosen() {
 		w.DetachEditor(ep)
 	}
@@ -909,6 +782,11 @@ func (w *Workspace) forgetSpaceTab(t *Tab) {
 			delete(w.spaceLastTab, k)
 		}
 	}
+}
+
+// indexOfTab returns t's index in ts, or -1.
+func indexOfTab(ts []*Tab, t *Tab) int {
+	return indexOf(ts, t)
 }
 
 // Activate brings tab i to the front (clamped). The strip shows one
@@ -968,24 +846,10 @@ func (w *Workspace) ActivateLast() {
 	}
 }
 
-// CloseSources hangs up the window's machines, once, when the window
-// closes. The terminals stay on the core — a core outlives the clients
-// that watch it — but the bridge processes are this window's, and none
-// of them should outlive it.
+// CloseSources closes pooled SSH clients when the window closes.
 func (w *Workspace) CloseSources() {
-	w.sourcesClosed = true
-	w.srcs.closeAll()
 	if w.sshPool != nil {
 		w.sshPool.CloseAll()
-	}
-	for t, hu := range w.hcs {
-		delete(w.hcs, t)
-		if sub, ok := hu.sub.(*hc.Subscription); ok && sub != nil {
-			_ = sub.Close()
-		}
-		if hu.c != nil {
-			_ = hu.c.Close()
-		}
 	}
 }
 
@@ -1010,25 +874,7 @@ func (w *Workspace) CloseTab(i int) {
 		l.Leaf.Close()
 	}
 	defer w.pruneSSHClients()
-	// The pane processes go here; the machine's terminals go with them.
-	// Closing a tab of a machine's space is a real close while the app
-	// runs — the terminals end and the document forgets the tab — and
-	// only program exit, which shuts panes without closing tabs, leaves
-	// the machine's state alone.
-	delete(w.hcs, t)
-	// A closed server tab drops its mirror: nothing left to navigate,
-	// and the next refresh must not write into a tab that is gone.
-	if w.herdr != nil && w.herdr.on == t {
-		if w.herdr.stop != nil {
-			go w.herdr.stop() // the live stream must not outlive its tab
-		}
-		w.herdr = nil
-	}
 	w.Tabs = append(w.Tabs[:i], w.Tabs[i+1:]...)
-	// The tab has left the strip, so the panes it held are the last
-	// this window streams: their terminals end, the document forgets
-	// the tab. (Torn-off tabs leave by removeTab, not here.)
-	w.closeSourceTab(t)
 	sp := w.tabSpace(t)
 	switch {
 	case len(w.Tabs) == 0:
@@ -1079,7 +925,7 @@ func (w *Workspace) shouldCloseOnEmpty(closedSpace string) bool {
 	if closedSpace != "" && closedSpace != spaceKey("", localSpaceID) {
 		return false
 	}
-	return len(w.allSpaces()) <= 1 && len(w.herdrSources()) == 0
+	return len(w.allSpaces()) <= 1
 }
 
 // CloseOtherTabs closes every tab of i's space but i: the strip shows
@@ -1157,7 +1003,7 @@ func (w *Workspace) ReopenClosedSession() {
 		}
 	}
 	t := &Tab{Rename: ts.Rename, Color: ts.Color, Space: sp, Root: root, Focused: firstLeaf(root), bounds: map[*PaneNode]ui.Rect{}}
-	w.wireSpecExit(t, root)
+	w.wireExit(t, root)
 	w.Tabs = append(w.Tabs, t)
 	if ts.Pinned {
 		w.PinTab(len(w.Tabs) - 1)
@@ -1337,12 +1183,6 @@ func (w *Workspace) focusCaptured() bool {
 		(w.ask != nil && w.ask.open) ||
 		(w.sshAsk != nil && w.sshAsk.open) ||
 		(w.sshAuthAsk != nil && w.sshAuthAsk.open) ||
-		(w.herdrAsk != nil && w.herdrAsk.open) ||
-		(w.machineAsk != nil && w.machineAsk.open) ||
-		(w.connAsk != nil && w.connAsk.open) ||
-		(w.verAsk != nil && w.verAsk.open) ||
-		(w.noBinAsk != nil && w.noBinAsk.open) ||
-		(w.deployAsk != nil && w.deployAsk.open) ||
 		(w.askText != nil && w.askText.open)
 }
 
@@ -1365,12 +1205,9 @@ func (w *Workspace) editTabName(t *Tab) {
 	}
 	t.editing = true
 	t.editFocus = true
-	switch {
-	case w.hcTabState(t) != nil && !t.named:
-		t.editBuf = ""
-	case t.Rename != "":
+	if t.Rename != "" {
 		t.editBuf = t.Rename
-	default:
+	} else {
 		t.editBuf = t.Title()
 	}
 	t.editOrig = t.editBuf
@@ -1391,11 +1228,6 @@ func (w *Workspace) commitTabName(t *Tab) {
 	v := strings.TrimSpace(t.editBuf)
 	t.Rename = v
 	t.named = v != ""
-	if v == "" {
-		if hu := w.hcTabState(t); hu != nil {
-			t.Rename = hu.title()
-		}
-	}
 	w.changed()
 }
 
@@ -1417,9 +1249,6 @@ func (w *Workspace) resetTabName(t *Tab) {
 		return
 	}
 	t.Rename, t.named = "", false
-	if hu := w.hcTabState(t); hu != nil {
-		t.Rename = hu.title()
-	}
 	w.changed()
 }
 
@@ -1437,34 +1266,18 @@ func (t *Tab) FocusedCWD() string {
 // pane into the same shell at its working directory, anything else
 // into the default shell. The new pane gets focus.
 //
-// A split whose tab is not this window's to split is decided here, at
-// the one door every split goes through — a shortcut, a context menu,
-// the pane bar. A herdr client tab splits by asking the core for
-// another terminal and hanging its stream in a new pane: the pane is
-// ours, what runs in it is the core's. A tab mirroring a herdr server
-// splits on the server instead. Deciding here is what keeps a menu
-// from opening a local shell inside such a tab.
+// splitPane splits the focused pane of t if t is non-nil.
+func (w *Workspace) splitPane(t *Tab, dir int, second bool) {
+	if t == nil {
+		return
+	}
+	_ = t.Split(w, dir, second)
+}
+
+// Split opens a new pane in t alongside t.Focused.
 func (t *Tab) Split(w *Workspace, dir int, second bool) error {
-	if hu := w.hcTabState(t); hu != nil {
-		w.hcSplit(hu, dir)
-		return nil
-	}
-	if hu := w.herdrTabState(t); hu != nil {
-		side := "right"
-		if dir == DirV {
-			side = "down"
-		}
-		w.herdrSplitPane(hu.focusedPaneID(w), side)
-		return nil
-	}
 	if t.Focused == nil || t.Focused.Leaf == nil {
 		return nil
-	}
-	// A pane of a machine splits into another terminal on that machine,
-	// not into a local shell: a tab holding one machine's panes is what
-	// the split is inside of.
-	if t.Focused.Source != "" {
-		return w.splitSourcePane(t, dir, second)
 	}
 	var pane PaneContent
 	var err error
@@ -1477,24 +1290,16 @@ func (t *Tab) Split(w *Workspace, dir int, second bool) error {
 				sh = id
 			}
 		}
-		// A split pane is wired like any other: without the hooks it
-		// answers no right-click and its menu has no pane items.
 		pane, err = w.newPaneIn(sh, t.FocusedCWD())
 	}
 	if err != nil {
 		return err
 	}
 	newLeaf := &PaneNode{Leaf: pane}
-	// The old leaf keeps what it was: its name and, above all, where its
-	// stream comes from — a split of a machine's pane is still that
-	// machine's pane.
 	old := *t.Focused
 	old.hnd = ui.Handle{}
 	old.dragH = ui.Handle{}
 	old.confKey = ""
-	if mp, ok := old.Leaf.(*missingPane); ok {
-		mp.node = &old
-	}
 	*t.Focused = PaneNode{Dir: dir, Percent: 50}
 	if second {
 		t.Focused.Ch[0] = &old
@@ -1545,9 +1350,6 @@ func (t *Tab) ClosePane(w *Workspace, n *PaneNode) {
 			t.Focused = parent
 		}
 	}
-	if n.Source != "" {
-		w.releaseSourceLeaf(n)
-	}
 	t.Maxed = false
 	w.changed()
 }
@@ -1577,9 +1379,6 @@ func (t *Tab) MovePaneTo(w *Workspace, src, target *PaneNode, dir int, second bo
 	mine.hnd = ui.Handle{}
 	mine.dragH = ui.Handle{}
 	mine.confKey = ""
-	if mp, ok := mine.Leaf.(*missingPane); ok {
-		mp.node = &mine
-	}
 	*target = PaneNode{Dir: dir, Percent: 50}
 	if second {
 		target.Ch[0], target.Ch[1] = &mine, src

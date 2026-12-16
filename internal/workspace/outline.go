@@ -9,7 +9,6 @@ import (
 
 	"gotta/internal/agentrules"
 	"gotta/internal/fonts"
-	"gotta/internal/hc"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
 	"gotta/internal/termview"
@@ -180,22 +179,12 @@ func (w *Workspace) outlineFilter(c *ui.Context, u *ui.Theme) {
 // first, then whatever failed last.
 func (w *Workspace) outlineFooter(c *ui.Context, u *ui.Theme) {
 	line, col := "", u.TextMuted
-	hu := w.hcShown()
 	switch {
 	case w.notice != "" && time.Since(w.noticeAt) < 12*time.Second:
-		// News from the window itself: a pane closed while its program
-		// kept running, a split that landed.
 		line = w.notice
 		c.After(500 * time.Millisecond)
-	case hu != nil && hu.notice != "" && time.Since(hu.noticeAt) < 12*time.Second:
-		line, col = hu.notice, ui.Hex("#e05561")
-		c.After(500 * time.Millisecond) // the notice fades on a timer
 	case w.muxStatus != "":
 		line, col = w.muxStatus, ui.Hex("#e5c07b")
-	case hu != nil && hu.err != "":
-		line, col = hu.err, ui.Hex("#e05561")
-	case hu != nil && hu.offline:
-		line, col = i18n.T("gotta.outline.core_lost"), ui.Hex("#e05561")
 	}
 	if line == "" {
 		return
@@ -273,24 +262,6 @@ func (w *Workspace) outlineHint(c *ui.Context, u *ui.Theme, text string) {
 // offers, so the outline is not a read-only view of the window. A client
 // tab adds the two that only exist in its mode.
 func (w *Workspace) outlineTabMenu(m *ui.Menu, i int, t *Tab) {
-	if hu := w.hcTabState(t); hu != nil {
-		if m.Item(i18n.T("gotta.outline.new_terminal")).Chosen() {
-			w.Activate(i)
-			w.hcNewTab(hu)
-		}
-		if m.Item(i18n.T("gotta.outline.run_command")).Chosen() {
-			w.Activate(i)
-			w.hcAsk(func(line string) hc.RunParams {
-				p := hu.runBase()
-				p.Line = line
-				return p
-			})
-		}
-		if m.Item(i18n.T("gotta.outline.reconnect")).Chosen() {
-			w.hcReconnect(hu)
-		}
-		m.Separator()
-	}
 	if m.Item(i18n.T("gotta.outline.rename")).Chosen() {
 		w.editTabName(t)
 	}
@@ -321,7 +292,6 @@ func (w *Workspace) outlineTabMenu(m *ui.Menu, i int, t *Tab) {
 // focus chain in the pane's context — off the UI thread. A failure
 // lands on the outline's status line rather than dying silently.
 func (w *Workspace) muxJump(c *ui.Context, ti int, t *Tab, n *PaneNode, st *muxState, ch muxChild) {
-	w.restoreSpace = ""
 	w.Activate(ti)
 	t.Focused = n
 	n.hnd.Focus(c)
@@ -342,17 +312,6 @@ func (w *Workspace) muxJump(c *ui.Context, ti int, t *Tab, n *PaneNode, st *muxS
 		}
 		for _, argv := range cmds {
 			if _, err := muxExec(tp, argv); err != nil {
-				fail(err)
-				return
-			}
-		}
-		// A herdr pane/agent jump clicks where the TUI drew it (a real
-		// click is the multiplexer's own focus path); the directional
-		// walk stays as fallback for layouts that swallow the click.
-		if st.Kind == "herdr" && (ch.Kind == "pane" || ch.Kind == "agent") {
-			muxHerdrPaneClick(tp, ch)
-			time.Sleep(150 * time.Millisecond)
-			if err := muxHerdrPaneWalk(tp, ch); err != nil {
 				fail(err)
 				return
 			}
@@ -419,74 +378,22 @@ func (w *Workspace) maybeMuxPoll() {
 			if n == nil {
 				continue
 			}
-			srcKey, term := w.navTermWithSource(t, n)
 			tp, ok := n.Leaf.(*termview.Pane)
 			if !ok {
 				continue
 			}
-			// Every pane is read for its screen, alt screen or not: an
-			// agent's TUI takes the alt screen, so the panes worth asking
-			// about most are the ones a multiplexer probe skips. A screen
-			// costs no exec even on a WSL distro or an ssh host — the
-			// bytes are already here, streamed down the link.
 			screened = append(screened, n)
-			if term != nil {
-				h := panePollHint{
-					srcKey:    srcKey,
-					addr:      term.Address,
-					termTitle: term.Title,
-				}
-				if term.StatusWord() == "" && navCoreOwnsPane(term) {
-					h.skipScreen = true
-				} else if name, state, _, ok := reportedAgent(term); ok {
-					h.reported = true
-					h.agent = name
-					h.state = state
-					h.needsTask = term.StatusMsg() == "" && term.StatusTitle() == ""
-				}
-				paneHints[n] = h
-			}
-			// The pane must actually be inside the mux TUI — a
-			// lingering client process, a server on the host, or a
-			// mux attached in another terminal is not the pane's
-			// state to show. Attached TUIs hold the alt screen;
-			// anything at a plain prompt cannot be one.
 			if !tp.Sess.Alt() {
 				delete(w.muxStates, n)
 				continue
 			}
-			// A miss costs up to four execs on SSH links —
-			// back off misses for 30s, hits stay at 4s.
 			if miss, ok := w.muxMiss[n]; ok && time.Since(miss) < 30*time.Second {
 				continue
 			}
 			leaves = append(leaves, n)
 		}
 	}
-	var hcTargets []hcTaskTarget
-	for _, src := range w.srcs.all() {
-		hs, ok := src.(*herdrSource)
-		if !ok || hs.sub == nil {
-			continue
-		}
-		for _, term := range hs.terms() {
-			if term.State != "live" || (term.Status == nil && !term.Reported) {
-				continue
-			}
-			name, state, _, ok := reportedAgent(&term)
-			if !ok || term.StatusMsg() != "" || term.StatusTitle() != "" {
-				continue
-			}
-			hcTargets = append(hcTargets, hcTaskTarget{
-				src:    hs,
-				srcKey: hs.Key(),
-				addr:   term.Address,
-				agent:  name,
-				state:  state,
-			})
-		}
-	}
-	if len(leaves) == 0 && len(screened) == 0 && len(hcTargets) == 0 {
+	if len(leaves) == 0 && len(screened) == 0 {
 		return
 	}
 	w.muxPollAt = time.Now()
@@ -509,39 +416,12 @@ func (w *Workspace) maybeMuxPoll() {
 				st.Fetched = time.Now()
 				next[n] = st
 			} else if prefer[n] != "" && present[prefer[n]] {
-				// A transient miss (ssh timeout, api hiccup) must not
-				// flick the sub-tree off — the client still runs.
 				stale = append(stale, n)
 			} else {
 				misses = append(misses, n)
 			}
 		}
-		for n, st := range next {
-			if st != nil && st.Kind == "herdr" {
-				h := paneHints[n]
-				h.skipScreen = true
-				paneHints[n] = h
-			}
-		}
-		for _, n := range stale {
-			if prefer[n] == "herdr" {
-				h := paneHints[n]
-				h.skipScreen = true
-				paneHints[n] = h
-			}
-		}
-		agents, told, tasks, hcTasks, covered := collectPaneAgentInfo(screened, paneHints)
-		for _, cand := range hcTargets {
-			k := hcTaskKey(cand.srcKey, cand.addr)
-			if covered[k] {
-				continue
-			}
-			if txt := cand.src.readScreen(cand.addr); txt != "" {
-				if task := extractAgentTask(txt, txt, cand.agent, cand.state); task != "" {
-					hcTasks[k] = task
-				}
-			}
-		}
+		agents, told, tasks := collectPaneAgentInfo(screened, paneHints)
 		w.post(func() {
 			// Queried panes take their fresh result (or none); panes
 			// skipped by the miss backoff keep their last state.
@@ -604,7 +484,6 @@ func (w *Workspace) maybeMuxPoll() {
 			// itself, above anything the rules infer from its screen.
 			w.keepTold(screened, told)
 			w.paneTask = tasks
-			w.hcTask = hcTasks
 			// A pane that left the window leaves the answer with it.
 			for n := range w.paneRule {
 				if !slices.Contains(screened, n) {

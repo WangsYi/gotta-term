@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"gotta/internal/agentrules"
-	"gotta/internal/hc"
 	"gotta/internal/session"
 	"gotta/internal/termview"
 )
@@ -143,30 +142,5 @@ func TestWhatTheProgramTookBackLeavesTheRow(t *testing.T) {
 	w.keepTold(nil, nil)
 	if _, ok := w.paneTold[leaf]; ok {
 		t.Fatal("a pane gone from the window kept its report")
-	}
-}
-
-// A client pane whose core carries a state but names nobody — the shape an
-// older core leaves — still has its program's own words, which the same
-// bytes gave this terminal as gave the core. The row keeps the agent rather
-// than falling back to "shell".
-func TestAClientPaneWhoseCoreNamedNobodyStillHeardItsProgram(t *testing.T) {
-	testStore(t)
-	w := newWS(t)
-	src := newHerdrSource(hc.Options{Machine: ""}, nil, &fakeHC{terms: []hc.Terminal{{
-		Address: "t9", State: "live", Reported: true,
-		Status:     &hc.Status{State: "working"},
-		Foreground: &hc.Foreground{Name: "pwsh.exe"}}}})
-	w.srcs.add(src)
-	leaf := &PaneNode{
-		Leaf:   &termview.Pane{Sess: &session.Session{}, HCTerminal: "t9"},
-		Source: src.Key()}
-	tab := &Tab{Root: leaf, Focused: leaf}
-	w.Tabs = append(w.Tabs, tab)
-	w.paneTold = map[*PaneNode]session.ProgramStatus{leaf: {State: "blocked", App: "codex", Msg: "approve?"}}
-
-	a := w.navAgentFor(tab, leaf)
-	if a == nil || a.name != "codex" || a.state != "blocked" || a.msg != "approve?" {
-		t.Fatalf("a core that dropped the name took the agent's own words with it: %+v", a)
 	}
 }

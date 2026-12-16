@@ -43,7 +43,6 @@ var settingToggles = []settingToggle{
 	{"Explorer file sizes", "editor project explorer file sizes", func(v *settings.Values) bool { return v.EditorShowFileSizes }, func(v *settings.Values, b bool) { v.EditorShowFileSizes = b }},
 	{"Editor soft wrap", "editor code soft wrap", func(v *settings.Values) bool { return v.EditorSoftWrap }, func(v *settings.Values, b bool) { v.EditorSoftWrap = b }},
 	{"Editor line numbers", "editor code line numbers gutter", func(v *settings.Values) bool { return v.EditorLineNumbers }, func(v *settings.Values, b bool) { v.EditorLineNumbers = b }},
-	{"Multiplexer integration (herdr)", "features mux herdr outline", func(v *settings.Values) bool { return v.MuxHerdr }, func(v *settings.Values, b bool) { v.MuxHerdr = b }},
 	{"Multiplexer integration (tmux)", "features mux tmux outline", func(v *settings.Values) bool { return v.MuxTmux }, func(v *settings.Values, b bool) { v.MuxTmux = b }},
 	{"Multiplexer integration (zellij)", "features mux zellij outline", func(v *settings.Values) bool { return v.MuxZellij }, func(v *settings.Values, b bool) { v.MuxZellij = b }},
 }
@@ -632,15 +631,9 @@ func (s *SettingsPane) featuresWidgets(v settings.Values) []widget {
 			s.toggleRow(c, i18n.T("settings.features.copy_on_select"), &v, func(vv *settings.Values, b bool) { vv.CopyOnSelect = b }, v.CopyOnSelect)
 			s.toggleRow(c, i18n.T("settings.features.bell.audible"), &v, func(vv *settings.Values, b bool) { vv.AudibleBell = b }, v.AudibleBell)
 		}},
-		{terms: "features multiplexer mux herdr tmux zellij outline 多路复用", header: i18n.T("gotta.features.category.mux"), render: func(c *ui.Context) {
-			s.toggleRow(c, i18n.T("gotta.features.mux_herdr"), &v, func(vv *settings.Values, b bool) { vv.MuxHerdr = b }, v.MuxHerdr)
+		{terms: "features multiplexer mux tmux zellij outline 多路复用", header: i18n.T("gotta.features.category.mux"), render: func(c *ui.Context) {
 			s.toggleRow(c, i18n.T("gotta.features.mux_tmux"), &v, func(vv *settings.Values, b bool) { vv.MuxTmux = b }, v.MuxTmux)
 			s.toggleRow(c, i18n.T("gotta.features.mux_zellij"), &v, func(vv *settings.Values, b bool) { vv.MuxZellij = b }, v.MuxZellij)
-		}},
-		{terms: "features herdr core hc path binary env system managed download update 核心 路径 环境变量 下载 更新", header: i18n.T("gotta.hc.core_title"), render: func(c *ui.Context) {
-			if s.W != nil {
-				s.W.hcCoreSection(c, "settings")
-			}
 		}},
 	}
 }
@@ -682,7 +675,7 @@ func (s *SettingsPane) keysWidget(v settings.Values) widget {
 			for _, g := range keymap.Groups {
 				var rows []keymap.Binding
 				for _, b := range keymap.Defaults {
-					if b.Group != g || !actionEnabled(b.Action) {
+					if b.Group != g {
 						continue
 					}
 					if q != "" && !strings.Contains(strings.ToLower(b.Desc+" "+b.Action), q) {
@@ -880,7 +873,6 @@ func (s *SettingsPane) aboutWidget(v settings.Values) widget {
 				"  • Ghostty — libghostty-vt terminal emulation (MIT license)",
 				"  • Lucide — UI icon set (ISC license)",
 				"  • Simple Icons — file-type brand icons (CC0)",
-				"  • herdr — agent detection rules (herdr.dev)",
 			} {
 				ui.Text(c, line).FontSize(fonts.Scale(fonts.SizeBody)).Padding(2, 0)
 			}

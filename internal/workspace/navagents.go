@@ -27,7 +27,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 	"gotta/internal/fonts"
-	"gotta/internal/hc"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
 	"gotta/internal/termview"
@@ -43,13 +42,6 @@ var navAgentsHead = ui.Transparent
 
 // navAgentEntry is one line of the list.
 type navAgentEntry struct {
-	// A reported agent is a core's terminal: src and term are set, and
-	// clicking brings that terminal's pane up.
-	src  *herdrSource
-	term hc.Terminal
-	// An agent read off a screen belongs to a pane in this window: ti and
-	// node are set, and clicking focuses it the way a tree row does. For an
-	// agent inside a herdr multiplexer pane, mux and muxChild jump directly.
 	ti       int
 	node     *PaneNode
 	tab      *Tab
@@ -58,18 +50,10 @@ type navAgentEntry struct {
 
 	name  string
 	state string
-	// msg is the line under the name: what the agent says it is doing.
-	// The core's own note wins; failing that the agent's own title, which
-	// is where many put the task — dropping it left the row a dot, a name
-	// and a colour and nothing to read.
-	msg string
-	// where is the machine the agent sits on — a core's name for a
-	// reported row, the pane's host for one read off a screen. Without it
-	// two agents with one name are one list of duplicates.
+	msg   string
 	where string
 	// screen marks a row whose agent and state came from reading the
-	// pane's own screen with herdr's rules, rather than from a core that
-	// was told by the program.
+	// pane's own screen with agentrules, rather than from OSC 7501.
 	screen bool
 }
 
@@ -90,44 +74,10 @@ func navAgentRank(e navAgentEntry) int {
 	return 4
 }
 
-// navAgentEntries collects both kinds and puts them in watching order.
+// navAgentEntries collects active pane agents and puts them in watching order.
 func (w *Workspace) navAgentEntries() []navAgentEntry {
 	q := w.outlineQ()
 	var rows []navAgentEntry
-	// The core's terminals: everything live that has something to say. A
-	// shell with nothing to report is not an agent — the list is for
-	// programs that carry a status, so a plain prompt with a foreground
-	// name never shows up here.
-	for _, src := range w.srcs.all() {
-		hs, ok := src.(*herdrSource)
-		if !ok || hs.sub == nil {
-			continue
-		}
-		for _, term := range hs.terms() {
-			if term.State != "live" || (term.Status == nil && !term.Reported) {
-				continue
-			}
-			// The same rule the tree row reads: a shell with a command in it
-			// is not an agent, and the list must not disagree with the row
-			// above it. reportedAgentWithTask resolves Status.Msg, Status.Title,
-			// live screen activity/prompt, Kind, term.Title, Name and Progress.
-			name, state, detail, ok := reportedAgentWithTask(&term, w.hcTask[hcTaskKey(hs.Key(), term.Address)])
-			if !ok {
-				continue
-			}
-			if !outlineHit(q, term.DisplayName(), term.Address, name, state, hs.Name(), detail) {
-				continue
-			}
-			rows = append(rows, navAgentEntry{
-				src: hs, term: term, name: name,
-				state: state, msg: detail,
-				where: hs.Name(),
-			})
-		}
-	}
-	// The window's own panes, minus the ones the core already spoke for:
-	// a client tab's terminal is listed above, and listing it twice would
-	// make the same agent two rows with two different truths.
 	for ti, t := range w.Tabs {
 		if t == nil {
 			continue
@@ -136,32 +86,7 @@ func (w *Workspace) navAgentEntries() []navAgentEntry {
 			if n == nil {
 				continue
 			}
-			if _, term := w.navTermWithSource(t, n); navCoreOwnsPane(term) {
-				// The core owns this pane's state (reported or cleared/ended):
-				// Loop 1 above lists it if an agent is active; never fall
-				// through to stale local OSC 7501/screen guesses or local host.
-				continue
-			}
 			where := w.navPaneWhere(t, n)
-			if st := w.muxStates[n]; st != nil && st.Kind == "herdr" {
-				for _, ch := range st.Children {
-					if (ch.Kind != "agent" && ch.Agent == "") || ch.State == "" {
-						continue
-					}
-					name := muxAgentDisplayName(ch)
-					if name == "" || !outlineHit(q, name, ch.State, ch.Msg, ch.Label, where) {
-						continue
-					}
-					chCopy := ch
-					rows = append(rows, navAgentEntry{
-						ti: ti, node: n, tab: t,
-						mux: st, muxChild: &chCopy,
-						name: name, state: ch.State, msg: ch.Msg,
-						where: where,
-					})
-				}
-				continue
-			}
 			a := w.navAgentFor(t, n)
 			if a == nil || a.name == "" || !outlineHit(q, a.name, a.state, a.msg, where) {
 				continue
@@ -169,9 +94,6 @@ func (w *Workspace) navAgentEntries() []navAgentEntry {
 			rows = append(rows, navAgentEntry{
 				ti: ti, node: n, tab: t,
 				name: a.name, state: a.state, msg: a.msg,
-				// A pane row that the program itself spoke is told, not
-				// read: it belongs with the core's rows in the list, above
-				// the ones this app recognised from pixels.
 				screen: !a.told,
 				where:  where,
 			})
@@ -199,30 +121,16 @@ func navAgentLess(a, b navAgentEntry) bool {
 	return a.where < b.where // two agents, one name: a stable order
 }
 
-// navPaneWhere returns the machine a pane runs on, preferring any owning
-// herdr source (whose bridge pane runs local `hc attach` even when the core
-// itself lives over SSH) before inspecting the pane's local session.
+// navPaneWhere returns the machine or context a pane runs in.
 func (w *Workspace) navPaneWhere(t *Tab, n *PaneNode) string {
-	if n != nil && n.Source != "" {
-		if src := w.srcs.get(n.Source); src != nil {
-			if name := src.Name(); name != "" {
-				return name
-			}
-		}
-	}
-	if srcKey, _ := w.navTermWithSource(t, n); srcKey != "" {
-		if src := w.srcs.get(srcKey); src != nil {
-			if name := src.Name(); name != "" {
-				return name
-			}
-		}
-	}
 	return navAgentWhere(n)
 }
 
-// navAgentWhere names the machine a plain pane's agent lives on. A client
-// pane never comes here — its terminal is listed by the core that owns it
-// and carries that core's name instead.
+func localSourceName() string {
+	return i18n.T("gotta.status.local")
+}
+
+// navAgentWhere names the machine a plain pane's agent lives on.
 func navAgentWhere(n *PaneNode) string {
 	tp, ok := n.Leaf.(*termview.Pane)
 	if !ok || tp.Sess == nil {
@@ -384,10 +292,7 @@ func navAgentIcon(c *ui.Context, agentName, visibleTitle string, size float32, c
 // state color (and the machine tag on the right when present).
 func (w *Workspace) navAgentRow(c *ui.Context, u *ui.Theme, r navAgentEntry) {
 	activate := func() {
-		w.restoreSpace = ""
 		switch {
-		case r.src != nil:
-			w.jumpToTerm(r.src, r.term.Address)
 		case r.mux != nil && r.muxChild != nil:
 			w.muxJump(c, r.ti, r.tab, r.node, r.mux, *r.muxChild)
 		case r.tab != nil:
@@ -404,11 +309,6 @@ func (w *Workspace) navAgentRow(c *ui.Context, u *ui.Theme, r navAgentEntry) {
 		indent: 6,
 		click:  activate,
 		tip:    navAgentTooltip(r.name, r.state, r.where, r.msg),
-		menu: func(m *ui.Menu) {
-			if r.src != nil {
-				w.navAgentMenu(m, r)
-			}
-		},
 		bg: func(s navRowState) ui.Color {
 			if s.hover {
 				return col.Alpha(navWHover + 0.04)
@@ -427,27 +327,4 @@ func (w *Workspace) navAgentRow(c *ui.Context, u *ui.Theme, r navAgentEntry) {
 			}
 		},
 	})
-}
-
-// navAgentMenu is a reported agent's menu: bring it up, or end it. The
-// ending is the one that loses work, so it is asked for.
-func (w *Workspace) navAgentMenu(m *ui.Menu, r navAgentEntry) {
-	src, addr := r.src, r.term.Address
-	if m.Item(i18n.T("gotta.outline.open")).Chosen() {
-		w.jumpToTerm(src, addr)
-	}
-	if m.Item(i18n.T("gotta.outline.end_terminal")).Chosen() {
-		w.askClose(i18n.T("gotta.outline.end_terminal"), i18n.T("gotta.outline.ends_terminal"),
-			i18n.T("gotta.outline.end_terminal_yes"), 1, func() {
-				go func() {
-					err := src.Act(Ref{Source: src.Key(), Term: addr}, Action{Kind: ActionKill})
-					w.post(func() {
-						if err != nil {
-							w.srcErr = err.Error()
-						}
-						w.changed()
-					})
-				}()
-			})
-	}
 }

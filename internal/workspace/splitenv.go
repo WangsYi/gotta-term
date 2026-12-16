@@ -1,7 +1,6 @@
 package workspace
 
 import (
-	"errors"
 	"strings"
 
 	"github.com/egoist/mygo/ui"
@@ -31,9 +30,8 @@ func (w *Workspace) resolveSplitTarget(t *Tab, target *PaneNode) (*Tab, *PaneNod
 }
 
 // insertLeafBeside splits target (defaulting to t.Focused / firstLeaf) in dir
-// and mounts leaf (owned by source) into the new half. The new internal split
-// node keeps Source == "" so mixed-environment trees remain pure at the leaves.
-func (w *Workspace) insertLeafBeside(t *Tab, target *PaneNode, dir int, second bool, leaf PaneContent, source string) *PaneNode {
+// and mounts leaf into the new half.
+func (w *Workspace) insertLeafBeside(t *Tab, target *PaneNode, dir int, second bool, leaf PaneContent) *PaneNode {
 	if w == nil || leaf == nil {
 		return nil
 	}
@@ -41,7 +39,7 @@ func (w *Workspace) insertLeafBeside(t *Tab, target *PaneNode, dir int, second b
 	if t == nil {
 		return nil
 	}
-	newLeaf := &PaneNode{Leaf: leaf, Source: source}
+	newLeaf := &PaneNode{Leaf: leaf}
 	if target == nil || target.Leaf == nil {
 		t.Root = newLeaf
 		t.Focused = newLeaf
@@ -84,7 +82,7 @@ func (w *Workspace) splitShellAt(t *Tab, target *PaneNode, dir int, shellID stri
 		return w.AddTabShell(shellID, "")
 	}
 	cwd := ""
-	if !strings.HasPrefix(shellID, "wsl:") && target != nil && target.Leaf != nil && target.Source == "" {
+	if !strings.HasPrefix(shellID, "wsl:") && target != nil && target.Leaf != nil {
 		if tp, ok := target.Leaf.(*termview.Pane); !ok {
 			cwd = target.Leaf.CWD()
 		} else if tp.Sess != nil && tp.Sess.SSHHost == "" && !strings.HasPrefix(tp.Sess.ShellID(), "wsl:") {
@@ -95,7 +93,7 @@ func (w *Workspace) splitShellAt(t *Tab, target *PaneNode, dir int, shellID stri
 	if err != nil {
 		return err
 	}
-	w.insertLeafBeside(t, target, dir, true, pane, "")
+	w.insertLeafBeside(t, target, dir, true, pane)
 	return nil
 }
 
@@ -121,169 +119,8 @@ func (w *Workspace) splitSSHHostAt(t *Tab, target *PaneNode, dir int, host strin
 	if err != nil {
 		return err
 	}
-	w.insertLeafBeside(t, target, dir, true, pane, "")
+	w.insertLeafBeside(t, target, dir, true, pane)
 	return nil
-}
-
-func (w *Workspace) resolveHerdrSource(sourceKey string) *herdrSource {
-	if sourceKey != "" {
-		hs, _ := w.srcs.get(sourceKey).(*herdrSource)
-		return hs
-	}
-	srcs := w.herdrSources()
-	for _, s := range srcs {
-		if s.Status() == SourceOnline {
-			return s
-		}
-	}
-	if len(srcs) > 0 {
-		return srcs[0]
-	}
-	return nil
-}
-
-// SplitHerdrNew spawns a fresh terminal on sourceKey (or the first online
-// herdr source when empty) and splits it beside the active focused pane.
-func (w *Workspace) SplitHerdrNew(dir int, sourceKey string) error {
-	return w.splitHerdrNewAt(nil, nil, dir, sourceKey)
-}
-
-func (w *Workspace) splitHerdrNewAt(t *Tab, target *PaneNode, dir int, sourceKey string) error {
-	if w == nil {
-		return nil
-	}
-	hs := w.resolveHerdrSource(sourceKey)
-	if hs == nil {
-		err := errors.New(i18n.T("gotta.outline.core_offline"))
-		w.srcErr = err.Error()
-		w.changed()
-		return err
-	}
-	t, target = w.resolveSplitTarget(t, target)
-	if t == nil {
-		w.newHerdrTab(hs)
-		return nil
-	}
-	cwd := ""
-	if target != nil && target.Source == hs.Key() && target.Leaf != nil {
-		if c := termCWD(hs.Terminal(hcPaneAddr(target.Leaf))); c != "" {
-			cwd = c
-		} else {
-			cwd = target.Leaf.CWD()
-		}
-	}
-	go func() {
-		spec, err := hs.Start(cwd)
-		w.post(func() {
-			if err != nil {
-				w.srcErr = err.Error()
-				w.changed()
-				return
-			}
-			if !containsTab(w.Tabs, t) {
-				name := ""
-				if term := hs.Terminal(spec.Term); term != nil {
-					name = term.DisplayName()
-				}
-				w.openSpecAsTab(hs, spec, name)
-				return
-			}
-			curTarget := target
-			if !t.rootHas(curTarget) || curTarget.Leaf == nil {
-				curTarget = t.Focused
-			}
-			if (curTarget == nil || curTarget.Leaf == nil) && t.Root != nil {
-				curTarget = firstLeaf(t.Root)
-			}
-			leaf, lerr := w.leafForSpec(spec)
-			if lerr != nil {
-				w.srcErr = "open: " + lerr.Error()
-				w.changed()
-				return
-			}
-			if leaf.Leaf != nil {
-				w.insertLeafBeside(t, curTarget, dir, true, leaf.Leaf, leaf.Source)
-			}
-		})
-	}()
-	return nil
-}
-
-// SplitHerdrTerm mounts an existing remote herdr terminal beside the active
-// focused pane (or jumps to it when already mounted).
-func (w *Workspace) SplitHerdrTerm(dir int, sourceKey, termAddr string) error {
-	return w.splitHerdrTermAt(nil, nil, dir, sourceKey, termAddr)
-}
-
-func (w *Workspace) splitHerdrTermAt(t *Tab, target *PaneNode, dir int, sourceKey, termAddr string) error {
-	if w == nil {
-		return nil
-	}
-	hs, _ := w.srcs.get(sourceKey).(*herdrSource)
-	if hs == nil {
-		return ErrNoSource
-	}
-	if w.paneStreaming(sourceKey, termAddr) {
-		w.jumpToTerm(hs, termAddr)
-		return nil
-	}
-	t, target = w.resolveSplitTarget(t, target)
-	if t == nil {
-		name := ""
-		if term := hs.Terminal(termAddr); term != nil {
-			name = term.DisplayName()
-		}
-		w.openSpecAsTab(hs, &PaneSpec{Source: sourceKey, Term: termAddr}, name)
-		return nil
-	}
-	leaf, err := w.leafForSpec(&PaneSpec{Source: sourceKey, Term: termAddr})
-	if err != nil {
-		w.srcErr = "open: " + err.Error()
-		w.changed()
-		return err
-	}
-	if leaf.Leaf != nil {
-		w.insertLeafBeside(t, target, dir, true, leaf.Leaf, leaf.Source)
-	}
-	return nil
-}
-
-func (w *Workspace) newHerdrTab(src *herdrSource) {
-	w.newHerdrTabWith(src, "")
-}
-
-func (w *Workspace) newHerdrTabInCurrentSpace(sourceKey, cwd string) {
-	hs, ok := w.srcs.get(sourceKey).(*herdrSource)
-	if !ok || hs == nil {
-		return
-	}
-	w.newHerdrTabWith(hs, cwd)
-}
-
-func (w *Workspace) newHerdrTabWith(hs *herdrSource, cwd string) {
-	if w == nil || hs == nil {
-		return
-	}
-	if hs.conn() == nil {
-		w.srcErr = i18n.T("gotta.outline.core_offline")
-		w.changed()
-		return
-	}
-	go func() {
-		spec, err := hs.Start(cwd)
-		w.post(func() {
-			if err != nil {
-				w.srcErr = err.Error()
-				w.changed()
-				return
-			}
-			name := ""
-			if term := hs.Terminal(spec.Term); term != nil {
-				name = term.DisplayName()
-			}
-			w.openSpecAsTab(hs, spec, name)
-		})
-	}()
 }
 
 // splitEnvMenu appends "Split right to…" and "Split down to…" submenus onto m.
@@ -300,7 +137,7 @@ func (w *Workspace) splitEnvMenu(m *ui.Menu, t *Tab, target *PaneNode) {
 }
 
 // splitEnvTargetsMenu populates directional cross-environment split targets
-// (local shells, WSL distros, SSH hosts, and online herdr sources).
+// (local shells, WSL distros, and SSH hosts).
 func (w *Workspace) splitEnvTargetsMenu(m *ui.Menu, t *Tab, target *PaneNode, dir int) {
 	for _, sh := range shell.Available() {
 		sh := sh
@@ -318,20 +155,5 @@ func (w *Workspace) splitEnvTargetsMenu(m *ui.Menu, t *Tab, target *PaneNode, di
 				}
 			}
 		})
-	}
-	var online []*herdrSource
-	for _, hs := range w.herdrSources() {
-		if hs.Status() == SourceOnline {
-			online = append(online, hs)
-		}
-	}
-	if len(online) > 0 {
-		m.Separator()
-		for _, hs := range online {
-			hs := hs
-			if m.Item(i18n.T("gotta.split.herdr_item", hs.Name())).Chosen() {
-				_ = w.splitHerdrNewAt(t, target, dir, hs.Key())
-			}
-		}
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/fonts"
-	"gotta/internal/hc"
 	"gotta/internal/i18n"
 )
 
@@ -79,11 +78,7 @@ func (w *Workspace) spaceDropOK(sp WSpace) (tabOK, paneOK bool) {
 	return tabOK, paneOK
 }
 
-// paneAgent returns the reporting hc.Terminal for pn via its own source
-// (aligning with navAgentFor for mixed-environment split tabs).
-func (w *Workspace) paneAgent(t *Tab, pn *PaneNode) *hc.Terminal {
-	return w.navTermFor(t, pn)
-}
+// paneAgent is retained as nil placeholder removed with hc.
 
 // spaceRowMenu builds the context menu for a workspace group row.
 func (w *Workspace) spaceRowMenu(m *ui.Menu, sp WSpace) {

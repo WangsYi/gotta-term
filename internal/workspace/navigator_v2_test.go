@@ -5,7 +5,6 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
-	"gotta/internal/hc"
 	"gotta/internal/i18n"
 )
 
@@ -51,29 +50,6 @@ func TestNavigatorHeadCarriesTheConnectionButton(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText(i18n.T("gotta.menu.ssh")) {
 		t.Fatalf("the + did not open the connection menu: %v", tt.Texts())
-	}
-}
-
-// Connecting to an already-online herdr source focuses its existing pane rather
-// than dialing a duplicate connection or duplicating tabs.
-func TestConnectingAgainLandsOnTheMachine(t *testing.T) {
-	testStore(t)
-
-	w := newWS(t)
-	src := newHerdrSource(hc.Options{Machine: "box-01"}, &hc.Conn{}, &fakeHC{terms: hcTerms()})
-	w.srcs.add(src)
-	n := &PaneNode{Leaf: &fakePane{title: "remote", hc: "box-01/t1"}, Source: src.Key()}
-	tb := &Tab{Root: n, Focused: n, bounds: map[*PaneNode]ui.Rect{}, Space: spaceKey("", localSpaceID)}
-	w.Tabs = append(w.Tabs, tb)
-	w.Activate(0)
-
-	beforeTabs := len(w.Tabs)
-	w.hcOpen(hc.Options{Machine: "box-01"}, "")
-	if len(w.Tabs) != beforeTabs {
-		t.Fatalf("hcOpen duplicated tabs: got %d, want %d", len(w.Tabs), beforeTabs)
-	}
-	if w.ActiveTab() != tb || tb.Focused != n {
-		t.Fatal("hcOpen did not focus existing source pane")
 	}
 }
 

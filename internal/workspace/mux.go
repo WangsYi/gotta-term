@@ -2,7 +2,6 @@ package workspace
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os/exec"
@@ -17,17 +16,17 @@ import (
 	"gotta/internal/vfs"
 )
 
-// muxChild is one selectable row under a pane in the outline: a herdr
-// workspace/tab/pane, an agent inside one, or a tmux window/pane —
-// whatever the multiplexer the pane's terminal is attached to offers.
+// muxChild is one selectable row under a pane in the outline: a tmux
+// window/pane or zellij tab — whatever multiplexer the pane's terminal
+// is attached to offers.
 type muxChild struct {
-	Kind       string // "workspace", "tab", "pane", "agent", "window", "session"
+	Kind       string // "tab", "pane", "agent", "window", "session"
 	ID         string // the focus command's target; "" for info-only rows
-	WsID       string // the herdr workspace a tab/pane/agent belongs to
+	WsID       string
 	TabID      string // a pane's owning tab, for "focus its tab" jumps
 	Label      string
 	Agent      string // canonical agent name reported by the mux ("codex", "claude", ...)
-	State      string // "", or herdr's idle/working/blocked/done
+	State      string // "", or idle/working/blocked/done
 	Msg        string // current status/title reported by the mux for this agent
 	TerminalID string // herdr terminal_id, when reported by snapshot
 	Focused    bool   // the mux server's focused row
@@ -106,26 +105,22 @@ func shJoin(argv []string) string {
 	return b.String()
 }
 
-// muxFetch probes the pane's context for a multiplexer — herdr first
-// (its api snapshot answers the whole tree including agent states in
-// one call), then tmux, then zellij — and the agent binaries running
-// under it. prefer, the previous poll's kind, is tried first so a hit
-// costs one exec on refreshes. The presence map reports which mux
-// clients still exist so a transient fetch failure can keep the last
-// state instead of dropping the sub-tree.
+// muxFetch probes the pane's context for a multiplexer (tmux, zellij).
+// prefer, the previous poll's kind, is tried first so a hit costs one exec
+// on refreshes. The presence map reports which mux clients still exist so a
+// transient fetch failure can keep the last state instead of dropping the sub-tree.
 func muxFetch(tp *termview.Pane, prefer string) (*muxState, map[string]bool) {
 	var st *muxState
 	fetchers := map[string]func(*termview.Pane) *muxState{
-		"herdr":  muxFetchHerdr,
 		"tmux":   muxFetchTmux,
 		"zellij": muxFetchZellij,
 	}
-	order := []string{"herdr", "tmux", "zellij"}
+	order := []string{"tmux", "zellij"}
 	if prefer != "" {
 		order = append([]string{prefer}, slices.DeleteFunc(slices.Clone(order), func(s string) bool { return s == prefer })...)
 	}
 	vv := settings.Current().Values()
-	enabled := map[string]bool{"herdr": vv.MuxHerdr, "tmux": vv.MuxTmux, "zellij": vv.MuxZellij}
+	enabled := map[string]bool{"tmux": vv.MuxTmux, "zellij": vv.MuxZellij}
 	present := muxProcsPresent(tp)
 	for _, kind := range order {
 		if !enabled[kind] || !present[kind] {
@@ -150,7 +145,7 @@ func muxProcsPresent(tp *termview.Pane) map[string]bool {
 	host, _, ssh := muxSSH(s)
 	if !ssh && !strings.HasPrefix(s.ShellID(), "wsl:") {
 		for name := range descendantNames(s.Pid()) {
-			for _, kind := range []string{"herdr", "tmux", "zellij"} {
+			for _, kind := range []string{"tmux", "zellij"} {
 				if strings.EqualFold(name, kind+".exe") {
 					out[kind] = true
 				}
@@ -212,10 +207,6 @@ func remoteMuxClients(ps, nonce string, ssh bool) map[string]bool {
 		switch p.comm {
 		case "tmux", "zellij":
 			kind = p.comm
-		case "herdr":
-			if !strings.Contains(p.args, " server") { // herdr server is headless
-				kind = "herdr"
-			}
 		}
 		if kind == "" {
 			continue
@@ -249,17 +240,6 @@ func remoteMuxClients(ps, nonce string, ssh bool) map[string]bool {
 		}
 	}
 	return out
-}
-
-func muxFetchHerdr(tp *termview.Pane) *muxState {
-	out, err := muxExec(tp, []string{"herdr", "api", "snapshot"})
-	if err != nil {
-		return nil
-	}
-	if ch, rects := parseHerdrSnapshot(out); len(ch) > 0 {
-		return &muxState{Kind: "herdr", Children: ch, Rects: rects}
-	}
-	return nil
 }
 
 func muxFetchTmux(tp *termview.Pane) *muxState {
@@ -327,238 +307,6 @@ func stripANSI(s string) string {
 // image names of every process under pid.
 func descendantNames(pid int) map[string]bool { return procsUnder(pid) }
 
-// --- herdr ---
-
-// parseHerdrSnapshot maps `herdr api snapshot` JSON into outline rows:
-// workspaces → their tabs → panes, each pane carrying its agent_status
-// and focused flags from the snapshot. Field names are read tolerantly
-// — result.snapshot is the 0.9.x envelope, plainer shapes still parse.
-func parseHerdrSnapshot(out string) ([]muxChild, map[string][4]int) {
-	var root map[string]any
-	if json.Unmarshal([]byte(out), &root) != nil {
-		return nil, nil
-	}
-	res, _ := root["result"].(map[string]any)
-	if res == nil {
-		res = root
-	}
-	if snap, _ := res["snapshot"].(map[string]any); snap != nil {
-		res = snap
-	}
-	agentsByPane := map[string][]muxChild{}
-	for _, a := range recs(res, "agents") {
-		state := realState(a)
-		if state == "" || boolOf(a, "exited") || boolOf(a, "dead") || boolOf(a, "closed") || boolOf(a, "finished") {
-			continue
-		}
-		id := strOf(a, "name", "agent_name", "id")
-		agField := strOf(a, "agent", "display_agent")
-		label := strOf(a, "name", "label", "agent", "display_agent", "id")
-		agName := agField
-		if agName == "" {
-			agName = label
-		}
-		msg := herdrRecordMsg(a, agName, "")
-		ag := muxChild{
-			Kind:       "agent",
-			ID:         id,
-			Label:      label,
-			Agent:      agField,
-			State:      state,
-			Msg:        msg,
-			TerminalID: strOf(a, "terminal_id"),
-			Focused:    boolOf(a, "focused"),
-		}
-		if p := strOf(a, "pane_id", "pane"); p != "" {
-			agentsByPane[p] = append(agentsByPane[p], ag)
-		}
-	}
-	tabsByWs := map[string][]map[string]any{}
-	for _, t := range recs(res, "tabs") {
-		ws := strOf(t, "workspace_id", "workspace")
-		tabsByWs[ws] = append(tabsByWs[ws], t)
-	}
-	panesByTab := map[string][]map[string]any{}
-	for _, p := range recs(res, "panes") {
-		tid := strOf(p, "tab_id", "tab")
-		panesByTab[tid] = append(panesByTab[tid], p)
-	}
-	rects := map[string][4]int{} // layouts[].panes[].rect by pane_id
-	for _, lay := range recs(res, "layouts") {
-		for _, lp := range recs(lay, "panes") {
-			if r, ok := lp["rect"].(map[string]any); ok {
-				rects[strOf(lp, "pane_id", "id")] = [4]int{
-					numOf(r, "x"), numOf(r, "y"), numOf(r, "width"), numOf(r, "height")}
-			}
-		}
-	}
-	var ch []muxChild
-	for _, ws := range recs(res, "workspaces") {
-		wsid := strOf(ws, "workspace_id", "id")
-		label := strOf(ws, "label", "name")
-		if label == "" {
-			label = wsid
-		}
-		ch = append(ch, muxChild{
-			Kind: "workspace", ID: wsid, Label: stripANSI(label),
-			State: realState(ws), Focused: boolOf(ws, "focused"), Depth: 1,
-		})
-		for _, tb := range tabsByWs[wsid] {
-			tid := strOf(tb, "tab_id", "id")
-			tl := strOf(tb, "label", "name", "title")
-			if tl == "" {
-				tl = tid
-			}
-			ch = append(ch, muxChild{
-				Kind: "tab", ID: tid, WsID: wsid, Label: stripANSI(tl),
-				State: realState(tb), Focused: boolOf(tb, "focused"), Depth: 2,
-			})
-			for _, pn := range panesByTab[tid] {
-				pid := strOf(pn, "pane_id", "id")
-				cwd := strOf(pn, "cwd")
-				pl := strOf(pn, "label", "name", "title", "terminal_title_stripped", "terminal_title")
-				if pl == "" {
-					pl = baseOf(cwd)
-				}
-				pc := muxChild{
-					Kind:       "pane",
-					ID:         pid,
-					PaneID:     pid,
-					TabID:      tid,
-					WsID:       wsid,
-					TerminalID: strOf(pn, "terminal_id"),
-					Label:      stripANSI(pl),
-					Depth:      3,
-					Rect:       rects[pid],
-				}
-				if pc.Label == "" {
-					pc.Label = pid
-				}
-				ags := agentsByPane[pid]
-				if len(ags) > 0 {
-					ag := ags[0]
-					pc.Kind = "agent"
-					if ag.ID != "" {
-						pc.ID = ag.ID
-					}
-					pc.Agent = ag.Agent
-					agSubject := pc.Agent
-					if agSubject == "" {
-						agSubject = ag.Label
-					}
-					pc.State = ag.State
-					if pc.State == "" {
-						pc.State = realState(pn)
-					}
-					pc.Msg = ag.Msg
-					if pc.Msg == "" {
-						pc.Msg = herdrRecordMsg(pn, agSubject, cwd)
-					}
-					if pc.TerminalID == "" {
-						pc.TerminalID = ag.TerminalID
-					}
-					if ag.Label != "" {
-						pc.Label = ag.Label + " · " + pc.Label
-					}
-					pc.Focused = ag.Focused || boolOf(pn, "focused")
-				} else if pnState := realState(pn); pnState != "" {
-					pnAgent := strOf(pn, "agent", "display_agent")
-					pc.Kind = "agent"
-					pc.Agent = pnAgent
-					agSubject := pnAgent
-					if agSubject == "" {
-						agSubject = pc.Label
-					}
-					pc.State = pnState
-					pc.Msg = herdrRecordMsg(pn, agSubject, cwd)
-					if pc.Agent != "" && !strings.EqualFold(pc.Agent, pc.Label) {
-						pc.Label = pc.Agent + " · " + pc.Label
-					}
-					pc.Focused = boolOf(pn, "focused")
-				} else {
-					pc.State = realState(pn)
-					pc.Focused = boolOf(pn, "focused")
-				}
-				ch = append(ch, pc)
-				for i := 1; i < len(ags); i++ {
-					extra := ags[i]
-					extra.WsID, extra.TabID, extra.PaneID = wsid, tid, pid
-					extra.Rect = rects[pid]
-					extra.Depth = 4
-					if extra.Msg == "" {
-						extraSubject := extra.Agent
-						if extraSubject == "" {
-							extraSubject = extra.Label
-						}
-						extra.Msg = herdrRecordMsg(pn, extraSubject, cwd)
-					}
-					ch = append(ch, extra)
-				}
-			}
-		}
-	}
-	return ch, rects
-}
-
-func herdrRecordMsg(rec map[string]any, agentName, cwd string) string {
-	for _, k := range []string{"status_msg", "message", "msg"} {
-		if s := stripANSI(strOf(rec, k)); s != "" {
-			if msg := usefulTermTitle(s, agentName, baseOf(cwd)); msg != "" {
-				return msg
-			}
-		}
-	}
-	for _, k := range []string{"terminal_title_stripped", "title", "terminal_title"} {
-		if s := stripANSI(strOf(rec, k)); s != "" {
-			if msg := usefulTermTitle(s, agentName, baseOf(cwd)); msg != "" {
-				return msg
-			}
-		}
-	}
-	return ""
-}
-
-// realState is the record's herdr status minus non-active placeholders.
-func realState(rec map[string]any) string {
-	raw := strOf(rec, "agent_status", "state", "status")
-	switch strings.ToLower(strings.TrimSpace(raw)) {
-	case "", "unknown", "none", "clear", "cleared", "exited", "stopped", "finished", "dead", "closed", "inactive":
-		return ""
-	default:
-		return raw
-	}
-}
-
-func boolOf(m map[string]any, key string) bool {
-	b, _ := m[key].(bool)
-	return b
-}
-
-func recs(m map[string]any, key string) []map[string]any {
-	raw, _ := m[key].([]any)
-	out := make([]map[string]any, 0, len(raw))
-	for _, r := range raw {
-		if rec, ok := r.(map[string]any); ok {
-			out = append(out, rec)
-		}
-	}
-	return out
-}
-
-func numOf(m map[string]any, key string) int {
-	f, _ := m[key].(float64)
-	return int(f)
-}
-
-func strOf(m map[string]any, keys ...string) string {
-	for _, k := range keys {
-		if s, ok := m[k].(string); ok && s != "" {
-			return s
-		}
-	}
-	return ""
-}
-
 // --- tmux ---
 
 // parseTmuxPanes maps `tmux list-panes -a` rows (unit-separated fields)
@@ -600,31 +348,9 @@ func baseOf(p string) string {
 // --- jump ---
 
 // muxJumpCmds is the focus chain for a child row, run in order in the
-// pane's own context: herdr needs workspace then tab then agent —
-// `tab focus` alone does not move a client viewing another workspace.
+// pane's own context.
 func muxJumpCmds(kind string, ch muxChild) [][]string {
 	switch kind {
-	case "herdr":
-		cmds := [][]string{}
-		if ch.WsID != "" && ch.Kind != "workspace" {
-			cmds = append(cmds, []string{"herdr", "workspace", "focus", ch.WsID})
-		}
-		switch ch.Kind {
-		case "workspace":
-			cmds = append(cmds, []string{"herdr", "workspace", "focus", ch.ID})
-		case "tab":
-			cmds = append(cmds, []string{"herdr", "tab", "focus", ch.ID})
-		case "agent":
-			if ch.TabID != "" {
-				cmds = append(cmds, []string{"herdr", "tab", "focus", ch.TabID})
-			}
-			if ch.ID != "" && ch.ID != ch.PaneID {
-				cmds = append(cmds, []string{"herdr", "agent", "focus", ch.ID})
-			}
-		default: // a plain pane: focus its tab
-			cmds = append(cmds, []string{"herdr", "tab", "focus", ch.TabID})
-		}
-		return cmds
 	case "tmux":
 		if ch.Kind == "window" {
 			return [][]string{{"tmux", "select-window", "-t", ch.ID}}
@@ -636,114 +362,4 @@ func muxJumpCmds(kind string, ch muxChild) [][]string {
 		}
 	}
 	return nil
-}
-
-// muxHerdrPaneClick clicks the target pane where the TUI draws it: an
-// SGR mouse press+release at the layout rect's center reaches the
-// multiplexer exactly like a real click, which is how its users focus
-// panes — one shot, no direction walking.
-func muxHerdrPaneClick(tp *termview.Pane, ch muxChild) bool {
-	if ch.Rect == [4]int{} {
-		return false
-	}
-	col := ch.Rect[0] + ch.Rect[2]/2 + 1 // SGR coords are 1-based cells
-	row := ch.Rect[1] + ch.Rect[3]/2 + 1
-	tp.Sess.SendInput([]byte(fmt.Sprintf("\x1b[<0;%d;%dM\x1b[<0;%d;%dm", col, row, col, row)))
-	return true
-}
-
-// muxHerdrPaneWalk moves the client's focused pane toward the target by
-// following its layout direction — herdr only offers directional pane
-// focus, so a jump is a bounded walk: read the current pane, step the
-// way its rect points, repeat until we arrive or stop making progress.
-// Rects come from a fresh snapshot — the polled state may predate the
-// workspace/tab focus the jump just issued, and layouts only cover
-// panes in the focused workspace.
-func muxHerdrPaneWalk(tp *termview.Pane, ch muxChild) error {
-	paneID := ch.PaneID
-	if paneID == "" {
-		paneID = ch.ID
-	}
-	if paneID == "" {
-		return nil
-	}
-	var rects map[string][4]int
-	if out, err := muxExec(tp, []string{"herdr", "api", "snapshot"}); err == nil {
-		_, rects = parseHerdrSnapshot(out)
-	}
-	target := ch.Rect
-	if r, ok := rects[paneID]; ok && r != [4]int{} {
-		target = r
-	}
-	if target == [4]int{} {
-		return nil // no layout to navigate by; tab focus already ran
-	}
-	prev := ""
-	for i := 0; i < 8; i++ {
-		out, err := muxExec(tp, []string{"herdr", "pane", "current"})
-		if err != nil {
-			return err
-		}
-		cur := herdrCurrentPane(out)
-		if cur == paneID {
-			return nil
-		}
-		if cur == prev {
-			return fmt.Errorf("pane focus stuck at %s", cur)
-		}
-		prev = cur
-		dir := navDir(rects[cur], target)
-		if dir == "" {
-			return fmt.Errorf("no rect for %s", cur)
-		}
-		if _, err := muxExec(tp, []string{"herdr", "pane", "focus", "--direction", dir}); err != nil {
-			return err
-		}
-	}
-	return fmt.Errorf("pane focus did not reach %s", ch.ID)
-}
-
-// herdrCurrentPane is the pane_id in `herdr pane current`'s envelope.
-func herdrCurrentPane(out string) string {
-	var root map[string]any
-	if json.Unmarshal([]byte(out), &root) != nil {
-		return ""
-	}
-	if res, ok := root["result"].(map[string]any); ok {
-		root = res
-	}
-	if p, ok := root["pane"].(map[string]any); ok {
-		return strOf(p, "pane_id", "id")
-	}
-	return strOf(root, "pane_id", "id")
-}
-
-// navDir picks the direction from the current pane's rect toward the
-// target's — center-to-center, dominant axis wins.
-func navDir(cur, tgt [4]int) string {
-	dx := (tgt[0] + tgt[2]/2) - (cur[0] + cur[2]/2)
-	dy := (tgt[1] + tgt[3]/2) - (cur[1] + cur[3]/2)
-	if cur == [4]int{} {
-		if dy <= 0 {
-			return "down"
-		}
-		return "up"
-	}
-	if abs(dx) >= abs(dy) {
-		if dx > 0 {
-			return "right"
-		}
-		return "left"
-	}
-	if dy > 0 {
-		return "down"
-	}
-	return "up"
-}
-
-func abs(n int) int {
-	if n < 0 {
-		return -n
-	}
-	return n
 }

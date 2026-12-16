@@ -17,8 +17,6 @@ import (
 
 	"gotta/internal/config"
 	"gotta/internal/fonts"
-	"gotta/internal/hc"
-	"gotta/internal/herdr"
 	"gotta/internal/i18n"
 	"gotta/internal/session"
 	"gotta/internal/settings"
@@ -155,10 +153,6 @@ func openWindow(w *workspace.Workspace, sx, sy int32) {
 				l.Leaf.Close()
 			}
 		}
-		// The terminals on a machine are not this window's to end: the
-		// core keeps them, and the next launch finds them again. Only
-		// the connections go with the window.
-		w.CloseSources()
 		log.Printf("window closed: %d tabs left, %d windows", len(w.Tabs), len(wins))
 	})
 }
@@ -202,30 +196,8 @@ func windowAtPoint(src *workspace.Workspace, sx, sy int32) *workspace.Workspace 
 }
 
 func main() {
-	// A herdr client pane's process is this binary in bridge mode: it
-	// streams one herdr-core terminal into its stdout and carries the
-	// keyboard back. It must run before any UI setup — no window, no
-	// settings, no pty of its own.
-	if len(os.Args) > 1 && os.Args[1] == "--hc-bridge" {
-		os.Exit(hc.RunBridgeCLI(os.Args[2:]))
-	}
-	// A herdr pane's process is this binary in bridge mode: it carries
-	// one remote terminal's frames into its stdout and the keyboard
-	// back. It must run before any UI setup — no window, no settings.
-	if len(os.Args) > 1 && os.Args[1] == "--herdr-bridge" {
-		os.Exit(herdr.RunBridgeCLI(os.Args[2:]))
-	}
-	// --herdr-info prints what the client sees on a host (binary,
-	// version, snapshot), for an endpoint that will not render.
-	if len(os.Args) > 1 && os.Args[1] == "--herdr-info" {
-		os.Exit(herdr.RunInfoCLI(os.Args[2:]))
-	}
-	if hc.RelaunchCleanViaShell() {
-		os.Exit(0)
-	}
 	initRuntimeVersion()
 	go updater.CleanupLeftovers()
-	go hc.CleanupManagedLeftovers()
 	fonts.Register()
 	fonts.Warm()         // list the system's fonts off the UI thread for the picker
 	theme.WarmPreviews() // build the settings theme cards' thumbnails early
@@ -235,14 +207,6 @@ func main() {
 		watchForCrashes(dir)
 		logToFile(dir)
 	}
-	applyHCSettings := func(v settings.Values) {
-		hc.SetConfig(hc.Config{Mode: v.HerdrCoreMode, CustomPath: v.HerdrCorePath})
-	}
-	applyHCSettings(settings.Current().Values())
-	hc.DefaultManager().SetOnInstalled(func(string, string) {
-		settings.Current().Set(func(v *settings.Values) { v.HerdrCoreMode = hc.ModeManaged })
-		applyHCSettings(settings.Current().Values())
-	})
 	upd := updater.Default()
 	upd.SetSkippedHooks(
 		func() string { return settings.Current().Values().SkippedUpdateVersion },
@@ -269,7 +233,6 @@ func main() {
 	settings.Current().Subscribe(func(v settings.Values) {
 		i18n.Set(v.Language)
 		fonts.SetTextScale(v.UITextScale)
-		hc.SetConfig(hc.Config{Mode: v.HerdrCoreMode, CustomPath: v.HerdrCorePath})
 		if autoCheck.Swap(v.AutoCheckUpdates) != v.AutoCheckUpdates && os.Getenv("GOTTA_NO_AUTO_UPDATE") == "" {
 			if v.AutoCheckUpdates {
 				upd.StartBackground(8*time.Second, 12*time.Hour)

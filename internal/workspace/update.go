@@ -233,8 +233,6 @@ func (w *Workspace) openExternalURL(rawURL string) {
 
 func updateModeLabel(m updater.InstallMode) string {
 	switch m {
-	case updater.ModeInstallerWithHC:
-		return i18n.T("gotta.update.mode_with_hc")
 	case updater.ModeInstallerStandalone:
 		return i18n.T("gotta.update.mode_standalone")
 	default:

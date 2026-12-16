@@ -46,8 +46,6 @@ type Binding struct {
 // above for the matches; bindings Warp gives only on macOS are "".
 var Defaults = []Binding{
 	{Action: "tab:new", Desc: "Create new tab", Win: "Ctrl+Shift+T", I18N: "workspace.binding.create_new_tab", Group: GroupTabs},
-	{Action: "hc:open", Desc: "Open herdr client", Win: "", Group: GroupGeneral},
-	{Action: "herdr:connect", Desc: "Connect to a herdr server", Win: "", I18N: "gotta.herdr.connect_action", Group: GroupGeneral},
 	{Action: "session:close", Desc: "Close pane", Win: "Ctrl+Shift+W", I18N: "settings.keybinding.close_current_session", Group: GroupPanes},
 	{Action: "tab:next", Desc: "Activate next tab", Win: "Ctrl+PageDown", I18N: "workspace.binding.activate_next_tab", Group: GroupTabs},
 	{Action: "tab:prev", Desc: "Activate previous tab", Win: "Ctrl+PageUp", I18N: "workspace.binding.activate_prev_tab", Group: GroupTabs},
@@ -97,7 +95,6 @@ var Defaults = []Binding{
 	{Action: "file:open-palette", Desc: "Toggle Files Palette", Win: "Ctrl+Shift+O", I18N: "workspace.binding.toggle_files_palette", Group: GroupGeneral},
 	{Action: "editor:goto-line", Desc: "Go to line", Win: "Ctrl+G", I18N: "gotta.editor.goto_line", Group: GroupEditor},
 	{Action: "app:check-updates", Desc: "Check for updates", Win: "", I18N: "gotta.update.check", Group: GroupGeneral},
-	{Action: "hc:manage-core", Desc: "Manage herdr core", Win: "", I18N: "gotta.hc.core_manage", Group: GroupGeneral},
 }
 
 // Label is the binding's description in the active language.

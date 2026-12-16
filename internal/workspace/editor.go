@@ -33,11 +33,11 @@ func (t *Tab) SplitContent(w *Workspace, dir int, pane PaneContent, second bool)
 	old := *t.Focused
 	*t.Focused = PaneNode{Dir: dir, Percent: 50}
 	if second {
-		t.Focused.Ch[0] = &PaneNode{Leaf: old.Leaf, Source: old.Source}
+		t.Focused.Ch[0] = &PaneNode{Leaf: old.Leaf}
 		t.Focused.Ch[1] = newLeaf
 	} else {
 		t.Focused.Ch[0] = newLeaf
-		t.Focused.Ch[1] = &PaneNode{Leaf: old.Leaf, Source: old.Source}
+		t.Focused.Ch[1] = &PaneNode{Leaf: old.Leaf}
 	}
 	pane.OnExit(func() { w.post(func() { w.paneExited(t, pane) }) })
 	t.Focused = newLeaf
@@ -95,7 +95,7 @@ func (w *Workspace) editorTarget() (*editorpane.Pane, func()) {
 		if ep == nil {
 			continue
 		}
-		if n == ot.Root && w.hcTabState(ot) == nil && w.herdrTabState(ot) == nil {
+		if n == ot.Root {
 			if t == nil {
 				ot.Space = w.spaceForTab(w.curSpaceKey(), ot)
 				w.useSpace(ot.Space)

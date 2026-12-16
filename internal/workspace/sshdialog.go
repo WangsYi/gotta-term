@@ -123,7 +123,7 @@ func (w *Workspace) sshAuthDialog(c *ui.Context) {
 				}
 				label := i18n.T("gotta.ssh.connect")
 				if a.busy {
-					label = i18n.T("gotta.herdr.connecting")
+					label = i18n.T("gotta.ssh.connecting")
 				}
 				if ui.PrimaryButton(c, label).Disabled(a.busy).Clicked() {
 					w.submitSSHAuth()
