@@ -865,17 +865,17 @@ type navAgent struct {
 func navAgentColor(state string) ui.Color {
 	switch state {
 	case "working":
-		return ui.Hex("#d8a531")
+		return ui.Hex("#4D9BF5")
 	case "blocked":
-		return ui.Hex("#e05561")
+		return ui.Hex("#F07C2E")
 	case "done":
-		return ui.Hex("#4ea86b")
+		return ui.Hex("#3CC47C")
 	case "error":
-		return ui.Hex("#e05561")
+		return ui.Hex("#F87171")
 	case "idle":
 		return ui.Hex("#7d8590")
 	}
-	return ui.Hex("#7d8590").Alpha(0.7)
+	return ui.Hex("#7d8590").Alpha(0.75)
 }
 
 // navAgentFor reports the agent a pane is running, nil when the pane is

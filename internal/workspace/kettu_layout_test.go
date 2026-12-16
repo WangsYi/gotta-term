@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -8,6 +9,8 @@ import (
 	"gotta/internal/agentcli"
 	"gotta/internal/i18n"
 	"gotta/internal/session"
+	"gotta/internal/termview"
+	"gotta/internal/theme"
 )
 
 func TestKettuNewSessionInPlaceMorphAndProjectRegistration(t *testing.T) {
@@ -147,5 +150,78 @@ func TestKettuPinnedSectionAndProjectPersistence(t *testing.T) {
 	}
 	if st.Projects[0].Dir != `d:\pinned-proj` {
 		t.Fatalf("saved project mismatch: %+v", st.Projects[0])
+	}
+}
+
+func TestDaemonPaneWithoutOSC7PreservesSelectedProjectAndWSLTarget(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+
+	sess := &session.Session{}
+	sess.SetInitialCWD(`D:\code\yun`)
+	tp, err := termview.NewOn(sess, theme.Dark)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tp.Close()
+
+	w.mountLaunchedPane(tp, "local", "p-yun", launchMountOpts{
+		targetID:   "local",
+		projectDir: `D:\code\yun`,
+		label:      "pi",
+	})
+
+	if got := w.FocusedCWD(); got != `D:\code\yun` {
+		t.Fatalf("FocusedCWD = %q, want D:\\code\\yun", got)
+	}
+	_, projects := w.sidebarProjects("")
+	var foundLocalYun bool
+	for _, p := range projects {
+		if p.name == "yun" && p.targetID == "local" && len(p.sessions) == 1 && p.sessions[0].title == "pi" {
+			foundLocalYun = true
+		}
+	}
+	if !foundLocalYun {
+		t.Fatalf("expected pi under project yun (not Local): %+v", projects)
+	}
+
+	// WSL daemon pane without OSC 7 keeps wsl:<distro> TargetID and launched dir.
+	wslSess := &session.Session{}
+	wslSess.SetInitialCWD("/home/wangs/proj")
+	wslTP, err := termview.NewOn(wslSess, theme.Dark)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer wslTP.Close()
+	w.mountLaunchedPane(wslTP, "local", "p-wsl", launchMountOpts{
+		targetID:   "wsl:archlinux",
+		projectDir: "/home/wangs/proj",
+		label:      "pi",
+	})
+	_, projects = w.sidebarProjects("")
+	var foundWSL bool
+	for _, p := range projects {
+		if p.targetID == "wsl:archlinux" && p.dir == "/home/wangs/proj" && p.envLabel == "WSL:archlinux" {
+			foundWSL = true
+		}
+	}
+	if !foundWSL {
+		t.Fatalf("expected WSL project preserved: %+v", projects)
+	}
+}
+
+func TestExtractPiToolActivityFromWorkingScreen(t *testing.T) {
+	screen := strings.Join([]string{
+		"  read ×5",
+		"  #2",
+		"  bash",
+		"  read ×3",
+		"  #3",
+		"  bash ×2",
+		"── ⠙ Working ──",
+		"> ",
+	}, "\n")
+	if got := extractAgentTask(screen, screen, "pi", "working"); got != "bash ×2" {
+		t.Fatalf("extractAgentTask(pi) = %q, want %q", got, "bash ×2")
 	}
 }

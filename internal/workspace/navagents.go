@@ -365,29 +365,48 @@ func (w *Workspace) navAgentRow(c *ui.Context, u *ui.Theme, r navAgentEntry) {
 		}
 	}
 	title := navAgentTitle(r.msg, "", r.name)
-	col := navAgentColor(r.state)
-	navRow(c, navRowSpec{
-		height: navRowHPane,
-		indent: 6,
-		click:  activate,
-		tip:    navAgentTooltip(r.name, r.state, r.where, r.msg),
-		bg: func(s navRowState) ui.Color {
-			if s.hover {
-				return col.Alpha(navWHover + 0.04)
-			}
-			return col.Alpha(navWAgent * 0.6)
-		},
-		build: func(navRowState) {
-			navAgentIcon(c, r.name, title, 14, col)
-			ui.Text(c, title).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(500).TextColor(col).
-				SingleLine().Ellipsis("…").Grow(1).Shrink(0.2).MinWidth(48)
-			if r.where != "" {
-				// Whose machine, at the right, dim: the list's rows carry
-				// titles, and a machine tag tells two agents apart.
-				ui.Text(c, r.where).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted.Alpha(0.62)).
-					SingleLine().Ellipsis("…").Shrink(3)
-			}
-		},
+	stateCol := navAgentColor(r.state)
+	brandCol := agentBrandColor(u, r.name)
+	stateLbl := ""
+	if r.msg == "" {
+		stateLbl = agentStateLabel(r.state)
+	}
+	ui.Box(c).FillWidth().Padding(1, 6, 1, 6).Children(func() {
+		ui.Box(c).FillWidth().Radius(7).Clip().Children(func() {
+			navRow(c, navRowSpec{
+				height: 28,
+				indent: 6,
+				click:  activate,
+				tip:    navAgentTooltip(r.name, r.state, r.where, r.msg),
+				bg: func(s navRowState) ui.Color {
+					if s.hover {
+						return theme.PillHover(u)
+					}
+					if r.state == "blocked" {
+						return stateCol.Alpha(0.08)
+					}
+					return ui.Transparent
+				},
+				build: func(navRowState) {
+					navAgentIcon(c, r.name, title, 14, brandCol)
+					textCol := u.Text.Alpha(0.92)
+					if r.state == "idle" {
+						textCol = u.TextMuted
+					}
+					ui.Text(c, title).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(500).TextColor(textCol).
+						SingleLine().Ellipsis("…").Grow(1).Shrink(0.2).MinWidth(48)
+					if stateLbl != "" {
+						ui.Text(c, stateLbl).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(stateCol).
+							SingleLine().Shrink(2)
+					}
+					if r.where != "" {
+						ui.Text(c, r.where).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted.Alpha(0.68)).
+							SingleLine().Ellipsis("…").Shrink(3)
+					}
+					renderStatusDot(c, u, r.state)
+				},
+			})
+		})
 	})
 }
 

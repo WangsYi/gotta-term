@@ -23,6 +23,7 @@ var assets embed.FS
 var glyphFiles = map[string]**ui.SVG{
 	"gitbranch.svg":         &GitBranch,
 	"completion-folder.svg": &Folder,
+	"project-folder.svg":    &ProjectFolder,
 	"overflow.svg":          &More,
 	"search.svg":            &Search,
 	"copy.svg":              &Copy,
@@ -60,8 +61,9 @@ var glyphFiles = map[string]**ui.SVG{
 }
 
 var (
-	GitBranch    *ui.SVG
-	Folder       *ui.SVG
+	GitBranch     *ui.SVG
+	Folder        *ui.SVG
+	ProjectFolder *ui.SVG
 	More         *ui.SVG
 	Search       *ui.SVG
 	Copy         *ui.SVG

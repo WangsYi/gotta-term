@@ -1124,6 +1124,26 @@ func (w *Workspace) attachAndMountPaneWithOpts(cli *daemon.Client, host string, 
 		sess.SSHHost = host
 		sess.SSHFS = w.sshFSFor(host, nil, nil)
 	}
+	if pInfo != nil {
+		info = pInfo
+	}
+	initCwd := strings.TrimSpace(opts.projectDir)
+	if initCwd == "" && info != nil {
+		initCwd = strings.TrimSpace(info.Cwd)
+		opts.projectDir = initCwd
+	}
+	if initCwd != "" {
+		sess.SetInitialCWD(initCwd)
+	}
+	if opts.targetID == "" {
+		if host != "" && host != "local" {
+			opts.targetID = "ssh:" + host
+		} else if info != nil && strings.HasPrefix(info.Shell, "wsl:") {
+			opts.targetID = info.Shell
+		} else {
+			opts.targetID = "local"
+		}
+	}
 	tp, err := termview.NewOn(sess, w.CurrentTheme())
 	if err != nil {
 		sess.Close()
@@ -1131,9 +1151,6 @@ func (w *Workspace) attachAndMountPaneWithOpts(cli *daemon.Client, host string, 
 		return
 	}
 	w.wireTerminalPane(tp)
-	if pInfo != nil {
-		info = pInfo
-	}
 	if opts.label == "" {
 		opts.label = info.Label
 	}
@@ -1159,6 +1176,8 @@ func (w *Workspace) mountLaunchedPane(pane PaneContent, host, paneID string, opt
 		opts.replaceNode.DaemonHost = host
 		opts.replaceNode.DaemonPaneID = paneID
 		opts.replaceNode.DaemonLabel = opts.label
+		opts.replaceNode.DaemonCwd = opts.projectDir
+		opts.replaceNode.TargetID = opts.targetID
 		opts.replaceNode.confKey = ""
 		opts.replaceNode.entered = false
 		tab := opts.replaceTab
@@ -1173,6 +1192,10 @@ func (w *Workspace) mountLaunchedPane(pane PaneContent, host, paneID string, opt
 	}
 	if opts.splitTab != nil && indexOf(w.Tabs, opts.splitTab) >= 0 {
 		w.mountSplitPane(opts.splitTab, opts.splitNode, pane, host, paneID, opts.label, opts.dir, true)
+		if opts.splitTab.Focused != nil {
+			opts.splitTab.Focused.DaemonCwd = opts.projectDir
+			opts.splitTab.Focused.TargetID = opts.targetID
+		}
 		if opts.projectDir != "" {
 			w.AddProject(opts.targetID, opts.projectDir)
 		}
@@ -1183,6 +1206,8 @@ func (w *Workspace) mountLaunchedPane(pane PaneContent, host, paneID string, opt
 		tb.Focused.DaemonHost = host
 		tb.Focused.DaemonPaneID = paneID
 		tb.Focused.DaemonLabel = opts.label
+		tb.Focused.DaemonCwd = opts.projectDir
+		tb.Focused.TargetID = opts.targetID
 	}
 	if opts.projectDir != "" {
 		w.AddProject(opts.targetID, opts.projectDir)
@@ -1258,6 +1283,25 @@ func (w *Workspace) tryRebuildDaemonLeaf(ns *NodeState) *PaneNode {
 		sess.SSHHost = host
 		sess.SSHFS = w.sshFSFor(host, nil, nil)
 	}
+	initCwd := strings.TrimSpace(ns.Cwd)
+	if initCwd == "" && info != nil {
+		initCwd = strings.TrimSpace(info.Cwd)
+	}
+	if initCwd != "" {
+		sess.SetInitialCWD(initCwd)
+	}
+	targetID := strings.TrimSpace(ns.TargetID)
+	if targetID == "" {
+		if host != "local" {
+			targetID = "ssh:" + host
+		} else if strings.HasPrefix(ns.Shell, "wsl:") {
+			targetID = ns.Shell
+		} else if info != nil && strings.HasPrefix(info.Shell, "wsl:") {
+			targetID = info.Shell
+		} else {
+			targetID = "local"
+		}
+	}
 	tp, err := termview.NewOn(sess, w.CurrentTheme())
 	if err != nil {
 		sess.Close()
@@ -1273,6 +1317,8 @@ func (w *Workspace) tryRebuildDaemonLeaf(ns *NodeState) *PaneNode {
 		DaemonHost:   host,
 		DaemonPaneID: ns.DaemonPaneID,
 		DaemonLabel:  lbl,
+		DaemonCwd:    initCwd,
+		TargetID:     targetID,
 	}
 }
 

@@ -70,13 +70,11 @@ func (w *Workspace) paneHeader(c *ui.Context, th *theme.Theme, t *Tab, n *PaneNo
 				ui.Icon(c, icons.GripHorizontal).Size(12, 12).TextColor(u.TextMuted.Alpha(gripAlpha))
 
 				if ag != nil {
-					ui.Icon(c, icons.ForAgent(ag.name)).Size(14, 14).TextColor(u.Accent).Shrink(0)
-					if dotCol, ok := semanticStatusColor(u, ag.state); ok {
-						ui.Box(c).Size(7, 7).Radius(4).Background(dotCol).Shrink(0)
-					}
+					ui.Icon(c, icons.ForAgent(ag.name)).Size(14, 14).TextColor(agentBrandColor(u, ag.name)).Shrink(0)
+					renderStatusDot(c, u, ag.state)
 				} else if n.DaemonPaneID != "" {
 					if agID, ok := findPresetOrAlias(n.DaemonLabel); ok {
-						ui.Icon(c, icons.ForAgent(agID)).Size(14, 14).TextColor(u.Accent).Shrink(0)
+						ui.Icon(c, icons.ForAgent(agID)).Size(14, 14).TextColor(agentBrandColor(u, agID)).Shrink(0)
 					}
 					ui.Box(c).Size(7, 7).Radius(4).Background(u.Accent).Shrink(0)
 				} else if isEd {

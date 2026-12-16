@@ -316,6 +316,7 @@ var (
 	reClaudeSpin     = regexp.MustCompile(`^\s*[\x{002A}\x{00B7}\x{2722}\x{2733}\x{2736}\x{273B}\x{273D}\x{2800}-\x{28FF}\x{25D0}-\x{25D3}]\s+(.+?…)(?:\s+\(\d+[smh].*)?$`)
 	reNumberedChoice = regexp.MustCompile(`(?i)^\s*[›❯>]?\s*(?:\d+\.|yes\b|no\b)`)
 	rePromptNumbered = regexp.MustCompile(`^\d+\.(?:\s|$)`)
+	rePiToolRow      = regexp.MustCompile(`^(read|bash|edit|write|grep|find|ls|web_search|fetch|subagent|task|agent)\b(.*)$`)
 )
 
 // extractAgentTask derives the current activity (when working/blocked) or
@@ -341,6 +342,9 @@ func extractAgentTask(visibleText, recentText, agent, state string) string {
 		if step := extractWorkingStepBullet(recLines); step != "" {
 			return step
 		}
+		if tool := extractPiToolActivity(visLines); tool != "" {
+			return tool
+		}
 		prompt, _ := latestSubmittedPrompt(recLines)
 		return prompt
 	case "blocked":
@@ -349,6 +353,41 @@ func extractAgentTask(visibleText, recentText, agent, state string) string {
 		prompt, _ := latestSubmittedPrompt(recLines)
 		return prompt
 	}
+}
+
+func extractPiToolActivity(lines []string) string {
+	end := len(lines) - 1
+	for i := len(lines) - 1; i >= 0; i-- {
+		s := strings.TrimSpace(lines[i])
+		if _, isGen := extractWorkingLabel(s); isGen {
+			end = i - 1
+			break
+		}
+		if strings.HasPrefix(s, "──") && strings.Contains(strings.ToLower(s), "working") {
+			end = i - 1
+			break
+		}
+	}
+	checked := 0
+	for i := end; i >= 0 && checked < 14; i-- {
+		s := strings.TrimSpace(lines[i])
+		if s == "" {
+			continue
+		}
+		checked++
+		cleaned := strings.TrimLeftFunc(s, func(r rune) bool {
+			return !(('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') || ('0' <= r && r <= '9') || r == '#')
+		})
+		cleaned = strings.TrimSpace(cleaned)
+		if m := rePiToolRow.FindStringSubmatch(cleaned); len(m) == 3 {
+			tail := strings.TrimSpace(m[2])
+			if tail == "" || utf8.RuneCountInString(cleaned) > 48 {
+				return m[1]
+			}
+			return cleaned
+		}
+	}
+	return ""
 }
 
 func splitScreenLines(s string) []string {

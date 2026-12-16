@@ -72,6 +72,7 @@ type NodeState struct {
 	DaemonHost   string        `json:"daemon_host,omitempty"`
 	DaemonPaneID string        `json:"daemon_pane_id,omitempty"`
 	DaemonLabel  string        `json:"daemon_label,omitempty"`
+	TargetID     string        `json:"target_id,omitempty"`
 	Dir          int           `json:"dir,omitempty"`
 	Percent      float32       `json:"percent,omitempty"`
 	Ch           [2]*NodeState `json:"ch,omitempty"`
@@ -248,6 +249,10 @@ func packNode(n *PaneNode) *NodeState {
 			DaemonHost:   n.DaemonHost,
 			DaemonPaneID: n.DaemonPaneID,
 			DaemonLabel:  n.DaemonLabel,
+			TargetID:     n.TargetID,
+		}
+		if st.Cwd == "" {
+			st.Cwd = n.DaemonCwd
 		}
 		if tp, ok := n.Leaf.(*termview.Pane); ok {
 			st.Shell = tp.Sess.ShellID()

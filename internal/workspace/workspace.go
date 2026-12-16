@@ -59,7 +59,9 @@ type PaneNode struct {
 	DaemonHost   string // "local" or SSH host when backed by daemon.AttachStream
 	DaemonPaneID string
 	DaemonLabel  string
-	detachOnly   bool // internal flag: DetachPaneToBackground skips KillPane
+	DaemonCwd    string // launched project directory when TUI agent emits no OSC 7
+	TargetID     string // "local", "wsl:<distro>", "ssh:<host>"
+	detachOnly   bool   // internal flag: DetachPaneToBackground skips KillPane
 	menuOpen     bool
 	split        splitState
 	hnd          ui.Handle // the leaf's element, for bounds/focus

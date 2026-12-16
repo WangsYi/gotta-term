@@ -616,6 +616,11 @@ var messages = map[string][2]string{
 	"gotta.sidebar.back":                   {"Back", "后退"},
 	"gotta.sidebar.forward":                {"Forward", "前进"},
 	"gotta.palette.overview":               {"Workspace: Open Overview", "工作区: 打开概览面板"},
+	"gotta.agent.state_working":            {"Working", "运行中"},
+	"gotta.agent.state_blocked":            {"Waiting", "等待确认"},
+	"gotta.agent.state_done":               {"Done", "已完成"},
+	"gotta.agent.state_error":              {"Error", "出错"},
+	"gotta.agent.state_idle":               {"Idle", "空闲"},
 
 	// Gotta's own UI strings (authored; everything above the fold is
 	// the app's message table).

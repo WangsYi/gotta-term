@@ -596,7 +596,7 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 					sessTitle := strings.TrimSpace(at.Title())
 
 					ui.Row(c).Gap(6).AlignItems(ui.Center).Tooltip(dir).Children(func() {
-						ui.Icon(c, icons.Folder).Size(13, 13).TextColor(u.TextMuted)
+						ui.Icon(c, icons.ProjectFolder).Size(13, 13).TextColor(ui.Hex("#4D9BF5"))
 						ui.Text(c, projName).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
 							TextColor(u.Text).SingleLine().Ellipsis("…")
 					})

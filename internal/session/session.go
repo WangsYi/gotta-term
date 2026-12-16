@@ -807,6 +807,21 @@ func (s *Session) CWD() string {
 	return s.cwd
 }
 
+// SetInitialCWD seeds the session's initial working directory when created
+// from a persisted daemon stream (where TUI agents like Pi/Claude/Codex do
+// not emit OSC 7). Any later OSC 7 update overwrites it cleanly.
+func (s *Session) SetInitialCWD(dir string) {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.cwd == "" {
+		s.cwd = dir
+	}
+	s.mu.Unlock()
+}
+
 // Clear drops all finished blocks and their terminals.
 func (s *Session) Clear() {
 	s.mu.Lock()

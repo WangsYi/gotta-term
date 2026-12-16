@@ -159,6 +159,7 @@ func (ns *NewSessionPane) pickLocalFolder() {
 	def := resolveLocalAgentCwd(ns.Cwd)
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+			Parent:      ns.W.Win,
 			Title:       i18n.T("gotta.env.browse_dir"),
 			DefaultPath: def,
 			Directory:   true,
@@ -297,11 +298,11 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 								ns.applyTargetAndDir(p.targetID, p.dir)
 								w.changed()
 							}).Children(func() {
-								ui.Icon(c, icons.Folder).Size(12, 12).TextColor(func() ui.Color {
+								ui.Icon(c, icons.ProjectFolder).Size(12, 12).TextColor(func() ui.Color {
 									if active {
 										return u.Accent
 									}
-									return u.TextMuted
+									return ui.Hex("#4D9BF5").Alpha(0.85)
 								}())
 								ui.Text(c, p.name).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).
 									TextColor(fg).SingleLine()

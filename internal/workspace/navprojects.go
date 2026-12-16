@@ -16,6 +16,111 @@ import (
 	"gotta/internal/vfs"
 )
 
+func agentBrandColor(u *ui.Theme, agentID string) ui.Color {
+	id, ok := findPresetOrAlias(agentID)
+	if !ok {
+		id = strings.ToLower(strings.TrimSpace(agentID))
+	}
+	dark := u == nil || u.Dark
+	switch id {
+	case "claude":
+		if dark {
+			return ui.Hex("#E07A5F")
+		}
+		return ui.Hex("#C95B3C")
+	case "codex":
+		if dark {
+			return ui.Hex("#7C8CFF")
+		}
+		return ui.Hex("#4F46E5")
+	case "pi":
+		if dark {
+			return ui.Hex("#A78BFA")
+		}
+		return ui.Hex("#7C3AED")
+	case "gemini":
+		if dark {
+			return ui.Hex("#60A5FA")
+		}
+		return ui.Hex("#2563EB")
+	case "agy":
+		if dark {
+			return ui.Hex("#38BDF8")
+		}
+		return ui.Hex("#0284C7")
+	case "opencode":
+		if dark {
+			return ui.Hex("#34D399")
+		}
+		return ui.Hex("#059669")
+	case "aider":
+		if dark {
+			return ui.Hex("#F59E0B")
+		}
+		return ui.Hex("#D97706")
+	}
+	if u != nil {
+		return u.Accent
+	}
+	return ui.Hex("#4D9BF5")
+}
+
+func agentStateLabel(state string) string {
+	switch state {
+	case "working":
+		return i18n.T("gotta.agent.state_working")
+	case "blocked":
+		return i18n.T("gotta.agent.state_blocked")
+	case "done":
+		return i18n.T("gotta.agent.state_done")
+	case "error":
+		return i18n.T("gotta.agent.state_error")
+	case "idle":
+		return i18n.T("gotta.agent.state_idle")
+	}
+	return ""
+}
+
+func renderStatusDot(c *ui.Context, u *ui.Theme, state string) {
+	col, ok := semanticStatusColor(u, state)
+	if !ok || state == "idle" {
+		return
+	}
+	switch state {
+	case "blocked", "working":
+		ui.Row(c).Size(14, 14).Radius(7).Background(col.Alpha(0.22)).
+			Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Children(func() {
+			ui.Box(c).Size(6, 6).Radius(3).Background(col)
+		})
+	default:
+		ui.Box(c).Size(6, 6).Radius(3).Background(col).Shrink(0)
+	}
+}
+
+func renderEnvBadge(c *ui.Context, u *ui.Theme, envLabel string) {
+	if envLabel == "" {
+		return
+	}
+	bg := u.Text.Alpha(0.055)
+	bd := u.Text.Alpha(0.11)
+	fg := u.TextMuted
+	if !u.Dark {
+		bg = ui.Hex("#000000").Alpha(0.045)
+		bd = ui.Hex("#000000").Alpha(0.10)
+	}
+	ui.Row(c).Padding(1, 6).Radius(5).Background(bg).Border(1, bd).Shrink(2).Children(func() {
+		ui.Text(c, envLabel).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).
+			TextColor(fg).SingleLine()
+	})
+}
+
+func pillRowActiveBg(u *ui.Theme) ui.Color {
+	if u.Dark {
+		return u.Text.Alpha(0.085)
+	}
+	return ui.Hex("#000000").Alpha(0.065)
+}
+
 // navProjectsTree renders Kettu's Pinned + Project-First sidebar hierarchy
 // inside navAgentsSplit's top pane.
 func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
@@ -26,11 +131,11 @@ func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 	if len(pinned) > 0 {
 		pinKey := "section:pinned"
 		pinOpen := w.foldOpen(pinKey, true)
-		ui.Box(c).FillWidth().Padding(4, 6, 0, 6).Children(func() {
-			ui.Box(c).FillWidth().Radius(6).Clip().Children(func() {
+		ui.Column(c).FillWidth().Padding(4, 6, 0, 6).Children(func() {
+			ui.Box(c).FillWidth().Radius(7).Clip().Children(func() {
 				navRow(c, navRowSpec{
 					height: navRowHHead,
-					indent: 2,
+					indent: 4,
 					bg: func(st navRowState) ui.Color {
 						if st.hover {
 							return tint.Alpha(navWHover)
@@ -49,23 +154,23 @@ func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 							FontWeight(600).TextColor(u.TextMuted).SingleLine().Grow(1).MinWidth(48)
 					},
 				})
-				if pinOpen {
-					for _, s := range pinned {
-						w.navProjectSessionRow(c, u, s, 8)
-					}
-				}
 			})
+			if pinOpen {
+				for _, s := range pinned {
+					w.navProjectSessionRow(c, u, s, 8)
+				}
+			}
 		})
 	}
 
 	// Projects section
 	projSectKey := "section:projects"
 	projSectOpen := w.foldOpen(projSectKey, true)
-	ui.Box(c).FillWidth().Padding(4, 6, 4, 6).Children(func() {
-		ui.Box(c).FillWidth().Radius(6).Clip().Children(func() {
+	ui.Column(c).FillWidth().Padding(4, 6, 4, 6).Gap(1).Children(func() {
+		ui.Box(c).FillWidth().Radius(7).Clip().Children(func() {
 			navRow(c, navRowSpec{
 				height: navRowHHead,
-				indent: 2,
+				indent: 4,
 				bg: func(st navRowState) ui.Color {
 					if st.hover {
 						return tint.Alpha(navWHover)
@@ -85,7 +190,7 @@ func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 						ui.Text(c, fmt.Sprintf("%d", len(projects))).FontSize(fonts.Scale(fonts.SizeBadge)).
 							TextColor(u.TextMuted.Alpha(0.75)).SingleLine().Shrink(0)
 					}
-					addBtn := ui.Row(c).Size(22, 22).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
+					addBtn := ui.Row(c).Size(22, 22).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
 						Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.sidebar.add_project"))
 					if addBtn.Hovered() {
 						addBtn = addBtn.Background(theme.PillHover(u))
@@ -94,6 +199,7 @@ func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 						if m.Item(i18n.T("gotta.sidebar.add_local_project")).Chosen() {
 							go func() {
 								paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
+									Parent:    w.Win,
 									Title:     i18n.T("gotta.sidebar.add_local_project"),
 									Directory: true,
 								})
@@ -113,17 +219,17 @@ func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 					})
 				},
 			})
+		})
 
-			if projSectOpen {
-				if len(projects) == 0 {
-					w.outlineHint(c, u, i18n.T("gotta.sidebar.no_projects"))
-				} else {
-					for _, p := range projects {
-						w.navProjectGroup(c, u, p)
-					}
+		if projSectOpen {
+			if len(projects) == 0 {
+				w.outlineHint(c, u, i18n.T("gotta.sidebar.no_projects"))
+			} else {
+				for _, p := range projects {
+					w.navProjectGroup(c, u, p)
 				}
 			}
-		})
+		}
 	})
 }
 
@@ -138,97 +244,94 @@ func (w *Workspace) navProjectGroup(c *ui.Context, u *ui.Theme, p sidebarProject
 		}
 	}
 
-	navRow(c, navRowSpec{
-		height: navRowHSpace,
-		indent: 6,
-		tip:    p.dir,
-		bg: func(st navRowState) ui.Color {
-			if st.hover {
-				return theme.PillHover(u)
-			}
-			return ui.Transparent
-		},
-		click: func() { w.toggleOutlineFold(fk, true) },
-		menu: func(m *ui.Menu) {
-			if m.Item(i18n.T("gotta.sidebar.new_in_project")).Chosen() {
-				w.OpenNewSession(p.targetID, p.dir)
-			}
-			if m.Item(i18n.T("gotta.sidebar.shell_in_project")).Chosen() {
-				w.LaunchAgent(LaunchAgentRequest{
-					TargetID:  p.targetID,
-					AgentID:   "",
-					Cwd:       p.dir,
-					Placement: "tab",
+	ui.Box(c).FillWidth().Radius(7).Clip().Children(func() {
+		navRow(c, navRowSpec{
+			height: 30,
+			indent: 6,
+			tip:    p.dir,
+			bg: func(st navRowState) ui.Color {
+				if st.hover {
+					return theme.PillHover(u)
+				}
+				return ui.Transparent
+			},
+			click: func() { w.toggleOutlineFold(fk, true) },
+			menu: func(m *ui.Menu) {
+				if m.Item(i18n.T("gotta.sidebar.new_in_project")).Chosen() {
+					w.OpenNewSession(p.targetID, p.dir)
+				}
+				if m.Item(i18n.T("gotta.sidebar.shell_in_project")).Chosen() {
+					w.LaunchAgent(LaunchAgentRequest{
+						TargetID:  p.targetID,
+						AgentID:   "",
+						Cwd:       p.dir,
+						Placement: "tab",
+					})
+				}
+				if p.targetID == "local" && p.dir != "" && p.dir != "." {
+					if m.Item(i18n.T("gotta.sidebar.open_in_files")).Chosen() {
+						w.rightPage = rightFiles
+						w.rightOpen = true
+						w.ExplorerMount(vfs.Local, p.dir, p.dir)
+					}
+				}
+				if p.explicit {
+					m.Separator()
+					if m.Item(i18n.T("gotta.sidebar.remove_project")).Chosen() {
+						w.RemoveProject(p.targetID, p.dir)
+					}
+				}
+			},
+			build: func(st navRowState) {
+				chev := icons.ChevEnd
+				if open {
+					chev = icons.ChevDown
+				}
+				ui.Icon(c, chev).Size(9, 9).TextColor(u.TextMuted.Alpha(0.55)).Shrink(0)
+				folderCol := ui.Hex("#60A5FA").Alpha(0.82)
+				if !u.Dark {
+					folderCol = ui.Hex("#3B82F6").Alpha(0.85)
+				}
+				if activeProject {
+					folderCol = ui.Hex("#3B82F6")
+					if !u.Dark {
+						folderCol = ui.Hex("#2563EB")
+					}
+				}
+				ui.Icon(c, icons.ProjectFolder).Size(14, 14).TextColor(folderCol).Shrink(0)
+				nameCol := u.Text.Alpha(0.88)
+				if activeProject {
+					nameCol = u.Text
+				}
+				ui.Text(c, p.name).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
+					TextColor(nameCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(64)
+				renderEnvBadge(c, u, p.envLabel)
+
+				plusCol := u.TextMuted.Alpha(0.45)
+				if st.hover {
+					plusCol = u.Text
+				}
+				pb := ui.Row(c).Size(20, 20).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.sidebar.new_in_project"))
+				if pb.Hovered() {
+					pb = pb.Background(theme.PillHover(u))
+					plusCol = u.Accent
+				}
+				pb.OnClick(func() {
+					w.OpenNewSession(p.targetID, p.dir)
+				}).Children(func() {
+					ui.Icon(c, icons.Plus).Size(11, 11).TextColor(plusCol)
 				})
-			}
-			if p.targetID == "local" && p.dir != "" && p.dir != "." {
-				if m.Item(i18n.T("gotta.sidebar.open_in_files")).Chosen() {
-					w.rightPage = rightFiles
-					w.rightOpen = true
-					w.ExplorerMount(vfs.Local, p.dir, p.dir)
-				}
-			}
-			if p.explicit {
-				m.Separator()
-				if m.Item(i18n.T("gotta.sidebar.remove_project")).Chosen() {
-					w.RemoveProject(p.targetID, p.dir)
-				}
-			}
-		},
-		build: func(st navRowState) {
-			chev := icons.ChevEnd
-			if open {
-				chev = icons.ChevDown
-			}
-			ui.Icon(c, chev).Size(10, 10).TextColor(u.TextMuted.Alpha(0.65)).Shrink(0)
-			fCol := u.TextMuted
-			if activeProject {
-				fCol = u.Accent
-			}
-			ui.Icon(c, icons.Folder).Size(13, 13).TextColor(fCol).Shrink(0)
-			nameCol := u.Text.Alpha(0.88)
-			if activeProject {
-				nameCol = u.Text
-			}
-			ui.Text(c, p.name).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
-				TextColor(nameCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(64)
-			if p.envLabel != "" {
-				bg := theme.PillActive(u)
-				fg := u.Accent
-				if strings.HasPrefix(p.envLabel, "@") {
-					fg = theme.BadgeTeal(u)
-					bg = fg.Alpha(0.14)
-				}
-				ui.Row(c).Padding(1, 5).Radius(4).Background(bg).Shrink(2).Children(func() {
-					ui.Text(c, p.envLabel).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
-						TextColor(fg).SingleLine()
-				})
-			}
-			// Fixed slot + quick-launch trigger (always mounted for positional ID stability).
-			plusCol := u.TextMuted.Alpha(0.42)
-			if st.hover {
-				plusCol = u.Text
-			}
-			pb := ui.Row(c).Size(20, 20).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
-				Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.sidebar.new_in_project"))
-			if pb.Hovered() {
-				pb = pb.Background(theme.PillHover(u))
-				plusCol = u.Accent
-			}
-			pb.OnClick(func() {
-				w.OpenNewSession(p.targetID, p.dir)
-			}).Children(func() {
-				ui.Icon(c, icons.Plus).Size(11, 11).TextColor(plusCol)
-			})
-		},
+			},
+		})
 	})
 
 	if open {
 		for _, s := range p.sessions {
-			w.navProjectSessionRow(c, u, s, 18)
+			w.navProjectSessionRow(c, u, s, 16)
 		}
 		for _, bg := range p.background {
-			w.navProjectBackgroundRow(c, u, bg, 18)
+			w.navProjectBackgroundRow(c, u, bg, 16)
 		}
 	}
 }
@@ -236,132 +339,133 @@ func (w *Workspace) navProjectGroup(c *ui.Context, u *ui.Theme, p sidebarProject
 func (w *Workspace) navProjectSessionRow(c *ui.Context, u *ui.Theme, s sidebarSession, indent float32) {
 	active := s.tabIdx == w.Active && s.tab != nil
 	if s.tab != nil && s.tab.editing {
-		navRow(c, navRowSpec{
-			height: navRowHTab,
-			indent: indent,
-			bg:     func(navRowState) ui.Color { return theme.PillActive(u) },
-			build: func(navRowState) {
-				inp := ui.TextInput(c, &s.tab.editBuf).Grow(1).Height(22).FontSize(fonts.Scale(fonts.SizeCaption)).
-					Background(theme.InputBg(u)).Border(1, u.Accent).Radius(4).
-					Placeholder(s.tab.Title()).OnSubmit(func() { w.commitTabName(s.tab) })
-				if s.tab.editFocus {
-					inp.Focus()
-					s.tab.editFocus = false
-				} else if !inp.Focused() {
-					if s.tab.editBuf == s.tab.editOrig {
-						w.cancelTabName(s.tab)
-					} else {
-						w.commitTabName(s.tab)
+		ui.Box(c).FillWidth().Radius(7).Clip().Children(func() {
+			navRow(c, navRowSpec{
+				height: 29,
+				indent: indent,
+				bg:     func(navRowState) ui.Color { return pillRowActiveBg(u) },
+				build: func(navRowState) {
+					inp := ui.TextInput(c, &s.tab.editBuf).Grow(1).Height(22).FontSize(fonts.Scale(fonts.SizeCaption)).
+						Background(theme.InputBg(u)).Border(1, u.Accent).Radius(5).
+						Placeholder(s.tab.Title()).OnSubmit(func() { w.commitTabName(s.tab) })
+					if s.tab.editFocus {
+						inp.Focus()
+						s.tab.editFocus = false
+					} else if !inp.Focused() {
+						if s.tab.editBuf == s.tab.editOrig {
+							w.cancelTabName(s.tab)
+						} else {
+							w.commitTabName(s.tab)
+						}
 					}
-				}
-				inp.HandleInput(func(ev ui.InputEvent) bool {
-					if ev.Kind == ui.InputKeyDown && ev.Key == ui.KeyEscape {
-						w.cancelTabName(s.tab)
-						return true
-					}
-					return false
-				})
-			},
+					inp.HandleInput(func(ev ui.InputEvent) bool {
+						if ev.Kind == ui.InputKeyDown && ev.Key == ui.KeyEscape {
+							w.cancelTabName(s.tab)
+							return true
+						}
+						return false
+					})
+				},
+			})
 		})
 		return
 	}
 
-	navRow(c, navRowSpec{
-		height:    navRowHTab,
-		indent:    indent,
-		canActive: true,
-		active:    active,
-		accent:    u.Accent,
-		prep: func(row ui.Element, st *navRowState) {
-			if s.tab == nil {
-				return
-			}
-			b := row.Bounds()
-			s.tab.stripBounds = b
-			if d := w.paneDrag; d != nil && !d.pending && s.tabIdx != w.Active &&
-				b.W > 0 && d.x >= b.X && d.x < b.X+b.W && d.y >= b.Y && d.y < b.Y+b.H {
-				st.drop = true
-			}
-			row.Drag(s.tabIdx)
-			if d := w.tabDrag; d != nil && d.tab == s.tab && !d.pending && !row.Dragging() {
-				d.ended = true
-			}
-			row.HandleInput(func(ev ui.InputEvent) bool {
-				if ev.Kind == ui.InputPointerDown && ev.Button == 0 && b.W > 0 {
-					px, py := b.X+ev.X, b.Y+ev.Y
-					w.tabDrag = &tabDrag{tab: s.tab, x: px, y: py, pressX: px, pressY: py, t0: time.Now(), pending: true, over: true}
-					w.watchRelease(120*time.Millisecond, func() {
-						if w.tabDrag != nil {
-							w.finishTabDrag()
-						}
-					})
+	ui.Box(c).FillWidth().Radius(7).Clip().Children(func() {
+		navRow(c, navRowSpec{
+			height: 29,
+			indent: indent,
+			prep: func(row ui.Element, st *navRowState) {
+				if s.tab == nil {
+					return
 				}
-				return false
-			})
-		},
-		bg: func(st navRowState) ui.Color {
-			if st.drop {
-				return u.Accent.Alpha(0.24)
-			}
-			if active {
-				return theme.PillActive(u)
-			}
-			if st.hover {
-				return theme.PillHover(u)
-			}
-			return ui.Transparent
-		},
-		click: func() {
-			if s.tabIdx >= 0 && s.tabIdx < len(w.Tabs) {
-				w.Activate(s.tabIdx)
-				if fp := s.tab.Focused; fp != nil && fp.Leaf != nil {
-					if foc, ok := fp.Leaf.(interface{ Focus() }); ok {
-						foc.Focus()
+				b := row.Bounds()
+				s.tab.stripBounds = b
+				if d := w.paneDrag; d != nil && !d.pending && s.tabIdx != w.Active &&
+					b.W > 0 && d.x >= b.X && d.x < b.X+b.W && d.y >= b.Y && d.y < b.Y+b.H {
+					st.drop = true
+				}
+				row.Drag(s.tabIdx)
+				if d := w.tabDrag; d != nil && d.tab == s.tab && !d.pending && !row.Dragging() {
+					d.ended = true
+				}
+				row.HandleInput(func(ev ui.InputEvent) bool {
+					if ev.Kind == ui.InputPointerDown && ev.Button == 0 && b.W > 0 {
+						px, py := b.X+ev.X, b.Y+ev.Y
+						w.tabDrag = &tabDrag{tab: s.tab, x: px, y: py, pressX: px, pressY: py, t0: time.Now(), pending: true, over: true}
+						w.watchRelease(120*time.Millisecond, func() {
+							if w.tabDrag != nil {
+								w.finishTabDrag()
+							}
+						})
+					}
+					return false
+				})
+			},
+			bg: func(st navRowState) ui.Color {
+				if st.drop {
+					return u.Accent.Alpha(0.22)
+				}
+				if active {
+					return pillRowActiveBg(u)
+				}
+				if st.hover {
+					return theme.PillHover(u)
+				}
+				return ui.Transparent
+			},
+			click: func() {
+				if s.tabIdx >= 0 && s.tabIdx < len(w.Tabs) {
+					w.Activate(s.tabIdx)
+					if fp := s.tab.Focused; fp != nil && fp.Leaf != nil {
+						if foc, ok := fp.Leaf.(interface{ Focus() }); ok {
+							foc.Focus()
+						}
 					}
 				}
-			}
-		},
-		dbl: func() {
-			if s.tab != nil {
-				w.editTabName(s.tab)
-			}
-		},
-		menu: func(m *ui.Menu) {
-			if s.tabIdx >= 0 && s.tabIdx < len(w.Tabs) {
-				w.tabMenu(m, s.tabIdx)
-			}
-		},
-		build: func(navRowState) {
-			ic := icons.Terminal
-			if s.agentID != "" {
-				ic = icons.ForAgent(s.agentID)
-			}
-			icCol := u.TextMuted
-			if active {
-				icCol = u.Accent
-			}
-			ui.Icon(c, ic).Size(13, 13).TextColor(icCol).Shrink(0)
-			fg := u.TextMuted
-			weight := 400
-			if active || s.state == "blocked" || s.state == "working" {
-				fg = u.Text
-			}
-			if active {
-				weight = 600
-			}
-			ui.Text(c, s.title).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(weight).
-				TextColor(fg).SingleLine().Ellipsis("…").Grow(1).MinWidth(64)
+			},
+			dbl: func() {
+				if s.tab != nil {
+					w.editTabName(s.tab)
+				}
+			},
+			menu: func(m *ui.Menu) {
+				if s.tabIdx >= 0 && s.tabIdx < len(w.Tabs) {
+					w.tabMenu(m, s.tabIdx)
+				}
+			},
+			build: func(navRowState) {
+				if s.agentID != "" {
+					ui.Icon(c, icons.ForAgent(s.agentID)).Size(14, 14).
+						TextColor(agentBrandColor(u, s.agentID)).Shrink(0)
+				} else {
+					icCol := u.TextMuted
+					if active {
+						icCol = u.Text
+					}
+					ui.Icon(c, icons.Terminal).Size(13, 13).TextColor(icCol).Shrink(0)
+				}
+				fg := u.TextMuted
+				weight := 400
+				if active || s.state == "blocked" || s.state == "working" {
+					fg = u.Text.Alpha(0.92)
+				}
+				if active {
+					fg = u.Text
+					weight = 500
+				}
+				ui.Text(c, s.title).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(weight).
+					TextColor(fg).SingleLine().Ellipsis("…").Grow(1).MinWidth(64)
 
-			if s.leafCount > 1 {
-				ui.Row(c).Padding(1, 5).Radius(4).Background(theme.InputBg(u)).Shrink(2).Children(func() {
-					ui.Text(c, fmt.Sprintf("%d", s.leafCount)).FontSize(fonts.Scale(fonts.SizeBadge)).
-						TextColor(u.TextMuted).SingleLine()
-				})
-			}
-			if col, ok := semanticStatusColor(u, s.state); ok && s.state != "idle" {
-				ui.Box(c).Size(7, 7).Radius(4).Background(col).Shrink(0)
-			}
-		},
+				if s.leafCount > 1 {
+					ui.Row(c).Padding(1, 5).Radius(5).Background(u.Text.Alpha(0.07)).Shrink(2).Children(func() {
+						ui.Text(c, fmt.Sprintf("%d", s.leafCount)).FontSize(fonts.Scale(fonts.SizeBadge)).
+							TextColor(u.TextMuted).SingleLine()
+					})
+				}
+				renderStatusDot(c, u, s.state)
+			},
+		})
 	})
 }
 
@@ -370,45 +474,48 @@ func (w *Workspace) navProjectBackgroundRow(c *ui.Context, u *ui.Theme, bg sideb
 	if bg.daemonPane != nil {
 		dp = *bg.daemonPane
 	}
-	navRow(c, navRowSpec{
-		height: navRowHTab,
-		indent: indent,
-		tip:    dp.Cwd,
-		bg: func(st navRowState) ui.Color {
-			if st.hover {
-				return theme.PillHover(u)
-			}
-			return ui.Transparent
-		},
-		click: func() {
-			w.ReattachBackgroundPane(bg.daemonHost, dp.ID)
-		},
-		menu: func(m *ui.Menu) {
-			if m.Item(i18n.T("gotta.overview.reattach")).Chosen() {
+	ui.Box(c).FillWidth().Radius(7).Clip().Children(func() {
+		navRow(c, navRowSpec{
+			height: 29,
+			indent: indent,
+			tip:    dp.Cwd,
+			bg: func(st navRowState) ui.Color {
+				if st.hover {
+					return theme.PillHover(u)
+				}
+				return ui.Transparent
+			},
+			click: func() {
 				w.ReattachBackgroundPane(bg.daemonHost, dp.ID)
-			}
-			if m.Item(i18n.T("gotta.daemon.set_label")).Chosen() {
-				w.promptTextValue(i18n.T("gotta.daemon.label_title"), dp.Label, i18n.T("gotta.daemon.label_hint"), i18n.T("gotta.outline.rename"), func(val string) {
-					w.RenameDaemonPane(bg.daemonHost, dp.ID, val)
+			},
+			menu: func(m *ui.Menu) {
+				if m.Item(i18n.T("gotta.overview.reattach")).Chosen() {
+					w.ReattachBackgroundPane(bg.daemonHost, dp.ID)
+				}
+				if m.Item(i18n.T("gotta.daemon.set_label")).Chosen() {
+					w.promptTextValue(i18n.T("gotta.daemon.label_title"), dp.Label, i18n.T("gotta.daemon.label_hint"), i18n.T("gotta.outline.rename"), func(val string) {
+						w.RenameDaemonPane(bg.daemonHost, dp.ID, val)
+					})
+				}
+				m.Separator()
+				if m.Item(i18n.T("gotta.overview.kill")).Chosen() {
+					w.KillBackgroundPane(bg.daemonHost, dp.ID)
+				}
+			},
+			build: func(navRowState) {
+				if bg.agentID != "" {
+					ui.Icon(c, icons.ForAgent(bg.agentID)).Size(13, 13).
+						TextColor(agentBrandColor(u, bg.agentID).Alpha(0.75)).Shrink(0)
+				} else {
+					ui.Icon(c, icons.Terminal).Size(12, 12).TextColor(u.TextMuted.Alpha(0.65)).Shrink(0)
+				}
+				ui.Text(c, bg.title).FontSize(fonts.Scale(fonts.SizeCaption)).
+					TextColor(u.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(64)
+				ui.Row(c).Padding(1, 5).Radius(5).Background(u.Text.Alpha(0.06)).Shrink(2).Children(func() {
+					ui.Text(c, i18n.T("gotta.sidebar.bg_badge")).FontSize(fonts.Scale(fonts.SizeBadge)).
+						TextColor(u.TextMuted).SingleLine()
 				})
-			}
-			m.Separator()
-			if m.Item(i18n.T("gotta.overview.kill")).Chosen() {
-				w.KillBackgroundPane(bg.daemonHost, dp.ID)
-			}
-		},
-		build: func(navRowState) {
-			ic := icons.Terminal
-			if bg.agentID != "" {
-				ic = icons.ForAgent(bg.agentID)
-			}
-			ui.Icon(c, ic).Size(12, 12).TextColor(u.TextMuted.Alpha(0.65)).Shrink(0)
-			ui.Text(c, bg.title).FontSize(fonts.Scale(fonts.SizeCaption)).
-				TextColor(u.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(64)
-			ui.Row(c).Padding(1, 5).Radius(4).Background(theme.InputBg(u)).Shrink(2).Children(func() {
-				ui.Text(c, i18n.T("gotta.sidebar.bg_badge")).FontSize(fonts.Scale(fonts.SizeBadge)).
-					TextColor(u.TextMuted).SingleLine()
-			})
-		},
+			},
+		})
 	})
 }

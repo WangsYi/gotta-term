@@ -185,9 +185,28 @@ func (w *Workspace) leafTargetAndDir(n *PaneNode) (targetID, dir string) {
 	if n == nil || n.Leaf == nil {
 		return targetID, ""
 	}
-	dir = strings.TrimSpace(n.Leaf.CWD())
-	if n.DaemonHost != "" && n.DaemonHost != "local" {
+	if n.TargetID != "" {
+		targetID = n.TargetID
+	} else if n.DaemonHost != "" && n.DaemonHost != "local" {
 		targetID = "ssh:" + n.DaemonHost
+	}
+	dir = strings.TrimSpace(n.Leaf.CWD())
+	if dir == "" {
+		dir = strings.TrimSpace(n.DaemonCwd)
+	}
+	if dir == "" && n.DaemonPaneID != "" && w.daemon != nil {
+		h := n.DaemonHost
+		if h == "" {
+			h = "local"
+		}
+		if snap, ok := w.daemon.snaps[h]; ok {
+			for _, pi := range snap.Panes {
+				if pi.ID == n.DaemonPaneID && strings.TrimSpace(pi.Cwd) != "" {
+					dir = strings.TrimSpace(pi.Cwd)
+					break
+				}
+			}
+		}
 	}
 	switch p := n.Leaf.(type) {
 	case *termview.Pane:
