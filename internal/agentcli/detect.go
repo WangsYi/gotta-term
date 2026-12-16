@@ -87,6 +87,7 @@ func searchDirs() []string {
 		}
 		if lad := os.Getenv("LOCALAPPDATA"); lad != "" {
 			add(filepath.Join(lad, "pnpm"))
+			add(filepath.Join(lad, "agy", "bin"))
 		}
 		if home != "" {
 			add(filepath.Join(home, ".local", "bin"))
@@ -98,6 +99,7 @@ func searchDirs() []string {
 			add(filepath.Join(home, ".local", "bin"))
 			add(filepath.Join(home, ".npm-global", "bin"))
 			add(filepath.Join(home, ".cargo", "bin"))
+			add(filepath.Join(home, ".agy", "bin"))
 		}
 		add("/opt/homebrew/bin")
 		add("/usr/local/bin")

@@ -277,6 +277,9 @@ func (w *Workspace) agentLaunchDialog(c *ui.Context) {
 								ui.Text(c, sub).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(subCol).SingleLine().Ellipsis("…")
 							})
 						}
+						for pad := end - off; pad < 3; pad++ {
+							ui.Box(c).Grow(1).MinWidth(0)
+						}
 					})
 				}
 			})

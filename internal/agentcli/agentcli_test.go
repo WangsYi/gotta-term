@@ -175,3 +175,40 @@ func TestParseVersionAndPosixProbeOutput(t *testing.T) {
 		t.Fatalf("SetupPosixSkillsScript missing claude skill: %q", scr)
 	}
 }
+
+func TestAgyPresetAndSkillSetup(t *testing.T) {
+	agy, ok := FindPreset("agy")
+	if !ok {
+		t.Fatal("missing agy preset")
+	}
+	alias, ok := FindPreset("Antigravity")
+	if !ok || alias.ID != "agy" {
+		t.Fatalf("antigravity alias = %+v ok=%v", alias, ok)
+	}
+	argv := BuildCommand(agy, `C:\Users\me\AppData\Local\agy\bin\agy.exe`, LaunchOptions{
+		Yolo:   true,
+		Prompt: "run tests",
+	})
+	want := []string{
+		`C:\Users\me\AppData\Local\agy\bin\agy.exe`,
+		"--dangerously-skip-permissions",
+		"-i",
+		"run tests",
+	}
+	if !slices.Equal(argv, want) {
+		t.Fatalf("BuildCommand(agy) = %v, want %v", argv, want)
+	}
+	if got := ParseVersionOutput("1.5.31\n"); got != "1.5.31" {
+		t.Fatalf("ParseVersionOutput(1.5.31) = %q", got)
+	}
+
+	home := t.TempDir()
+	res, err := SetupSkills(home, SkillSetupOptions{Agents: []string{"agy"}})
+	if err != nil || len(res) != 1 || res[0].Action != "installed" {
+		t.Fatalf("SetupSkills(agy) = %+v err=%v", res, err)
+	}
+	wantPath := filepath.Join(home, ".gemini", "config", "skills", "gotta", "SKILL.md")
+	if _, err := os.Stat(wantPath); err != nil {
+		t.Fatalf("expected agy skill at %s: %v", wantPath, err)
+	}
+}

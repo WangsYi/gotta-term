@@ -227,7 +227,7 @@ func ForAgent(name string) *ui.SVG {
 		file = "devin"
 	case n == "droid" || strings.HasPrefix(n, "droid"):
 		file = "droid"
-	case n == "antigravity" || strings.HasPrefix(n, "antigravity"):
+	case n == "agy" || strings.HasPrefix(n, "agy-") || n == "antigravity" || strings.HasPrefix(n, "antigravity"):
 		file = "antigravity"
 	}
 	if s := load("agent/" + file + ".svg"); s != nil {

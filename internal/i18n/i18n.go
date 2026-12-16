@@ -503,7 +503,7 @@ var messages = map[string][2]string{
 	"gotta.agent.unknown":                  {"Unknown CLI agent preset: {0}", "未知的 CLI Agent 预设：{0}"},
 	"gotta.agent.not_installed":            {"{0} binary was not found on PATH", "未在 PATH 中检测到 {0} 可执行文件"},
 	"gotta.agent.launch_title":             {"Launch CLI Agent…", "启动 CLI Agent…"},
-	"gotta.agent.launch_sub":               {"Run Claude Code, Codex, Gemini CLI, OpenCode, Pi, or Aider inside a persistent pane.", "在持久化窗格中启动 Claude Code、Codex、Gemini CLI、OpenCode、Pi 或 Aider。"},
+	"gotta.agent.launch_sub":               {"Run Antigravity (agy), Claude Code, Codex, Gemini CLI, OpenCode, Pi, or Aider inside a persistent pane.", "在持久化窗格中启动 Antigravity (agy)、Claude Code、Codex、Gemini CLI、OpenCode、Pi 或 Aider。"},
 	"gotta.agent.missing_tag":              {"not found", "未安装"},
 	"gotta.agent.prompt_label":             {"Initial prompt (optional)", "初始提示词（可选）"},
 	"gotta.agent.prompt_hint":              {"Leave empty for interactive mode", "留空则直接进入交互模式"},

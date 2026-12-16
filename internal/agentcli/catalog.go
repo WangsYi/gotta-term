@@ -1,7 +1,10 @@
 // Package agentcli catalogs external coding-agent CLIs (Claude Code, Codex,
-// Gemini CLI, OpenCode, Pi, Aider), detects installed binaries, builds launch
-// commands, and installs Gotta's Rex-style terminal control SKILL.md files.
+// Antigravity, Gemini CLI, OpenCode, Pi, Aider), detects installed binaries,
+// builds launch commands, and installs Gotta's Rex-style terminal control
+// SKILL.md files.
 package agentcli
+
+import "strings"
 
 // Preset describes one supported external coding-agent CLI.
 type Preset struct {
@@ -61,6 +64,15 @@ func Catalog() []Preset {
 			SupportsOSC7501: true,
 		},
 		{
+			ID:              "agy",
+			Name:            "Antigravity (agy)",
+			Binaries:        []string{"agy"},
+			YoloArgs:        []string{"--dangerously-skip-permissions"},
+			PromptFlag:      "-i",
+			SkillRelPath:    ".gemini/config/skills/gotta/SKILL.md",
+			SupportsOSC7501: true,
+		},
+		{
 			ID:         "aider",
 			Name:       "Aider",
 			Binaries:   []string{"aider"},
@@ -70,10 +82,15 @@ func Catalog() []Preset {
 	}
 }
 
-// FindPreset returns the built-in Preset matching id (case-insensitive).
+// FindPreset returns the built-in Preset matching id (case-insensitive,
+// accepting common aliases such as "antigravity" -> "agy").
 func FindPreset(id string) (Preset, bool) {
+	norm := strings.ToLower(strings.TrimSpace(id))
+	if norm == "antigravity" || norm == "antigravity-cli" {
+		norm = "agy"
+	}
 	for _, p := range Catalog() {
-		if p.ID == id {
+		if p.ID == norm {
 			return p, true
 		}
 	}

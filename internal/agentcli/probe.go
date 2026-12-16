@@ -138,7 +138,7 @@ func probeLocalBinaryVersion(ctx context.Context, bin string) string {
 // installed catalog agents, versions, and SKILL.md states in a single roundtrip.
 func PosixProbeScript() string {
 	var b strings.Builder
-	b.WriteString(`PATH="$PATH:$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.cargo/bin:$HOME/.nvm/current/bin:/opt/homebrew/bin:/usr/local/bin"; `)
+	b.WriteString(`PATH="$PATH:$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.cargo/bin:$HOME/.agy/bin:$HOME/.nvm/current/bin:/opt/homebrew/bin:/usr/local/bin"; `)
 	b.WriteString(`if [ -d "$HOME/.nvm/versions/node" ]; then for d in "$HOME"/.nvm/versions/node/*/bin; do [ -d "$d" ] && PATH="$PATH:$d"; done; fi; `)
 	b.WriteString(`printf 'META\t%s\t%s\t%s\n' "$HOME" "$(uname -s 2>/dev/null)" "$(uname -m 2>/dev/null)"; `)
 	for _, p := range Catalog() {

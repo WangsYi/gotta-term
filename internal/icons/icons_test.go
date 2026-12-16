@@ -72,6 +72,8 @@ func TestForAgent(t *testing.T) {
 		{"openai", "codex"},
 		{"copilot", "github-copilot"},
 		{"π", "pi"},
+		{"agy", "antigravity"},
+		{"agy.exe", "antigravity"},
 	} {
 		if got, want := ForAgent(tc.alias), ForAgent(tc.base); got != want {
 			t.Fatalf("ForAgent(%q) != ForAgent(%q)", tc.alias, tc.base)
