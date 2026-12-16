@@ -1,0 +1,131 @@
+package agentproto
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"strconv"
+	"sync"
+)
+
+type lineWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lineWriter) writeJSON(v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.w == nil {
+		return io.ErrClosedPipe
+	}
+	_, err = l.w.Write(b)
+	return err
+}
+
+func scanJSONLines(r io.Reader, handle func(line []byte)) {
+	sc := bufio.NewScanner(r)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		line := bytes.TrimSpace(sc.Bytes())
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		cp := make([]byte, len(line))
+		copy(cp, line)
+		handle(cp)
+	}
+}
+
+func strVal(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if m == nil {
+			return ""
+		}
+		if v, ok := m[k]; ok && v != nil {
+			switch s := v.(type) {
+			case string:
+				if s != "" {
+					return s
+				}
+			case fmt.Stringer:
+				return s.String()
+			}
+		}
+	}
+	return ""
+}
+
+func intVal(m map[string]any, keys ...string) int {
+	for _, k := range keys {
+		if m == nil {
+			return 0
+		}
+		if v, ok := m[k]; ok && v != nil {
+			switch n := v.(type) {
+			case float64:
+				return int(n)
+			case int:
+				return n
+			case int64:
+				return int(n)
+			case json.Number:
+				if x, err := n.Int64(); err == nil {
+					return int(x)
+				}
+			case string:
+				if x, err := strconv.Atoi(n); err == nil {
+					return x
+				}
+			}
+		}
+	}
+	return 0
+}
+
+func mapVal(m map[string]any, keys ...string) map[string]any {
+	for _, k := range keys {
+		if m == nil {
+			return nil
+		}
+		if sub, ok := m[k].(map[string]any); ok {
+			return sub
+		}
+	}
+	return nil
+}
+
+func sliceVal(m map[string]any, keys ...string) []any {
+	for _, k := range keys {
+		if m == nil {
+			return nil
+		}
+		if arr, ok := m[k].([]any); ok {
+			return arr
+		}
+	}
+	return nil
+}
+
+// NewDriver returns the structured protocol Driver for preset.
+func NewDriver(mode string) (Driver, error) {
+	switch mode {
+	case "acp":
+		return &acpDriver{}, nil
+	case "pi-rpc":
+		return &piDriver{}, nil
+	case "claude-stream":
+		return &claudeDriver{}, nil
+	case "codex-rpc":
+		return &codexDriver{}, nil
+	default:
+		return nil, fmt.Errorf("agentproto: unsupported structured mode %q", mode)
+	}
+}

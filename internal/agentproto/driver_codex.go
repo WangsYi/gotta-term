@@ -1,0 +1,297 @@
+package agentproto
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"gotta/internal/config"
+)
+
+type codexDriver struct {
+	tr       Transport
+	wr       *lineWriter
+	opts     SessionOpts
+	emit     func(Event)
+	nextID   atomic.Int64
+	threadID string
+	turnID   string
+
+	mu        sync.Mutex
+	pending   map[int64]chan rpcEnvelope
+	approvals map[string]json.RawMessage
+	closed    bool
+}
+
+func (d *codexDriver) Name() string { return "Codex RPC" }
+
+func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts, emit func(Event)) error {
+	d.tr = tr
+	d.wr = &lineWriter{w: tr.Writer()}
+	d.opts = opts
+	d.emit = emit
+	d.pending = map[int64]chan rpcEnvelope{}
+	d.approvals = map[string]json.RawMessage{}
+
+	go d.readLoop()
+
+	if _, err := d.call(ctx, "initialize", map[string]any{
+		"clientInfo": map[string]any{
+			"name":    "gotta",
+			"title":   "Gotta",
+			"version": config.CurrentVersion(),
+		},
+	}); err != nil {
+		return fmt.Errorf("codex initialize: %w", err)
+	}
+	_ = d.wr.writeJSON(map[string]any{
+		"method": "initialized",
+		"params": map[string]any{},
+	})
+
+	cwd := strings.TrimSpace(opts.Cwd)
+	if cwd == "" {
+		cwd = "."
+	}
+	res, err := d.call(ctx, "thread/start", map[string]any{
+		"cwd": cwd,
+	})
+	if err != nil {
+		return fmt.Errorf("codex thread/start: %w", err)
+	}
+	var parsed struct {
+		Thread struct {
+			ID string `json:"id"`
+		} `json:"thread"`
+	}
+	if err := json.Unmarshal(res, &parsed); err != nil || parsed.Thread.ID == "" {
+		return fmt.Errorf("codex thread/start invalid result: %s", string(res))
+	}
+	d.mu.Lock()
+	d.threadID = parsed.Thread.ID
+	d.mu.Unlock()
+	emit(Event{Kind: "session_id", SessionID: parsed.Thread.ID})
+	emit(Event{Kind: "state", State: StateIdle})
+	return nil
+}
+
+func (d *codexDriver) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
+	id := d.nextID.Add(1)
+	ch := make(chan rpcEnvelope, 1)
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil, fmt.Errorf("closed")
+	}
+	d.pending[id] = ch
+	d.mu.Unlock()
+
+	if err := d.wr.writeJSON(map[string]any{
+		"id":     id,
+		"method": method,
+		"params": params,
+	}); err != nil {
+		d.mu.Lock()
+		delete(d.pending, id)
+		d.mu.Unlock()
+		return nil, err
+	}
+	select {
+	case env, ok := <-ch:
+		if !ok {
+			return nil, fmt.Errorf("transport closed")
+		}
+		if env.Error != nil {
+			return nil, fmt.Errorf("%s (%d)", env.Error.Message, env.Error.Code)
+		}
+		return env.Result, nil
+	case <-ctx.Done():
+		d.mu.Lock()
+		delete(d.pending, id)
+		d.mu.Unlock()
+		return nil, ctx.Err()
+	}
+}
+
+func (d *codexDriver) SendPrompt(ctx context.Context, text string) error {
+	d.mu.Lock()
+	tid := d.threadID
+	d.mu.Unlock()
+	d.emit(Event{Kind: "state", State: StateWorking})
+	res, err := d.call(ctx, "turn/start", map[string]any{
+		"threadId": tid,
+		"input":    []map[string]any{{"type": "text", "text": text}},
+	})
+	if err != nil {
+		d.emit(Event{Kind: "error", Err: err.Error()})
+		return err
+	}
+	var parsed struct {
+		Turn struct {
+			ID string `json:"id"`
+		} `json:"turn"`
+	}
+	if json.Unmarshal(res, &parsed) == nil && parsed.Turn.ID != "" {
+		d.mu.Lock()
+		d.turnID = parsed.Turn.ID
+		d.mu.Unlock()
+	}
+	return nil
+}
+
+func (d *codexDriver) RespondApproval(ctx context.Context, approvalID, optionID string, allow bool) error {
+	d.mu.Lock()
+	rawID, ok := d.approvals[approvalID]
+	delete(d.approvals, approvalID)
+	d.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("unknown approval id %q", approvalID)
+	}
+	decision := "decline"
+	if allow {
+		decision = "accept"
+	}
+	err := d.wr.writeJSON(map[string]any{
+		"id":     rawID,
+		"result": map[string]any{"decision": decision},
+	})
+	if err == nil {
+		d.emit(Event{Kind: "state", State: StateWorking})
+	}
+	return err
+}
+
+func (d *codexDriver) Cancel(ctx context.Context) error {
+	d.mu.Lock()
+	tid, turnID := d.threadID, d.turnID
+	d.mu.Unlock()
+	if tid == "" || turnID == "" {
+		return nil
+	}
+	_, err := d.call(ctx, "turn/interrupt", map[string]any{
+		"threadId": tid,
+		"turnId":   turnID,
+	})
+	return err
+}
+
+func (d *codexDriver) Close() error {
+	d.mu.Lock()
+	if !d.closed {
+		d.closed = true
+		for id, ch := range d.pending {
+			close(ch)
+			delete(d.pending, id)
+		}
+	}
+	d.mu.Unlock()
+	return d.tr.Close()
+}
+
+func (d *codexDriver) readLoop() {
+	scanJSONLines(d.tr.Reader(), func(line []byte) {
+		var env rpcEnvelope
+		if err := json.Unmarshal(line, &env); err != nil {
+			return
+		}
+		if env.Method == "" && len(env.ID) > 0 {
+			var numID int64
+			if json.Unmarshal(env.ID, &numID) == nil {
+				d.mu.Lock()
+				ch, ok := d.pending[numID]
+				if ok {
+					delete(d.pending, numID)
+				}
+				d.mu.Unlock()
+				if ok {
+					ch <- env
+				}
+			}
+			return
+		}
+		var params map[string]any
+		_ = json.Unmarshal(env.Params, &params)
+		switch env.Method {
+		case "item/agentMessage/delta":
+			if delta := strVal(params, "delta"); delta != "" {
+				d.emit(Event{Kind: "text_delta", Text: delta})
+			}
+		case "item/reasoning/summaryTextDelta":
+			if delta := strVal(params, "delta"); delta != "" {
+				d.emit(Event{Kind: "thought_delta", Text: delta})
+			}
+		case "item/started":
+			if item := mapVal(params, "item"); item != nil {
+				typ := strVal(item, "type")
+				if typ == "commandExecution" || typ == "fileChange" || typ == "mcpToolCall" {
+					name := typ
+					if cmd := strVal(item, "command"); cmd != "" {
+						name = cmd
+					}
+					d.emit(Event{
+						Kind:       "tool_start",
+						ToolID:     strVal(item, "id"),
+						ToolName:   name,
+						ToolKind:   typ,
+						ToolStatus: "running",
+					})
+				}
+			}
+		case "item/completed":
+			if item := mapVal(params, "item"); item != nil {
+				st := strVal(item, "status")
+				if st == "" {
+					st = "completed"
+				}
+				d.emit(Event{
+					Kind:       "tool_end",
+					ToolID:     strVal(item, "id"),
+					ToolStatus: st,
+					ToolDetail: strVal(item, "aggregatedOutput", "output"),
+				})
+			}
+		case "turn/completed":
+			d.emit(Event{Kind: "turn_done"})
+		case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
+			if d.opts.Yolo {
+				_ = d.wr.writeJSON(map[string]any{
+					"id":     env.ID,
+					"result": map[string]any{"decision": "accept"},
+				})
+				return
+			}
+			appID := fmt.Sprintf("codex-app-%d", d.nextID.Add(1))
+			d.mu.Lock()
+			d.approvals[appID] = env.ID
+			d.mu.Unlock()
+			title := strVal(params, "command", "reason")
+			if title == "" {
+				title = env.Method
+			}
+			d.emit(Event{
+				Kind:       "approval_request",
+				ApprovalID: appID,
+				Text:       title,
+				ToolDetail: strVal(params, "cwd", "reason"),
+				Options: []ApprovalOption{
+					{ID: "accept", Label: "Approve", Kind: "allow_once"},
+					{ID: "decline", Label: "Deny", Kind: "reject"},
+				},
+			})
+		}
+	})
+	_ = d.tr.Wait()
+	d.mu.Lock()
+	closed := d.closed
+	for id, ch := range d.pending {
+		close(ch)
+		delete(d.pending, id)
+	}
+	d.mu.Unlock()
+	if !closed {
+		d.emit(Event{Kind: "exited"})
+	}
+}

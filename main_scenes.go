@@ -192,6 +192,8 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		ws.OpenNewSession(strings.TrimPrefix(a, "newsession:"), "")
 	case a == "overview":
 		ws.OpenOverviewPage()
+	case a == "acp-demo":
+		ws.OpenAgentDemo()
 	case a == "agentshub":
 		ws.OpenAgentsPage("")
 	case a == "right-files" || a == "rightopen":

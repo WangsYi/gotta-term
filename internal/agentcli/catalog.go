@@ -16,9 +16,33 @@ type Preset struct {
 	PromptFlag      string   `json:"prompt_flag,omitempty"` // "" means positional prompt arg
 	SkillRelPath    string   `json:"skill_rel_path,omitempty"`
 	SupportsOSC7501 bool     `json:"supports_osc7501"`
+	StructuredMode  string   `json:"structured_mode,omitempty"` // "acp", "pi-rpc", "claude-stream", "codex-rpc", ""
+	StructuredArgs  []string `json:"structured_args,omitempty"`
+}
+
+// SupportsStructured reports whether the agent exposes a native structured
+// session protocol (ACP, Pi RPC, Claude Stream-JSON, or Codex App-Server).
+func (p Preset) SupportsStructured() bool {
+	return p.StructuredMode != ""
+}
+
+// ProtocolBadge returns the short badge naming p's structured wire protocol.
+func (p Preset) ProtocolBadge() string {
+	switch p.StructuredMode {
+	case "acp":
+		return "ACP"
+	case "pi-rpc":
+		return "Pi RPC"
+	case "claude-stream":
+		return "Stream JSON"
+	case "codex-rpc":
+		return "Codex RPC"
+	}
+	return ""
 }
 
 // Catalog returns all built-in coding-agent CLI presets in display order.
+// Keep indices 0..6 stable for callers and tests.
 func Catalog() []Preset {
 	return []Preset{
 		{
@@ -29,6 +53,8 @@ func Catalog() []Preset {
 			PromptFlag:      "-p",
 			SkillRelPath:    ".claude/skills/gotta/SKILL.md",
 			SupportsOSC7501: true,
+			StructuredMode:  "claude-stream",
+			StructuredArgs:  []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"},
 		},
 		{
 			ID:              "codex",
@@ -38,6 +64,8 @@ func Catalog() []Preset {
 			PromptFlag:      "",
 			SkillRelPath:    ".codex/skills/gotta/SKILL.md",
 			SupportsOSC7501: true,
+			StructuredMode:  "codex-rpc",
+			StructuredArgs:  []string{"app-server"},
 		},
 		{
 			ID:              "gemini",
@@ -47,6 +75,8 @@ func Catalog() []Preset {
 			PromptFlag:      "-p",
 			SkillRelPath:    ".agents/skills/gotta/SKILL.md",
 			SupportsOSC7501: true,
+			StructuredMode:  "acp",
+			StructuredArgs:  []string{"--experimental-acp"},
 		},
 		{
 			ID:              "opencode",
@@ -55,6 +85,8 @@ func Catalog() []Preset {
 			PromptFlag:      "--prompt",
 			SkillRelPath:    ".config/opencode/skills/gotta/SKILL.md",
 			SupportsOSC7501: true,
+			StructuredMode:  "acp",
+			StructuredArgs:  []string{"acp"},
 		},
 		{
 			ID:              "pi",
@@ -62,6 +94,8 @@ func Catalog() []Preset {
 			Binaries:        []string{"pi"},
 			SkillRelPath:    ".pi/agent/skills/gotta/SKILL.md",
 			SupportsOSC7501: true,
+			StructuredMode:  "pi-rpc",
+			StructuredArgs:  []string{"--mode", "rpc"},
 		},
 		{
 			ID:              "agy",
@@ -71,6 +105,8 @@ func Catalog() []Preset {
 			PromptFlag:      "-i",
 			SkillRelPath:    ".gemini/config/skills/gotta/SKILL.md",
 			SupportsOSC7501: true,
+			StructuredMode:  "acp",
+			StructuredArgs:  []string{"acp"},
 		},
 		{
 			ID:         "aider",
@@ -79,6 +115,57 @@ func Catalog() []Preset {
 			YoloArgs:   []string{"--yes"},
 			PromptFlag: "--message",
 		},
+		{
+			ID:              "kimi",
+			Name:            "Kimi Code CLI",
+			Binaries:        []string{"kimi"},
+			PromptFlag:      "--prompt",
+			SkillRelPath:    ".kimi/skills/gotta/SKILL.md",
+			SupportsOSC7501: true,
+			StructuredMode:  "acp",
+			StructuredArgs:  []string{"acp"},
+		},
+		{
+			ID:              "qwen",
+			Name:            "Qwen Code",
+			Binaries:        []string{"qwen"},
+			PromptFlag:      "-p",
+			SkillRelPath:    ".qwen/skills/gotta/SKILL.md",
+			SupportsOSC7501: true,
+			StructuredMode:  "acp",
+			StructuredArgs:  []string{"--acp"},
+		},
+		{
+			ID:              "cursor",
+			Name:            "Cursor Agent",
+			Binaries:        []string{"cursor-agent"},
+			SupportsOSC7501: true,
+			StructuredMode:  "acp",
+			StructuredArgs:  []string{"acp"},
+		},
+		{
+			ID:              "copilot",
+			Name:            "GitHub Copilot",
+			Binaries:        []string{"copilot"},
+			SupportsOSC7501: true,
+			StructuredMode:  "acp",
+			StructuredArgs:  []string{"--acp"},
+		},
+		{
+			ID:             "goose",
+			Name:           "Goose",
+			Binaries:       []string{"goose"},
+			StructuredMode: "acp",
+			StructuredArgs: []string{"acp"},
+		},
+		{
+			ID:              "cline",
+			Name:            "Cline",
+			Binaries:        []string{"cline"},
+			SupportsOSC7501: true,
+			StructuredMode:  "acp",
+			StructuredArgs:  []string{"--acp"},
+		},
 	}
 }
 
@@ -86,8 +173,17 @@ func Catalog() []Preset {
 // accepting common aliases such as "antigravity" -> "agy").
 func FindPreset(id string) (Preset, bool) {
 	norm := strings.ToLower(strings.TrimSpace(id))
-	if norm == "antigravity" || norm == "antigravity-cli" {
+	switch norm {
+	case "antigravity", "antigravity-cli":
 		norm = "agy"
+	case "kimi-code", "kimi-cli":
+		norm = "kimi"
+	case "qwen-code":
+		norm = "qwen"
+	case "cursor-agent":
+		norm = "cursor"
+	case "github-copilot":
+		norm = "copilot"
 	}
 	for _, p := range Catalog() {
 		if p.ID == norm {

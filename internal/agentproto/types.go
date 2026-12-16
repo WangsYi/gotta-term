@@ -1,0 +1,171 @@
+// Package agentproto provides Kettu-style structured coding-agent sessions over
+// native stdio protocols: ACP (Agent Client Protocol JSON-RPC 2.0), Pi RPC,
+// Claude Stream-JSON, and Codex App-Server.
+package agentproto
+
+import (
+	"context"
+	"strings"
+	"time"
+
+	"gotta/internal/agentcli"
+)
+
+// State represents the coarse lifecycle state of a structured agent session,
+// matching Gotta's semantic sidebar & overview buckets.
+type State string
+
+const (
+	StateStarting State = "starting"
+	StateIdle     State = "idle"
+	StateWorking  State = "working"
+	StateBlocked  State = "blocked"
+	StateDone     State = "done"
+	StateError    State = "error"
+	StateExited   State = "exited"
+)
+
+// EntryKind classifies one timeline item rendered inside AgentSessionPane.
+type EntryKind string
+
+const (
+	EntryUser      EntryKind = "user"
+	EntryAssistant EntryKind = "assistant"
+	EntryThought   EntryKind = "thought"
+	EntryToolCall  EntryKind = "tool_call"
+	EntryPlan      EntryKind = "plan"
+	EntryApproval  EntryKind = "approval"
+	EntrySystem    EntryKind = "system"
+)
+
+// ApprovalOption is one choice offered on a permission / confirmation prompt.
+type ApprovalOption struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	Kind  string `json:"kind"` // "allow_once", "allow_always", "reject"
+}
+
+// PlanStep is one structured step inside an agent's live execution plan.
+type PlanStep struct {
+	Title  string `json:"title"`
+	Status string `json:"status"` // "pending", "in_progress", "completed", "failed"
+}
+
+// Entry is a single timeline item inside a structured agent session.
+type Entry struct {
+	ID          string           `json:"id"`
+	Kind        EntryKind        `json:"kind"`
+	Timestamp   time.Time        `json:"timestamp"`
+	Text        string           `json:"text,omitempty"`
+	ToolName    string           `json:"tool_name,omitempty"`
+	ToolKind    string           `json:"tool_kind,omitempty"`
+	ToolStatus  string           `json:"tool_status,omitempty"` // "running", "completed", "failed"
+	ToolDetail  string           `json:"tool_detail,omitempty"`
+	PlanSteps   []PlanStep       `json:"plan_steps,omitempty"`
+	ApprovalID  string           `json:"approval_id,omitempty"`
+	Options     []ApprovalOption `json:"options,omitempty"`
+	Resolved    bool             `json:"resolved,omitempty"`
+	ChosenLabel string           `json:"chosen_label,omitempty"`
+}
+
+// Usage captures model and token metrics reported by the protocol.
+type Usage struct {
+	InputTokens  int    `json:"input_tokens,omitempty"`
+	OutputTokens int    `json:"output_tokens,omitempty"`
+	ContextPct   int    `json:"context_pct,omitempty"`
+	Model        string `json:"model,omitempty"`
+}
+
+// Snapshot is an immutable point-in-time view of a structured agent session
+// safe to read directly from the UI thread without locking.
+type Snapshot struct {
+	AgentID         string    `json:"agent_id"`
+	AgentName       string    `json:"agent_name"`
+	Protocol        string    `json:"protocol"`
+	TargetID        string    `json:"target_id"`
+	Cwd             string    `json:"cwd"`
+	SessionID       string    `json:"session_id,omitempty"`
+	State           State     `json:"state"`
+	Activity        string    `json:"activity,omitempty"`
+	Usage           Usage     `json:"usage,omitempty"`
+	Entries         []Entry   `json:"entries"`
+	PendingApproval *Entry    `json:"pending_approval,omitempty"`
+	Err             string    `json:"err,omitempty"`
+	StartedAt       time.Time `json:"started_at"`
+	TurnStartedAt   time.Time `json:"turn_started_at,omitempty"`
+}
+
+// ActivityOrApproval returns the most urgent concise status line for sidebars
+// and the Overview dashboard.
+func (s Snapshot) ActivityOrApproval() string {
+	if s.PendingApproval != nil && !s.PendingApproval.Resolved {
+		if t := strings.TrimSpace(s.PendingApproval.Text); t != "" {
+			return t
+		}
+		if t := strings.TrimSpace(s.PendingApproval.ToolName); t != "" {
+			return t
+		}
+	}
+	if a := strings.TrimSpace(s.Activity); a != "" {
+		return a
+	}
+	if e := strings.TrimSpace(s.Err); e != "" {
+		return e
+	}
+	return ""
+}
+
+// SessionOpts configures launching or attaching a structured agent session.
+type SessionOpts struct {
+	Agent         agentcli.Preset
+	BinaryPath    string
+	TargetID      string // "local", "wsl:<distro>", "ssh:<host>"
+	Cwd           string
+	Yolo          bool
+	InitialPrompt string
+}
+
+// Event is an internal normalized wire event emitted by a protocol Driver.
+type Event struct {
+	Kind       string
+	State      State
+	Text       string
+	SessionID  string
+	Model      string
+	ToolID     string
+	ToolName   string
+	ToolKind   string
+	ToolStatus string
+	ToolDetail string
+	PlanSteps  []PlanStep
+	ApprovalID string
+	Options    []ApprovalOption
+	Usage      *Usage
+	Err        string
+}
+
+// Driver translates between one wire protocol (ACP, Pi RPC, Claude Stream,
+// Codex App-Server) and normalized agentproto Events.
+type Driver interface {
+	Name() string
+	Start(ctx context.Context, tr Transport, opts SessionOpts, emit func(Event)) error
+	SendPrompt(ctx context.Context, text string) error
+	RespondApproval(ctx context.Context, approvalID, optionID string, allow bool) error
+	Cancel(ctx context.Context) error
+	Close() error
+}
+
+// BuildStructuredCommand constructs the CLI argv for launching opts.Agent in its
+// structured protocol mode (ACP, Pi RPC, Claude Stream-JSON, Codex App-Server).
+func BuildStructuredCommand(opts SessionOpts) []string {
+	exe := strings.TrimSpace(opts.BinaryPath)
+	if exe == "" && len(opts.Agent.Binaries) > 0 {
+		exe = opts.Agent.Binaries[0]
+	}
+	argv := []string{exe}
+	argv = append(argv, opts.Agent.StructuredArgs...)
+	if opts.Yolo && opts.Agent.StructuredMode == "claude-stream" {
+		argv = append(argv, "--dangerously-skip-permissions")
+	}
+	return argv
+}

@@ -26,9 +26,11 @@ type NewSessionPane struct {
 	Label               string
 	Prompt              string
 	Yolo                bool
+	UseCLI              bool
 	Placement           string // "replace", "split-right", "split-below"
 	editingDir          bool
 	showLabel           bool
+	launching           bool
 	wantFocus           bool
 	scroll              ui.ScrollState
 }
@@ -203,7 +205,7 @@ func (ns *NewSessionPane) submitLaunch(sel envTarget) {
 			}
 		}
 	}
-	ns.W.LaunchAgent(LaunchAgentRequest{
+	req := LaunchAgentRequest{
 		TargetID:    ns.TargetID,
 		AgentID:     ns.AgentID,
 		BinaryPath:  binPath,
@@ -214,7 +216,14 @@ func (ns *NewSessionPane) submitLaunch(sel envTarget) {
 		Placement:   placement,
 		ReplaceTab:  repTab,
 		ReplaceNode: repNode,
-	})
+	}
+	if !ns.UseCLI && ns.AgentID != "" {
+		if pre, ok := agentcli.FindPreset(ns.AgentID); ok && pre.SupportsStructured() {
+			ns.W.LaunchStructuredAgent(req)
+			return
+		}
+	}
+	ns.W.LaunchAgent(req)
 }
 
 // View renders Kettu's inline New Session Canvas.
@@ -389,6 +398,62 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 
 						ui.Spacer(c)
 
+						// Segmented toggle: Native Structured Protocol (ACP/RPC) vs Interactive CLI
+						var curPreset agentcli.Preset
+						var hasPreset bool
+						if ns.AgentID != "" {
+							curPreset, hasPreset = agentcli.FindPreset(ns.AgentID)
+						}
+						if hasPreset && curPreset.SupportsStructured() {
+							ui.Row(c).Height(28).Padding(2, 2).Gap(2).Radius(7).
+								Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+								AlignItems(ui.Center).Children(func() {
+								nativeActive := !ns.UseCLI
+								natBg := ui.Transparent
+								natFg := u.TextMuted
+								if nativeActive {
+									natBg = theme.PillActive(u)
+									natFg = u.Accent
+								}
+								natBtn := ui.Row(c).Height(22).Padding(0, 8).Radius(5).
+									Background(natBg).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+								if !nativeActive && natBtn.Hovered() {
+									natBtn = natBtn.Background(theme.PillHover(u))
+								}
+								natBtn.OnClick(func() {
+									ns.UseCLI = false
+									w.changed()
+								}).Children(func() {
+									ui.Text(c, i18n.T("gotta.proto.mode_native", curPreset.ProtocolBadge())).
+										FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+										TextColor(natFg).SingleLine()
+								})
+
+								cliActive := ns.UseCLI
+								cliBg := ui.Transparent
+								cliFg := u.TextMuted
+								if cliActive {
+									cliBg = theme.PillActive(u)
+									cliFg = u.Text
+								}
+								cliBtn := ui.Row(c).Height(22).Padding(0, 8).Radius(5).
+									Background(cliBg).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+								if !cliActive && cliBtn.Hovered() {
+									cliBtn = cliBtn.Background(theme.PillHover(u))
+								}
+								cliBtn.OnClick(func() {
+									ns.UseCLI = true
+									w.changed()
+								}).Children(func() {
+									ui.Text(c, i18n.T("gotta.proto.mode_cli")).
+										FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+										TextColor(cliFg).SingleLine()
+								})
+							})
+						} else {
+							ui.Box(c).Size(0, 0)
+						}
+
 						// Kettu-style Agent & Version PopoverMenuButton
 						agentIcon := icons.Terminal
 						agentTitle := i18n.T("gotta.env.plain_shell")
@@ -465,10 +530,18 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 							goBtn = goBtn.Background(u.Accent.Alpha(0.88))
 						}
 						goBtn.OnClick(func() {
-							ns.submitLaunch(sel)
+							if !ns.launching {
+								ns.submitLaunch(sel)
+							}
 						}).Children(func() {
-							ui.Text(c, i18n.T("gotta.newsession.start")).FontSize(fonts.Scale(fonts.SizeCaption)).
-								FontWeight(600).TextColor(u.AccentText).SingleLine()
+							if ns.launching {
+								ui.Spinner(c).Size(12, 12).TextColor(u.AccentText)
+								ui.Text(c, i18n.T("gotta.proto.starting")).FontSize(fonts.Scale(fonts.SizeCaption)).
+									FontWeight(600).TextColor(u.AccentText).SingleLine()
+							} else {
+								ui.Text(c, i18n.T("gotta.newsession.start")).FontSize(fonts.Scale(fonts.SizeCaption)).
+									FontWeight(600).TextColor(u.AccentText).SingleLine()
+							}
 						})
 					})
 

@@ -295,6 +295,8 @@ func (w *Workspace) wireLeaf(t *Tab, n *PaneNode) {
 		w.wireEditorPane(p)
 	case *SettingsPane:
 		p.W = w
+	case *AgentSessionPane:
+		p.W = w
 	default:
 		p.OnExit(func() { w.post(func() { w.paneExited(t, p) }) })
 	}

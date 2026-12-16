@@ -1181,7 +1181,9 @@ func (w *Workspace) mountLaunchedPane(pane PaneContent, host, paneID string, opt
 		opts.replaceNode.confKey = ""
 		opts.replaceNode.entered = false
 		tab := opts.replaceTab
-		pane.OnExit(func() { w.post(func() { w.paneExited(tab, pane) }) })
+		if _, isStruct := pane.(*AgentSessionPane); !isStruct {
+			pane.OnExit(func() { w.post(func() { w.paneExited(tab, pane) }) })
+		}
 		tab.Focused = opts.replaceNode
 		w.Activate(indexOf(w.Tabs, tab))
 		if opts.projectDir != "" {

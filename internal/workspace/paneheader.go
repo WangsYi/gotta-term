@@ -102,6 +102,15 @@ func (w *Workspace) paneHeader(c *ui.Context, th *theme.Theme, t *Tab, n *PaneNo
 					ui.Text(c, shortHeaderPath(cwd)).FontSize(fonts.Scale(fonts.SizeBadge)).
 						TextColor(u.TextMuted.Alpha(0.8)).SingleLine().Ellipsis("…").Shrink(2)
 				}
+				if ap, ok := n.Leaf.(*AgentSessionPane); ok {
+					if badge := ap.ProtocolBadge(); badge != "" {
+						bg := theme.BadgeTeal(u).Alpha(0.15)
+						fg := theme.BadgeTeal(u)
+						ui.Row(c).Padding(1, 5).Radius(4).Background(bg).Shrink(0).Children(func() {
+							ui.Text(c, badge).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(fg).SingleLine()
+						})
+					}
+				}
 				if hostBadge != "" {
 					bg := theme.PillActive(u)
 					fg := u.Accent
@@ -245,6 +254,14 @@ func (w *Workspace) paneHeaderMeta(n *PaneNode) (title, cwd, hostBadge string, i
 		hostBadge = "@" + n.DaemonHost
 	}
 	switch p := n.Leaf.(type) {
+	case *AgentSessionPane:
+		title = strings.TrimSpace(p.Title())
+		cwd = p.CWD()
+		if h, ok := strings.CutPrefix(p.TargetID, "ssh:"); ok && hostBadge == "" {
+			hostBadge = "@" + h
+		} else if d, ok := strings.CutPrefix(p.TargetID, "wsl:"); ok && hostBadge == "" {
+			hostBadge = "WSL:" + d
+		}
 	case *editorpane.Pane:
 		isEd = true
 		title = strings.TrimSpace(p.Title())

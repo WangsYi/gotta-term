@@ -209,6 +209,10 @@ func (w *Workspace) leafTargetAndDir(n *PaneNode) (targetID, dir string) {
 		}
 	}
 	switch p := n.Leaf.(type) {
+	case *AgentSessionPane:
+		if p.TargetID != "" {
+			targetID = p.TargetID
+		}
 	case *termview.Pane:
 		if p.Sess != nil {
 			if p.Sess.SSHHost != "" {
@@ -296,6 +300,18 @@ func findPresetOrAlias(label string) (string, bool) {
 		return "agy", true
 	case strings.Contains(l, "aider"):
 		return "aider", true
+	case strings.Contains(l, "kimi"):
+		return "kimi", true
+	case strings.Contains(l, "qwen"):
+		return "qwen", true
+	case strings.Contains(l, "cursor"):
+		return "cursor", true
+	case strings.Contains(l, "copilot"):
+		return "copilot", true
+	case strings.Contains(l, "goose"):
+		return "goose", true
+	case strings.Contains(l, "cline"):
+		return "cline", true
 	}
 	return "", false
 }

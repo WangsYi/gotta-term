@@ -881,6 +881,11 @@ func navAgentColor(state string) ui.Color {
 // navAgentFor reports the agent a pane is running, nil when the pane is
 // still a plain shell.
 func (w *Workspace) navAgentFor(t *Tab, n *PaneNode) *navAgent {
+	if n != nil {
+		if ap, ok := n.Leaf.(*AgentSessionPane); ok {
+			return ap.NavAgent()
+		}
+	}
 	if st := w.muxStates[n]; st != nil {
 		for _, ch := range st.Children {
 			if ch.Kind == "agent" && ch.State != "" {

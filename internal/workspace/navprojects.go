@@ -58,6 +58,36 @@ func agentBrandColor(u *ui.Theme, agentID string) ui.Color {
 			return ui.Hex("#F59E0B")
 		}
 		return ui.Hex("#D97706")
+	case "kimi":
+		if dark {
+			return ui.Hex("#38BDF8")
+		}
+		return ui.Hex("#0284C7")
+	case "qwen":
+		if dark {
+			return ui.Hex("#818CF8")
+		}
+		return ui.Hex("#4F46E5")
+	case "cursor":
+		if dark {
+			return ui.Hex("#E2E8F0")
+		}
+		return ui.Hex("#334155")
+	case "copilot":
+		if dark {
+			return ui.Hex("#60A5FA")
+		}
+		return ui.Hex("#2563EB")
+	case "goose":
+		if dark {
+			return ui.Hex("#FB923C")
+		}
+		return ui.Hex("#EA580C")
+	case "cline":
+		if dark {
+			return ui.Hex("#2DD4BF")
+		}
+		return ui.Hex("#0D9488")
 	}
 	if u != nil {
 		return u.Accent
