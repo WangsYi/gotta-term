@@ -1,74 +1,57 @@
-# 架构说明
+# 架构概览
 
 **简体中文** · [English](architecture.en.md)
 
-Gotta（`gotta-term`）是一个基于 MyGo 构建的桌面应用：`main.go` 负责创建窗口，
-`internal/workspace` 负责界面绘制与工作区调度，其下的各模块均为纯 Go 实现。
+Gotta（`gotta-term`）是一个基于 MyGo 原生 UI 的跨平台终端：`main.go` 负责初始化窗口（或在传入 `--daemon` / CLI 子命令时进入守护进程或编程接口），`internal/workspace` 负责界面与交互，其下全部由纯 Go（`CGO_ENABLED=0`）模块组成。
 
 ## 核心模型
 
 ```
-window → spaces → tabs → panes
+daemon (本机或远端 SSH) → sessions → tabs → panes (带 --label)
 ```
 
-- **Space（空间）** — 单台机器上的工作空间，键格式为 `<machine>/<space id>`；本机的机器名为空（`/main`）。
-- **Tab（标签页）** — 空间内的一项工作视图，持有一棵窗格树；叶子节点可以是 Shell、编辑器窗格、SSH 会话或某台机器上托管终端的数据流。
-- **Pane（窗格）** — 标签页树中的叶子节点；分屏采用带权重的行、列二叉树布局。
+- **工作空间（Space）**：Workspace-First 分组（`local/main` 与用户自定义分组）。每个标签页持有二叉树状的分屏结构，叶子节点可以是持久守护进程终端、普通本地终端、代码编辑器或 SSH 会话。
+- **窗格（Pane）**：分屏树的叶子节点，支持权重拖拽、字体/配色主题切换，以及将剪贴板图片或文件落盘到本机 `%TEMP%`、WSL `/tmp` 或远端 SSH `/tmp`。
+- **持久化守护进程（`internal/daemon`）**：采用 Rex 风格客户端-服务端解耦架构，由后台 `gotta --daemon`（本机）或 `gotta-daemon`（远端 SSH）真实持有所有 PTY 子进程、256 KiB ANSI 重放环形缓冲、去 ANSI 转义文本屏缓冲（`ScreenBuffer`）、OSC 7501/7577 状态及 `--label` 标签索引。关闭 Gotta GUI 窗口仅断开 `AttachStream` 套接字，不会杀掉正在运行的终端与 Coding Agent；重新打开窗口或点击导航栏“后台会话”可无损接回。
 
-两类 Space 拥有不同的标签页模型：
+## Agent 控制面与开放协议
 
-- **普通空间（Ordinary spaces）** — 本机、WSL 发行版或 SSH 主机。每台机器默认带有一个隐式主空间（`main`），用户也可以新建更多空间；其中的标签页为普通 Shell、WSL 会话或 `ssh` 进程。
-- **herdr 空间（herdr spaces）** — 对应某个 `herdr` 节点的工作空间，数据读取自其 core 的 `herdr-app` 文档；标签页流式接管远端终端，空间内包含哪些标签与排布以该文档为唯一真实来源。
+- **可编程 CLI（`internal/cli` + `cmd/gotta-cli`）**：提供 `status`、`ls`/`ps`、`new`、`run`、`split`、`capture`、`wait`、`send`、`send-key`、`inspect`、`rename`、`kill`/`close`、`resume`、`agent`、`skill` 与 `server`（全量支持 `--json` 与 `-S <host>`）。当 CLI 执行 `--split` 或 `gotta split` 时会向守护进程发送 `ui.action` 事件，在线 GUI 窗口会实时拆分并挂载对应窗格。
+- **环境变量注入**：守护进程启动的每个窗格都会自动注入 `GOTTA_PANE`、`GOTTA_SESSION`、`GOTTA_SERVER`、`GOTTA_HOST`、`GOTTA_PANE_LABEL` 与随机 `OSC7577_TOKEN`。
+- **OSC 7501（Program Status Protocol）**：Coding Agent 通过 OSC 7501 上报实时状态（`idle / working / done / blocked / error`）；对于不主动发送 7501 的代理，由 `internal/agentrules` 读取终端屏幕规则作为兜底识别。
+- **OSC 7577（Program Resume Protocol）**：终端程序使用 `OSC7577_TOKEN` 计算 `SHA-256(body + ":" + token)` 签名上报自身重启命令（`argv` + `cwd`）。守护进程严格校验时间窗口（≤60s）、参数格式与签名后持久化至 `resume.json`（不存储密钥），支持重连后手动或自动（`DaemonAutoResume`）拉起。
+- **CLI Agent 启动器与技能安装（`internal/agentcli`）**：内置主流 Coding Agent 预设（Claude Code、Codex CLI、Gemini CLI、OpenCode、Pi、Aider），自动扫描可执行路径（含 Windows `.cmd`/`.bat`），并通过 `gotta skill setup` 一键写入 Gotta `SKILL.md`。
 
-## 数据源（Sources）
+## 远端 SSH 守护进程与多路复用
 
-流式接管其他机器终端的窗格都会记录其 `Source`。`localSource` 管理本窗口的本地 Shell；`herdrSource` 封装一个 `herdr` core（`internal/hc`）并实现 `Source` 接口：分组（spaces）、条目（tabs）、打开（`PaneSpec`）、状态与文档写回。
+- **`internal/sshconn`** 为每个 SSH 目标复用单条 `golang.org/x/crypto/ssh` 连接，同时承载交互式 Shell PTY、SFTP 文件访问、`Exec` 通道以及用于守护进程隧道的 `DialTCP`（`direct-tcpip`）。
+- **`internal/daemon/remote.go`** 通过 `sshconn` 探测远端系统架构（`uname -s / -m`）与 `gotta-daemon --version`，按需自动上传并后台拉起静态纯 Go 二进制 `gotta-daemon`（支持 `linux/amd64` 与 `linux/arm64`），再经 `DialTCP` 透明打通控制 RPC、事件流与终端流。
 
-`herdr` 的文档是其所属空间的唯一真实来源，因此本窗口也会将编辑写回文档（新建/关闭标签、跨空间移动窗格、重命名或关闭空间）。所有写操作经由互斥锁（`wmu`）串行化并携带读取时的文档版本号（`lver`），避免并发写入静默覆盖彼此。经由本地 core 访问远端终端时，其地址在本地呈现为 `machine/term`，而远端侧表示为裸 `term`；因此布局在读取时补全限定名，在写回时去掉前缀本地化。
+## 线程模型
 
-## 会话与窗格（Sessions & Panes）
+窗格、会话、标签树与守护进程 UI 快照仅在 UI 线程读取与修改；所有后台任务（守护进程事件监听、SSH 连接、Agent 扫描、Git 查询与文件监听）均通过 `Workspace.post` 或在 `View` 顶部排空的缓冲通道回传到 UI 线程。
 
-- `internal/session` 负责 ConPTY 生命周期与命令块（Block）模型。Shell 集成脚本使用每次会话随机生成的 nonce 标记命令边界，以区分集成标记与用户输入。`session.NewBare` 透传控制台自身的行编辑能力以保证交互式程序正常运行；`session.NewRaw` 则将程序（如 `ssh`、`hc attach`）直接作为会话进程运行。
-- `internal/termview` 负责渲染会话：命令块视图、命令输入编辑器、菜单与窗格控制条。每次提交命令或渲染前，输入光标都会归位至编辑器的逻辑行首。
-- `internal/pty` 封装 ConPTY 并内嵌附带来自 Windows Terminal 的 `conpty.dll` 与 `OpenConsole.exe`。
+## 持久化存储
 
-## 线程模型（Threading）
+- `workspace.json`：保存窗口、标签、分屏布局及可选的 `DaemonHost` / `DaemonPaneID` / `DaemonLabel` 绑定，重启窗口后自动尝试接回仍在后台运行的守护进程窗格。
+- `settings.toml`：TOML 配置文件（包含 `[daemon]` 与 `[agent]` 配置项）。
+- `daemon.json` 与 `resume.json`：位于守护进程状态目录（Windows 为 `%LOCALAPPDATA%\gotta\daemon`，Linux/macOS 为 `~/.local/state/gotta/daemon`，可通过 `GOTTA_DAEMON_STATE` 覆盖）。
 
-窗格、会话、标签页、空间及分屏树只允许在 UI 线程上变更。后台任务（拨号连接、刷新、文件系统监听、文档写回）通过带缓冲通道或 `Workspace.post` 把结果投递回 `View` 顶部统一消费。工作线程唯一可以直接调用的方法是 `Invalidate`；切勿在 UI 线程之外读取编辑器内部状态（应使用线程安全的快照方法 `Buffer.String()`）。
+## 目录结构
 
-## 文件系统与 Git（Filesystems & Git）
-
-`internal/vfs` 在统一接口之后提供了三种实现：`Local`、`Posix`（通过 `//wsl.localhost/<distro>` 访问 WSL，路径清理时必须保留前缀双斜杠）和 `SSHFS`（复用 SSH / 批量通道操作，所有 I/O 均在 UI 线程之外执行）。文件浏览器与编辑器均基于此接口工作；远程目录树会跳过文件监听和轮询 mtime。
-
-`internal/gitcmd` 支持本地进程或经 SSH 通道执行 `git`，并识别 `git` 返回语义，使非 Git 仓库目录呈现友好提示而非原始的 `exit status 128`。
-
-## 状态持久化（Persistence）
-
-配置目录中的 `workspace.json` 保存了窗口、标签页、窗格树、空间以及各窗格关联的数据源（`Source`）。启动恢复时会先向数据源发起连接并暂挂对应标签页直到机器应答；连接建立后，`herdr` 机器的空间内容即从其文档中载入。
-
-`settings.toml` 存放应用设置（TOML 格式配置），自定义主题以 YAML 文件形式存放在 `themes/` 目录下。
-
-## 模块职责分布
-
-| 包 / 目录 | 职责说明 |
+| 包路径 | 职责 |
 | --- | --- |
-| `internal/workspace` | 窗口主视图：标签页、分屏、空间、导航栏、命令面板、设置页、文件浏览器、Git 面板、拖拽与会话恢复。 |
-| `internal/session` | PTY 会话、命令块模型、Prompt 标记、Shell 集成。 |
-| `internal/termview` | 终端窗格渲染与输入交互。 |
-| `internal/pty` | ConPTY 封装与内嵌控制台组件。 |
-| `internal/hc` | `herdr` core 客户端：连接、终端、文档与事件流。 |
-| `internal/herdr` | 旧版 `herdr` CLI 桥接（经由 SSH 的控制/观测流）。 |
-| `internal/agentrules` | 内置编码 Agent 检测规则及导航栏屏幕状态匹配器。 |
-| `internal/sshconn` | 原生 SSH 连接池与多路复用通道管理。 |
-| `internal/filetree` | 支持 `.gitignore` 匹配与文件监听的懒加载文件树。 |
-| `internal/editorpane` | 代码编辑器窗格及分页日志查看器。 |
-| `internal/vfs` | 本地、WSL 与 SSHFS 虚拟文件系统抽象。 |
-| `internal/gitcmd` | 本地与 SSH 远程 Git 客户端。 |
-| `internal/theme` | 内置主题、自定义 YAML 主题及派生 UI 配色。 |
-| `internal/icons` | 可替换图标集（Lucide + Simple Icons + 自定义 Agent SVG）。 |
-| `internal/fonts` | 内嵌 Hack 与 GottaSymbols 字体。 |
-| `internal/i18n` | 界面国际化翻译（英文与简体中文）。 |
-| `internal/settings` | 强类型配置存储及其文件变更监听。 |
-| `internal/keymap` | 快捷键映射表与用户自定义覆盖。 |
-| `internal/history`, `internal/complete` | 命令历史与路径/命令自动补全。 |
-| `internal/shell`, `internal/sshconfig` | Shell 集成脚本与 `~/.ssh/config` 解析器。 |
+| `internal/workspace` | 窗口、标签、分屏、空间、侧边导航树（含后台会话/远端守护进程/可恢复程序区）、Agent 启动弹窗、设置页、命令面板与文件/Git 面板。 |
+| `internal/daemon` | Rex 风格持久化守护进程：PTY 托管、256 KiB 重放缓冲、`ScreenBuffer`、OSC 7501/7577 解析与签名校验、RPC/事件/二进制 Attach 服务与 SSH 隧道客户端。 |
+| `internal/cli` | 可编程控制 CLI（`run`/`split`/`wait`/`capture`/`send`/`send-key`/`skill`/`agent`/`resume`/`server`）。 |
+| `cmd/gotta-daemon` | 纯 Go 独立守护进程入口（本地及 Linux/macOS 远端主机复用）。 |
+| `cmd/gotta-cli` | 独立控制台子系统 CLI 可执行文件，适合脚本与 Coding Agent 调用。 |
+| `internal/agentcli` | 外部 Coding Agent 目录、安装检测、命令构建与 `SKILL.md` 安装管理。 |
+| `internal/agentrules` | 内置 Agent 屏幕识别规则与匹配引擎。 |
+| `internal/session` | 本地/流式会话管理、OSC 7501 状态读取、Shell Integration 与提示符锚点。 |
+| `internal/termview` | 终端渲染、代码块与输入交互。 |
+| `internal/pty` | 跨平台 PTY 封装（Windows ConPTY 与 Unix `/dev/ptmx`）。 |
+| `internal/sshconn` | 共享 SSH 连接池（PTY、SFTP、`Exec`、`DialTCP`）。 |
+| `internal/filetree`, `internal/editorpane` | 懒加载文件树、代码编辑器与大日志分页阅读器。 |
+| `internal/vfs`, `internal/gitcmd` | 本机/WSL/SSHFS 虚拟文件系统与 Git 客户端。 |
+| `internal/theme`, `internal/icons`, `internal/fonts`, `internal/i18n`, `internal/settings`, `internal/keymap`, `internal/shell`, `internal/sshconfig` | 主题、图标包、字体、国际化、配置存储、快捷键、Shell 集成脚本与 SSH 配置解析。 |

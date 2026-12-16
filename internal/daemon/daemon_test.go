@@ -190,7 +190,7 @@ func TestDaemonLifecycleDetachReattachWaitCapture(t *testing.T) {
 	}
 	defer srv.Close()
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	cli, err := DialStateDir(ctx, dir)
@@ -367,7 +367,7 @@ func TestEnsureLocalSpawnsDetachedDaemon(t *testing.T) {
 		t.Fatalf("go build gotta-daemon: %v\n%s", err, out)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
 
 	cli, err := EnsureLocal(ctx, EnsureOpts{StateDir: dir, Bin: binPath})

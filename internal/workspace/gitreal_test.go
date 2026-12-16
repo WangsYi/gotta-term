@@ -151,6 +151,7 @@ func TestGitPanelRightClickMenuOpensFileAndDiff(t *testing.T) {
 	waitFor(t, tt, func() bool {
 		return g.st != nil && len(g.st.Changes) == 2
 	}, "repo status "+g.debugState())
+	tt.Advance(300 * time.Millisecond)
 	tt.Frame()
 
 	// Right-click a.txt -> "Open file"
