@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -19,6 +20,28 @@ type claudeDriver struct {
 	mode     string
 	fastMode bool
 	reqSeq   atomic.Int64
+}
+
+func init() {
+	RegisterProtocol(ProtocolSpec{
+		ID:    "claude-stream",
+		Badge: "Stream JSON",
+		Capabilities: Capabilities{
+			Permission:      PermissionUnifiedMode,
+			Models:          true,
+			Thinking:        true,
+			Modes:           true,
+			FastMode:        true,
+			MultimodalImage: true,
+			Compact:         true,
+			Clear:           true,
+			Resume:          true,
+		},
+		NewDriver: func() Driver { return &claudeDriver{} },
+	})
+	RegisterSessionScanner("claude", func(home string) []SavedSession {
+		return scanClaudeSessions(filepath.Join(home, ".claude", "projects"), 30)
+	})
 }
 
 func (d *claudeDriver) Name() string { return "Stream JSON" }

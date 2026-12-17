@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"gotta/internal/agentcli"
 	"gotta/internal/config"
 )
 
@@ -31,7 +32,7 @@ type SavedSession struct {
 
 // ResumeToken returns the identifier/path that should be passed as ResumeSessionID.
 func (s SavedSession) ResumeToken() string {
-	if s.AgentID == "pi" && strings.TrimSpace(s.SessionFile) != "" {
+	if pre, ok := agentcli.FindPreset(s.AgentID); ok && pre.ResumeByFile && strings.TrimSpace(s.SessionFile) != "" {
 		return s.SessionFile
 	}
 	return s.SessionID
@@ -200,7 +201,7 @@ func (h *HistoryStore) listWithHomeOpts(agentID, targetID, cwd, home, excludeSes
 		if s.MessageCount == 0 && strings.TrimSpace(s.Title) == "" {
 			return
 		}
-		if strings.EqualFold(s.AgentID, "pi") && (targetID == "" || targetID == "local") {
+		if pre, ok := agentcli.FindPreset(s.AgentID); ok && pre.ResumeByFile && (targetID == "" || targetID == "local") {
 			if strings.TrimSpace(s.SessionFile) == "" {
 				return
 			}
@@ -252,20 +253,8 @@ func (h *HistoryStore) listWithHomeOpts(agentID, targetID, cwd, home, excludeSes
 	}
 
 	if home != "" && (targetID == "" || targetID == "local") {
-		if agentID == "" || strings.EqualFold(agentID, "claude") {
-			for _, s := range scanClaudeSessions(filepath.Join(home, ".claude", "projects"), 30) {
-				add(s)
-			}
-		}
-		if agentID == "" || strings.EqualFold(agentID, "pi") {
-			for _, s := range scanPiSessions(filepath.Join(home, ".pi", "agent", "sessions"), 80) {
-				add(s)
-			}
-		}
-		if agentID == "" || strings.EqualFold(agentID, "codex") {
-			for _, s := range scanCodexSessions(filepath.Join(home, ".codex", "sessions"), 30) {
-				add(s)
-			}
+		for _, s := range runSessionScanners(agentID, home) {
+			add(s)
 		}
 	}
 

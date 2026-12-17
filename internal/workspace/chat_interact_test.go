@@ -85,7 +85,20 @@ func TestUnifiedModelPickerPopoverAndThinkingSlider(t *testing.T) {
 		}
 	}
 
-	// Clicking thinking dot stop "high" updates Snapshot.ThinkingLevel cleanly.
+	// Clicking a model on the SAME agent updates Usage.Model and keeps the popover open
+	// so the user can immediately tune thinking effort below before dismissing.
+	if err := tt.Click("DeepSeek V4 Pro"); err != nil {
+		t.Fatalf("click same-agent model 'DeepSeek V4 Pro' failed: %v", err)
+	}
+	tt.Frame()
+	if pane.Sess.Snapshot().Usage.Model != "deepseek/v4-pro" {
+		t.Fatalf("expected active model deepseek/v4-pro, got %q", pane.Sess.Snapshot().Usage.Model)
+	}
+	if !pane.showModelPicker {
+		t.Fatalf("expected model picker popover to stay open after selecting same-agent model")
+	}
+
+	// Clicking thinking dot stop "high" updates Snapshot.ThinkingLevel cleanly and still stays open.
 	if err := tt.Click("high"); err != nil {
 		t.Fatalf("click thinking dot 'high' failed: %v", err)
 	}
@@ -93,12 +106,15 @@ func TestUnifiedModelPickerPopoverAndThinkingSlider(t *testing.T) {
 	if pane.Sess.Snapshot().ThinkingLevel != "high" {
 		t.Fatalf("expected thinking level 'high' after dot-slider click, got %q", pane.Sess.Snapshot().ThinkingLevel)
 	}
+	if !pane.showModelPicker {
+		t.Fatalf("expected model picker popover to stay open after tuning thinking dot")
+	}
 
 	// Unified search filters across current agent models AND cached cross-agent models.
 	pane.modelPickerQuery = "gpt-5"
 	tt.Frame()
-	if !tt.HasText("GPT-5 Codex") || tt.HasText("DeepSeek V4 Pro") {
-		t.Fatalf("expected unified search 'gpt-5' to match GPT-5 Codex and hide DeepSeek V4 Pro: %v", tt.Texts())
+	if !tt.HasText("GPT-5 Codex") || tt.HasText("DeepSeek V4.1 Flash") || tt.HasText("Kimi K3") {
+		t.Fatalf("expected unified search 'gpt-5' to match GPT-5 Codex and filter out non-matching models: %v", tt.Texts())
 	}
 
 	// Clearing search and selecting another agent rail shows its switch CTA + cached models ONLY (no fake models).
@@ -110,7 +126,7 @@ func TestUnifiedModelPickerPopoverAndThinkingSlider(t *testing.T) {
 	}
 	pane.modelPickerAgentID = "claude"
 	tt.Frame()
-	if tt.HasText("DeepSeek V4 Pro") || tt.HasText("GPT-5 Codex") {
+	if tt.HasText("DeepSeek V4.1 Flash") || tt.HasText("GPT-5 Codex") {
 		t.Fatalf("uncached agent must never fabricate fake models: %v", tt.Texts())
 	}
 
@@ -621,5 +637,53 @@ func TestComposerPasteImageAndFileAttachmentsLocalAndRemote(t *testing.T) {
 	imgs, refs, waiting := pane.collectSubmitAttachments()
 	if waiting || len(imgs) != 1 || len(refs) != 1 || !strings.Contains(refs[0], "/tmp/gotta-paste/") {
 		t.Fatalf("unexpected collectSubmitAttachments result: imgs=%d refs=%v waiting=%v", len(imgs), refs, waiting)
+	}
+}
+
+func TestAgentPaneRendersFromCapabilitiesOnly(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	defer w.CloseSources()
+
+	sess := agentproto.NewDemoSession(agentproto.Snapshot{
+		AgentID:   "synthetic-agent",
+		AgentName: "Synthetic Agent",
+		Protocol:  "synthetic-wire",
+		TargetID:  "local",
+		Cwd:       `D:\repo`,
+		State:     agentproto.StateIdle,
+		Capabilities: agentproto.Capabilities{
+			Permission:      agentproto.PermissionUnifiedMode,
+			Models:          true,
+			Thinking:        true,
+			Modes:           true,
+			FastMode:        true,
+			MultimodalImage: true,
+			Compact:         true,
+			Clear:           true,
+			Resume:          true,
+		},
+		Mode: "auto-edit",
+		AvailableModes: []agentproto.ModeOption{
+			{ID: "plan", Name: "Plan"},
+			{ID: "auto-edit", Name: "Auto Edit"},
+		},
+		ThinkingLevel:     "high",
+		AvailableThinking: []string{"low", "high"},
+		Usage:             agentproto.Usage{Model: "synth-pro", ContextPct: 33},
+	})
+	pane := NewAgentSessionPane(w, sess, LaunchAgentRequest{TargetID: "local", AgentID: "synthetic-agent", Cwd: `D:\repo`})
+	w.pushTabIn(pane, "Synthetic", w.curSpaceKey())
+
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
+	tt.Frame()
+
+	for _, want := range []string{"synth-pro", "33%", i18n.T("gotta.composer.fast_mode"), "Auto Edit", "synthetic-wire"} {
+		if !tt.HasText(want) {
+			t.Fatalf("synthetic capability-driven pane missing %q: %v", want, tt.Texts())
+		}
+	}
+	if tt.HasText(i18n.T("gotta.composer.ask_short")) {
+		t.Fatalf("PermissionUnifiedMode synthetic pane should not render duplicate Ask pill: %v", tt.Texts())
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"os"
 	pathpkg "path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -185,26 +186,21 @@ func (p *AgentSessionPane) OnExit(fn func()) {
 	p.Sess.OnExit(fn)
 }
 
-// ProtocolBadge returns a short protocol label such as "ACP", "Pi RPC",
-// "Stream JSON", or "Codex RPC".
+// ProtocolBadge returns the short badge label of the active structured protocol.
 func (p *AgentSessionPane) ProtocolBadge() string {
+	if p.Sess != nil {
+		if proto := strings.TrimSpace(p.Sess.Snapshot().Protocol); proto != "" {
+			return agentproto.ProtocolBadge(proto)
+		}
+	}
 	if p.AgentID != "" {
 		if pre, ok := agentcli.FindPreset(p.AgentID); ok {
+			if pre.StructuredMode != "" {
+				return agentproto.ProtocolBadge(pre.StructuredMode)
+			}
 			if b := pre.ProtocolBadge(); b != "" {
 				return b
 			}
-		}
-	}
-	if p.Sess != nil {
-		switch p.Sess.Snapshot().Protocol {
-		case "acp":
-			return "ACP"
-		case "pi-rpc":
-			return "Pi RPC"
-		case "claude-stream":
-			return "Stream JSON"
-		case "codex-rpc":
-			return "Codex RPC"
 		}
 	}
 	return "RPC"
@@ -420,22 +416,6 @@ func formatLiveActivity(raw string, st agentproto.State) string {
 		return i18n.T("gotta.proto.responding_active")
 	}
 	return raw
-}
-
-func hasPermissionModes(proto string, modes []agentproto.ModeOption) bool {
-	if len(modes) == 0 {
-		return false
-	}
-	if proto == "claude-stream" || proto == "codex-rpc" {
-		return true
-	}
-	for _, m := range modes {
-		switch strings.ToLower(strings.TrimSpace(m.ID)) {
-		case "default", "dontask", "acceptedits", "bypasspermissions", "full-auto", "yolo", "on-request":
-			return true
-		}
-	}
-	return false
 }
 
 func isPermModeYolo(mode string) bool {
@@ -1500,6 +1480,15 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 					ui.Icon(c, icons.ForAgent(p.AgentID)).Size(12, 12).TextColor(brandCol).Shrink(0)
 					ui.Text(c, mdlName).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).
 						TextColor(u.Text).SingleLine().Ellipsis("…")
+					if len(thinkOpts) > 0 && snap.ThinkingLevel != "" &&
+						!strings.EqualFold(snap.ThinkingLevel, "default") &&
+						!strings.EqualFold(snap.ThinkingLevel, "auto") {
+						ui.Text(c, "· "+thinkingLevelDisplay(snap.ThinkingLevel)).
+							FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted.Alpha(0.8)).
+							SingleLine().Shrink(0)
+					} else {
+						ui.Box(c).Size(0, 0)
+					}
 					ui.Icon(c, icons.ChevDown).Size(10, 10).TextColor(u.TextMuted).Shrink(0)
 				})
 
@@ -1508,8 +1497,10 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 
 				ui.Spacer(c)
 
-				// 5a. Fast Speed Tier Ghost Toggle (Codex serviceTier=fast / Claude /fast / ACP)
-				if snap.SupportsFastMode {
+				caps := snap.EffectiveCapabilities()
+
+				// 5a. Fast Speed Tier Ghost Toggle (driven by Capabilities.FastMode)
+				if caps.FastMode {
 					fastFg := u.TextMuted
 					fastBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(3).Radius(6).
 						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
@@ -1536,7 +1527,7 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 				}
 
 				// 5b + 6. Capability-mapped Mode & Permission Controls
-				unifiedPerm := snap.SupportsApproval && hasPermissionModes(snap.Protocol, snap.AvailableModes)
+				unifiedPerm := caps.Permission == agentproto.PermissionUnifiedMode && len(snap.AvailableModes) > 0
 				if len(snap.AvailableModes) > 0 {
 					mdLbl := modeDisplayLabel(snap.Mode, snap.AvailableModes)
 					if mdLbl == "" {
@@ -1579,36 +1570,9 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 					ui.Box(c).Size(0, 0)
 				}
 
-				// 5c. Dynamic Thinking Strength Ghost Picker
-				if len(thinkOpts) > 0 {
-					thinkLvl := snap.ThinkingLevel
-					if thinkLvl == "" {
-						thinkLvl = "auto"
-					}
-					thBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(3).Radius(6).
-						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-					if thBtn.Hovered() {
-						thBtn = thBtn.Background(theme.PillHover(u))
-					}
-					thBtn.PopoverMenuButton(func(m *ui.Menu) {
-						for _, lvl := range thinkOpts {
-							lvl := lvl
-							if m.Item(lvl).Checked(strings.EqualFold(snap.ThinkingLevel, lvl)).Chosen() && p.Sess != nil {
-								go func() { _ = p.Sess.SetThinking(context.Background(), lvl) }()
-							}
-						}
-					}).Children(func() {
-						ui.Text(c, i18n.T("gotta.composer.thinking")+":"+thinkLvl).
-							FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
-						ui.Icon(c, icons.ChevDown).Size(9, 9).TextColor(u.TextMuted.Alpha(0.75)).Shrink(0)
-					})
-				} else {
-					ui.Box(c).Size(0, 0)
-				}
-
-				// 6. Separate Permission Ask / YOLO ghost toggle ONLY when agent supports approvals
-				// and does not already unify permissions inside AvailableModes (e.g. ACP agents).
-				if snap.SupportsApproval && !unifiedPerm {
+				// 6. Separate Permission Ask / YOLO ghost toggle when driver exposes
+				// independent permission approval (PermissionToggle, or unified without modes).
+				if caps.Permission == agentproto.PermissionToggle || (caps.Permission == agentproto.PermissionUnifiedMode && len(snap.AvailableModes) == 0) {
 					permFg := u.TextMuted
 					permLbl := i18n.T("gotta.composer.ask_short")
 					permBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(4).Radius(6).
@@ -2139,12 +2103,14 @@ func (p *AgentSessionPane) activateModelPickerItem(it modelPickerItem) {
 	if !p.showModelPicker && it.modelID == "" && it.agentID == "" {
 		return
 	}
-	p.showModelPicker = false
-	p.wantFocus = true
 	if it.crossAgent && it.agentID != "" && !strings.EqualFold(it.agentID, p.AgentID) {
+		p.showModelPicker = false
+		p.wantFocus = true
 		p.switchAgent(it.agentID, it.binPath, it.modelID)
 		return
 	}
+	// Keep the unified model popover open on same-agent model clicks so the user
+	// can adjust thinking effort / mode / fast tier right below before dismissing.
 	if it.modelID != "" && p.Sess != nil {
 		go func() { _ = p.Sess.SetModel(context.Background(), it.modelID) }()
 		if p.W != nil {
@@ -2158,7 +2124,7 @@ func (p *AgentSessionPane) activateModelPickerItem(it modelPickerItem) {
 
 func thinkingLevelDisplay(lvl string) string {
 	switch strings.ToLower(strings.TrimSpace(lvl)) {
-	case "":
+	case "", "default", "auto":
 		return i18n.T("gotta.composer.think_default")
 	case "off", "none":
 		return i18n.T("gotta.composer.think_off")
@@ -2200,9 +2166,10 @@ func (p *AgentSessionPane) renderModelPickerPopover(c *ui.Context, u *ui.Theme, 
 	if selectedAgentID == "" {
 		selectedAgentID = p.AgentID
 	}
+	caps := snap.EffectiveCapabilities()
 	thinkOpts := thinkingOptionsFor(snap)
-	showBottomSlider := strings.EqualFold(selectedAgentID, p.AgentID) && p.modelPickerQuery == "" && len(thinkOpts) > 0
-	showModeFooter := strings.EqualFold(selectedAgentID, p.AgentID) && p.modelPickerQuery == "" && (len(snap.AvailableModes) > 0 || snap.SupportsFastMode)
+	showBottomSlider := strings.EqualFold(selectedAgentID, p.AgentID) && len(thinkOpts) > 0
+	showModeFooter := strings.EqualFold(selectedAgentID, p.AgentID) && p.modelPickerQuery == "" && (len(snap.AvailableModes) > 0 || caps.FastMode)
 
 	ui.PopoverBase(c, anchor, &p.showModelPicker, func(panel ui.Element) {
 		panel.AttachTo(anchor, ui.AnchorTopLeft, ui.AnchorBottomLeft).
@@ -2327,6 +2294,7 @@ func (p *AgentSessionPane) renderModelPickerPopover(c *ui.Context, u *ui.Theme, 
 										lblCol = u.Accent
 									}
 									row.OnClick(func() {
+										p.modelIdx = i
 										p.activateModelPickerItem(it)
 									}).Children(func() {
 										if it.crossAgent || p.modelPickerQuery != "" {
@@ -2433,7 +2401,7 @@ func (p *AgentSessionPane) renderModelPickerPopover(c *ui.Context, u *ui.Theme, 
 						}
 					}
 					ui.Spacer(c)
-					if snap.SupportsFastMode {
+					if caps.FastMode {
 						fCol := u.TextMuted
 						fChip := ui.Row(c).Height(22).Padding(0, 8).Gap(4).Radius(6).
 							AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
@@ -2768,17 +2736,23 @@ func (p *AgentSessionPane) historyNext() {
 }
 
 func (p *AgentSessionPane) allSlashCommands(snap agentproto.Snapshot) []agentproto.SlashCommand {
-	cmds := []agentproto.SlashCommand{
-		{Name: "compact", Description: i18n.T("gotta.composer.cmd_compact")},
-		{Name: "clear", Description: i18n.T("gotta.composer.cmd_clear")},
-		{Name: "resume", Description: i18n.T("gotta.composer.cmd_resume")},
-		{Name: "agent", Description: i18n.T("gotta.composer.cmd_agent")},
-		{Name: "model", Description: i18n.T("gotta.composer.model")},
+	caps := snap.EffectiveCapabilities()
+	var cmds []agentproto.SlashCommand
+	if caps.Compact {
+		cmds = append(cmds, agentproto.SlashCommand{Name: "compact", Description: i18n.T("gotta.composer.cmd_compact")})
 	}
+	if caps.Clear {
+		cmds = append(cmds, agentproto.SlashCommand{Name: "clear", Description: i18n.T("gotta.composer.cmd_clear")})
+	}
+	cmds = append(cmds,
+		agentproto.SlashCommand{Name: "resume", Description: i18n.T("gotta.composer.cmd_resume")},
+		agentproto.SlashCommand{Name: "agent", Description: i18n.T("gotta.composer.cmd_agent")},
+		agentproto.SlashCommand{Name: "model", Description: i18n.T("gotta.composer.model")},
+	)
 	if len(snap.AvailableModes) > 0 {
 		cmds = append(cmds, agentproto.SlashCommand{Name: "mode", Description: i18n.T("gotta.composer.cmd_mode")})
 	}
-	if snap.SupportsFastMode {
+	if caps.FastMode {
 		cmds = append(cmds, agentproto.SlashCommand{Name: "fast", Description: i18n.T("gotta.composer.cmd_fast")})
 	}
 	if len(thinkingOptionsFor(snap)) > 0 {
@@ -2788,7 +2762,7 @@ func (p *AgentSessionPane) allSlashCommands(snap agentproto.Snapshot) []agentpro
 		agentproto.SlashCommand{Name: "swarm", Description: i18n.T("gotta.composer.cmd_swarm")},
 		agentproto.SlashCommand{Name: "cli", Description: i18n.T("gotta.composer.cmd_cli")},
 	)
-	if snap.SupportsApproval {
+	if caps.Permission != agentproto.PermissionNone {
 		cmds = append(cmds, agentproto.SlashCommand{Name: "yolo", Description: i18n.T("gotta.composer.cmd_yolo")})
 	}
 	seen := map[string]bool{}
@@ -2893,7 +2867,7 @@ func (p *AgentSessionPane) tryHostSlash(name string, args []string) bool {
 	case "yolo":
 		if p.Sess != nil {
 			snap := p.Sess.Snapshot()
-			if !snap.SupportsApproval {
+			if snap.EffectiveCapabilities().Permission == agentproto.PermissionNone {
 				if p.W != nil {
 					p.W.say(i18n.T("gotta.composer.unsupported_opt", i18n.T("gotta.composer.perm_yolo")))
 				}
@@ -3028,7 +3002,7 @@ func (p *AgentSessionPane) tryHostSlash(name string, args []string) bool {
 	case "fast":
 		if p.Sess != nil {
 			snap := p.Sess.Snapshot()
-			if !snap.SupportsFastMode {
+			if !snap.EffectiveCapabilities().FastMode {
 				if p.W != nil {
 					p.W.say(i18n.T("gotta.composer.unsupported_opt", i18n.T("gotta.composer.fast_mode")))
 				}
@@ -3836,13 +3810,44 @@ func modeDisplayLabel(mode string, modes []agentproto.ModeOption) string {
 	return m
 }
 
+func thinkingOrderRank(lvl string) int {
+	switch strings.ToLower(strings.TrimSpace(lvl)) {
+	case "", "default", "auto":
+		return 0
+	case "off", "none":
+		return 1
+	case "minimal":
+		return 2
+	case "low":
+		return 3
+	case "medium", "med":
+		return 4
+	case "high":
+		return 5
+	case "xhigh":
+		return 6
+	case "max":
+		return 7
+	default:
+		return 100
+	}
+}
+
+func sortThinkingLevels(in []string) []string {
+	out := append([]string(nil), in...)
+	sort.SliceStable(out, func(i, j int) bool {
+		return thinkingOrderRank(out[i]) < thinkingOrderRank(out[j])
+	})
+	return out
+}
+
 func thinkingOptionsFor(snap agentproto.Snapshot) []string {
 	if len(snap.AvailableThinking) > 0 {
-		return snap.AvailableThinking
+		return sortThinkingLevels(snap.AvailableThinking)
 	}
 	for _, opt := range snap.AvailableModels {
 		if modelOptionActive(snap.Usage.Model, opt) && len(opt.ThinkingLevels) > 0 {
-			return opt.ThinkingLevels
+			return sortThinkingLevels(opt.ThinkingLevels)
 		}
 	}
 	return nil

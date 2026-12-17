@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -25,6 +26,28 @@ type piDriver struct {
 	availableModels []ModelOption
 	currentProvider string
 	pendingHint     map[string]string
+}
+
+func init() {
+	RegisterProtocol(ProtocolSpec{
+		ID:    "pi-rpc",
+		Badge: "Pi RPC",
+		Capabilities: Capabilities{
+			Permission:          PermissionNone,
+			Models:              true,
+			Thinking:            true,
+			Modes:               true,
+			MultimodalImage:     true,
+			Compact:             true,
+			Clear:               true,
+			Resume:              true,
+			ModelsTrackThinking: true,
+		},
+		NewDriver: func() Driver { return &piDriver{} },
+	})
+	RegisterSessionScanner("pi", func(home string) []SavedSession {
+		return scanPiSessions(filepath.Join(home, ".pi", "agent", "sessions"), 80)
+	})
 }
 
 func (d *piDriver) Name() string { return "Pi RPC" }

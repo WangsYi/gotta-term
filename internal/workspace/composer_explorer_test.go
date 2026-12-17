@@ -90,11 +90,14 @@ func TestAgentComposerMarkdownImageSlashAndToggles(t *testing.T) {
 		i18n.T("gotta.composer.resume"),
 		i18n.T("gotta.composer.ask_short"),
 		"Gemini 2.5 Pro",
-		i18n.T("gotta.composer.thinking") + ":medium",
+		i18n.T("gotta.composer.think_medium"),
 	} {
 		if !tt.HasText(want) {
 			t.Fatalf("composer/markdown view missing %q: %v", want, tt.Texts())
 		}
+	}
+	if tt.HasText(i18n.T("gotta.composer.thinking") + ":medium") {
+		t.Fatalf("duplicate right-side Thinking picker must not render alongside unified model picker: %v", tt.Texts())
 	}
 
 	// Live YOLO toggle
@@ -173,9 +176,14 @@ func TestAgentComposerMarkdownImageSlashAndToggles(t *testing.T) {
 	}
 	tt.Key(0, ui.KeyEnter)
 	tt.Frame()
-	if pane.showModelPicker || pane.Sess.Snapshot().Usage.Model != "gemini-2.5-flash" {
-		t.Fatalf("expected Enter in model picker to switch to gemini-2.5-flash, show=%v model=%q",
+	if !pane.showModelPicker || pane.Sess.Snapshot().Usage.Model != "gemini-2.5-flash" {
+		t.Fatalf("expected Enter in model picker to switch to gemini-2.5-flash and keep popover open, show=%v model=%q",
 			pane.showModelPicker, pane.Sess.Snapshot().Usage.Model)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if pane.showModelPicker {
+		t.Fatalf("expected Escape to dismiss model picker after adjustment")
 	}
 
 	// /think cycles thinking level (medium -> high).
@@ -303,8 +311,12 @@ func TestComposerCapabilityGatingPerAgent(t *testing.T) {
 	if tt.HasText(i18n.T("gotta.composer.fast_mode")) {
 		t.Fatalf("Pi should not display Fast toggle: %v", tt.Texts())
 	}
-	if !tt.HasText(i18n.T("gotta.composer.thinking") + ":xhigh") {
-		t.Fatalf("Pi reasoning model should display Thinking picker: %v", tt.Texts())
+	if tt.HasText(i18n.T("gotta.composer.thinking") + ":") {
+		t.Fatalf("Pi should not duplicate right-side Thinking picker: %v", tt.Texts())
+	}
+	// Effort is shown compactly inside the model selector and inside the unified popover.
+	if !tt.HasText(i18n.T("gotta.composer.think_xhigh")) {
+		t.Fatalf("Pi reasoning model should display effort tag inside model trigger: %v", tt.Texts())
 	}
 	for _, cmd := range piPane.allSlashCommands(piPane.Sess.Snapshot()) {
 		if cmd.Name == "fast" {
@@ -315,8 +327,8 @@ func TestComposerCapabilityGatingPerAgent(t *testing.T) {
 	piPane.Prompt = "/model k3"
 	piPane.submitOrRunCommand()
 	tt.Frame()
-	if tt.HasText(i18n.T("gotta.composer.thinking") + ":") {
-		t.Fatalf("Pi non-reasoning model k3 should hide Thinking picker: %v", tt.Texts())
+	if tt.HasText("· " + i18n.T("gotta.composer.think_xhigh")) {
+		t.Fatalf("Pi non-reasoning model k3 should hide effort tag: %v", tt.Texts())
 	}
 	for _, cmd := range piPane.allSlashCommands(piPane.Sess.Snapshot()) {
 		if cmd.Name == "think" {
@@ -346,7 +358,7 @@ func TestComposerCapabilityGatingPerAgent(t *testing.T) {
 	cxPane := NewAgentSessionPane(w, cxSess, LaunchAgentRequest{TargetID: "local", AgentID: "codex", Cwd: `E:\work\warp-go`})
 	w.pushTabIn(cxPane, "Codex", w.curSpaceKey())
 	tt.Frame()
-	for _, want := range []string{"20%", "Default", i18n.T("gotta.composer.thinking") + ":medium", i18n.T("gotta.composer.fast_mode")} {
+	for _, want := range []string{"20%", "Default", i18n.T("gotta.composer.think_medium"), i18n.T("gotta.composer.fast_mode")} {
 		if !tt.HasText(want) {
 			t.Fatalf("Codex pane missing %q: %v", want, tt.Texts())
 		}

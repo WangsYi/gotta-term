@@ -1410,3 +1410,320 @@ func TestMultimodalSendPromptWithImagesAcrossDrivers(t *testing.T) {
 		}
 	})
 }
+
+func TestACPSetModelRefreshesConfigOptionsAndNoBogusThoughtLevelFallback(t *testing.T) {
+	pp := NewPipePair()
+	preset, _ := agentcli.FindPreset("opencode")
+
+	seenConfigIDs := make(chan string, 8)
+	go func() {
+		sc := bufio.NewScanner(pp.ServerReader)
+		wr := &lineWriter{w: pp.ServerWriter}
+		for sc.Scan() {
+			var env rpcEnvelope
+			if json.Unmarshal(sc.Bytes(), &env) != nil {
+				continue
+			}
+			switch env.Method {
+			case "initialize":
+				_ = wr.writeJSON(map[string]any{
+					"id": env.ID,
+					"result": map[string]any{
+						"protocolVersion": 1,
+					},
+				})
+			case "session/new":
+				_ = wr.writeJSON(map[string]any{
+					"id": env.ID,
+					"result": map[string]any{
+						"sessionId": "oc-acp-1",
+						"configOptions": []map[string]any{
+							{
+								"id":           "model",
+								"category":     "model",
+								"currentValue": "google-ai-plan/gemini-4-hydrogen",
+								"options": []map[string]any{
+									{"value": "google-ai-plan/gemini-4-hydrogen", "name": "Gemini 4 Hydrogen"},
+									{"value": "opencode/deepseek-v4.1-flash-free", "name": "DeepSeek V4.1 Flash"},
+									{"value": "opencode/big-pickle", "name": "Big Pickle"},
+								},
+							},
+							{
+								"id":           "effort",
+								"category":     "thought_level",
+								"currentValue": "default",
+								"options": []map[string]any{
+									{"value": "low", "name": "Low"},
+									{"value": "medium", "name": "Medium"},
+									{"value": "high", "name": "High"},
+									{"value": "xhigh", "name": "Xhigh"},
+									{"value": "default", "name": "Default"},
+								},
+							},
+						},
+					},
+				})
+			case "session/set_config_option":
+				var p map[string]any
+				_ = json.Unmarshal(env.Params, &p)
+				cid := strVal(p, "configId")
+				val := strVal(p, "value")
+				seenConfigIDs <- cid + "=" + val
+				switch cid {
+				case "model":
+					if val == "opencode/deepseek-v4.1-flash-free" {
+						_ = wr.writeJSON(map[string]any{
+							"id": env.ID,
+							"result": map[string]any{
+								"configOptions": []map[string]any{
+									{"id": "model", "category": "model", "currentValue": val},
+									{
+										"id":           "effort",
+										"category":     "thought_level",
+										"currentValue": "default",
+										"options": []map[string]any{
+											{"value": "low", "name": "Low"},
+											{"value": "high", "name": "High"},
+											{"value": "max", "name": "Max"},
+											{"value": "default", "name": "Default"},
+										},
+									},
+								},
+							},
+						})
+					} else if val == "opencode/big-pickle" {
+						_ = wr.writeJSON(map[string]any{
+							"id": env.ID,
+							"result": map[string]any{
+								"configOptions": []map[string]any{
+									{"id": "model", "category": "model", "currentValue": val},
+								},
+							},
+						})
+					}
+				case "effort":
+					if val == "invalid" {
+						_ = wr.writeJSON(map[string]any{
+							"id":    env.ID,
+							"error": map[string]any{"code": -32602, "message": "Invalid params: effort not found: invalid"},
+						})
+					} else {
+						_ = wr.writeJSON(map[string]any{
+							"id": env.ID,
+							"result": map[string]any{
+								"configOptions": []map[string]any{
+									{"id": "effort", "category": "thought_level", "currentValue": val},
+								},
+							},
+						})
+					}
+				default:
+					_ = wr.writeJSON(map[string]any{
+						"id":    env.ID,
+						"error": map[string]any{"code": -32602, "message": "Invalid params: unknown config option: " + cid},
+					})
+				}
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	sess, err := NewSessionWithTransport(ctx, pp.Client, SessionOpts{Agent: preset, Cwd: `D:\repo`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	snap := waitSnap(t, sess, func(s Snapshot) bool { return s.SessionID == "oc-acp-1" && len(s.AvailableThinking) == 5 }, "initial acp configOptions")
+
+	// Switching to DeepSeek refreshes AvailableThinking from set_config_option response.
+	if err := sess.SetModel(ctx, "opencode/deepseek-v4.1-flash-free"); err != nil {
+		t.Fatal(err)
+	}
+	snap = waitSnap(t, sess, func(s Snapshot) bool {
+		return s.Usage.Model == "opencode/deepseek-v4.1-flash-free" && len(s.AvailableThinking) == 4
+	}, "deepseek effort refresh")
+	if strings.Join(snap.AvailableThinking, ",") != "low,high,max,default" {
+		t.Fatalf("unexpected deepseek thinking options: %v", snap.AvailableThinking)
+	}
+
+	// Setting valid effort uses configId=effort and updates ThinkingLevel.
+	if err := sess.SetThinking(ctx, "high"); err != nil {
+		t.Fatal(err)
+	}
+	if s := sess.Snapshot(); s.ThinkingLevel != "high" {
+		t.Fatalf("ThinkingLevel = %q, want high", s.ThinkingLevel)
+	}
+
+	// Server error must fail cleanly WITHOUT falling back to bogus "thought_level", and must roll back ThinkingLevel.
+	if err := sess.SetThinking(ctx, "invalid"); err == nil {
+		t.Fatalf("expected error on invalid effort")
+	}
+	if s := sess.Snapshot(); s.ThinkingLevel != "high" {
+		t.Fatalf("expected ThinkingLevel rollback to high, got %q", s.ThinkingLevel)
+	}
+
+	// Switching to a model with no effort option clears AvailableThinking and rejects SetThinking locally without calling wire.
+	if err := sess.SetModel(ctx, "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
+	snap = waitSnap(t, sess, func(s Snapshot) bool {
+		return s.Usage.Model == "opencode/big-pickle" && len(s.AvailableThinking) == 0 && s.ThinkingLevel == ""
+	}, "clear thinking on non-reasoning model")
+	if err := sess.SetThinking(ctx, "low"); err == nil {
+		t.Fatalf("expected SetThinking error when model advertises no thought option")
+	}
+
+	close(seenConfigIDs)
+	for entry := range seenConfigIDs {
+		if strings.HasPrefix(entry, "thought_level=") {
+			t.Fatalf("bogus configId 'thought_level' was sent: %s", entry)
+		}
+	}
+}
+
+type customRegDriver struct {
+	wr   *lineWriter
+	emit func(Event)
+}
+
+func (d *customRegDriver) Name() string { return "Custom Proto" }
+func (d *customRegDriver) Capabilities() Capabilities {
+	return Capabilities{
+		Permission:      PermissionUnifiedMode,
+		Models:          true,
+		Thinking:        true,
+		Modes:           true,
+		FastMode:        true,
+		MultimodalImage: true,
+		Compact:         true,
+		Clear:           true,
+		Resume:          true,
+	}
+}
+func (d *customRegDriver) Start(_ context.Context, tr Transport, _ SessionOpts, emit func(Event)) error {
+	d.wr = &lineWriter{w: tr.Writer()}
+	d.emit = emit
+	emit(Event{Kind: "session_id", SessionID: "custom-1"})
+	emit(Event{Kind: "state", State: StateIdle})
+	return nil
+}
+func (d *customRegDriver) SendPrompt(_ context.Context, text string) error {
+	return d.wr.writeJSON(map[string]any{"prompt": text})
+}
+func (d *customRegDriver) RespondApproval(context.Context, string, string, bool) error { return nil }
+func (d *customRegDriver) Cancel(context.Context) error                                { return nil }
+func (d *customRegDriver) Close() error                                                { return nil }
+
+func TestProtocolRegistryCustomDriverAndScanner(t *testing.T) {
+	const protoID = "custom-test-rpc"
+	const agentID = "custom-test-agent"
+	RegisterProtocol(ProtocolSpec{
+		ID:    protoID,
+		Badge: "Custom Proto",
+		Capabilities: Capabilities{
+			Permission: PermissionUnifiedMode,
+			FastMode:   true,
+			Compact:    true,
+		},
+		NewDriver: func() Driver { return &customRegDriver{} },
+	})
+	agentcli.RegisterPreset(agentcli.Preset{
+		ID:             agentID,
+		Name:           "Custom Agent",
+		Aliases:        []string{"custom-alias"},
+		Binaries:       []string{"custom-bin"},
+		StructuredMode: protoID,
+		StructuredArgs: []string{"--serve"},
+		StructuredFlags: agentcli.CLIFlags{
+			ModelFlag:    "--m",
+			ThinkingFlag: "--t",
+		},
+	})
+	RegisterSessionScanner(agentID, func(home string) []SavedSession {
+		return []SavedSession{{
+			AgentID:      agentID,
+			SessionID:    "scan-sess-1",
+			Title:        "Scanned custom session",
+			MessageCount: 2,
+			UpdatedAt:    time.Now(),
+		}}
+	})
+
+	pre, ok := agentcli.FindPreset("custom-alias")
+	if !ok || pre.ID != agentID {
+		t.Fatalf("FindPreset alias failed: ok=%v pre=%+v", ok, pre)
+	}
+	if b := ProtocolBadge(protoID); b != "Custom Proto" {
+		t.Fatalf("ProtocolBadge = %q, want Custom Proto", b)
+	}
+	argv := BuildStructuredCommand(SessionOpts{Agent: pre, Model: "m1", ThinkingLevel: "high"})
+	if strings.Join(argv, " ") != "custom-bin --serve --m m1 --t high" {
+		t.Fatalf("BuildStructuredCommand = %v", argv)
+	}
+
+	pp := NewPipePair()
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	sess, err := NewSessionWithTransport(ctx, pp.Client, SessionOpts{Agent: pre, Cwd: `D:\repo`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	snap := waitSnap(t, sess, func(s Snapshot) bool { return s.SessionID == "custom-1" }, "custom session ready")
+	caps := snap.EffectiveCapabilities()
+	if caps.Permission != PermissionUnifiedMode || !caps.FastMode || !snap.SupportsApproval {
+		t.Fatalf("custom session capabilities = %+v (SupportsApproval=%v)", caps, snap.SupportsApproval)
+	}
+
+	hs := NewHistoryStore("")
+	found := hs.listWithHomeOpts(agentID, "local", `D:\repo`, t.TempDir(), "", false, 10)
+	if len(found) != 1 || found[0].SessionID != "scan-sess-1" {
+		t.Fatalf("custom scanner missing from HistoryStore: %+v", found)
+	}
+}
+
+func TestLiveLocalOpencodeACPWhenRequested(t *testing.T) {
+	if strings.TrimSpace(os.Getenv("GOTTA_REAL_OPENCODE")) == "" {
+		t.Skip("set GOTTA_REAL_OPENCODE=1 to run live opencode ACP verification")
+	}
+	preset, _ := agentcli.FindPreset("opencode")
+	det, _ := agentcli.ResolvePreset(preset.ID)
+	if !det.Installed {
+		t.Skip("opencode binary not installed on host")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	sess, err := NewSession(ctx, SessionOpts{
+		Agent:      preset,
+		BinaryPath: det.Path,
+		TargetID:   "local",
+		Cwd:        `E:\work\warp-go`,
+	})
+	if err != nil {
+		t.Fatalf("live opencode NewSession failed: %v", err)
+	}
+	defer sess.Close()
+	snap := waitSnap(t, sess, func(s Snapshot) bool {
+		return s.SessionID != "" && len(s.AvailableModels) > 0
+	}, "live opencode ready")
+	if err := sess.SetModel(ctx, "opencode/deepseek-v4.1-flash-free"); err != nil {
+		t.Fatalf("live opencode SetModel(deepseek) failed: %v", err)
+	}
+	snap = waitSnap(t, sess, func(s Snapshot) bool {
+		return s.Usage.Model == "opencode/deepseek-v4.1-flash-free" && len(s.AvailableThinking) > 0
+	}, "live opencode deepseek effort refresh")
+	if err := sess.SetThinking(ctx, "high"); err != nil {
+		t.Fatalf("live opencode SetThinking(high) failed: %v", err)
+	}
+	if s := sess.Snapshot(); s.Err != "" || s.ThinkingLevel != "high" {
+		t.Fatalf("unexpected error or thinking level after SetThinking(high): err=%q lvl=%q", s.Err, s.ThinkingLevel)
+	}
+	if err := sess.SetModel(ctx, "opencode/big-pickle"); err != nil {
+		t.Fatalf("live opencode SetModel(big-pickle) failed: %v", err)
+	}
+	snap = waitSnap(t, sess, func(s Snapshot) bool {
+		return s.Usage.Model == "opencode/big-pickle" && len(s.AvailableThinking) == 0
+	}, "live opencode big-pickle clear thinking")
+	t.Logf("LIVE OPENCODE ACP VERIFIED: sid=%s finalModel=%s entries=%d", snap.SessionID, snap.Usage.Model, len(snap.Entries))
+}

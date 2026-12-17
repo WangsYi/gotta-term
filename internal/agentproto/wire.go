@@ -141,18 +141,10 @@ func imageFromMap(m map[string]any) *ImageBlock {
 	}
 }
 
-// NewDriver returns the structured protocol Driver for preset.
+// NewDriver returns the registered structured protocol Driver for mode.
 func NewDriver(mode string) (Driver, error) {
-	switch mode {
-	case "acp":
-		return &acpDriver{}, nil
-	case "pi-rpc":
-		return &piDriver{}, nil
-	case "claude-stream":
-		return &claudeDriver{}, nil
-	case "codex-rpc":
-		return &codexDriver{}, nil
-	default:
-		return nil, fmt.Errorf("agentproto: unsupported structured mode %q", mode)
+	if spec, ok := LookupProtocol(mode); ok && spec.NewDriver != nil {
+		return spec.NewDriver(), nil
 	}
+	return nil, fmt.Errorf("agentproto: unsupported structured mode %q", mode)
 }

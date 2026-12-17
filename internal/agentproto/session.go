@@ -41,22 +41,34 @@ func NewSessionWithTransport(ctx context.Context, tr Transport, opts SessionOpts
 		_ = tr.Close()
 		return nil, err
 	}
+	var caps Capabilities
+	if spec, ok := LookupProtocol(opts.Agent.StructuredMode); ok {
+		caps = spec.Capabilities
+	}
+	if cd, ok := drv.(CapableDriver); ok {
+		caps = cd.Capabilities()
+	}
+	if caps.Permission == "" {
+		caps.Permission = PermissionToggle
+	}
 	s := &Session{
 		driver:         drv,
 		toolIdx:        map[string]int{},
 		pendingHandoff: strings.TrimSpace(opts.HandoffContext),
 		snap: Snapshot{
-			AgentID:       opts.Agent.ID,
-			AgentName:     opts.Agent.Name,
+			AgentID:          opts.Agent.ID,
+			AgentName:        opts.Agent.Name,
 			Protocol:         drv.Name(),
 			TargetID:         opts.TargetID,
 			Cwd:              opts.Cwd,
 			State:            StateStarting,
 			Yolo:             opts.Yolo,
-			SupportsApproval: drv.Name() != "Pi RPC",
+			SupportsApproval: caps.Permission != PermissionNone,
+			SupportsFastMode: caps.FastMode,
+			Capabilities:     caps,
 			ThinkingLevel:    opts.ThinkingLevel,
-			Usage:         Usage{Model: opts.Model},
-			StartedAt:     time.Now(),
+			Usage:            Usage{Model: opts.Model},
+			StartedAt:        time.Now(),
 		},
 	}
 	if s.snap.TargetID == "" {
@@ -96,9 +108,10 @@ func NewSessionWithTransport(ctx context.Context, tr Transport, opts SessionOpts
 // NewDemoSession creates a purely in-memory populated Session for GUI testing
 // and screenshot verification without spawning an external process.
 func NewDemoSession(snap Snapshot) *Session {
-	if !snap.SupportsApproval && snap.Protocol != "" && snap.Protocol != "pi-rpc" && snap.Protocol != "Pi RPC" {
-		snap.SupportsApproval = true
-	}
+	caps := snap.EffectiveCapabilities()
+	snap.Capabilities = caps
+	snap.SupportsApproval = caps.Permission != PermissionNone
+	snap.SupportsFastMode = caps.FastMode
 	return &Session{
 		snap:    snap,
 		toolIdx: map[string]int{},
@@ -322,6 +335,7 @@ func (s *Session) SetThinking(ctx context.Context, level string) error {
 		return nil
 	}
 	s.mu.Lock()
+	prev := s.snap.ThinkingLevel
 	s.snap.ThinkingLevel = level
 	drv := s.driver
 	s.mu.Unlock()
@@ -331,6 +345,12 @@ func (s *Session) SetThinking(ctx context.Context, level string) error {
 			ctx = context.Background()
 		}
 		if err := cd.SetThinking(ctx, level); err != nil {
+			s.mu.Lock()
+			if s.snap.ThinkingLevel == level {
+				s.snap.ThinkingLevel = prev
+			}
+			s.mu.Unlock()
+			s.notifyChange()
 			s.recordSystemError(err)
 			return err
 		}
@@ -620,13 +640,19 @@ func (s *Session) applyEvent(ev Event) {
 		}
 		if ev.SupportsFastMode != nil {
 			s.snap.SupportsFastMode = *ev.SupportsFastMode
+			s.snap.Capabilities.FastMode = *ev.SupportsFastMode
 		}
 	case "thinking":
-		if ev.ThinkingLevel != "" {
+		if ev.ResetThinking {
 			s.snap.ThinkingLevel = ev.ThinkingLevel
-		}
-		if len(ev.ThinkingLevels) > 0 {
 			s.snap.AvailableThinking = append([]string(nil), ev.ThinkingLevels...)
+		} else {
+			if ev.ThinkingLevel != "" {
+				s.snap.ThinkingLevel = ev.ThinkingLevel
+			}
+			if len(ev.ThinkingLevels) > 0 {
+				s.snap.AvailableThinking = append([]string(nil), ev.ThinkingLevels...)
+			}
 		}
 	case "history":
 		if len(ev.Entries) > 0 {
@@ -721,6 +747,17 @@ func (s *Session) applyEvent(ev Event) {
 	case "approval_cap":
 		if ev.SupportsApproval != nil {
 			s.snap.SupportsApproval = *ev.SupportsApproval
+			if !*ev.SupportsApproval {
+				s.snap.Capabilities.Permission = PermissionNone
+			} else if s.snap.Capabilities.Permission == PermissionNone || s.snap.Capabilities.Permission == "" {
+				s.snap.Capabilities.Permission = PermissionToggle
+			}
+		}
+	case "capabilities":
+		if ev.Capabilities != nil {
+			s.snap.Capabilities = *ev.Capabilities
+			s.snap.SupportsApproval = s.snap.Capabilities.Permission != PermissionNone
+			s.snap.SupportsFastMode = s.snap.Capabilities.FastMode
 		}
 	case "activity":
 		s.snap.Activity = ev.Text
@@ -931,7 +968,7 @@ func cloneEntries(src []Entry) []Entry {
 }
 
 func modelsTrackThinking(models []ModelOption, proto string) bool {
-	if proto == "pi-rpc" {
+	if spec, ok := LookupProtocol(proto); ok && spec.Capabilities.ModelsTrackThinking {
 		return true
 	}
 	for _, m := range models {

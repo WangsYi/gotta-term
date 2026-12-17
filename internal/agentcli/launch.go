@@ -24,30 +24,14 @@ func BuildCommand(preset Preset, resolvedPath string, opts LaunchOptions) []stri
 	}
 	argv := []string{exe}
 	argv = append(argv, preset.DefaultArgs...)
-	if rid := strings.TrimSpace(opts.ResumeSessionID); rid != "" {
-		switch preset.ID {
-		case "claude":
-			argv = append(argv, "--resume", rid)
-		case "codex":
-			argv = append(argv, "resume", rid)
-		case "pi":
-			argv = append(argv, "--session", rid)
-		case "gemini":
-			argv = append(argv, "--resume", rid)
-		}
-	} else if opts.ContinueLatest {
-		switch preset.ID {
-		case "claude", "pi", "opencode":
-			argv = append(argv, "--continue")
-		case "codex":
-			argv = append(argv, "resume", "--last")
-		}
+	if rid := strings.TrimSpace(opts.ResumeSessionID); rid != "" && len(preset.Flags.ResumeFlag) > 0 {
+		argv = append(argv, preset.Flags.ResumeFlag...)
+		argv = append(argv, rid)
+	} else if opts.ContinueLatest && len(preset.Flags.ContinueArgs) > 0 {
+		argv = append(argv, preset.Flags.ContinueArgs...)
 	}
-	if m := strings.TrimSpace(opts.Model); m != "" {
-		switch preset.ID {
-		case "claude", "codex", "pi", "gemini", "opencode", "agy":
-			argv = append(argv, "--model", m)
-		}
+	if m := strings.TrimSpace(opts.Model); m != "" && preset.Flags.ModelFlag != "" {
+		argv = append(argv, preset.Flags.ModelFlag, m)
 	}
 	if opts.Yolo {
 		argv = append(argv, preset.YoloArgs...)

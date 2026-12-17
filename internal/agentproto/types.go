@@ -143,6 +143,7 @@ type Snapshot struct {
 	Activity          string         `json:"activity,omitempty"`
 	Yolo              bool           `json:"yolo,omitempty"`
 	SupportsApproval  bool           `json:"supports_approval,omitempty"`
+	Capabilities      Capabilities   `json:"capabilities,omitempty"`
 	Mode              string         `json:"mode,omitempty"`
 	AvailableModes    []ModeOption   `json:"available_modes,omitempty"`
 	FastMode          bool           `json:"fast_mode,omitempty"`
@@ -158,6 +159,37 @@ type Snapshot struct {
 	Err               string         `json:"err,omitempty"`
 	StartedAt         time.Time      `json:"started_at"`
 	TurnStartedAt     time.Time      `json:"turn_started_at,omitempty"`
+}
+
+// EffectiveCapabilities returns the normalized feature capabilities for this
+// snapshot, resolving explicit Capabilities, registered ProtocolSpec defaults,
+// and legacy SupportsApproval/SupportsFastMode fields consistently.
+func (s Snapshot) EffectiveCapabilities() Capabilities {
+	if !s.Capabilities.isZero() {
+		return s.Capabilities
+	}
+	caps := Capabilities{
+		Permission:      PermissionToggle,
+		Models:          true,
+		Thinking:        true,
+		Modes:           true,
+		MultimodalImage: true,
+		Compact:         true,
+		Clear:           true,
+		Resume:          true,
+	}
+	if spec, ok := LookupProtocol(s.Protocol); ok {
+		caps = spec.Capabilities
+	}
+	if s.SupportsFastMode {
+		caps.FastMode = true
+	}
+	if !s.SupportsApproval && s.Capabilities.isZero() {
+		if _, ok := LookupProtocol(s.Protocol); !ok {
+			caps.Permission = PermissionToggle
+		}
+	}
+	return caps
 }
 
 // EffectiveContextUsage returns (usedTokens, contextWindow, percent) derived
@@ -243,8 +275,10 @@ type Event struct {
 	FastMode         *bool
 	SupportsFastMode *bool
 	SupportsApproval *bool
+	Capabilities     *Capabilities
 	ThinkingLevel    string
 	ThinkingLevels   []string
+	ResetThinking    bool
 	Entries          []Entry
 	ContextWindow    int
 	ToolID           string
@@ -302,42 +336,39 @@ type SessionLister interface {
 }
 
 // BuildStructuredCommand constructs the CLI argv for launching opts.Agent in its
-// structured protocol mode (ACP, Pi RPC, Claude Stream-JSON, Codex App-Server).
+// structured protocol mode using any registered ProtocolSpec custom builder or
+// declarative Preset.StructuredFlags.
 func BuildStructuredCommand(opts SessionOpts) []string {
+	if spec, ok := LookupProtocol(opts.Agent.StructuredMode); ok && spec.BuildArgv != nil {
+		if argv := spec.BuildArgv(opts); len(argv) > 0 {
+			return argv
+		}
+	}
 	exe := strings.TrimSpace(opts.BinaryPath)
 	if exe == "" && len(opts.Agent.Binaries) > 0 {
 		exe = opts.Agent.Binaries[0]
 	}
 	argv := []string{exe}
 	argv = append(argv, opts.Agent.StructuredArgs...)
-	switch opts.Agent.StructuredMode {
-	case "claude-stream":
-		if opts.Yolo {
-			argv = append(argv, "--dangerously-skip-permissions")
-		}
-		if rid := strings.TrimSpace(opts.ResumeSessionID); rid != "" {
-			argv = append(argv, "--resume", rid)
-		} else if opts.ContinueLatest {
-			argv = append(argv, "--continue")
-		}
-		if mdl := strings.TrimSpace(opts.Model); mdl != "" {
-			argv = append(argv, "--model", mdl)
-		}
-		if cfg := strings.TrimSpace(opts.ClaudeMCPConfig); cfg != "" {
-			argv = append(argv, "--mcp-config", cfg)
-		}
-	case "pi-rpc":
-		if rid := strings.TrimSpace(opts.ResumeSessionID); rid != "" {
-			argv = append(argv, "--session", rid)
-		} else if opts.ContinueLatest {
-			argv = append(argv, "--continue")
-		}
-		if mdl := strings.TrimSpace(opts.Model); mdl != "" {
-			argv = append(argv, "--model", mdl)
-		}
-		if th := strings.TrimSpace(opts.ThinkingLevel); th != "" {
-			argv = append(argv, "--thinking", th)
-		}
+
+	sf := opts.Agent.StructuredFlags
+	if opts.Agent.StructuredYolo && opts.Yolo && len(opts.Agent.YoloArgs) > 0 {
+		argv = append(argv, opts.Agent.YoloArgs...)
+	}
+	if rid := strings.TrimSpace(opts.ResumeSessionID); rid != "" && len(sf.ResumeFlag) > 0 {
+		argv = append(argv, sf.ResumeFlag...)
+		argv = append(argv, rid)
+	} else if opts.ContinueLatest && len(sf.ContinueArgs) > 0 {
+		argv = append(argv, sf.ContinueArgs...)
+	}
+	if mdl := strings.TrimSpace(opts.Model); mdl != "" && sf.ModelFlag != "" {
+		argv = append(argv, sf.ModelFlag, mdl)
+	}
+	if th := strings.TrimSpace(opts.ThinkingLevel); th != "" && sf.ThinkingFlag != "" {
+		argv = append(argv, sf.ThinkingFlag, th)
+	}
+	if cfg := strings.TrimSpace(opts.ClaudeMCPConfig); cfg != "" && sf.MCPConfigFlag != "" {
+		argv = append(argv, sf.MCPConfigFlag, cfg)
 	}
 	return argv
 }

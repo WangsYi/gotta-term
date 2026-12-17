@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -34,6 +35,30 @@ var defaultCodexModes = []ModeOption{
 	{ID: "plan", Name: "Plan", Description: "Read-only sandbox & planning mode"},
 	{ID: "auto", Name: "Auto Edit", Description: "Workspace-write sandbox, approve on failure"},
 	{ID: "yolo", Name: "Full Access", Description: "Never ask, full disk access"},
+}
+
+func init() {
+	RegisterProtocol(ProtocolSpec{
+		ID:    "codex-rpc",
+		Badge: "Codex RPC",
+		Capabilities: Capabilities{
+			Permission:          PermissionUnifiedMode,
+			Models:              true,
+			Thinking:            true,
+			Modes:               true,
+			FastMode:            true,
+			MultimodalImage:     true,
+			Compact:             true,
+			Clear:               true,
+			ListSessions:        true,
+			Resume:              true,
+			ModelsTrackThinking: true,
+		},
+		NewDriver: func() Driver { return &codexDriver{} },
+	})
+	RegisterSessionScanner("codex", func(home string) []SavedSession {
+		return scanCodexSessions(filepath.Join(home, ".codex", "sessions"), 30)
+	})
 }
 
 func (d *codexDriver) Name() string { return "Codex RPC" }

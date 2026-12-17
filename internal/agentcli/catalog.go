@@ -4,24 +4,66 @@
 // SKILL.md files.
 package agentcli
 
-import "strings"
+import (
+	"slices"
+	"strings"
+	"sync"
+)
+
+// CLIFlags declares how a CLI agent accepts common session, model, thinking,
+// and MCP flags in interactive CLI mode or structured protocol mode.
+type CLIFlags struct {
+	ResumeFlag    []string `json:"resume_flag,omitempty"`
+	ContinueArgs  []string `json:"continue_args,omitempty"`
+	ModelFlag     string   `json:"model_flag,omitempty"`
+	ThinkingFlag  string   `json:"thinking_flag,omitempty"`
+	MCPConfigFlag string   `json:"mcp_config_flag,omitempty"`
+}
 
 // Preset describes one supported external coding-agent CLI.
 type Preset struct {
 	ID              string   `json:"id"`
 	Name            string   `json:"name"`
+	Aliases         []string `json:"aliases,omitempty"`
 	Binaries        []string `json:"binaries"`
 	DefaultArgs     []string `json:"default_args,omitempty"`
 	YoloArgs        []string `json:"yolo_args,omitempty"`
 	PromptFlag      string   `json:"prompt_flag,omitempty"` // "" means positional prompt arg
 	SkillRelPath    string   `json:"skill_rel_path,omitempty"`
 	SupportsOSC7501 bool     `json:"supports_osc7501"`
-	StructuredMode  string   `json:"structured_mode,omitempty"` // "acp", "pi-rpc", "claude-stream", "codex-rpc", ""
+	Flags           CLIFlags `json:"flags,omitempty"`
+	StructuredMode  string   `json:"structured_mode,omitempty"` // registered protocol ID (e.g. "acp", "pi-rpc", "claude-stream", "codex-rpc")
 	StructuredArgs  []string `json:"structured_args,omitempty"`
+	StructuredFlags CLIFlags `json:"structured_flags,omitempty"`
+	StructuredYolo  bool     `json:"structured_yolo,omitempty"`
+	ResumeByFile    bool     `json:"resume_by_file,omitempty"`
+}
+
+var (
+	customMu      sync.RWMutex
+	customPresets []Preset
+)
+
+// RegisterPreset registers or replaces a custom coding-agent CLI preset at
+// runtime without modifying built-in catalog entries.
+func RegisterPreset(p Preset) {
+	p.ID = strings.ToLower(strings.TrimSpace(p.ID))
+	if p.ID == "" {
+		return
+	}
+	customMu.Lock()
+	defer customMu.Unlock()
+	for i := range customPresets {
+		if strings.EqualFold(customPresets[i].ID, p.ID) {
+			customPresets[i] = p
+			return
+		}
+	}
+	customPresets = append(customPresets, p)
 }
 
 // SupportsStructured reports whether the agent exposes a native structured
-// session protocol (ACP, Pi RPC, Claude Stream-JSON, or Codex App-Server).
+// session protocol.
 func (p Preset) SupportsStructured() bool {
 	return p.StructuredMode != ""
 }
@@ -38,13 +80,13 @@ func (p Preset) ProtocolBadge() string {
 	case "codex-rpc":
 		return "Codex RPC"
 	}
-	return ""
+	return p.StructuredMode
 }
 
-// Catalog returns all built-in coding-agent CLI presets in display order.
-// Keep indices 0..6 stable for callers and tests.
+// Catalog returns all built-in coding-agent CLI presets (indices 0..6 kept
+// stable) followed by any custom presets registered via RegisterPreset.
 func Catalog() []Preset {
-	return []Preset{
+	builtins := []Preset{
 		{
 			ID:              "claude",
 			Name:            "Claude Code",
@@ -53,8 +95,20 @@ func Catalog() []Preset {
 			PromptFlag:      "-p",
 			SkillRelPath:    ".claude/skills/gotta/SKILL.md",
 			SupportsOSC7501: true,
-			StructuredMode:  "claude-stream",
-			StructuredArgs:  []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"},
+			Flags: CLIFlags{
+				ResumeFlag:   []string{"--resume"},
+				ContinueArgs: []string{"--continue"},
+				ModelFlag:    "--model",
+			},
+			StructuredMode: "claude-stream",
+			StructuredArgs: []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"},
+			StructuredFlags: CLIFlags{
+				ResumeFlag:    []string{"--resume"},
+				ContinueArgs:  []string{"--continue"},
+				ModelFlag:     "--model",
+				MCPConfigFlag: "--mcp-config",
+			},
+			StructuredYolo: true,
 		},
 		{
 			ID:              "codex",
@@ -64,8 +118,13 @@ func Catalog() []Preset {
 			PromptFlag:      "",
 			SkillRelPath:    ".codex/skills/gotta/SKILL.md",
 			SupportsOSC7501: true,
-			StructuredMode:  "codex-rpc",
-			StructuredArgs:  []string{"app-server"},
+			Flags: CLIFlags{
+				ResumeFlag:   []string{"resume"},
+				ContinueArgs: []string{"resume", "--last"},
+				ModelFlag:    "--model",
+			},
+			StructuredMode: "codex-rpc",
+			StructuredArgs: []string{"app-server"},
 		},
 		{
 			ID:              "gemini",
@@ -75,8 +134,12 @@ func Catalog() []Preset {
 			PromptFlag:      "-p",
 			SkillRelPath:    ".agents/skills/gotta/SKILL.md",
 			SupportsOSC7501: true,
-			StructuredMode:  "acp",
-			StructuredArgs:  []string{"--experimental-acp"},
+			Flags: CLIFlags{
+				ResumeFlag: []string{"--resume"},
+				ModelFlag:  "--model",
+			},
+			StructuredMode: "acp",
+			StructuredArgs: []string{"--experimental-acp"},
 		},
 		{
 			ID:              "opencode",
@@ -85,8 +148,12 @@ func Catalog() []Preset {
 			PromptFlag:      "--prompt",
 			SkillRelPath:    ".config/opencode/skills/gotta/SKILL.md",
 			SupportsOSC7501: true,
-			StructuredMode:  "acp",
-			StructuredArgs:  []string{"acp"},
+			Flags: CLIFlags{
+				ContinueArgs: []string{"--continue"},
+				ModelFlag:    "--model",
+			},
+			StructuredMode: "acp",
+			StructuredArgs: []string{"acp"},
 		},
 		{
 			ID:              "pi",
@@ -94,19 +161,35 @@ func Catalog() []Preset {
 			Binaries:        []string{"pi"},
 			SkillRelPath:    ".pi/agent/skills/gotta/SKILL.md",
 			SupportsOSC7501: true,
-			StructuredMode:  "pi-rpc",
-			StructuredArgs:  []string{"--mode", "rpc"},
+			Flags: CLIFlags{
+				ResumeFlag:   []string{"--session"},
+				ContinueArgs: []string{"--continue"},
+				ModelFlag:    "--model",
+			},
+			StructuredMode: "pi-rpc",
+			StructuredArgs: []string{"--mode", "rpc"},
+			StructuredFlags: CLIFlags{
+				ResumeFlag:   []string{"--session"},
+				ContinueArgs: []string{"--continue"},
+				ModelFlag:    "--model",
+				ThinkingFlag: "--thinking",
+			},
+			ResumeByFile: true,
 		},
 		{
 			ID:              "agy",
 			Name:            "Antigravity (agy)",
+			Aliases:         []string{"antigravity", "antigravity-cli"},
 			Binaries:        []string{"agy"},
 			YoloArgs:        []string{"--dangerously-skip-permissions"},
 			PromptFlag:      "-i",
 			SkillRelPath:    ".gemini/config/skills/gotta/SKILL.md",
 			SupportsOSC7501: true,
-			StructuredMode:  "acp",
-			StructuredArgs:  []string{"acp"},
+			Flags: CLIFlags{
+				ModelFlag: "--model",
+			},
+			StructuredMode: "acp",
+			StructuredArgs: []string{"acp"},
 		},
 		{
 			ID:         "aider",
@@ -118,6 +201,7 @@ func Catalog() []Preset {
 		{
 			ID:              "kimi",
 			Name:            "Kimi Code CLI",
+			Aliases:         []string{"kimi-code", "kimi-cli"},
 			Binaries:        []string{"kimi"},
 			PromptFlag:      "--prompt",
 			SkillRelPath:    ".kimi/skills/gotta/SKILL.md",
@@ -128,6 +212,7 @@ func Catalog() []Preset {
 		{
 			ID:              "qwen",
 			Name:            "Qwen Code",
+			Aliases:         []string{"qwen-code"},
 			Binaries:        []string{"qwen"},
 			PromptFlag:      "-p",
 			SkillRelPath:    ".qwen/skills/gotta/SKILL.md",
@@ -138,6 +223,7 @@ func Catalog() []Preset {
 		{
 			ID:              "cursor",
 			Name:            "Cursor Agent",
+			Aliases:         []string{"cursor-agent"},
 			Binaries:        []string{"cursor-agent"},
 			SupportsOSC7501: true,
 			StructuredMode:  "acp",
@@ -146,6 +232,7 @@ func Catalog() []Preset {
 		{
 			ID:              "copilot",
 			Name:            "GitHub Copilot",
+			Aliases:         []string{"github-copilot"},
 			Binaries:        []string{"copilot"},
 			SupportsOSC7501: true,
 			StructuredMode:  "acp",
@@ -167,27 +254,44 @@ func Catalog() []Preset {
 			StructuredArgs:  []string{"--acp"},
 		},
 	}
+
+	customMu.RLock()
+	extra := slices.Clone(customPresets)
+	customMu.RUnlock()
+	for _, cp := range extra {
+		replaced := false
+		for i := range builtins {
+			if strings.EqualFold(builtins[i].ID, cp.ID) {
+				builtins[i] = cp
+				replaced = true
+				break
+			}
+		}
+		if !replaced {
+			builtins = append(builtins, cp)
+		}
+	}
+	return builtins
 }
 
-// FindPreset returns the built-in Preset matching id (case-insensitive,
-// accepting common aliases such as "antigravity" -> "agy").
+// FindPreset returns the registered Preset matching id or any of its Aliases
+// (case-insensitive).
 func FindPreset(id string) (Preset, bool) {
 	norm := strings.ToLower(strings.TrimSpace(id))
-	switch norm {
-	case "antigravity", "antigravity-cli":
-		norm = "agy"
-	case "kimi-code", "kimi-cli":
-		norm = "kimi"
-	case "qwen-code":
-		norm = "qwen"
-	case "cursor-agent":
-		norm = "cursor"
-	case "github-copilot":
-		norm = "copilot"
+	if norm == "" {
+		return Preset{}, false
 	}
-	for _, p := range Catalog() {
-		if p.ID == norm {
+	all := Catalog()
+	for _, p := range all {
+		if strings.EqualFold(p.ID, norm) {
 			return p, true
+		}
+	}
+	for _, p := range all {
+		for _, al := range p.Aliases {
+			if strings.EqualFold(al, norm) {
+				return p, true
+			}
 		}
 	}
 	return Preset{}, false

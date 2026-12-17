@@ -39,9 +39,28 @@ type acpDriver struct {
 	closed              bool
 	supportsImagePrompt bool
 	modelConfigID       string
-	thoughtConfigID string
-	modeConfigID    string
-	fastConfigID    string
+	thoughtConfigID     string
+	sawConfigOptions    bool
+	modeConfigID        string
+	fastConfigID        string
+}
+
+func init() {
+	RegisterProtocol(ProtocolSpec{
+		ID:    "acp",
+		Badge: "ACP",
+		Capabilities: Capabilities{
+			Permission:      PermissionToggle,
+			Models:          true,
+			Thinking:        true,
+			Modes:           true,
+			MultimodalImage: true,
+			Compact:         true,
+			Clear:           true,
+			Resume:          true,
+		},
+		NewDriver: func() Driver { return &acpDriver{} },
+	})
 }
 
 func (d *acpDriver) Name() string { return "ACP" }
@@ -283,20 +302,22 @@ func (d *acpDriver) SetModel(ctx context.Context, model string) error {
 		return nil
 	}
 	if cfgID != "" {
-		if _, err := d.call(ctx, "session/set_config_option", map[string]any{
+		if res, err := d.call(ctx, "session/set_config_option", map[string]any{
 			"sessionId": sid,
 			"configId":  cfgID,
 			"value":     model,
 		}); err == nil {
+			d.parseACPSessionMeta(res)
 			d.emit(Event{Kind: "model", Model: model})
 			return nil
 		}
 	}
-	_, err := d.call(ctx, "session/set_model", map[string]any{
+	res, err := d.call(ctx, "session/set_model", map[string]any{
 		"sessionId": sid,
 		"modelId":   model,
 	})
 	if err == nil {
+		d.parseACPSessionMeta(res)
 		d.emit(Event{Kind: "model", Model: model})
 	}
 	return err
@@ -306,26 +327,24 @@ func (d *acpDriver) SetThinking(ctx context.Context, level string) error {
 	d.mu.Lock()
 	sid := d.sessionID
 	cfgID := d.thoughtConfigID
+	sawCfg := d.sawConfigOptions
 	d.mu.Unlock()
 	if sid == "" || strings.TrimSpace(level) == "" {
 		return nil
 	}
-	if cfgID != "" {
-		if _, err := d.call(ctx, "session/set_config_option", map[string]any{
-			"sessionId": sid,
-			"configId":  cfgID,
-			"value":     level,
-		}); err == nil {
-			d.emit(Event{Kind: "thinking", ThinkingLevel: level})
-			return nil
+	if cfgID == "" {
+		if sawCfg {
+			return fmt.Errorf("thinking effort is not supported by the current model")
 		}
+		cfgID = "thought_level"
 	}
-	_, err := d.call(ctx, "session/set_config_option", map[string]any{
+	res, err := d.call(ctx, "session/set_config_option", map[string]any{
 		"sessionId": sid,
-		"configId":  "thought_level",
+		"configId":  cfgID,
 		"value":     level,
 	})
 	if err == nil {
+		d.parseACPSessionMeta(res)
 		d.emit(Event{Kind: "thinking", ThinkingLevel: level})
 	}
 	return err
@@ -344,20 +363,22 @@ func (d *acpDriver) SetMode(ctx context.Context, mode string) error {
 		return nil
 	}
 	if cfgID != "" {
-		if _, err := d.call(ctx, "session/set_config_option", map[string]any{
+		if res, err := d.call(ctx, "session/set_config_option", map[string]any{
 			"sessionId": sid,
 			"configId":  cfgID,
 			"value":     mode,
 		}); err == nil {
+			d.parseACPSessionMeta(res)
 			d.emit(Event{Kind: "mode", Mode: mode})
 			return nil
 		}
 	}
-	_, err := d.call(ctx, "session/set_mode", map[string]any{
+	res, err := d.call(ctx, "session/set_mode", map[string]any{
 		"sessionId": sid,
 		"modeId":    mode,
 	})
 	if err == nil {
+		d.parseACPSessionMeta(res)
 		d.emit(Event{Kind: "mode", Mode: mode})
 	}
 	return err
@@ -375,12 +396,13 @@ func (d *acpDriver) SetFastMode(ctx context.Context, enabled bool) error {
 	if enabled {
 		val = "fast"
 	}
-	_, err := d.call(ctx, "session/set_config_option", map[string]any{
+	res, err := d.call(ctx, "session/set_config_option", map[string]any{
 		"sessionId": sid,
 		"configId":  cfgID,
 		"value":     val,
 	})
 	if err == nil {
+		d.parseACPSessionMeta(res)
 		d.emit(Event{Kind: "fast_mode", FastMode: &enabled})
 	}
 	return err
@@ -496,9 +518,10 @@ func (d *acpDriver) handleUpdate(raw json.RawMessage) {
 			d.emit(Event{Kind: "mode", Mode: mid})
 		}
 	case "config_option_update", "config_options_update":
-		d.parseACPConfigOptions(sliceVal(upd, "configOptions"))
-		if cfg := mapVal(upd, "configOption"); cfg != nil {
-			d.parseACPConfigOptions([]any{cfg})
+		if cfgs := sliceVal(upd, "configOptions", "config_options"); len(cfgs) > 0 {
+			d.parseACPConfigOptions(cfgs, true)
+		} else if cfg := mapVal(upd, "configOption"); cfg != nil {
+			d.parseACPConfigOptions([]any{cfg}, false)
 		}
 	case "agent_message_chunk":
 		if content := mapVal(upd, "content"); content != nil {
@@ -772,7 +795,7 @@ func (d *acpDriver) parseACPSessionMeta(raw json.RawMessage) {
 		}
 	}
 	if cfgs := sliceVal(m, "configOptions"); len(cfgs) > 0 {
-		d.parseACPConfigOptions(cfgs)
+		d.parseACPConfigOptions(cfgs, true)
 	}
 	if rawCmds := sliceVal(m, "availableCommands"); len(rawCmds) > 0 {
 		var cmds []SlashCommand
@@ -793,7 +816,16 @@ func (d *acpDriver) parseACPSessionMeta(raw json.RawMessage) {
 	}
 }
 
-func (d *acpDriver) parseACPConfigOptions(cfgs []any) {
+func (d *acpDriver) parseACPConfigOptions(cfgs []any, isFullSnapshot bool) {
+	if len(cfgs) == 0 {
+		return
+	}
+	d.mu.Lock()
+	d.sawConfigOptions = true
+	d.mu.Unlock()
+
+	sawThought := false
+	sawFast := false
 	for _, item := range cfgs {
 		cm, ok := item.(map[string]any)
 		if !ok {
@@ -824,6 +856,7 @@ func (d *acpDriver) parseACPConfigOptions(cfgs []any) {
 				d.emit(Event{Kind: "model", Model: curVal})
 			}
 		case "thought_level", "thinking":
+			sawThought = true
 			if rawID != "" {
 				d.mu.Lock()
 				d.thoughtConfigID = rawID
@@ -837,9 +870,12 @@ func (d *acpDriver) parseACPConfigOptions(cfgs []any) {
 					}
 				}
 			}
-			if curVal != "" || len(levels) > 0 {
-				d.emit(Event{Kind: "thinking", ThinkingLevel: curVal, ThinkingLevels: levels})
-			}
+			d.emit(Event{
+				Kind:           "thinking",
+				ThinkingLevel:  curVal,
+				ThinkingLevels: levels,
+				ResetThinking:  isFullSnapshot,
+			})
 		case "mode":
 			if rawID != "" {
 				d.mu.Lock()
@@ -862,6 +898,7 @@ func (d *acpDriver) parseACPConfigOptions(cfgs []any) {
 				d.emit(Event{Kind: "mode", Mode: curVal, Modes: modes})
 			}
 		case "service_tier", "speed", "fast":
+			sawFast = true
 			if rawID != "" {
 				d.mu.Lock()
 				d.fastConfigID = rawID
@@ -870,6 +907,23 @@ func (d *acpDriver) parseACPConfigOptions(cfgs []any) {
 			sup := true
 			isFast := strings.EqualFold(curVal, "fast") || strings.EqualFold(curVal, "true")
 			d.emit(Event{Kind: "fast_mode", FastMode: &isFast, SupportsFastMode: &sup})
+		}
+	}
+
+	if isFullSnapshot && !sawThought {
+		d.mu.Lock()
+		d.thoughtConfigID = ""
+		d.mu.Unlock()
+		d.emit(Event{Kind: "thinking", ResetThinking: true})
+	}
+	if isFullSnapshot && !sawFast {
+		d.mu.Lock()
+		hadFast := d.fastConfigID != ""
+		d.fastConfigID = ""
+		d.mu.Unlock()
+		if hadFast {
+			f := false
+			d.emit(Event{Kind: "fast_mode", FastMode: &f, SupportsFastMode: &f})
 		}
 	}
 }
