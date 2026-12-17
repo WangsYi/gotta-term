@@ -3,6 +3,7 @@ package workspace
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"math"
 	"os"
@@ -19,6 +20,7 @@ import (
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
+	"gotta/internal/sshconn"
 	"gotta/internal/theme"
 	"gotta/internal/vfs"
 )
@@ -2937,6 +2939,7 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 	}
 
 	bin := strings.TrimSpace(req.BinaryPath)
+	dm := w.daemonMgrFor()
 	if targetID == "local" && bin == "" {
 		det, _ := agentcli.ResolvePreset(preset.ID)
 		if !det.Installed {
@@ -2944,6 +2947,19 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 			return
 		}
 		bin = det.Path
+	} else if targetID != "local" && bin == "" {
+		if probe, ok := dm.envProbes[targetID]; ok {
+			for _, ag := range probe.Agents {
+				if ag.Preset.ID == preset.ID && ag.Installed && strings.TrimSpace(ag.Path) != "" {
+					bin = ag.Path
+					break
+				}
+			}
+		}
+	}
+	cachedHome := ""
+	if probe, ok := dm.envProbes[targetID]; ok {
+		cachedHome = strings.TrimSpace(probe.HomeDir)
 	}
 
 	label := strings.TrimSpace(req.Label)
@@ -3007,19 +3023,74 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 	var extraEnv []string
 	if hub := w.ensureMCPHub(); hub != nil {
 		w.ensureSwarmMgr()
-		mcpServers = hub.ACPMCPServers()
-		if cfg, err := hub.WriteClaudeMCPConfig(); err == nil {
-			claudeCfg = cfg
+		if targetID == "local" {
+			mcpServers = hub.ACPMCPServers()
+			if cfg, err := hub.WriteClaudeMCPConfig(); err == nil {
+				claudeCfg = cfg
+			}
+			extraEnv = hub.EnvVars()
+		} else {
+			// Remote SSH/WSL agents cannot reach Windows 127.0.0.1 MCP Hub or Windows
+			// C:\ temp files directly; forward only non-local enabled HTTP MCP servers.
+			for _, srv := range hub.ACPMCPServers() {
+				if name, _ := srv["name"].(string); name == "gotta-hub" {
+					continue
+				}
+				uStr, _ := srv["url"].(string)
+				if strings.Contains(uStr, "127.0.0.1") || strings.Contains(uStr, "localhost") {
+					continue
+				}
+				mcpServers = append(mcpServers, srv)
+			}
 		}
-		extraEnv = hub.EnvVars()
 	}
 
+	rawCwd := strings.TrimSpace(req.Cwd)
 	go func() {
+		cwd := rawCwd
+		homeDir := cachedHome
+		var sshStarter agentproto.SSHExecStarter
+		if strings.HasPrefix(targetID, "ssh:") {
+			host := strings.TrimPrefix(targetID, "ssh:")
+			sc, _ := w.pool().Acquire(host, "", nil)
+			dialCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+			derr := sc.Dial(dialCtx, nil)
+			cancel()
+			if derr != nil {
+				if errors.Is(derr, sshconn.ErrAuthRequired) {
+					w.post(func() {
+						if ns != nil {
+							ns.launching = false
+						}
+						if oldAP != nil {
+							oldAP.resuming = false
+						}
+						w.say(derr.Error())
+						w.changed()
+					})
+					return
+				}
+			} else {
+				sshStarter = sc
+				if homeDir == "" && (cwd == "" || cwd == "~" || strings.HasPrefix(cwd, "~/")) {
+					if h, herr := sc.Home(); herr == nil {
+						homeDir = h
+					}
+				}
+			}
+		}
+		if strings.HasPrefix(targetID, "ssh:") || strings.HasPrefix(targetID, "wsl:") {
+			cwd = agentproto.ExpandPosixTilde(cwd, homeDir)
+		}
+		reqCopy := req
+		if cwd != "" {
+			reqCopy.Cwd = cwd
+		}
 		sess, err := agentproto.NewSession(context.Background(), agentproto.SessionOpts{
 			Agent:           preset,
 			BinaryPath:      bin,
 			TargetID:        targetID,
-			Cwd:             strings.TrimSpace(req.Cwd),
+			Cwd:             cwd,
 			Yolo:            req.Yolo,
 			InitialPrompt:   req.Prompt,
 			ResumeSessionID: req.ResumeSessionID,
@@ -3029,6 +3100,7 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 			PriorEntries:    req.PriorEntries,
 			HandoffContext:  req.HandoffContext,
 			HandoffNotice:   req.HandoffNotice,
+			SSHStarter:      sshStarter,
 			MCPServers:      mcpServers,
 			ClaudeMCPConfig: claudeCfg,
 			ExtraEnv:        extraEnv,
@@ -3046,12 +3118,16 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 			})
 			return
 		}
-		pane := NewAgentSessionPane(w, sess, req)
+		pane := NewAgentSessionPane(w, sess, reqCopy)
 		w.post(func() {
 			if ns != nil {
 				ns.launching = false
 			}
-			w.mountLaunchedPane(pane, "", "", mountOpts)
+			mOpts := mountOpts
+			if cwd != "" && !strings.HasPrefix(cwd, "~") {
+				mOpts.projectDir = cwd
+			}
+			w.mountLaunchedPane(pane, "", "", mOpts)
 		})
 	}()
 }

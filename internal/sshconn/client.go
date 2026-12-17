@@ -705,6 +705,50 @@ func (c *Client) ExecStdin(script string, stdin []byte, timeout time.Duration) (
 	return outb.Bytes(), nil
 }
 
+// StartExec opens a streaming exec channel on the shared SSH connection and
+// returns its stdin, stdout, stderr pipes along with wait and close callbacks.
+func (c *Client) StartExec(script string) (stdin io.WriteCloser, stdout, stderr io.Reader, wait func() error, closeFn func() error, err error) {
+	sc, err := c.getClient()
+	if err != nil {
+		return nil, nil, nil, nil, nil, err
+	}
+	sess, err := sc.NewSession()
+	if err != nil {
+		return nil, nil, nil, nil, nil, err
+	}
+	stdin, err = sess.StdinPipe()
+	if err != nil {
+		_ = sess.Close()
+		return nil, nil, nil, nil, nil, err
+	}
+	stdout, err = sess.StdoutPipe()
+	if err != nil {
+		_ = sess.Close()
+		return nil, nil, nil, nil, nil, err
+	}
+	stderr, err = sess.StderrPipe()
+	if err != nil {
+		_ = sess.Close()
+		return nil, nil, nil, nil, nil, err
+	}
+	if err = sess.Start(script); err != nil {
+		_ = sess.Close()
+		return nil, nil, nil, nil, nil, err
+	}
+	var closeOnce sync.Once
+	closeFn = func() error {
+		var cerr error
+		closeOnce.Do(func() {
+			if stdin != nil {
+				_ = stdin.Close()
+			}
+			cerr = sess.Close()
+		})
+		return cerr
+	}
+	return stdin, stdout, stderr, sess.Wait, closeFn, nil
+}
+
 // DialTCP opens a direct-tcpip tunnel over the shared SSH transport to addr
 // on the remote host (used to tunnel to remote gotta-daemon listeners).
 func (c *Client) DialTCP(ctx context.Context, addr string) (net.Conn, error) {

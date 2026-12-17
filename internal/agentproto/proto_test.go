@@ -4,7 +4,9 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -14,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"gotta/internal/agentcli"
+	"gotta/internal/sshconn"
 )
 
 func waitSnap(t *testing.T, s *Session, pred func(Snapshot) bool, desc string) Snapshot {
@@ -994,4 +997,188 @@ func TestBuildHandoffContextAndTransparentFirstTurnInjection(t *testing.T) {
 	if strings.Contains(p2, "<session-handoff>") || p2 != "Second turn message" {
 		t.Fatalf("second wire prompt should NOT re-inject handoff, got %q", p2)
 	}
+}
+
+func TestPosixCdExprExpandTildeAndAgentExecScript(t *testing.T) {
+	if got := posixCdExpr("~"); got != `"$HOME"` {
+		t.Fatalf("posixCdExpr(~) = %q, want %q", got, `"$HOME"`)
+	}
+	if got := posixCdExpr("~/llm"); got != `"$HOME/"'llm'` {
+		t.Fatalf("posixCdExpr(~/llm) = %q", got)
+	}
+	if got := posixCdExpr("~/my dir/a'b"); got != `"$HOME/"'my dir/a'\''b'` {
+		t.Fatalf("posixCdExpr(~/my dir/a'b) = %q", got)
+	}
+	if got := posixCdExpr("/opt/work"); got != `'/opt/work'` {
+		t.Fatalf("posixCdExpr(/opt/work) = %q", got)
+	}
+
+	if got := ExpandPosixTilde("~/llm", "/home/wangs"); got != "/home/wangs/llm" {
+		t.Fatalf("ExpandPosixTilde(~/llm) = %q", got)
+	}
+	if got := ExpandPosixTilde("~", "/home/wangs/"); got != "/home/wangs" {
+		t.Fatalf("ExpandPosixTilde(~) = %q", got)
+	}
+	if got := ExpandPosixTilde("/var/log", "/home/wangs"); got != "/var/log" {
+		t.Fatalf("ExpandPosixTilde(/var/log) = %q", got)
+	}
+
+	script := buildPosixAgentExecScript([]string{"opencode", "acp"}, "~/llm")
+	if strings.Contains(script, " -lic ") || strings.Contains(script, `exec "$s" -lic`) {
+		t.Fatalf("exec script must not run agent under interactive -lic shell: %s", script)
+	}
+	if !strings.Contains(script, `cd "$HOME/"'llm' && exec opencode acp`) {
+		t.Fatalf("exec script missing tilde-expanded cd + exec: %s", script)
+	}
+}
+
+type nopWriteCloser struct{ io.Writer }
+
+func (nopWriteCloser) Close() error { return nil }
+
+type failingStderrTransport struct {
+	r      io.Reader
+	w      io.WriteCloser
+	stderr string
+	waitFn func() error
+}
+
+func (f *failingStderrTransport) Reader() io.Reader  { return f.r }
+func (f *failingStderrTransport) Writer() io.Writer  { return f.w }
+func (f *failingStderrTransport) Close() error       { return nil }
+func (f *failingStderrTransport) Wait() error        { return f.waitFn() }
+func (f *failingStderrTransport) StderrTail() string { return f.stderr }
+
+func TestACPTransportClosedSurfacesStderr(t *testing.T) {
+	preset, _ := agentcli.FindPreset("opencode")
+	tr := &failingStderrTransport{
+		r:      strings.NewReader(""),
+		w:      nopWriteCloser{io.Discard},
+		stderr: "sh: 1: cd: can't cd to ~/llm",
+		waitFn: func() error { return errors.New("exit status 2") },
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := NewSessionWithTransport(ctx, tr, SessionOpts{
+		Agent:    preset,
+		TargetID: "ssh:dgx-head",
+		Cwd:      "~/llm",
+	})
+	if err == nil || !strings.Contains(err.Error(), "sh: 1: cd: can't cd to ~/llm") {
+		t.Fatalf("expected stderr detail surfaced in error, got: %v", err)
+	}
+}
+
+type fakeSSHStarter struct {
+	script string
+}
+
+func (f *fakeSSHStarter) StartExec(script string) (io.WriteCloser, io.Reader, io.Reader, func() error, func() error, error) {
+	f.script = script
+	c2sR, c2sW := io.Pipe()
+	s2cR, s2cW := io.Pipe()
+	errR := strings.NewReader("")
+	go func() {
+		sc := bufio.NewScanner(c2sR)
+		wr := &lineWriter{w: s2cW}
+		for sc.Scan() {
+			var req rpcEnvelope
+			if json.Unmarshal(sc.Bytes(), &req) != nil {
+				continue
+			}
+			switch req.Method {
+			case "initialize":
+				_ = wr.writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result":  map[string]any{"protocolVersion": 1},
+				})
+			case "session/new":
+				_ = wr.writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"sessionId": "ssh-acp-1",
+						"models": map[string]any{
+							"availableModels": []map[string]any{
+								{"modelId": "opencode/deepseek-v4.1-flash-free", "name": "OpenCode / DeepSeek V4.1 Flash"},
+							},
+							"currentModelId": "opencode/deepseek-v4.1-flash-free",
+						},
+					},
+				})
+			}
+		}
+		_ = s2cW.Close()
+	}()
+	closeFn := func() error {
+		_ = c2sW.Close()
+		_ = s2cR.Close()
+		return nil
+	}
+	return c2sW, s2cR, errR, func() error { return nil }, closeFn, nil
+}
+
+func TestSpawnTransportUsesInjectedSSHStarter(t *testing.T) {
+	preset, _ := agentcli.FindPreset("opencode")
+	fs := &fakeSSHStarter{}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	sess, err := NewSession(ctx, SessionOpts{
+		Agent:      preset,
+		TargetID:   "ssh:dgx-head",
+		Cwd:        "~/llm",
+		SSHStarter: fs,
+	})
+	if err != nil {
+		t.Fatalf("NewSession over SSHStarter failed: %v (script=%q)", err, fs.script)
+	}
+	defer sess.Close()
+	if !strings.Contains(fs.script, `sh -c `) || !strings.Contains(fs.script, `"$HOME/"`) || !strings.Contains(fs.script, `llm`) {
+		t.Fatalf("unexpected SSH StartExec script: %q", fs.script)
+	}
+	snap := waitSnap(t, sess, func(s Snapshot) bool {
+		return s.SessionID == "ssh-acp-1" && len(s.AvailableModels) == 1
+	}, "ssh acp metadata")
+	if snap.Usage.Model != "opencode/deepseek-v4.1-flash-free" {
+		t.Fatalf("unexpected model over SSH ACP: %q", snap.Usage.Model)
+	}
+}
+
+func TestLiveSSHOpencodeACPWhenRequested(t *testing.T) {
+	host := strings.TrimSpace(os.Getenv("GOTTA_REAL_SSH_HOST"))
+	if host == "" {
+		t.Skip("set GOTTA_REAL_SSH_HOST=<alias> to run live SSH ACP integration test")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	sc := sshconn.NewClient(host, "", nil)
+	if err := sc.Dial(ctx, nil); err != nil {
+		t.Fatalf("ssh Dial(%s) failed: %v", host, err)
+	}
+	defer sc.Close()
+
+	home, err := sc.Home()
+	if err != nil {
+		t.Fatalf("ssh Home(%s) failed: %v", host, err)
+	}
+	cwd := ExpandPosixTilde("~/llm", home)
+	preset, _ := agentcli.FindPreset("opencode")
+	sess, err := NewSession(ctx, SessionOpts{
+		Agent:      preset,
+		TargetID:   "ssh:" + host,
+		Cwd:        cwd,
+		SSHStarter: sc,
+	})
+	if err != nil {
+		t.Fatalf("live SSH NewSession(%s, %s) failed: %v", host, cwd, err)
+	}
+	defer sess.Close()
+
+	snap := waitSnap(t, sess, func(s Snapshot) bool {
+		return s.SessionID != "" && s.State == StateIdle
+	}, "live SSH opencode session/new")
+	t.Logf("LIVE SSH OPENCODE ACP: host=%s cwd=%s sid=%s model=%s models=%d cmds=%d",
+		host, cwd, snap.SessionID, snap.Usage.Model, len(snap.AvailableModels), len(snap.AvailableCommands))
 }

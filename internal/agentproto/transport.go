@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"gotta/internal/agentcli"
 )
@@ -74,48 +75,109 @@ type stderrTailer interface {
 	StderrTail() string
 }
 
-type execTransport struct {
-	cmd       *exec.Cmd
-	stdout    io.ReadCloser
-	stdin     io.WriteCloser
-	closeOnce sync.Once
-	waitOnce  sync.Once
-	waitErr   error
-	stderrMu  sync.Mutex
-	stderrBuf []byte
+type streamTransport struct {
+	stdout     io.Reader
+	stdin      io.WriteCloser
+	waitFn     func() error
+	closeFn    func() error
+	closeOnce  sync.Once
+	waitOnce   sync.Once
+	waitErr    error
+	stderrMu   sync.Mutex
+	stderrBuf  []byte
+	stderrDone chan struct{}
 }
 
-func (t *execTransport) StderrTail() string {
+func newStreamTransport(stdin io.WriteCloser, stdout, stderr io.Reader, waitFn func() error, closeFn func() error) *streamTransport {
+	tr := &streamTransport{
+		stdout:     stdout,
+		stdin:      stdin,
+		waitFn:     waitFn,
+		closeFn:    closeFn,
+		stderrDone: make(chan struct{}),
+	}
+	if stderr != nil {
+		go func() {
+			defer close(tr.stderrDone)
+			buf := make([]byte, 2048)
+			for {
+				n, rerr := stderr.Read(buf)
+				if n > 0 {
+					tr.stderrMu.Lock()
+					tr.stderrBuf = append(tr.stderrBuf, buf[:n]...)
+					if len(tr.stderrBuf) > 2048 {
+						tr.stderrBuf = append([]byte(nil), tr.stderrBuf[len(tr.stderrBuf)-2048:]...)
+					}
+					tr.stderrMu.Unlock()
+				}
+				if rerr != nil {
+					break
+				}
+			}
+		}()
+	} else {
+		close(tr.stderrDone)
+	}
+	return tr
+}
+
+func (t *streamTransport) StderrTail() string {
+	if t.stderrDone != nil {
+		select {
+		case <-t.stderrDone:
+		case <-time.After(150 * time.Millisecond):
+		}
+	}
 	t.stderrMu.Lock()
 	defer t.stderrMu.Unlock()
 	return strings.TrimSpace(string(t.stderrBuf))
 }
 
-func (t *execTransport) Reader() io.Reader { return t.stdout }
-func (t *execTransport) Writer() io.Writer { return t.stdin }
+func (t *streamTransport) Reader() io.Reader { return t.stdout }
+func (t *streamTransport) Writer() io.Writer { return t.stdin }
 
-func (t *execTransport) Close() error {
+func (t *streamTransport) Close() error {
 	t.closeOnce.Do(func() {
+		if t.closeFn != nil {
+			_ = t.closeFn()
+			return
+		}
 		if t.stdin != nil {
 			_ = t.stdin.Close()
-		}
-		if t.stdout != nil {
-			_ = t.stdout.Close()
-		}
-		if t.cmd != nil && t.cmd.Process != nil {
-			killProcessTree(t.cmd.Process)
 		}
 	})
 	return nil
 }
 
-func (t *execTransport) Wait() error {
+func (t *streamTransport) Wait() error {
 	t.waitOnce.Do(func() {
-		if t.cmd != nil {
-			t.waitErr = t.cmd.Wait()
+		if t.waitFn != nil {
+			t.waitErr = t.waitFn()
 		}
 	})
 	return t.waitErr
+}
+
+func transportClosedErr(tr Transport, fallback string) error {
+	if tr == nil {
+		return fmt.Errorf("%s", fallback)
+	}
+	var tail string
+	if st, ok := tr.(stderrTailer); ok {
+		tail = strings.TrimSpace(st.StderrTail())
+	}
+	waitErr := tr.Wait()
+	if tail != "" {
+		r := []rune(tail)
+		if len(r) > 360 {
+			tail = "…" + string(r[len(r)-359:])
+		}
+		return fmt.Errorf("%s: %s", fallback, strings.Join(strings.Fields(tail), " "))
+	}
+	if waitErr != nil {
+		return fmt.Errorf("%s (%w)", fallback, waitErr)
+	}
+	return fmt.Errorf("%s", fallback)
 }
 
 // SpawnTransport starts opts.Agent in structured stdio mode locally, inside a
@@ -128,6 +190,23 @@ func SpawnTransport(ctx context.Context, opts SessionOpts) (Transport, error) {
 	targetID := strings.TrimSpace(opts.TargetID)
 	if targetID == "" {
 		targetID = "local"
+	}
+
+	if strings.HasPrefix(targetID, "ssh:") {
+		script := buildPosixAgentExecScript(argv, opts.Cwd)
+		remoteLine := "sh -c " + posixSingleQuote(script)
+		if opts.SSHStarter != nil {
+			stdin, stdout, stderr, waitFn, closeFn, err := opts.SSHStarter.StartExec(remoteLine)
+			if err != nil {
+				return nil, err
+			}
+			_ = ctx
+			return newStreamTransport(stdin, stdout, stderr, waitFn, closeFn), nil
+		}
+		host := strings.TrimPrefix(targetID, "ssh:")
+		sshExe := resolveSSHExecutable()
+		cmd := exec.Command(sshExe, "-T", "-o", "BatchMode=yes", host, remoteLine)
+		return startExecCmd(cmd, opts.ExtraEnv)
 	}
 
 	var cmd *exec.Cmd
@@ -161,26 +240,20 @@ func SpawnTransport(ctx context.Context, opts SessionOpts) (Transport, error) {
 		if wslCwd == "" {
 			wslCwd = "~"
 		}
-		wargs := []string{"-d", distro, "--cd", wslCwd, "--"}
-		wargs = append(wargs, agentcli.WrapPosixLoginShell(argv)...)
-		cmd = exec.Command("wsl.exe", wargs...)
-
-	case strings.HasPrefix(targetID, "ssh:"):
-		host := strings.TrimPrefix(targetID, "ssh:")
-		sshExe := resolveSSHExecutable()
-		remoteCmd := agentcli.BuildPosixShellLine(argv)
-		if dir := strings.TrimSpace(opts.Cwd); dir != "" && dir != "~" {
-			remoteCmd = "cd " + posixSingleQuote(dir) + " && " + remoteCmd
-		}
-		wrapped := agentcli.WrapPosixLoginShell([]string{"sh", "-c", remoteCmd})
-		cmd = exec.Command(sshExe, "-T", "-o", "BatchMode=yes", host, agentcli.BuildPosixShellLine(wrapped))
+		script := buildPosixAgentExecScript(argv, wslCwd)
+		cmd = exec.Command("wsl.exe", "-d", distro, "--", "sh", "-c", script)
 
 	default:
 		return nil, fmt.Errorf("agentproto: unsupported target %q", targetID)
 	}
 
-	if len(opts.ExtraEnv) > 0 {
-		cmd.Env = append(os.Environ(), opts.ExtraEnv...)
+	_ = ctx // process lifetime is governed explicitly by Transport.Close()
+	return startExecCmd(cmd, opts.ExtraEnv)
+}
+
+func startExecCmd(cmd *exec.Cmd, extraEnv []string) (Transport, error) {
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
 	}
 	hideWindow(cmd)
 	stdout, err := cmd.StdoutPipe()
@@ -191,7 +264,6 @@ func SpawnTransport(ctx context.Context, opts SessionOpts) (Transport, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Discard stderr asynchronously so full buffers never stall the stdio protocol.
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
 		return nil, err
@@ -199,26 +271,83 @@ func SpawnTransport(ctx context.Context, opts SessionOpts) (Transport, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	tr := &execTransport{cmd: cmd, stdout: stdout, stdin: stdin}
-	go func() {
-		buf := make([]byte, 2048)
-		for {
-			n, rerr := stderr.Read(buf)
-			if n > 0 {
-				tr.stderrMu.Lock()
-				tr.stderrBuf = append(tr.stderrBuf, buf[:n]...)
-				if len(tr.stderrBuf) > 2048 {
-					tr.stderrBuf = append([]byte(nil), tr.stderrBuf[len(tr.stderrBuf)-2048:]...)
-				}
-				tr.stderrMu.Unlock()
-			}
-			if rerr != nil {
-				break
-			}
+	closeFn := func() error {
+		if stdin != nil {
+			_ = stdin.Close()
 		}
-	}()
-	_ = ctx // process lifetime is governed explicitly by Transport.Close()
-	return tr, nil
+		if stdout != nil {
+			_ = stdout.Close()
+		}
+		if cmd.Process != nil {
+			killProcessTree(cmd.Process)
+		}
+		return nil
+	}
+	return newStreamTransport(stdin, stdout, stderr, cmd.Wait, closeFn), nil
+}
+
+// ExpandPosixTilde resolves leading "~" or "~/sub" using home on POSIX hosts
+// (e.g. "~/llm" with home "/home/wangs" -> "/home/wangs/llm"), preserving
+// absolute paths untouched.
+func ExpandPosixTilde(dir, home string) string {
+	d := strings.TrimSpace(dir)
+	h := strings.TrimRight(strings.TrimSpace(home), "/")
+	if h == "" {
+		return d
+	}
+	if d == "" || d == "~" {
+		return h
+	}
+	if strings.HasPrefix(d, "~/") {
+		sub := strings.TrimLeft(d[2:], "/")
+		if sub == "" {
+			return h
+		}
+		return h + "/" + sub
+	}
+	return d
+}
+
+// posixCdExpr formats dir for a POSIX `cd` argument so "~" / "~/sub" expand
+// against $HOME while special characters inside sub remain single-quoted.
+func posixCdExpr(dir string) string {
+	d := strings.TrimSpace(dir)
+	if d == "" || d == "~" {
+		return `"$HOME"`
+	}
+	if strings.HasPrefix(d, "~/") {
+		sub := strings.TrimLeft(d[2:], "/")
+		if sub == "" {
+			return `"$HOME"`
+		}
+		return `"$HOME/"` + posixSingleQuote(sub)
+	}
+	return posixSingleQuote(d)
+}
+
+// buildPosixAgentExecScript constructs a non-interactive POSIX shell script that
+// quietly captures login-shell PATH, appends common user CLI tool paths, changes
+// directory safely (supporting "~" and "~/..."), and execs argv directly over stdio.
+func buildPosixAgentExecScript(argv []string, cwd string) string {
+	var b strings.Builder
+	// Probe user login shell PATH quietly with </dev/null 2>/dev/null (never -i directly
+	// on stdout/stderr, which causes bash job-control warnings and .bashrc banner noise).
+	b.WriteString(`if [ -n "$SHELL" ] && [ -x "$SHELL" ]; then `)
+	b.WriteString(`if command -v timeout >/dev/null 2>&1; then _sp=$(timeout 2 "$SHELL" -lc 'printf "__GOTTA_P0__%s__GOTTA_P1__" "$PATH"' </dev/null 2>/dev/null || true); `)
+	b.WriteString(`else _sp=$("$SHELL" -lc 'printf "__GOTTA_P0__%s__GOTTA_P1__" "$PATH"' </dev/null 2>/dev/null || true); fi; `)
+	b.WriteString(`case "$_sp" in *__GOTTA_P0__*__GOTTA_P1__*) _sp="${_sp#*__GOTTA_P0__}"; _sp="${_sp%%__GOTTA_P1__*}"; [ -n "$_sp" ] && PATH="$_sp:$PATH";; esac; `)
+	b.WriteString(`fi; `)
+	b.WriteString(`PATH="$PATH:$HOME/.pi/agent/bin:$HOME/.agy/bin:$HOME/.opencode/bin:$HOME/.claude/local:$HOME/.kimi-code/bin:$HOME/.bun/bin:$HOME/.volta/bin:$HOME/.local/share/pnpm:$HOME/.local/share/mise/shims:$HOME/.local/share/fnm/aliases/default/bin:$HOME/.asdf/shims:$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"; `)
+	b.WriteString(`for d in "$HOME"/.nvm/versions/node/*/bin /usr/share/nvm/versions/node/*/bin "$HOME"/.local/share/fnm/node-versions/*/installation/bin; do [ -d "$d" ] && PATH="$PATH:$d"; done; `)
+	b.WriteString(`export PATH; `)
+	if strings.TrimSpace(cwd) != "" {
+		b.WriteString("cd ")
+		b.WriteString(posixCdExpr(cwd))
+		b.WriteString(" && ")
+	}
+	b.WriteString("exec ")
+	b.WriteString(agentcli.BuildPosixShellLine(argv))
+	return b.String()
 }
 
 func resolveSSHExecutable() string {

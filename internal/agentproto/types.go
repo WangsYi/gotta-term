@@ -5,6 +5,7 @@ package agentproto
 
 import (
 	"context"
+	"io"
 	"strings"
 	"time"
 
@@ -201,6 +202,11 @@ func (s Snapshot) ActivityOrApproval() string {
 	return ""
 }
 
+// SSHExecStarter starts a long-lived remote stdio command over a multiplexed SSH session.
+type SSHExecStarter interface {
+	StartExec(script string) (stdin io.WriteCloser, stdout, stderr io.Reader, wait func() error, closeFn func() error, err error)
+}
+
 // SessionOpts configures launching or attaching a structured agent session.
 type SessionOpts struct {
 	Agent           agentcli.Preset
@@ -215,7 +221,8 @@ type SessionOpts struct {
 	ThinkingLevel   string
 	PriorEntries    []Entry          // carried timeline when switching agents mid-session
 	HandoffContext  string           // structured transcript prepended transparently on first prompt
-	HandoffNotice   string           // optional EntrySystem divider added after PriorEntries
+	HandoffNotice   string
+	SSHStarter      SSHExecStarter   // optional multiplexed SSH client for ssh:* targets
 	MCPServers      []map[string]any // optional MCP server entries for ACP session/new
 	ClaudeMCPConfig string           // optional temp file path for claude --mcp-config
 	ExtraEnv        []string         // optional KEY=VALUE env pairs (e.g. GOTTA_MCP_URL/TOKEN)

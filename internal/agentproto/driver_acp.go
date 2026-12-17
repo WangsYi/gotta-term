@@ -154,7 +154,7 @@ func (d *acpDriver) call(ctx context.Context, method string, params any) (json.R
 	select {
 	case env, ok := <-ch:
 		if !ok {
-			return nil, fmt.Errorf("transport closed")
+			return nil, transportClosedErr(d.tr, "transport closed")
 		}
 		if env.Error != nil {
 			return nil, fmt.Errorf("%s (%d)", env.Error.Message, env.Error.Code)
