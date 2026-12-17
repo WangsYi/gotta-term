@@ -48,7 +48,7 @@ func TestAgentSessionPaneTimelineApprovalAndNav(t *testing.T) {
 	if !tt.HasText("ACP") {
 		t.Fatalf("expected ACP protocol badge in pane header/footer: %v", tt.Texts())
 	}
-	if !tt.HasText("gemini-2.5-pro") {
+	if !tt.HasText("Gemini 2.5 Pro") {
 		t.Fatalf("expected model pill in status strip: %v", tt.Texts())
 	}
 

@@ -23,6 +23,11 @@ func (d *claudeDriver) Start(ctx context.Context, tr Transport, opts SessionOpts
 	d.opts = opts
 	d.emit = emit
 	go d.readLoop()
+	if opts.ResumeSessionID != "" || opts.ContinueLatest {
+		if hist := LoadLocalHistoryEntries("claude", opts.ResumeSessionID, opts.Cwd); len(hist) > 0 {
+			emit(Event{Kind: "history", Entries: hist})
+		}
+	}
 	emit(Event{Kind: "state", State: StateIdle})
 	return nil
 }
@@ -98,9 +103,33 @@ func (d *claudeDriver) readLoop() {
 			if sid := strVal(m, "session_id"); sid != "" {
 				d.emit(Event{Kind: "session_id", SessionID: sid})
 			}
-			if mdl := strVal(m, "model"); mdl != "" {
+			mdl := strVal(m, "model")
+			if mdl != "" {
 				d.emit(Event{Kind: "model", Model: mdl})
 			}
+			if rawCmds := sliceVal(m, "slash_commands"); len(rawCmds) > 0 {
+				var cmds []SlashCommand
+				for _, item := range rawCmds {
+					if s, ok := item.(string); ok && s != "" {
+						cmds = append(cmds, SlashCommand{Name: s})
+					}
+				}
+				if len(cmds) > 0 {
+					d.emit(Event{Kind: "commands", Commands: cmds})
+				}
+			}
+			clModels := []ModelOption{
+				{ID: "default", Name: "Default (Claude)"},
+				{ID: "sonnet", Name: "Sonnet"},
+				{ID: "opus", Name: "Opus"},
+				{ID: "haiku", Name: "Haiku"},
+			}
+			if mdl != "" {
+				if _, found := findModelOption(clModels, mdl); !found {
+					clModels = append([]ModelOption{{ID: mdl, Name: mdl}}, clModels...)
+				}
+			}
+			d.emit(Event{Kind: "models", Models: clModels})
 
 		case "stream_event":
 			ev := mapVal(m, "event")

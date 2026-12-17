@@ -336,13 +336,13 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 				}
 
 				// Minimalist Delta x Kettu Composer Card
-				ui.Column(c).FillWidth().Radius(14).Background(theme.ComposerBg(u)).
-					Border(1, theme.ComposerBorder(u)).Padding(14, 16, 10, 16).Gap(10).Children(func() {
+				ui.Column(c).FillWidth().Radius(8).Background(theme.ComposerBg(u)).
+					Border(1, theme.ComposerBorder(u)).Padding(8, 12, 6, 12).Gap(4).Children(func() {
 					promptHint := i18n.T("gotta.newsession.prompt_agent")
 					if ns.AgentID == "" {
 						promptHint = i18n.T("gotta.newsession.prompt_shell")
 					}
-					inp := ui.TextInput(c, &ns.Prompt).FillWidth().Height(40).
+					inp := ui.TextInput(c, &ns.Prompt).FillWidth().Height(32).
 						FontSize(fonts.Scale(fonts.SizeItem)).
 						Placeholder(promptHint).Background(ui.Transparent).Border(0, ui.Transparent).
 						OnSubmit(func() {
@@ -354,7 +354,7 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 					}
 
 					// Composer Bottom Controls Bar: Left ghost agent+mode, Right ask/yolo + single primary Start pill
-					ui.Row(c).FillWidth().Height(28).Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Row(c).FillWidth().Height(26).Gap(6).AlignItems(ui.Center).Children(func() {
 						// 1. Borderless Ghost Agent & Version PopoverMenuButton
 						agentIcon := icons.Terminal
 						agentTitle := i18n.T("gotta.env.plain_shell")
@@ -643,7 +643,7 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 								ns.submitLaunchWithOpts(sel, "", true)
 							}
 							m.Separator()
-							saved := agentproto.DefaultHistory().ListFor(ns.AgentID, ns.TargetID, ns.Cwd, 10)
+							saved := agentproto.DefaultHistory().ListResumable(ns.AgentID, ns.TargetID, ns.Cwd, "", 10)
 							if len(saved) == 0 {
 								m.Item(i18n.T("gotta.composer.no_sessions")).Disabled(true)
 								return

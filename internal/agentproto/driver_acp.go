@@ -24,17 +24,21 @@ type rpcEnvelope struct {
 }
 
 type acpDriver struct {
-	tr        Transport
-	wr        *lineWriter
-	opts      SessionOpts
-	emit      func(Event)
-	nextID    atomic.Int64
-	sessionID string
+	tr              Transport
+	wr              *lineWriter
+	opts            SessionOpts
+	emit            func(Event)
+	nextID          atomic.Int64
+	sessionID       string
+	canListSessions bool
+	authMethods     []string
 
-	mu        sync.Mutex
-	pending   map[int64]chan rpcEnvelope
-	approvals map[string]json.RawMessage
-	closed    bool
+	mu              sync.Mutex
+	pending         map[int64]chan rpcEnvelope
+	approvals       map[string]json.RawMessage
+	closed          bool
+	modelConfigID   string
+	thoughtConfigID string
 }
 
 func (d *acpDriver) Name() string { return "ACP" }
@@ -60,7 +64,7 @@ func (d *acpDriver) Start(ctx context.Context, tr Transport, opts SessionOpts, e
 	if err != nil {
 		return fmt.Errorf("acp initialize: %w", err)
 	}
-	_ = initRes
+	d.parseInitResult(initRes)
 
 	cwd := strings.TrimSpace(opts.Cwd)
 	if cwd == "" {
@@ -71,6 +75,7 @@ func (d *acpDriver) Start(ctx context.Context, tr Transport, opts SessionOpts, e
 		mcpServers = opts.MCPServers
 	}
 	var sessionID string
+	var sessionMetaRaw json.RawMessage
 	if rid := strings.TrimSpace(opts.ResumeSessionID); rid != "" {
 		if loadRes, lerr := d.call(ctx, "session/load", map[string]any{
 			"sessionId":  rid,
@@ -85,6 +90,7 @@ func (d *acpDriver) Start(ctx context.Context, tr Transport, opts SessionOpts, e
 			if sessionID == "" {
 				sessionID = rid
 			}
+			sessionMetaRaw = loadRes
 		}
 	}
 	if sessionID == "" {
@@ -93,6 +99,9 @@ func (d *acpDriver) Start(ctx context.Context, tr Transport, opts SessionOpts, e
 			"mcpServers": mcpServers,
 		})
 		if err != nil {
+			if strings.Contains(strings.ToLower(err.Error()), "auth") && len(d.authMethods) > 0 {
+				return fmt.Errorf("acp session/new: %w (sign in to %s first; auth methods: %s)", err, opts.Agent.Name, strings.Join(d.authMethods, ", "))
+			}
 			return fmt.Errorf("acp session/new: %w", err)
 		}
 		var sParsed struct {
@@ -102,11 +111,13 @@ func (d *acpDriver) Start(ctx context.Context, tr Transport, opts SessionOpts, e
 			return fmt.Errorf("acp session/new invalid result: %s", string(sessRes))
 		}
 		sessionID = sParsed.SessionID
+		sessionMetaRaw = sessRes
 	}
 	d.mu.Lock()
 	d.sessionID = sessionID
 	d.mu.Unlock()
 	emit(Event{Kind: "session_id", SessionID: sessionID})
+	d.parseACPSessionMeta(sessionMetaRaw)
 	if mdl := strings.TrimSpace(opts.Model); mdl != "" {
 		_ = d.SetModel(ctx, mdl)
 	}
@@ -230,9 +241,20 @@ func (d *acpDriver) SetModel(ctx context.Context, model string) error {
 	}
 	d.mu.Lock()
 	sid := d.sessionID
+	cfgID := d.modelConfigID
 	d.mu.Unlock()
 	if sid == "" {
 		return nil
+	}
+	if cfgID != "" {
+		if _, err := d.call(ctx, "session/set_config_option", map[string]any{
+			"sessionId": sid,
+			"configId":  cfgID,
+			"value":     model,
+		}); err == nil {
+			d.emit(Event{Kind: "model", Model: model})
+			return nil
+		}
 	}
 	_, err := d.call(ctx, "session/set_model", map[string]any{
 		"sessionId": sid,
@@ -247,9 +269,20 @@ func (d *acpDriver) SetModel(ctx context.Context, model string) error {
 func (d *acpDriver) SetThinking(ctx context.Context, level string) error {
 	d.mu.Lock()
 	sid := d.sessionID
+	cfgID := d.thoughtConfigID
 	d.mu.Unlock()
 	if sid == "" || strings.TrimSpace(level) == "" {
 		return nil
+	}
+	if cfgID != "" {
+		if _, err := d.call(ctx, "session/set_config_option", map[string]any{
+			"sessionId": sid,
+			"configId":  cfgID,
+			"value":     level,
+		}); err == nil {
+			d.emit(Event{Kind: "thinking", ThinkingLevel: level})
+			return nil
+		}
 	}
 	_, err := d.call(ctx, "session/set_mode", map[string]any{
 		"sessionId": sid,
@@ -355,6 +388,23 @@ func (d *acpDriver) handleUpdate(raw json.RawMessage) {
 	}
 	kind := strVal(upd, "sessionUpdate", "type")
 	switch kind {
+	case "user_message_chunk":
+		if content := mapVal(upd, "content"); content != nil {
+			if txt := strVal(content, "text"); txt != "" {
+				d.emit(Event{Kind: "user_text", Text: txt})
+			}
+		} else if txt := strVal(upd, "text"); txt != "" {
+			d.emit(Event{Kind: "user_text", Text: txt})
+		}
+	case "current_mode_update":
+		if mid := strVal(upd, "currentModeId", "modeId"); mid != "" {
+			d.emit(Event{Kind: "thinking", ThinkingLevel: mid})
+		}
+	case "config_option_update", "config_options_update":
+		d.parseACPConfigOptions(sliceVal(upd, "configOptions"))
+		if cfg := mapVal(upd, "configOption"); cfg != nil {
+			d.parseACPConfigOptions([]any{cfg})
+		}
 	case "agent_message_chunk":
 		if content := mapVal(upd, "content"); content != nil {
 			switch strVal(content, "type") {
@@ -538,4 +588,179 @@ func extractACPToolDetail(m map[string]any) string {
 		}
 	}
 	return ""
+}
+
+func (d *acpDriver) parseInitResult(raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
+	}
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return
+	}
+	caps := mapVal(m, "agentCapabilities", "agent_capabilities")
+	if sc := mapVal(caps, "sessionCapabilities", "session_capabilities"); sc != nil {
+		if _, ok := sc["list"]; ok {
+			d.canListSessions = true
+		}
+	}
+	for _, rawAM := range sliceVal(m, "authMethods") {
+		if am, ok := rawAM.(map[string]any); ok {
+			name := strVal(am, "name", "id")
+			if name != "" {
+				d.authMethods = append(d.authMethods, name)
+			}
+		}
+	}
+}
+
+func (d *acpDriver) parseACPSessionMeta(raw json.RawMessage) {
+	if len(raw) == 0 {
+		return
+	}
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return
+	}
+	if modelsMap := mapVal(m, "models"); modelsMap != nil {
+		var list []ModelOption
+		for _, item := range sliceVal(modelsMap, "availableModels") {
+			if mm, ok := item.(map[string]any); ok {
+				id := strVal(mm, "modelId", "id")
+				if id != "" {
+					list = append(list, ModelOption{
+						ID:   id,
+						Name: strVal(mm, "name"),
+					})
+				}
+			}
+		}
+		if len(list) > 0 {
+			d.emit(Event{Kind: "models", Models: list})
+		}
+		if cur := strVal(modelsMap, "currentModelId"); cur != "" {
+			d.emit(Event{Kind: "model", Model: cur})
+		}
+	}
+	if modesMap := mapVal(m, "modes"); modesMap != nil {
+		var levels []string
+		for _, item := range sliceVal(modesMap, "availableModes") {
+			if mm, ok := item.(map[string]any); ok {
+				if id := strVal(mm, "id", "modeId"); id != "" {
+					levels = append(levels, id)
+				}
+			}
+		}
+		cur := strVal(modesMap, "currentModeId")
+		if cur != "" || len(levels) > 0 {
+			d.emit(Event{Kind: "thinking", ThinkingLevel: cur, ThinkingLevels: levels})
+		}
+	}
+	if cfgs := sliceVal(m, "configOptions"); len(cfgs) > 0 {
+		d.parseACPConfigOptions(cfgs)
+	}
+	if rawCmds := sliceVal(m, "availableCommands"); len(rawCmds) > 0 {
+		var cmds []SlashCommand
+		for _, item := range rawCmds {
+			if cm, ok := item.(map[string]any); ok {
+				name := strings.TrimPrefix(strVal(cm, "name"), "/")
+				if name != "" {
+					cmds = append(cmds, SlashCommand{
+						Name:        name,
+						Description: strVal(cm, "description"),
+					})
+				}
+			}
+		}
+		if len(cmds) > 0 {
+			d.emit(Event{Kind: "commands", Commands: cmds})
+		}
+	}
+}
+
+func (d *acpDriver) parseACPConfigOptions(cfgs []any) {
+	for _, item := range cfgs {
+		cm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		cat := strings.ToLower(strVal(cm, "category", "id"))
+		rawID := strVal(cm, "id", "category")
+		curVal := strVal(cm, "currentValue")
+		switch cat {
+		case "model":
+			if rawID != "" {
+				d.mu.Lock()
+				d.modelConfigID = rawID
+				d.mu.Unlock()
+			}
+			var opts []ModelOption
+			for _, rawOpt := range sliceVal(cm, "options") {
+				if om, ok := rawOpt.(map[string]any); ok {
+					if id := strVal(om, "value", "id"); id != "" {
+						opts = append(opts, ModelOption{ID: id, Name: strVal(om, "name", "label")})
+					}
+				}
+			}
+			if len(opts) > 0 {
+				d.emit(Event{Kind: "models", Models: opts})
+			}
+			if curVal != "" {
+				d.emit(Event{Kind: "model", Model: curVal})
+			}
+		case "thought_level", "mode", "thinking":
+			if rawID != "" {
+				d.mu.Lock()
+				d.thoughtConfigID = rawID
+				d.mu.Unlock()
+			}
+			var levels []string
+			for _, rawOpt := range sliceVal(cm, "options") {
+				if om, ok := rawOpt.(map[string]any); ok {
+					if id := strVal(om, "value", "id"); id != "" {
+						levels = append(levels, id)
+					}
+				}
+			}
+			if curVal != "" || len(levels) > 0 {
+				d.emit(Event{Kind: "thinking", ThinkingLevel: curVal, ThinkingLevels: levels})
+			}
+		}
+	}
+}
+
+func (d *acpDriver) ListSessions(ctx context.Context) ([]SavedSession, error) {
+	if !d.canListSessions {
+		return nil, nil
+	}
+	res, err := d.call(ctx, "session/list", map[string]any{
+		"cwd": strings.TrimSpace(d.opts.Cwd),
+	})
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]any
+	if err := json.Unmarshal(res, &m); err != nil {
+		return nil, err
+	}
+	var out []SavedSession
+	for _, item := range sliceVal(m, "sessions") {
+		sm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		sid := strVal(sm, "sessionId", "id")
+		if sid == "" {
+			continue
+		}
+		out = append(out, SavedSession{
+			AgentID:   d.opts.Agent.ID,
+			SessionID: sid,
+			TargetID:  d.opts.TargetID,
+			Cwd:       strVal(sm, "cwd"),
+			Title:     strVal(sm, "title", "name"),
+			Source:    "acp",
+		})
+	}
+	return out, nil
 }

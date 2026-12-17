@@ -690,6 +690,14 @@ var messages = map[string][2]string{
 	"gotta.composer.yolo_short":            {"YOLO", "YOLO"},
 	"gotta.composer.ask_short":             {"Ask", "确认"},
 	"gotta.composer.copied_id":             {"Session ID copied", "已复制会话 ID"},
+	"gotta.composer.no_models":             {"Waiting for agent model list…", "等待代理上报可用模型列表…"},
+	"gotta.composer.resuming":              {"Resuming session…", "正在恢复会话…"},
+	"gotta.composer.pick_session":          {"Resume Session", "选择历史会话恢复"},
+	"gotta.composer.yolo_on":               {"YOLO mode enabled (auto-approve)", "已开启 YOLO 自动确认模式"},
+	"gotta.composer.yolo_off":              {"Ask confirmation enabled", "已恢复安全确认模式"},
+	"gotta.composer.model_hint":            {"Model switched to {0}", "已切换模型为 {0}"},
+	"gotta.composer.think_hint":            {"Thinking level: {0}", "思考深度已切换为 {0}"},
+	"gotta.composer.cleared":               {"Started a new session", "已开启新会话"},
 
 	// Gotta's own UI strings (authored; everything above the fold is
 	// the app's message table).

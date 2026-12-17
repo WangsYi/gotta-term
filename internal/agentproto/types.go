@@ -58,6 +58,23 @@ type SlashCommand struct {
 	Hint        string `json:"hint,omitempty"`
 }
 
+// ModelOption describes one model reported live by an agent protocol.
+type ModelOption struct {
+	ID             string   `json:"id"`
+	Name           string   `json:"name,omitempty"`
+	Provider       string   `json:"provider,omitempty"`
+	ThinkingLevels []string `json:"thinking_levels,omitempty"`
+	ContextWindow  int      `json:"context_window,omitempty"`
+}
+
+// DisplayName returns the human-friendly label for a ModelOption.
+func (m ModelOption) DisplayName() string {
+	if n := strings.TrimSpace(m.Name); n != "" {
+		return n
+	}
+	return strings.TrimSpace(m.ID)
+}
+
 // ImageBlock captures an image returned natively by an agent protocol (ACP,
 // Claude Stream-JSON, Pi RPC, Codex App-Server) or inline markdown.
 type ImageBlock struct {
@@ -97,17 +114,21 @@ type Usage struct {
 // Snapshot is an immutable point-in-time view of a structured agent session
 // safe to read directly from the UI thread without locking.
 type Snapshot struct {
-	AgentID         string    `json:"agent_id"`
-	AgentName       string    `json:"agent_name"`
-	Protocol        string    `json:"protocol"`
-	TargetID        string    `json:"target_id"`
-	Cwd             string    `json:"cwd"`
+	AgentID           string         `json:"agent_id"`
+	AgentName         string         `json:"agent_name"`
+	Protocol          string         `json:"protocol"`
+	TargetID          string         `json:"target_id"`
+	Cwd               string         `json:"cwd"`
 	SessionID         string         `json:"session_id,omitempty"`
+	SessionFile       string         `json:"session_file,omitempty"`
 	State             State          `json:"state"`
 	Activity          string         `json:"activity,omitempty"`
 	Yolo              bool           `json:"yolo,omitempty"`
 	ThinkingLevel     string         `json:"thinking_level,omitempty"`
+	AvailableThinking []string       `json:"available_thinking,omitempty"`
+	AvailableModels   []ModelOption  `json:"available_models,omitempty"`
 	AvailableCommands []SlashCommand `json:"available_commands,omitempty"`
+	ContextWindow     int            `json:"context_window,omitempty"`
 	Usage             Usage          `json:"usage,omitempty"`
 	Entries           []Entry        `json:"entries"`
 	PendingApproval   *Entry         `json:"pending_approval,omitempty"`
@@ -155,23 +176,29 @@ type SessionOpts struct {
 
 // Event is an internal normalized wire event emitted by a protocol Driver.
 type Event struct {
-	Kind       string
-	State      State
-	Text       string
-	SessionID  string
-	Model      string
-	ToolID     string
-	ToolName   string
-	ToolKind   string
-	ToolStatus string
-	ToolDetail string
-	PlanSteps  []PlanStep
-	ApprovalID string
-	Options    []ApprovalOption
-	Usage      *Usage
-	Commands   []SlashCommand
-	Image      *ImageBlock
-	Err        string
+	Kind           string
+	State          State
+	Text           string
+	SessionID      string
+	SessionFile    string
+	Model          string
+	Models         []ModelOption
+	ThinkingLevel  string
+	ThinkingLevels []string
+	Entries        []Entry
+	ContextWindow  int
+	ToolID         string
+	ToolName       string
+	ToolKind       string
+	ToolStatus     string
+	ToolDetail     string
+	PlanSteps      []PlanStep
+	ApprovalID     string
+	Options        []ApprovalOption
+	Usage          *Usage
+	Commands       []SlashCommand
+	Image          *ImageBlock
+	Err            string
 }
 
 // Driver translates between one wire protocol (ACP, Pi RPC, Claude Stream,
@@ -193,6 +220,12 @@ type CommandDriver interface {
 	SetThinking(ctx context.Context, level string) error
 	Compact(ctx context.Context) error
 	ClearSession(ctx context.Context) error
+}
+
+// SessionLister is an optional interface implemented by drivers that can query
+// resumable sessions directly from the agent runtime (e.g. ACP session/list, Codex thread/list).
+type SessionLister interface {
+	ListSessions(ctx context.Context) ([]SavedSession, error)
 }
 
 // BuildStructuredCommand constructs the CLI argv for launching opts.Agent in its

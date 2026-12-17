@@ -3,6 +3,7 @@ package agentproto
 import (
 	"bufio"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -15,15 +16,16 @@ import (
 
 // SavedSession describes one resumable local or recorded coding-agent session.
 type SavedSession struct {
-	AgentID     string    `json:"agent_id"`
-	SessionID   string    `json:"session_id"`
-	SessionFile string    `json:"session_file,omitempty"`
-	TargetID    string    `json:"target_id"`
-	Cwd         string    `json:"cwd"`
-	Title       string    `json:"title,omitempty"`
-	Model       string    `json:"model,omitempty"`
-	UpdatedAt   time.Time `json:"updated_at"`
-	Source      string    `json:"source,omitempty"` // "gotta" | "claude" | "pi" | "codex"
+	AgentID      string    `json:"agent_id"`
+	SessionID    string    `json:"session_id"`
+	SessionFile  string    `json:"session_file,omitempty"`
+	TargetID     string    `json:"target_id"`
+	Cwd          string    `json:"cwd"`
+	Title        string    `json:"title,omitempty"`
+	Model        string    `json:"model,omitempty"`
+	MessageCount int       `json:"message_count,omitempty"`
+	UpdatedAt    time.Time `json:"updated_at"`
+	Source       string    `json:"source,omitempty"` // "gotta" | "claude" | "pi" | "codex"
 }
 
 // ResumeToken returns the identifier/path that should be passed as ResumeSessionID.
@@ -152,11 +154,21 @@ func (h *HistoryStore) Record(rec SavedSession) {
 // ListFor returns recent resumable sessions for agentID (or all agents if ""),
 // prioritizing sessions matching targetID and cwd.
 func (h *HistoryStore) ListFor(agentID, targetID, cwd string, limit int) []SavedSession {
+	return h.ListResumable(agentID, targetID, cwd, "", limit)
+}
+
+// ListResumable returns recent non-empty resumable sessions for agentID,
+// excluding excludeSessionID (typically the currently open session).
+func (h *HistoryStore) ListResumable(agentID, targetID, cwd, excludeSessionID string, limit int) []SavedSession {
 	home, _ := os.UserHomeDir()
-	return h.listWithHome(agentID, targetID, cwd, home, limit)
+	return h.listWithHomeOpts(agentID, targetID, cwd, home, excludeSessionID, limit)
 }
 
 func (h *HistoryStore) listWithHome(agentID, targetID, cwd, home string, limit int) []SavedSession {
+	return h.listWithHomeOpts(agentID, targetID, cwd, home, "", limit)
+}
+
+func (h *HistoryStore) listWithHomeOpts(agentID, targetID, cwd, home, excludeSessionID string, limit int) []SavedSession {
 	if limit <= 0 {
 		limit = 20
 	}
@@ -165,7 +177,13 @@ func (h *HistoryStore) listWithHome(agentID, targetID, cwd, home string, limit i
 		if s.SessionID == "" {
 			return
 		}
+		if excludeSessionID != "" && strings.EqualFold(s.SessionID, excludeSessionID) {
+			return
+		}
 		if agentID != "" && !strings.EqualFold(s.AgentID, agentID) {
+			return
+		}
+		if s.MessageCount == 0 && strings.TrimSpace(s.Title) == "" && s.Source != "gotta" {
 			return
 		}
 		key := strings.ToLower(s.AgentID) + "|" + s.SessionID
@@ -173,8 +191,14 @@ func (h *HistoryStore) listWithHome(agentID, targetID, cwd, home string, limit i
 			if cur.Title == "" {
 				cur.Title = s.Title
 			}
+			if cur.Model == "" {
+				cur.Model = s.Model
+			}
 			if cur.SessionFile == "" {
 				cur.SessionFile = s.SessionFile
+			}
+			if s.MessageCount > cur.MessageCount {
+				cur.MessageCount = s.MessageCount
 			}
 			if s.UpdatedAt.After(cur.UpdatedAt) {
 				cur.UpdatedAt = s.UpdatedAt
@@ -195,17 +219,17 @@ func (h *HistoryStore) listWithHome(agentID, targetID, cwd, home string, limit i
 
 	if home != "" && (targetID == "" || targetID == "local") {
 		if agentID == "" || strings.EqualFold(agentID, "claude") {
-			for _, s := range scanClaudeSessions(filepath.Join(home, ".claude", "projects"), 15) {
+			for _, s := range scanClaudeSessions(filepath.Join(home, ".claude", "projects"), 30) {
 				add(s)
 			}
 		}
 		if agentID == "" || strings.EqualFold(agentID, "pi") {
-			for _, s := range scanPiSessions(filepath.Join(home, ".pi", "agent", "sessions"), 15) {
+			for _, s := range scanPiSessions(filepath.Join(home, ".pi", "agent", "sessions"), 40) {
 				add(s)
 			}
 		}
 		if agentID == "" || strings.EqualFold(agentID, "codex") {
-			for _, s := range scanCodexSessions(filepath.Join(home, ".codex", "sessions"), 15) {
+			for _, s := range scanCodexSessions(filepath.Join(home, ".codex", "sessions"), 30) {
 				add(s)
 			}
 		}
@@ -280,8 +304,9 @@ func scanClaudeSessions(root string, maxFiles int) []SavedSession {
 	var out []SavedSession
 	for _, fe := range newestJSONLFiles(root, maxFiles) {
 		sid := strings.TrimSuffix(filepath.Base(fe.path), filepath.Ext(fe.path))
-		var cwd, title string
-		for _, ln := range readHeadLines(fe.path, 25) {
+		var cwd, title, model string
+		msgCount := 0
+		for _, ln := range readHeadLines(fe.path, 60) {
 			var m map[string]any
 			if json.Unmarshal([]byte(ln), &m) != nil {
 				continue
@@ -292,22 +317,33 @@ func scanClaudeSessions(root string, maxFiles int) []SavedSession {
 			if c := strVal(m, "cwd"); c != "" && cwd == "" {
 				cwd = c
 			}
-			if strVal(m, "type") == "user" && title == "" {
+			typ := strVal(m, "type")
+			if typ == "user" || typ == "assistant" {
+				msgCount++
+			}
+			if typ == "assistant" && model == "" {
+				if msg := mapVal(m, "message"); msg != nil {
+					model = strVal(msg, "model")
+				}
+			}
+			if typ == "user" && title == "" {
 				if msg := mapVal(m, "message"); msg != nil {
 					title = extractTextPreview(msg["content"], 60)
 				}
 			}
 		}
-		if sid != "" {
+		if sid != "" && (msgCount > 0 || title != "") {
 			out = append(out, SavedSession{
-				AgentID:     "claude",
-				SessionID:   sid,
-				SessionFile: fe.path,
-				TargetID:    "local",
-				Cwd:         cwd,
-				Title:       title,
-				UpdatedAt:   fe.mod,
-				Source:      "claude",
+				AgentID:      "claude",
+				SessionID:    sid,
+				SessionFile:  fe.path,
+				TargetID:     "local",
+				Cwd:          cwd,
+				Title:        title,
+				Model:        model,
+				MessageCount: msgCount,
+				UpdatedAt:    fe.mod,
+				Source:       "claude",
 			})
 		}
 	}
@@ -318,8 +354,9 @@ func scanPiSessions(root string, maxFiles int) []SavedSession {
 	var out []SavedSession
 	for _, fe := range newestJSONLFiles(root, maxFiles) {
 		sid := strings.TrimSuffix(filepath.Base(fe.path), filepath.Ext(fe.path))
-		var cwd, title string
-		for _, ln := range readHeadLines(fe.path, 20) {
+		var cwd, title, model string
+		msgCount := 0
+		for _, ln := range readHeadLines(fe.path, 80) {
 			var m map[string]any
 			if json.Unmarshal([]byte(ln), &m) != nil {
 				continue
@@ -332,24 +369,46 @@ func scanPiSessions(root string, maxFiles int) []SavedSession {
 				if c := strVal(m, "cwd"); c != "" {
 					cwd = c
 				}
+			case "model_change":
+				prov := strVal(m, "provider")
+				mid := strVal(m, "modelId")
+				if mid != "" {
+					if prov != "" {
+						model = prov + "/" + mid
+					} else {
+						model = mid
+					}
+				}
 			case "message":
-				if title == "" {
-					if msg := mapVal(m, "message"); msg != nil && strVal(msg, "role") == "user" {
+				msgCount++
+				if msg := mapVal(m, "message"); msg != nil {
+					if mdl := strVal(msg, "model"); mdl != "" && model == "" {
+						if prov := strVal(msg, "provider"); prov != "" {
+							model = prov + "/" + mdl
+						} else {
+							model = mdl
+						}
+					}
+					if title == "" && strVal(msg, "role") == "user" {
 						title = extractTextPreview(msg["content"], 60)
 					}
 				}
 			}
 		}
-		out = append(out, SavedSession{
-			AgentID:     "pi",
-			SessionID:   sid,
-			SessionFile: fe.path,
-			TargetID:    "local",
-			Cwd:         cwd,
-			Title:       title,
-			UpdatedAt:   fe.mod,
-			Source:      "pi",
-		})
+		if sid != "" && (msgCount > 0 || title != "") {
+			out = append(out, SavedSession{
+				AgentID:      "pi",
+				SessionID:    sid,
+				SessionFile:  fe.path,
+				TargetID:     "local",
+				Cwd:          cwd,
+				Title:        title,
+				Model:        model,
+				MessageCount: msgCount,
+				UpdatedAt:    fe.mod,
+				Source:       "pi",
+			})
+		}
 	}
 	return out
 }
@@ -358,8 +417,9 @@ func scanCodexSessions(root string, maxFiles int) []SavedSession {
 	var out []SavedSession
 	for _, fe := range newestJSONLFiles(root, maxFiles) {
 		sid := strings.TrimSuffix(filepath.Base(fe.path), filepath.Ext(fe.path))
-		var cwd, title string
-		for _, ln := range readHeadLines(fe.path, 20) {
+		var cwd, title, model string
+		msgCount := 0
+		for _, ln := range readHeadLines(fe.path, 60) {
 			var m map[string]any
 			if json.Unmarshal([]byte(ln), &m) != nil {
 				continue
@@ -373,10 +433,18 @@ func scanCodexSessions(root string, maxFiles int) []SavedSession {
 					if c := strVal(p, "cwd"); c != "" {
 						cwd = c
 					}
+					if mdl := strVal(p, "model"); mdl != "" {
+						model = mdl
+					}
 				}
 			case "event_msg", "response_item":
-				if title == "" {
-					if p := mapVal(m, "payload"); p != nil && (strVal(p, "type") == "user_message" || strVal(p, "role") == "user") {
+				if p := mapVal(m, "payload"); p != nil {
+					ptyp := strVal(p, "type")
+					role := strVal(p, "role")
+					if ptyp == "user_message" || ptyp == "agent_message" || role == "user" || role == "assistant" {
+						msgCount++
+					}
+					if title == "" && (ptyp == "user_message" || role == "user") {
 						if txt := strVal(p, "message", "text"); txt != "" {
 							title = extractTextPreview(txt, 60)
 						} else {
@@ -386,16 +454,20 @@ func scanCodexSessions(root string, maxFiles int) []SavedSession {
 				}
 			}
 		}
-		out = append(out, SavedSession{
-			AgentID:     "codex",
-			SessionID:   sid,
-			SessionFile: fe.path,
-			TargetID:    "local",
-			Cwd:         cwd,
-			Title:       title,
-			UpdatedAt:   fe.mod,
-			Source:      "codex",
-		})
+		if sid != "" && (msgCount > 0 || title != "") {
+			out = append(out, SavedSession{
+				AgentID:      "codex",
+				SessionID:    sid,
+				SessionFile:  fe.path,
+				TargetID:     "local",
+				Cwd:          cwd,
+				Title:        title,
+				Model:        model,
+				MessageCount: msgCount,
+				UpdatedAt:    fe.mod,
+				Source:       "codex",
+			})
+		}
 	}
 	return out
 }
@@ -421,4 +493,170 @@ func extractTextPreview(v any, maxRunes int) string {
 		return string(r[:maxRunes-1]) + "…"
 	}
 	return raw
+}
+
+// LoadLocalHistoryEntries parses a local Claude or Codex JSONL session file
+// into timeline Entries so resumed sessions immediately display prior turns.
+func LoadLocalHistoryEntries(agentID, sessionToken, cwd string) []Entry {
+	home, _ := os.UserHomeDir()
+	return loadLocalHistoryWithHome(agentID, sessionToken, cwd, home)
+}
+
+func loadLocalHistoryWithHome(agentID, sessionToken, cwd, home string) []Entry {
+	if home == "" {
+		return nil
+	}
+	var root string
+	switch strings.ToLower(strings.TrimSpace(agentID)) {
+	case "claude":
+		root = filepath.Join(home, ".claude", "projects")
+	case "codex":
+		root = filepath.Join(home, ".codex", "sessions")
+	default:
+		return nil
+	}
+	var sessions []SavedSession
+	if strings.EqualFold(agentID, "claude") {
+		sessions = scanClaudeSessions(root, 40)
+	} else {
+		sessions = scanCodexSessions(root, 40)
+	}
+	var filePath string
+	tok := strings.TrimSpace(sessionToken)
+	for _, s := range sessions {
+		if tok != "" && (s.SessionID == tok || strings.EqualFold(s.SessionFile, tok)) {
+			filePath = s.SessionFile
+			break
+		}
+	}
+	if filePath == "" && tok == "" && len(sessions) > 0 {
+		normCwd := normSessPath(cwd)
+		for _, s := range sessions {
+			if normCwd == "" || normSessPath(s.Cwd) == normCwd {
+				filePath = s.SessionFile
+				break
+			}
+		}
+		if filePath == "" {
+			filePath = sessions[0].SessionFile
+		}
+	}
+	if filePath == "" {
+		return nil
+	}
+	f, err := os.Open(filePath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	var out []Entry
+	seq := 0
+	nextID := func(prefix string) string {
+		seq++
+		return fmt.Sprintf("%s-%d", prefix, seq)
+	}
+	for sc.Scan() {
+		ln := strings.TrimSpace(sc.Text())
+		if ln == "" || ln[0] != '{' {
+			continue
+		}
+		var m map[string]any
+		if json.Unmarshal([]byte(ln), &m) != nil {
+			continue
+		}
+		switch strings.ToLower(strings.TrimSpace(agentID)) {
+		case "claude":
+			typ := strVal(m, "type")
+			msg := mapVal(m, "message")
+			if msg == nil {
+				continue
+			}
+			switch typ {
+			case "user":
+				if txt := extractAllText(msg["content"]); txt != "" {
+					out = append(out, Entry{ID: nextID("hist-u"), Kind: EntryUser, Text: txt})
+				}
+			case "assistant":
+				if s, ok := msg["content"].(string); ok && strings.TrimSpace(s) != "" {
+					out = append(out, Entry{ID: nextID("hist-a"), Kind: EntryAssistant, Text: s})
+					continue
+				}
+				var txtBuf strings.Builder
+				for _, blk := range sliceVal(msg, "content") {
+					bm, ok := blk.(map[string]any)
+					if !ok {
+						continue
+					}
+					switch strVal(bm, "type") {
+					case "text":
+						txtBuf.WriteString(strVal(bm, "text"))
+					case "thinking":
+						if th := strVal(bm, "thinking", "text"); th != "" {
+							out = append(out, Entry{ID: nextID("hist-th"), Kind: EntryThought, Text: th})
+						}
+					case "tool_use":
+						out = append(out, Entry{
+							ID:         strVal(bm, "id"),
+							Kind:       EntryToolCall,
+							ToolName:   strVal(bm, "name"),
+							ToolStatus: "completed",
+							ToolDetail: extractTextPreview(bm["input"], 160),
+						})
+					}
+				}
+				if t := strings.TrimSpace(txtBuf.String()); t != "" {
+					out = append(out, Entry{ID: nextID("hist-a"), Kind: EntryAssistant, Text: t})
+				}
+			}
+		case "codex":
+			p := mapVal(m, "payload")
+			if p == nil {
+				continue
+			}
+			ptyp := strVal(p, "type")
+			role := strVal(p, "role")
+			switch {
+			case ptyp == "user_message" || role == "user":
+				txt := strVal(p, "message", "text")
+				if txt == "" {
+					txt = extractAllText(p["content"])
+				}
+				if txt != "" {
+					out = append(out, Entry{ID: nextID("hist-u"), Kind: EntryUser, Text: txt})
+				}
+			case ptyp == "agent_message" || role == "assistant":
+				txt := strVal(p, "message", "text")
+				if txt == "" {
+					txt = extractAllText(p["content"])
+				}
+				if txt != "" {
+					out = append(out, Entry{ID: nextID("hist-a"), Kind: EntryAssistant, Text: txt})
+				}
+			}
+		}
+	}
+	return out
+}
+
+func extractAllText(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case []any:
+		var b strings.Builder
+		for _, item := range x {
+			if m, ok := item.(map[string]any); ok {
+				if t := strVal(m, "text"); t != "" {
+					if b.Len() > 0 {
+						b.WriteByte('\n')
+					}
+					b.WriteString(t)
+				}
+			}
+		}
+		return strings.TrimSpace(b.String())
+	}
+	return ""
 }

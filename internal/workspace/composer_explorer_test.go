@@ -89,7 +89,7 @@ func TestAgentComposerMarkdownImageSlashAndToggles(t *testing.T) {
 		"Pipeline: Gotta Hub -> ACP / RPC -> Agent Session",
 		i18n.T("gotta.composer.resume"),
 		i18n.T("gotta.composer.ask_short"),
-		"gemini-2.5-pro",
+		"Gemini 2.5 Pro",
 		i18n.T("gotta.composer.thinking") + ":medium",
 	} {
 		if !tt.HasText(want) {
@@ -132,5 +132,43 @@ func TestAgentComposerMarkdownImageSlashAndToggles(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("Context compaction requested (/compact)") {
 		t.Fatalf("expected /compact system entry in timeline: %v", tt.Texts())
+	}
+
+	// Dynamic models populated (no fake hardcoded defaults); /model switches live; /model alone opens inline picker.
+	pane.Prompt = "/model"
+	pane.submitOrRunCommand()
+	tt.Frame()
+	if !pane.showModelPicker || !tt.HasText("Gemini 2.5 Flash") {
+		t.Fatalf("expected inline model picker with Gemini 2.5 Flash: %v", tt.Texts())
+	}
+	pane.Prompt = "/model gemini-2.5-flash"
+	pane.submitOrRunCommand()
+	tt.Frame()
+	if pane.Sess.Snapshot().Usage.Model != "gemini-2.5-flash" {
+		t.Fatalf("expected model switched to gemini-2.5-flash, got %q", pane.Sess.Snapshot().Usage.Model)
+	}
+
+	// /think cycles thinking level (medium -> high).
+	pane.Prompt = "/think"
+	pane.submitOrRunCommand()
+	tt.Frame()
+	if pane.Sess.Snapshot().ThinkingLevel != "high" {
+		t.Fatalf("expected /think cycle medium->high, got %q", pane.Sess.Snapshot().ThinkingLevel)
+	}
+
+	// /resume (no args) opens inline session picker.
+	pane.Prompt = "/resume"
+	pane.submitOrRunCommand()
+	tt.Frame()
+	if !pane.showResumePicker || !tt.HasText(i18n.T("gotta.composer.pick_session")) {
+		t.Fatalf("expected /resume inline picker: %v", tt.Texts())
+	}
+
+	// /clear resets entries and logs confirmation.
+	pane.Prompt = "/clear"
+	pane.submitOrRunCommand()
+	tt.Frame()
+	if !tt.HasText("Started a new session (/clear)") {
+		t.Fatalf("expected /clear system confirmation: %v", tt.Texts())
 	}
 }

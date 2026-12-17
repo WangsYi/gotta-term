@@ -16,9 +16,13 @@ type piDriver struct {
 	emit   func(Event)
 	nextID atomic.Int64
 
-	mu     sync.Mutex
-	ready  chan struct{}
-	closed bool
+	mu              sync.Mutex
+	ready           chan struct{}
+	readyOnce       sync.Once
+	closed          bool
+	availableModels []ModelOption
+	currentProvider string
+	pendingHint     map[string]string
 }
 
 func (d *piDriver) Name() string { return "Pi RPC" }
@@ -28,7 +32,9 @@ func (d *piDriver) Start(ctx context.Context, tr Transport, opts SessionOpts, em
 	d.wr = &lineWriter{w: tr.Writer()}
 	d.opts = opts
 	d.emit = emit
-	d.ready = make(chan struct{})
+	readyCh := make(chan struct{})
+	d.ready = readyCh
+	d.pendingHint = map[string]string{}
 
 	go d.readLoop()
 
@@ -38,8 +44,13 @@ func (d *piDriver) Start(ctx context.Context, tr Transport, opts SessionOpts, em
 	}); err != nil {
 		return err
 	}
+	_ = d.wr.writeJSON(map[string]any{"id": "init-models", "type": "get_available_models"})
+	_ = d.wr.writeJSON(map[string]any{"id": "init-commands", "type": "get_commands"})
+	_ = d.wr.writeJSON(map[string]any{"id": "init-messages", "type": "get_messages"})
+	_ = d.wr.writeJSON(map[string]any{"id": "init-stats", "type": "get_session_stats"})
+
 	select {
-	case <-d.ready:
+	case <-readyCh:
 		emit(Event{Kind: "state", State: StateIdle})
 		return nil
 	case <-ctx.Done():
@@ -88,11 +99,28 @@ func (d *piDriver) SetModel(_ context.Context, model string) error {
 	if model == "" {
 		return nil
 	}
-	prov, mid, hasSlash := strings.Cut(model, "/")
-	if !hasSlash {
-		mid = model
-		prov = ""
+	d.mu.Lock()
+	models := cloneModelOptions(d.availableModels)
+	curProv := d.currentProvider
+	d.mu.Unlock()
+
+	prov, mid := "", model
+	if opt, ok := findModelOption(models, model); ok {
+		prov = opt.Provider
+		if p, after, has := strings.Cut(opt.ID, "/"); has {
+			if prov == "" {
+				prov = p
+			}
+			mid = after
+		} else {
+			mid = opt.ID
+		}
+	} else if p, after, has := strings.Cut(model, "/"); has {
+		prov, mid = p, after
+	} else {
+		prov = curProv
 	}
+
 	payload := map[string]any{
 		"id":      fmt.Sprintf("m-%d", d.nextID.Add(1)),
 		"type":    "set_model",
@@ -101,11 +129,7 @@ func (d *piDriver) SetModel(_ context.Context, model string) error {
 	if prov != "" {
 		payload["provider"] = prov
 	}
-	if err := d.wr.writeJSON(payload); err != nil {
-		return err
-	}
-	d.emit(Event{Kind: "model", Model: model})
-	return nil
+	return d.wr.writeJSON(payload)
 }
 
 func (d *piDriver) SetThinking(_ context.Context, level string) error {
@@ -113,8 +137,12 @@ func (d *piDriver) SetThinking(_ context.Context, level string) error {
 	if level == "" {
 		return nil
 	}
+	id := fmt.Sprintf("t-%d", d.nextID.Add(1))
+	d.mu.Lock()
+	d.pendingHint[id] = level
+	d.mu.Unlock()
 	return d.wr.writeJSON(map[string]any{
-		"id":    fmt.Sprintf("t-%d", d.nextID.Add(1)),
+		"id":    id,
 		"type":  "set_thinking_level",
 		"level": level,
 	})
@@ -142,12 +170,171 @@ func (d *piDriver) Close() error {
 }
 
 func (d *piDriver) signalReady() {
+	d.readyOnce.Do(func() {
+		if d.ready != nil {
+			close(d.ready)
+		}
+	})
+}
+
+func (d *piDriver) handleResponse(m map[string]any) {
+	reqID := strVal(m, "id")
+	cmd := strVal(m, "command")
 	d.mu.Lock()
-	if d.ready != nil {
-		close(d.ready)
-		d.ready = nil
-	}
+	hint := d.pendingHint[reqID]
+	delete(d.pendingHint, reqID)
 	d.mu.Unlock()
+
+	if ok, has := m["success"].(bool); has && !ok {
+		errMsg := strVal(m, "error")
+		if errMsg == "" {
+			errMsg = "command failed"
+		}
+		if cmd != "" {
+			errMsg = cmd + ": " + errMsg
+		}
+		if reqID == "init-state" {
+			d.signalReady()
+		}
+		if cmd == "set_model" || cmd == "set_thinking_level" {
+			_ = d.wr.writeJSON(map[string]any{"id": "refresh-state", "type": "get_state"})
+		}
+		d.emit(Event{Kind: "error", State: StateIdle, Err: errMsg})
+		return
+	}
+
+	switch {
+	case cmd == "get_state" || reqID == "init-state" || reqID == "refresh-state":
+		if data := mapVal(m, "data"); data != nil {
+			if sf := strVal(data, "sessionFile"); sf != "" {
+				d.emit(Event{Kind: "session_file", SessionFile: sf})
+			}
+			if sid := strVal(data, "sessionId"); sid != "" {
+				d.emit(Event{Kind: "session_id", SessionID: sid})
+			}
+			var levels []string
+			if mdl := strVal(data, "model"); mdl != "" {
+				d.emit(Event{Kind: "model", Model: mdl})
+			} else if mo := mapVal(data, "model"); mo != nil {
+				opt := parsePiModelOption(mo)
+				if opt.Provider != "" {
+					d.mu.Lock()
+					d.currentProvider = opt.Provider
+					d.mu.Unlock()
+				}
+				levels = opt.ThinkingLevels
+				if opt.ID != "" {
+					d.emit(Event{Kind: "model", Model: opt.ID})
+				}
+				if opt.ContextWindow > 0 {
+					d.emit(Event{Kind: "usage", ContextWindow: opt.ContextWindow})
+				}
+			}
+			th := strVal(data, "thinkingLevel")
+			if th != "" || len(levels) > 0 {
+				d.emit(Event{Kind: "thinking", ThinkingLevel: th, ThinkingLevels: levels})
+			}
+		}
+		if reqID == "init-state" {
+			d.signalReady()
+		}
+
+	case cmd == "get_available_models" || reqID == "init-models":
+		if data := mapVal(m, "data"); data != nil {
+			var list []ModelOption
+			for _, raw := range sliceVal(data, "models") {
+				if mo, ok := raw.(map[string]any); ok {
+					opt := parsePiModelOption(mo)
+					if opt.ID != "" {
+						list = append(list, opt)
+					}
+				}
+			}
+			if len(list) > 0 {
+				d.mu.Lock()
+				d.availableModels = cloneModelOptions(list)
+				d.mu.Unlock()
+				d.emit(Event{Kind: "models", Models: list})
+			}
+		}
+
+	case cmd == "get_commands" || reqID == "init-commands":
+		if data := mapVal(m, "data"); data != nil {
+			var cmds []SlashCommand
+			for _, raw := range sliceVal(data, "commands") {
+				if cm, ok := raw.(map[string]any); ok {
+					n := strings.TrimPrefix(strVal(cm, "name"), "/")
+					if n != "" {
+						cmds = append(cmds, SlashCommand{
+							Name:        n,
+							Description: strVal(cm, "description"),
+						})
+					}
+				}
+			}
+			if len(cmds) > 0 {
+				d.emit(Event{Kind: "commands", Commands: cmds})
+			}
+		}
+
+	case cmd == "get_messages" || reqID == "init-messages":
+		if data := mapVal(m, "data"); data != nil {
+			if entries := parsePiHistoryMessages(sliceVal(data, "messages")); len(entries) > 0 {
+				d.emit(Event{Kind: "history", Entries: entries})
+			}
+		}
+
+	case cmd == "get_session_stats" || reqID == "init-stats" || reqID == "turn-stats":
+		if data := mapVal(m, "data"); data != nil {
+			tok := mapVal(data, "tokens")
+			cu := mapVal(data, "contextUsage")
+			d.emit(Event{
+				Kind:          "usage",
+				ContextWindow: intVal(cu, "contextWindow"),
+				Usage: &Usage{
+					InputTokens:  intVal(tok, "input"),
+					OutputTokens: intVal(tok, "output"),
+					ContextPct:   intVal(cu, "percent"),
+				},
+			})
+		}
+
+	case cmd == "set_model":
+		if mo := mapVal(m, "data"); mo != nil {
+			opt := parsePiModelOption(mo)
+			if opt.Provider != "" {
+				d.mu.Lock()
+				d.currentProvider = opt.Provider
+				d.mu.Unlock()
+			}
+			if opt.ID != "" {
+				d.emit(Event{Kind: "model", Model: opt.ID})
+			}
+			if len(opt.ThinkingLevels) > 0 {
+				d.emit(Event{Kind: "thinking", ThinkingLevels: opt.ThinkingLevels})
+			}
+			if opt.ContextWindow > 0 {
+				d.emit(Event{Kind: "usage", ContextWindow: opt.ContextWindow})
+			}
+			if disp := opt.DisplayName(); disp != "" {
+				d.emit(Event{Kind: "system", Text: "Model switched to " + disp})
+			}
+		}
+
+	case cmd == "set_thinking_level":
+		if hint != "" {
+			d.emit(Event{Kind: "thinking", ThinkingLevel: hint})
+			d.emit(Event{Kind: "system", Text: "Thinking level: " + hint})
+		}
+		_ = d.wr.writeJSON(map[string]any{"id": "refresh-state", "type": "get_state"})
+
+	case cmd == "compact":
+		d.emit(Event{Kind: "system", Text: "Context compacted"})
+		_ = d.wr.writeJSON(map[string]any{"id": "turn-stats", "type": "get_session_stats"})
+
+	case cmd == "new_session":
+		_ = d.wr.writeJSON(map[string]any{"id": "refresh-state", "type": "get_state"})
+	}
 }
 
 func (d *piDriver) readLoop() {
@@ -159,29 +346,7 @@ func (d *piDriver) readLoop() {
 		typ := strVal(m, "type")
 		switch typ {
 		case "response":
-			if strVal(m, "id") == "init-state" {
-				if data := mapVal(m, "data"); data != nil {
-					if sid := strVal(data, "sessionId"); sid != "" {
-						d.emit(Event{Kind: "session_id", SessionID: sid})
-					}
-					if mdl := strVal(data, "model"); mdl != "" {
-						d.emit(Event{Kind: "model", Model: mdl})
-					} else if mo := mapVal(data, "model"); mo != nil {
-						if mid := strVal(mo, "id", "name"); mid != "" {
-							d.emit(Event{Kind: "model", Model: mid})
-						}
-					}
-				}
-				d.signalReady()
-				return
-			}
-			if ok, has := m["success"].(bool); has && !ok {
-				errMsg := strVal(m, "error")
-				if errMsg == "" {
-					errMsg = "command failed"
-				}
-				d.emit(Event{Kind: "error", Err: errMsg})
-			}
+			d.handleResponse(m)
 
 		case "agent_start", "turn_start":
 			d.signalReady()
@@ -254,6 +419,7 @@ func (d *piDriver) readLoop() {
 
 		case "agent_end", "agent_settled":
 			d.emit(Event{Kind: "turn_done"})
+			_ = d.wr.writeJSON(map[string]any{"id": "turn-stats", "type": "get_session_stats"})
 
 		case "extension_ui_request":
 			method := strVal(m, "method")
@@ -301,6 +467,141 @@ func (d *piDriver) readLoop() {
 	if !closed {
 		d.emit(Event{Kind: "exited"})
 	}
+}
+
+func parsePiModelOption(mo map[string]any) ModelOption {
+	if mo == nil {
+		return ModelOption{}
+	}
+	id := strVal(mo, "id")
+	prov := strVal(mo, "provider")
+	name := strVal(mo, "name")
+	fullID := id
+	if prov != "" && id != "" && !strings.Contains(id, "/") {
+		fullID = prov + "/" + id
+	}
+	var levels []string
+	if tmap := mapVal(mo, "thinkingLevelMap"); tmap != nil {
+		for _, k := range []string{"off", "minimal", "low", "medium", "high", "xhigh", "max"} {
+			if v, exists := tmap[k]; exists && v != nil {
+				levels = append(levels, k)
+			}
+		}
+	}
+	if len(levels) == 0 {
+		if r, _ := mo["reasoning"].(bool); r {
+			levels = []string{"off", "low", "medium", "high", "xhigh"}
+		}
+	}
+	return ModelOption{
+		ID:             fullID,
+		Name:           name,
+		Provider:       prov,
+		ThinkingLevels: levels,
+		ContextWindow:  intVal(mo, "contextWindow"),
+	}
+}
+
+func parsePiHistoryMessages(msgs []any) []Entry {
+	var out []Entry
+	toolIdx := map[string]int{}
+	seq := 0
+	nextID := func(pfx string) string {
+		seq++
+		return fmt.Sprintf("%s-%d", pfx, seq)
+	}
+	for _, raw := range msgs {
+		msg, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		role := strVal(msg, "role")
+		switch role {
+		case "user":
+			txt := extractPiContentText(msg["content"])
+			if txt != "" {
+				out = append(out, Entry{ID: nextID("pi-u"), Kind: EntryUser, Text: txt})
+			}
+		case "assistant":
+			if s, ok := msg["content"].(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, Entry{ID: nextID("pi-a"), Kind: EntryAssistant, Text: s})
+				continue
+			}
+			var txtBuf strings.Builder
+			var imgs []ImageBlock
+			for _, rawBlk := range sliceVal(msg, "content") {
+				bm, ok := rawBlk.(map[string]any)
+				if !ok {
+					continue
+				}
+				switch strVal(bm, "type") {
+				case "thinking":
+					if th := strVal(bm, "thinking", "text"); th != "" {
+						out = append(out, Entry{ID: nextID("pi-th"), Kind: EntryThought, Text: th})
+					}
+				case "text":
+					txtBuf.WriteString(strVal(bm, "text"))
+				case "image":
+					if ib := imageFromMap(bm); ib != nil {
+						imgs = append(imgs, *ib)
+					}
+				case "toolCall", "tool_use":
+					tid := strVal(bm, "id", "toolCallId")
+					args := bm["arguments"]
+					if args == nil {
+						args = bm["input"]
+					}
+					idx := len(out)
+					out = append(out, Entry{
+						ID:         tid,
+						Kind:       EntryToolCall,
+						ToolName:   strVal(bm, "name", "toolName"),
+						ToolStatus: "completed",
+						ToolDetail: formatPiArgs(args),
+					})
+					if tid != "" {
+						toolIdx[tid] = idx
+					}
+				}
+			}
+			if t := strings.TrimSpace(txtBuf.String()); t != "" || len(imgs) > 0 {
+				out = append(out, Entry{ID: nextID("pi-a"), Kind: EntryAssistant, Text: t, Images: imgs})
+			}
+		case "toolResult":
+			tid := strVal(msg, "toolCallId")
+			isErr, _ := msg["isError"].(bool)
+			if idx, ok := toolIdx[tid]; ok && idx >= 0 && idx < len(out) {
+				if isErr {
+					out[idx].ToolStatus = "failed"
+				}
+				if out[idx].ToolDetail == "" {
+					out[idx].ToolDetail = extractPiContentText(msg["content"])
+				}
+			}
+		}
+	}
+	return out
+}
+
+func extractPiContentText(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case []any:
+		var b strings.Builder
+		for _, item := range x {
+			if m, ok := item.(map[string]any); ok {
+				if t := strVal(m, "text"); t != "" {
+					if b.Len() > 0 {
+						b.WriteByte('\n')
+					}
+					b.WriteString(t)
+				}
+			}
+		}
+		return strings.TrimSpace(b.String())
+	}
+	return ""
 }
 
 func formatPiArgs(v any) string {

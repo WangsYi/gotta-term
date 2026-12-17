@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -49,13 +50,47 @@ func TestACPDriverLifecycleAndPermissionApproval(t *testing.T) {
 				_ = wr.writeJSON(map[string]any{
 					"jsonrpc": "2.0",
 					"id":      req.ID,
-					"result":  map[string]any{"protocolVersion": 1},
+					"result": map[string]any{
+						"protocolVersion": 1,
+						"agentCapabilities": map[string]any{
+							"sessionCapabilities": map[string]any{
+								"list": map[string]any{},
+							},
+						},
+					},
 				})
 			case "session/new":
 				_ = wr.writeJSON(map[string]any{
 					"jsonrpc": "2.0",
 					"id":      req.ID,
-					"result":  map[string]any{"sessionId": "acp-sess-1"},
+					"result": map[string]any{
+						"sessionId": "acp-sess-1",
+						"models": map[string]any{
+							"currentModelId": "gemini-2.5-pro",
+							"availableModels": []map[string]any{
+								{"modelId": "gemini-2.5-pro", "name": "Gemini 2.5 Pro"},
+								{"modelId": "gemini-2.5-flash", "name": "Gemini 2.5 Flash"},
+							},
+						},
+						"modes": map[string]any{
+							"currentModeId": "medium",
+							"availableModes": []map[string]any{
+								{"id": "low"},
+								{"id": "medium"},
+								{"id": "high"},
+							},
+						},
+					},
+				})
+			case "session/list":
+				_ = wr.writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"sessions": []map[string]any{
+							{"sessionId": "acp-old-9", "title": "Prior ACP architecture review", "cwd": `D:\code\demo`},
+						},
+					},
 				})
 			case "session/prompt":
 				promptID = append(json.RawMessage(nil), req.ID...)
@@ -144,10 +179,22 @@ func TestACPDriverLifecycleAndPermissionApproval(t *testing.T) {
 	}
 	defer sess.Close()
 
+	snap := sess.Snapshot()
+	if len(snap.AvailableModels) != 2 || snap.Usage.Model != "gemini-2.5-pro" {
+		t.Fatalf("expected ACP session/new models populated: %+v", snap)
+	}
+	if snap.ThinkingLevel != "medium" || len(snap.AvailableThinking) != 3 {
+		t.Fatalf("expected ACP modes populated: %+v", snap)
+	}
+	remote := sess.ListRemoteSessions(ctx)
+	if len(remote) != 1 || remote[0].SessionID != "acp-old-9" {
+		t.Fatalf("ACP ListRemoteSessions = %+v, want acp-old-9", remote)
+	}
+
 	if err := sess.SendPrompt(ctx, "fix bug"); err != nil {
 		t.Fatal(err)
 	}
-	snap := waitSnap(t, sess, func(s Snapshot) bool {
+	snap = waitSnap(t, sess, func(s Snapshot) bool {
 		return s.State == StateBlocked && s.PendingApproval != nil
 	}, "blocked permission prompt")
 	if snap.PendingApproval.Text != "Allow editing main.go?" {
@@ -204,8 +251,94 @@ func TestPiRPCDriverStreamingAndTools(t *testing.T) {
 				_ = wr.writeJSON(map[string]any{
 					"id":      strVal(cmd, "id"),
 					"type":    "response",
+					"command": "get_state",
 					"success": true,
-					"data":    map[string]any{"sessionId": "pi-1", "model": "gemini-4"},
+					"data": map[string]any{
+						"sessionId":     "pi-1",
+						"sessionFile":   `/tmp/pi-1.jsonl`,
+						"thinkingLevel": "high",
+						"model": map[string]any{
+							"id":            "gemini-4",
+							"name":          "Gemini 4",
+							"provider":      "google-ai",
+							"contextWindow": 1000000,
+							"thinkingLevelMap": map[string]any{
+								"off":    0,
+								"low":    1024,
+								"medium": 4096,
+								"high":   16384,
+							},
+						},
+					},
+				})
+			case "get_available_models":
+				_ = wr.writeJSON(map[string]any{
+					"id":      strVal(cmd, "id"),
+					"type":    "response",
+					"command": "get_available_models",
+					"success": true,
+					"data": map[string]any{
+						"models": []map[string]any{
+							{"id": "gemini-4", "name": "Gemini 4", "provider": "google-ai", "reasoning": true, "contextWindow": 1000000},
+							{"id": "k3", "name": "Kimi K3", "provider": "kimi-coding", "reasoning": false, "contextWindow": 262144},
+						},
+					},
+				})
+			case "get_commands":
+				_ = wr.writeJSON(map[string]any{
+					"id":      strVal(cmd, "id"),
+					"type":    "response",
+					"command": "get_commands",
+					"success": true,
+					"data": map[string]any{
+						"commands": []map[string]any{
+							{"name": "websearch", "description": "Search web"},
+							{"name": "skill:ui-audit", "description": "UI audit skill"},
+						},
+					},
+				})
+			case "get_messages":
+				_ = wr.writeJSON(map[string]any{
+					"id":      strVal(cmd, "id"),
+					"type":    "response",
+					"command": "get_messages",
+					"success": true,
+					"data": map[string]any{
+						"messages": []map[string]any{
+							{"role": "user", "content": "Prior prompt in resumed pi session"},
+							{"role": "assistant", "content": []map[string]any{
+								{"type": "thinking", "thinking": "Checking prior state"},
+								{"type": "text", "text": "Resumed answer ready."},
+							}},
+						},
+					},
+				})
+			case "get_session_stats":
+				_ = wr.writeJSON(map[string]any{
+					"id":      strVal(cmd, "id"),
+					"type":    "response",
+					"command": "get_session_stats",
+					"success": true,
+					"data": map[string]any{
+						"tokens":       map[string]any{"input": 120, "output": 45},
+						"contextUsage": map[string]any{"contextWindow": 1000000, "percent": 12},
+					},
+				})
+			case "set_model":
+				_ = wr.writeJSON(map[string]any{
+					"id":      strVal(cmd, "id"),
+					"type":    "response",
+					"command": "set_model",
+					"success": true,
+					"data":    map[string]any{"id": "k3", "name": "Kimi K3", "provider": "kimi-coding", "contextWindow": 262144},
+				})
+			case "set_thinking_level":
+				_ = wr.writeJSON(map[string]any{
+					"id":      strVal(cmd, "id"),
+					"type":    "response",
+					"command": "set_thinking_level",
+					"success": false,
+					"error":   "Reasoning disabled for Kimi K3",
 				})
 			case "prompt":
 				_ = wr.writeJSON(map[string]any{"type": "agent_start"})
@@ -249,15 +382,38 @@ func TestPiRPCDriverStreamingAndTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sess.Close()
+	snap := waitSnap(t, sess, func(s Snapshot) bool {
+		return len(s.AvailableModels) == 2 && len(s.AvailableCommands) == 2 && len(s.Entries) >= 3
+	}, "pi metadata & history")
+	if snap.Usage.Model != "google-ai/gemini-4" || snap.SessionFile != `/tmp/pi-1.jsonl` || snap.ThinkingLevel != "high" {
+		t.Fatalf("unexpected initial pi snapshot: %+v", snap)
+	}
+	if err := sess.SetModel(ctx, "kimi-coding/k3"); err != nil {
+		t.Fatal(err)
+	}
+	snap = waitSnap(t, sess, func(s Snapshot) bool { return s.Usage.Model == "kimi-coding/k3" }, "pi set_model")
+	_ = sess.SetThinking(ctx, "low")
+	snap = waitSnap(t, sess, func(s Snapshot) bool {
+		for _, e := range s.Entries {
+			if e.Kind == EntrySystem && strings.Contains(e.Text, "Reasoning disabled") {
+				return true
+			}
+		}
+		return false
+	}, "pi command error system note")
+	if snap.State != StateIdle {
+		t.Fatalf("expected StateIdle after non-fatal command error, got %s", snap.State)
+	}
+
 	if err := sess.SendPrompt(ctx, "run tests"); err != nil {
 		t.Fatal(err)
 	}
-	snap := waitSnap(t, sess, func(s Snapshot) bool { return s.State == StateDone }, "pi settled")
-	if snap.Usage.Model != "gemini-4" || snap.Usage.InputTokens != 120 || snap.Usage.OutputTokens != 45 {
-		t.Fatalf("unexpected usage/model: %+v", snap.Usage)
+	snap = waitSnap(t, sess, func(s Snapshot) bool { return s.State == StateDone }, "pi settled")
+	if snap.Usage.InputTokens != 120 || snap.Usage.OutputTokens != 45 || snap.ContextWindow == 0 {
+		t.Fatalf("unexpected usage/context: %+v", snap)
 	}
-	if len(snap.Entries) < 3 {
-		t.Fatalf("expected user, tool, assistant entries; got %+v", snap.Entries)
+	if len(snap.Entries) < 6 {
+		t.Fatalf("expected hydrated history + command feedback + turn entries; got %+v", snap.Entries)
 	}
 }
 
@@ -275,7 +431,12 @@ func TestClaudeStreamDriverPermissionAndUsage(t *testing.T) {
 			}
 			switch strVal(m, "type") {
 			case "user":
-				_ = wr.writeJSON(map[string]any{"type": "system", "session_id": "cl-9", "model": "claude-sonnet-4"})
+				_ = wr.writeJSON(map[string]any{
+					"type":           "system",
+					"session_id":     "cl-9",
+					"model":          "claude-sonnet-4",
+					"slash_commands": []string{"cost", "doctor"},
+				})
 				_ = wr.writeJSON(map[string]any{
 					"type":       "control_request",
 					"request_id": "cr-1",
@@ -309,7 +470,7 @@ func TestClaudeStreamDriverPermissionAndUsage(t *testing.T) {
 	snap := waitSnap(t, sess, func(s Snapshot) bool { return s.State == StateBlocked }, "claude control_request")
 	_ = sess.RespondApproval(snap.PendingApproval.ApprovalID, "allow", "Allow", true)
 	snap = waitSnap(t, sess, func(s Snapshot) bool { return s.State == StateDone }, "claude done")
-	if snap.Usage.Model != "claude-sonnet-4" || snap.Usage.OutputTokens != 80 {
+	if snap.Usage.Model != "claude-sonnet-4" || snap.Usage.OutputTokens != 80 || len(snap.AvailableModels) < 4 || len(snap.AvailableCommands) != 2 {
 		t.Fatalf("unexpected claude snapshot: %+v", snap)
 	}
 }
@@ -331,6 +492,24 @@ func TestCodexRPCDriverHandshakeAndDelta(t *testing.T) {
 				_ = wr.writeJSON(map[string]any{"id": env.ID, "result": map[string]any{}})
 			case "thread/start":
 				_ = wr.writeJSON(map[string]any{"id": env.ID, "result": map[string]any{"thread": map[string]any{"id": "thr-1"}}})
+			case "model/list":
+				_ = wr.writeJSON(map[string]any{
+					"id": env.ID,
+					"result": map[string]any{
+						"data": []map[string]any{
+							{"id": "gpt-5-codex", "displayName": "GPT-5 Codex", "supportedReasoningEfforts": []string{"low", "medium", "high"}},
+						},
+					},
+				})
+			case "thread/list":
+				_ = wr.writeJSON(map[string]any{
+					"id": env.ID,
+					"result": map[string]any{
+						"data": []map[string]any{
+							{"id": "thr-prev", "preview": "Previous codex bugfix", "cwd": `D:\repo`},
+						},
+					},
+				})
 			case "turn/start":
 				_ = wr.writeJSON(map[string]any{"id": env.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
 				_ = wr.writeJSON(map[string]any{
@@ -352,6 +531,10 @@ func TestCodexRPCDriverHandshakeAndDelta(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sess.Close()
+	waitSnap(t, sess, func(s Snapshot) bool { return len(s.AvailableModels) == 1 }, "codex model/list")
+	if threads := sess.ListRemoteSessions(ctx); len(threads) != 1 || threads[0].SessionID != "thr-prev" {
+		t.Fatalf("codex ListRemoteSessions = %+v, want thr-prev", threads)
+	}
 	_ = sess.SendPrompt(ctx, "refactor")
 	snap := waitSnap(t, sess, func(s Snapshot) bool { return s.State == StateDone }, "codex turn completed")
 	if snap.SessionID != "thr-1" {
@@ -387,4 +570,49 @@ func TestRealAgyACPWhenRequested(t *testing.T) {
 		t.Fatalf("unexpected live ACP snapshot: %+v", snap)
 	}
 	fmt.Printf("LIVE AGY ACP SESSION: id=%s state=%s\n", snap.SessionID, snap.State)
+}
+
+func TestRealPiRPCWhenRequested(t *testing.T) {
+	if os.Getenv("GOTTA_REAL_PI") == "" {
+		t.Skip("set GOTTA_REAL_PI=1 to run live pi --mode rpc verification")
+	}
+	det, ok := agentcli.ResolvePreset("pi")
+	if !ok || !det.Installed {
+		t.Skip("pi CLI not installed on this machine")
+	}
+	home, _ := os.UserHomeDir()
+	var resumeFile string
+	if home != "" {
+		for _, ss := range scanPiSessions(filepath.Join(home, ".pi", "agent", "sessions"), 20) {
+			if ss.MessageCount > 0 && ss.SessionFile != "" {
+				resumeFile = ss.SessionFile
+				break
+			}
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	sess, err := NewSession(ctx, SessionOpts{
+		Agent:           det.Preset,
+		BinaryPath:      det.Path,
+		TargetID:        "local",
+		Cwd:             `E:\work\warp-go`,
+		ResumeSessionID: resumeFile,
+	})
+	if err != nil {
+		t.Fatalf("NewSession(pi rpc) failed: %v", err)
+	}
+	defer sess.Close()
+
+	snap := waitSnap(t, sess, func(s Snapshot) bool {
+		return len(s.AvailableModels) > 0 && len(s.AvailableCommands) > 0 && (resumeFile == "" || len(s.Entries) > 0)
+	}, "live pi metadata + resumed history")
+	if snap.SessionID == "" || snap.Usage.Model == "" || len(snap.AvailableModels) == 0 || len(snap.AvailableCommands) == 0 {
+		t.Fatalf("unexpected live pi snapshot: %+v", snap)
+	}
+	if resumeFile != "" && len(snap.Entries) == 0 {
+		t.Fatalf("resumed %s but Entries stayed empty", resumeFile)
+	}
+	t.Logf("LIVE PI RPC: id=%s model=%s thinking=%s models=%d cmds=%d entries=%d",
+		snap.SessionID, snap.Usage.Model, snap.ThinkingLevel, len(snap.AvailableModels), len(snap.AvailableCommands), len(snap.Entries))
 }

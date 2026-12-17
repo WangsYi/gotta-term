@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"gotta/internal/config"
 )
@@ -57,11 +58,13 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 		cwd = "."
 	}
 	var threadID string
+	var resumedHistory []Entry
 	if rid := strings.TrimSpace(opts.ResumeSessionID); rid != "" {
 		if rres, rerr := d.call(ctx, "thread/resume", map[string]any{"threadId": rid}); rerr == nil {
 			var rp struct {
 				Thread struct {
-					ID string `json:"id"`
+					ID    string `json:"id"`
+					Turns []any  `json:"turns"`
 				} `json:"thread"`
 			}
 			_ = json.Unmarshal(rres, &rp)
@@ -69,6 +72,7 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 			if threadID == "" {
 				threadID = rid
 			}
+			resumedHistory = parseCodexTurns(rp.Thread.Turns)
 		}
 	}
 	if threadID == "" {
@@ -92,7 +96,14 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 	d.threadID = threadID
 	d.mu.Unlock()
 	emit(Event{Kind: "session_id", SessionID: threadID})
+	if len(resumedHistory) == 0 && strings.TrimSpace(opts.ResumeSessionID) != "" {
+		resumedHistory = LoadLocalHistoryEntries("codex", threadID, cwd)
+	}
+	if len(resumedHistory) > 0 {
+		emit(Event{Kind: "history", Entries: resumedHistory})
+	}
 	emit(Event{Kind: "state", State: StateIdle})
+	go d.fetchModels()
 	return nil
 }
 
@@ -377,4 +388,117 @@ func (d *codexDriver) readLoop() {
 	if !closed {
 		d.emit(Event{Kind: "exited"})
 	}
+}
+
+func (d *codexDriver) fetchModels() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	res, err := d.call(ctx, "model/list", map[string]any{})
+	if err != nil || len(res) == 0 {
+		return
+	}
+	var m map[string]any
+	if json.Unmarshal(res, &m) != nil {
+		return
+	}
+	var list []ModelOption
+	for _, item := range sliceVal(m, "data", "models") {
+		mm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		id := strVal(mm, "id", "model")
+		if id == "" {
+			continue
+		}
+		var efforts []string
+		for _, re := range sliceVal(mm, "supportedReasoningEfforts") {
+			if rm, ok := re.(map[string]any); ok {
+				if e := strVal(rm, "reasoningEffort", "effort"); e != "" {
+					efforts = append(efforts, e)
+				}
+			} else if s, ok := re.(string); ok && s != "" {
+				efforts = append(efforts, s)
+			}
+		}
+		list = append(list, ModelOption{
+			ID:             id,
+			Name:           strVal(mm, "displayName", "name"),
+			ThinkingLevels: efforts,
+		})
+	}
+	if len(list) > 0 {
+		d.emit(Event{Kind: "models", Models: list})
+	}
+}
+
+func (d *codexDriver) ListSessions(ctx context.Context) ([]SavedSession, error) {
+	res, err := d.call(ctx, "thread/list", map[string]any{"limit": 20})
+	if err != nil {
+		return nil, err
+	}
+	var m map[string]any
+	if json.Unmarshal(res, &m) != nil {
+		return nil, nil
+	}
+	var out []SavedSession
+	for _, item := range sliceVal(m, "data", "threads") {
+		tm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		tid := strVal(tm, "id")
+		if tid == "" {
+			continue
+		}
+		out = append(out, SavedSession{
+			AgentID:   "codex",
+			SessionID: tid,
+			TargetID:  d.opts.TargetID,
+			Cwd:       strVal(tm, "cwd"),
+			Title:     strVal(tm, "preview", "title"),
+			Source:    "codex",
+		})
+	}
+	return out, nil
+}
+
+func parseCodexTurns(turns []any) []Entry {
+	var out []Entry
+	seq := 0
+	nextID := func(pfx string) string {
+		seq++
+		return fmt.Sprintf("%s-%d", pfx, seq)
+	}
+	for _, rawTurn := range turns {
+		tm, ok := rawTurn.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, rawItem := range sliceVal(tm, "items") {
+			im, ok := rawItem.(map[string]any)
+			if !ok {
+				continue
+			}
+			switch strVal(im, "type") {
+			case "userMessage":
+				var b strings.Builder
+				for _, c := range sliceVal(im, "content") {
+					if cm, ok := c.(map[string]any); ok {
+						if t := strVal(cm, "text"); t != "" {
+							b.WriteString(t)
+						}
+					}
+				}
+				if t := strings.TrimSpace(b.String()); t != "" {
+					out = append(out, Entry{ID: nextID("cx-u"), Kind: EntryUser, Text: t})
+				}
+			case "agentMessage":
+				if t := strVal(im, "text"); t != "" {
+					out = append(out, Entry{ID: nextID("cx-a"), Kind: EntryAssistant, Text: t})
+				}
+			}
+		}
+	}
+	return out
 }

@@ -71,6 +71,38 @@ func TestHistoryStoreAndLocalJSONLDiscovery(t *testing.T) {
 	if len(allList) != 4 {
 		t.Fatalf("all discovered = %d, want 4", len(allList))
 	}
+
+	// Empty external sessions (0 messages, no title) must be filtered out,
+	// and excludeSessionID must omit the active session.
+	emptyPiFile := filepath.Join(piDir, "pi-empty-999.jsonl")
+	_ = os.WriteFile(emptyPiFile, []byte(`{"type":"session","id":"pi-empty-999","cwd":`+jsonQuote(projCwd)+`}`+"\n"), 0o644)
+	emptyClFile := filepath.Join(clDir, "cl-empty-999.jsonl")
+	_ = os.WriteFile(emptyClFile, []byte(`{"type":"system","sessionId":"cl-empty-999","cwd":`+jsonQuote(projCwd)+`}`+"\n"), 0o644)
+	filtered := hs.listWithHomeOpts("pi", "local", projCwd, home, "", 10)
+	if len(filtered) != 1 || filtered[0].SessionID != "pi-sess-202" {
+		t.Fatalf("expected empty pi session filtered out, got %+v", filtered)
+	}
+	excluded := hs.listWithHomeOpts("pi", "local", projCwd, home, "pi-sess-202", 10)
+	if len(excluded) != 0 {
+		t.Fatalf("expected excludeSessionID to hide pi-sess-202, got %+v", excluded)
+	}
+
+	// Local Claude & Codex JSONL history hydration
+	_ = os.WriteFile(clFile, []byte(`{"type":"user","sessionId":"cl-sess-101","cwd":`+jsonQuote(projCwd)+`,"message":{"role":"user","content":"Fix login redirect bug"}}
+{"type":"assistant","sessionId":"cl-sess-101","message":{"role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"thinking","thinking":"Inspect auth middleware"},{"type":"text","text":"Updated callback URL validation."}]}}
+`), 0o644)
+	clEntries := loadLocalHistoryWithHome("claude", "cl-sess-101", projCwd, home)
+	if len(clEntries) != 3 || clEntries[0].Kind != EntryUser || clEntries[1].Kind != EntryThought || clEntries[2].Kind != EntryAssistant {
+		t.Fatalf("unexpected hydrated claude entries: %+v", clEntries)
+	}
+	_ = os.WriteFile(cxFile, []byte(`{"type":"session_meta","payload":{"id":"cx-303","cwd":`+jsonQuote(projCwd)+`}}
+{"type":"event_msg","payload":{"type":"user_message","message":"Add unit tests for storage"}}
+{"type":"event_msg","payload":{"type":"agent_message","message":"Added 4 tests in storage_test.go"}}
+`), 0o644)
+	cxEntries := loadLocalHistoryWithHome("codex", "cx-303", projCwd, home)
+	if len(cxEntries) != 2 || cxEntries[0].Text != "Add unit tests for storage" || cxEntries[1].Text != "Added 4 tests in storage_test.go" {
+		t.Fatalf("unexpected hydrated codex entries: %+v", cxEntries)
+	}
 }
 
 func TestACPResumeModelAndCommands(t *testing.T) {

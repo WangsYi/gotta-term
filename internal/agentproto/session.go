@@ -96,6 +96,8 @@ func (s *Session) Snapshot() Snapshot {
 			cp.Entries[i].Images = append([]ImageBlock(nil), cp.Entries[i].Images...)
 		}
 	}
+	cp.AvailableThinking = append([]string(nil), s.snap.AvailableThinking...)
+	cp.AvailableModels = cloneModelOptions(s.snap.AvailableModels)
 	cp.AvailableCommands = append([]SlashCommand(nil), s.snap.AvailableCommands...)
 	if s.snap.PendingApproval != nil {
 		pa := *s.snap.PendingApproval
@@ -128,6 +130,7 @@ func (s *Session) SendPrompt(ctx context.Context, text string) error {
 	s.snap.Err = ""
 	drv := s.driver
 	sid := s.snap.SessionID
+	sfile := s.snap.SessionFile
 	agID := s.snap.AgentID
 	tgt := s.snap.TargetID
 	cwd := s.snap.Cwd
@@ -136,13 +139,14 @@ func (s *Session) SendPrompt(ctx context.Context, text string) error {
 	s.mu.Unlock()
 	if sid != "" && isFirstPrompt {
 		DefaultHistory().Record(SavedSession{
-			AgentID:   agID,
-			SessionID: sid,
-			TargetID:  tgt,
-			Cwd:       cwd,
-			Title:     extractTextPreview(text, 64),
-			Model:     mdl,
-			Source:    "gotta",
+			AgentID:     agID,
+			SessionID:   sid,
+			SessionFile: sfile,
+			TargetID:    tgt,
+			Cwd:         cwd,
+			Title:       extractTextPreview(text, 64),
+			Model:       mdl,
+			Source:      "gotta",
 		})
 	}
 	s.notifyChange()
@@ -212,11 +216,20 @@ func (s *Session) SetYolo(enabled bool) {
 
 // SetModel updates the active model via the underlying structured driver.
 func (s *Session) SetModel(ctx context.Context, model string) error {
-	if s == nil || strings.TrimSpace(model) == "" {
+	model = strings.TrimSpace(model)
+	if s == nil || model == "" {
 		return nil
 	}
 	s.mu.Lock()
-	s.snap.Usage.Model = strings.TrimSpace(model)
+	s.snap.Usage.Model = model
+	if opt, ok := findModelOption(s.snap.AvailableModels, model); ok {
+		if len(opt.ThinkingLevels) > 0 {
+			s.snap.AvailableThinking = append([]string(nil), opt.ThinkingLevels...)
+		}
+		if opt.ContextWindow > 0 {
+			s.snap.ContextWindow = opt.ContextWindow
+		}
+	}
 	drv := s.driver
 	s.mu.Unlock()
 	s.notifyChange()
@@ -224,18 +237,22 @@ func (s *Session) SetModel(ctx context.Context, model string) error {
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		return cd.SetModel(ctx, strings.TrimSpace(model))
+		if err := cd.SetModel(ctx, model); err != nil {
+			s.recordSystemError(err)
+			return err
+		}
 	}
 	return nil
 }
 
-// SetThinking updates reasoning/thinking depth (off|low|medium|high).
+// SetThinking updates reasoning/thinking depth (off|low|medium|high|xhigh...).
 func (s *Session) SetThinking(ctx context.Context, level string) error {
-	if s == nil || strings.TrimSpace(level) == "" {
+	level = strings.TrimSpace(level)
+	if s == nil || level == "" {
 		return nil
 	}
 	s.mu.Lock()
-	s.snap.ThinkingLevel = strings.TrimSpace(level)
+	s.snap.ThinkingLevel = level
 	drv := s.driver
 	s.mu.Unlock()
 	s.notifyChange()
@@ -243,7 +260,10 @@ func (s *Session) SetThinking(ctx context.Context, level string) error {
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		return cd.SetThinking(ctx, strings.TrimSpace(level))
+		if err := cd.SetThinking(ctx, level); err != nil {
+			s.recordSystemError(err)
+			return err
+		}
 	}
 	return nil
 }
@@ -268,7 +288,10 @@ func (s *Session) Compact(ctx context.Context) error {
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		return cd.Compact(ctx)
+		if err := cd.Compact(ctx); err != nil {
+			s.recordSystemError(err)
+			return err
+		}
 	}
 	return nil
 }
@@ -285,15 +308,61 @@ func (s *Session) Clear(ctx context.Context) error {
 	s.toolIdx = map[string]int{}
 	s.snap.State = StateIdle
 	s.snap.Activity = ""
+	s.seq++
+	s.snap.Entries = append(s.snap.Entries, Entry{
+		ID:        fmt.Sprintf("sys-%d", s.seq),
+		Kind:      EntrySystem,
+		Timestamp: time.Now(),
+		Text:      "Started a new session (/clear)",
+	})
 	s.mu.Unlock()
 	s.notifyChange()
 	if cd, ok := drv.(CommandDriver); ok {
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		return cd.ClearSession(ctx)
+		if err := cd.ClearSession(ctx); err != nil {
+			s.recordSystemError(err)
+			return err
+		}
 	}
 	return nil
+}
+
+// ListRemoteSessions asks drivers implementing SessionLister for recent sessions.
+func (s *Session) ListRemoteSessions(ctx context.Context) []SavedSession {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	drv := s.driver
+	s.mu.Unlock()
+	if sl, ok := drv.(SessionLister); ok {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		res, err := sl.ListSessions(ctx)
+		if err == nil {
+			return res
+		}
+	}
+	return nil
+}
+
+func (s *Session) recordSystemError(err error) {
+	if err == nil {
+		return
+	}
+	s.mu.Lock()
+	s.seq++
+	s.snap.Entries = append(s.snap.Entries, Entry{
+		ID:        fmt.Sprintf("err-%d", s.seq),
+		Kind:      EntrySystem,
+		Timestamp: time.Now(),
+		Text:      err.Error(),
+	})
+	s.mu.Unlock()
+	s.notifyChange()
 }
 
 // Cancel interrupts the active agent turn.
@@ -385,17 +454,72 @@ func (s *Session) applyEvent(ev Event) {
 		s.snap.SessionID = ev.SessionID
 		if s.driver != nil && ev.SessionID != "" {
 			cp := SavedSession{
-				AgentID:   s.snap.AgentID,
-				SessionID: ev.SessionID,
-				TargetID:  s.snap.TargetID,
-				Cwd:       s.snap.Cwd,
-				Model:     s.snap.Usage.Model,
-				Source:    "gotta",
+				AgentID:     s.snap.AgentID,
+				SessionID:   ev.SessionID,
+				SessionFile: s.snap.SessionFile,
+				TargetID:    s.snap.TargetID,
+				Cwd:         s.snap.Cwd,
+				Model:       s.snap.Usage.Model,
+				Source:      "gotta",
+			}
+			recordSess = &cp
+		}
+	case "session_file":
+		s.snap.SessionFile = ev.SessionFile
+		if s.driver != nil && s.snap.SessionID != "" && ev.SessionFile != "" {
+			cp := SavedSession{
+				AgentID:     s.snap.AgentID,
+				SessionID:   s.snap.SessionID,
+				SessionFile: ev.SessionFile,
+				TargetID:    s.snap.TargetID,
+				Cwd:         s.snap.Cwd,
+				Model:       s.snap.Usage.Model,
+				Source:      "gotta",
 			}
 			recordSess = &cp
 		}
 	case "commands":
 		s.snap.AvailableCommands = append([]SlashCommand(nil), ev.Commands...)
+	case "models":
+		s.snap.AvailableModels = cloneModelOptions(ev.Models)
+		if opt, ok := findModelOption(s.snap.AvailableModels, s.snap.Usage.Model); ok {
+			if len(s.snap.AvailableThinking) == 0 && len(opt.ThinkingLevels) > 0 {
+				s.snap.AvailableThinking = append([]string(nil), opt.ThinkingLevels...)
+			}
+			if s.snap.ContextWindow == 0 && opt.ContextWindow > 0 {
+				s.snap.ContextWindow = opt.ContextWindow
+			}
+		}
+	case "thinking":
+		if ev.ThinkingLevel != "" {
+			s.snap.ThinkingLevel = ev.ThinkingLevel
+		}
+		if len(ev.ThinkingLevels) > 0 {
+			s.snap.AvailableThinking = append([]string(nil), ev.ThinkingLevels...)
+		}
+	case "history":
+		if len(ev.Entries) > 0 {
+			hist := cloneEntries(ev.Entries)
+			s.snap.Entries = append(hist, s.snap.Entries...)
+			s.toolIdx = map[string]int{}
+			for i, ent := range s.snap.Entries {
+				if ent.Kind == EntryToolCall && ent.ID != "" {
+					s.toolIdx[ent.ID] = i
+				}
+			}
+		}
+	case "system":
+		if ev.Text != "" {
+			s.seq++
+			s.snap.Entries = append(s.snap.Entries, Entry{
+				ID:        fmt.Sprintf("sys-%d", s.seq),
+				Kind:      EntrySystem,
+				Timestamp: time.Now(),
+				Text:      ev.Text,
+			})
+		}
+	case "user_text":
+		s.appendTextDeltaLocked(EntryUser, ev.Text)
 	case "image":
 		if ev.Image != nil {
 			n := len(s.snap.Entries)
@@ -414,8 +538,19 @@ func (s *Session) applyEvent(ev Event) {
 	case "model":
 		if ev.Model != "" {
 			s.snap.Usage.Model = ev.Model
+			if opt, ok := findModelOption(s.snap.AvailableModels, ev.Model); ok {
+				if len(opt.ThinkingLevels) > 0 {
+					s.snap.AvailableThinking = append([]string(nil), opt.ThinkingLevels...)
+				}
+				if opt.ContextWindow > 0 {
+					s.snap.ContextWindow = opt.ContextWindow
+				}
+			}
 		}
 	case "usage":
+		if ev.ContextWindow > 0 {
+			s.snap.ContextWindow = ev.ContextWindow
+		}
 		if ev.Usage != nil {
 			if ev.Usage.InputTokens > 0 {
 				s.snap.Usage.InputTokens = ev.Usage.InputTokens
@@ -483,9 +618,15 @@ func (s *Session) applyEvent(ev Event) {
 		s.snap.Activity = ""
 	case "error":
 		if s.snap.State != StateExited {
-			s.snap.State = StateError
+			if ev.State != "" {
+				s.snap.State = ev.State
+			} else {
+				s.snap.State = StateError
+			}
 		}
-		s.snap.Err = ev.Err
+		if ev.State != StateIdle {
+			s.snap.Err = ev.Err
+		}
 		if ev.Err != "" {
 			s.seq++
 			s.snap.Entries = append(s.snap.Entries, Entry{
@@ -564,4 +705,56 @@ func (s *Session) upsertToolLocked(ev Event) {
 	if ev.ToolID != "" {
 		s.toolIdx[ev.ToolID] = idx
 	}
+}
+
+func cloneModelOptions(src []ModelOption) []ModelOption {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]ModelOption, len(src))
+	for i, m := range src {
+		out[i] = m
+		if len(m.ThinkingLevels) > 0 {
+			out[i].ThinkingLevels = append([]string(nil), m.ThinkingLevels...)
+		}
+	}
+	return out
+}
+
+func cloneEntries(src []Entry) []Entry {
+	if len(src) == 0 {
+		return nil
+	}
+	out := append([]Entry(nil), src...)
+	for i := range out {
+		if len(out[i].Images) > 0 {
+			out[i].Images = append([]ImageBlock(nil), out[i].Images...)
+		}
+		if len(out[i].Options) > 0 {
+			out[i].Options = append([]ApprovalOption(nil), out[i].Options...)
+		}
+		if len(out[i].PlanSteps) > 0 {
+			out[i].PlanSteps = append([]PlanStep(nil), out[i].PlanSteps...)
+		}
+	}
+	return out
+}
+
+func findModelOption(models []ModelOption, query string) (ModelOption, bool) {
+	q := strings.TrimSpace(query)
+	if q == "" {
+		return ModelOption{}, false
+	}
+	for _, m := range models {
+		if strings.EqualFold(m.ID, q) || strings.EqualFold(m.Name, q) {
+			return m, true
+		}
+	}
+	// Match bare model ID without provider prefix (e.g. "infernix-qwen4-nvfp4" matches "litellm/infernix-qwen4-nvfp4").
+	for _, m := range models {
+		if _, after, ok := strings.Cut(m.ID, "/"); ok && strings.EqualFold(after, q) {
+			return m, true
+		}
+	}
+	return ModelOption{}, false
 }
