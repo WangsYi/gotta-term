@@ -1182,3 +1182,231 @@ func TestLiveSSHOpencodeACPWhenRequested(t *testing.T) {
 	t.Logf("LIVE SSH OPENCODE ACP: host=%s cwd=%s sid=%s model=%s models=%d cmds=%d",
 		host, cwd, snap.SessionID, snap.Usage.Model, len(snap.AvailableModels), len(snap.AvailableCommands))
 }
+
+func TestThinkingClearsStaleToolActivity(t *testing.T) {
+	sess := NewDemoSession(Snapshot{
+		AgentID:  "pi",
+		Protocol: "pi-rpc",
+		State:    StateIdle,
+	})
+	sess.applyEvent(Event{Kind: "user_text", Text: "run test"})
+	sess.applyEvent(Event{Kind: "tool_start", ToolID: "t1", ToolName: "bash", ToolStatus: "running"})
+	if act := sess.Snapshot().Activity; act != "bash" {
+		t.Fatalf("after tool_start, Activity = %q, want bash", act)
+	}
+	// While bash is running, thought_delta must NOT clobber the active tool indicator.
+	sess.applyEvent(Event{Kind: "thought_delta", Text: "waiting for bash..."})
+	if act := sess.Snapshot().Activity; act != "bash" {
+		t.Fatalf("while tool running, Activity = %q, want bash", act)
+	}
+	// Once tool_end finishes (even with empty ToolStatus), Activity must clear so thinking/responding can take over.
+	sess.applyEvent(Event{Kind: "tool_end", ToolID: "t1", ToolName: "bash"})
+	if act := sess.Snapshot().Activity; act != "" {
+		t.Fatalf("after tool_end, Activity = %q, want empty", act)
+	}
+	sess.applyEvent(Event{Kind: "thought_delta", Text: "analyzing output..."})
+	if act := sess.Snapshot().Activity; act != "__thinking__" {
+		t.Fatalf("after thought_delta post-tool_end, Activity = %q, want __thinking__", act)
+	}
+	sess.applyEvent(Event{Kind: "text_delta", Text: "All good."})
+	if act := sess.Snapshot().Activity; act != "__responding__" {
+		t.Fatalf("after text_delta, Activity = %q, want __responding__", act)
+	}
+	sess.applyEvent(Event{Kind: "turn_done"})
+	if snap := sess.Snapshot(); snap.Activity != "" || snap.State != StateDone {
+		t.Fatalf("after turn_done, state=%s activity=%q", snap.State, snap.Activity)
+	}
+}
+
+func TestMultimodalSendPromptWithImagesAcrossDrivers(t *testing.T) {
+	img := ImageBlock{
+		Alt:        "screen.png",
+		MIMEType:   "image/png",
+		Path:       `/tmp/gotta-paste/screen.png`,
+		DataBase64: "iVBORw0KGgo=",
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+
+	// 1. ACP multimodal prompt
+	t.Run("ACP", func(t *testing.T) {
+		pp := NewPipePair()
+		preset, _ := agentcli.FindPreset("agy")
+		gotPrompt := make(chan []any, 1)
+		go func() {
+			sc := bufio.NewScanner(pp.ServerReader)
+			wr := &lineWriter{w: pp.ServerWriter}
+			for sc.Scan() {
+				var env rpcEnvelope
+				if json.Unmarshal(sc.Bytes(), &env) != nil {
+					continue
+				}
+				switch env.Method {
+				case "initialize":
+					_ = wr.writeJSON(map[string]any{
+						"id": env.ID,
+						"result": map[string]any{
+							"protocolVersion": 1,
+							"agentCapabilities": map[string]any{
+								"promptCapabilities": map[string]any{"image": true},
+							},
+						},
+					})
+				case "session/new":
+					_ = wr.writeJSON(map[string]any{"id": env.ID, "result": map[string]any{"sessionId": "acp-mm-1"}})
+				case "session/prompt":
+					var p map[string]any
+					_ = json.Unmarshal(env.Params, &p)
+					arr, _ := p["prompt"].([]any)
+					gotPrompt <- arr
+					_ = wr.writeJSON(map[string]any{"id": env.ID, "result": map[string]any{"stopReason": "end_turn"}})
+				}
+			}
+		}()
+		sess, err := NewSessionWithTransport(ctx, pp.Client, SessionOpts{Agent: preset, Cwd: `D:\repo`})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		waitSnap(t, sess, func(s Snapshot) bool { return s.SessionID == "acp-mm-1" }, "acp ready")
+		if err := sess.SendPromptWithAttachments(ctx, "inspect image", []ImageBlock{img}); err != nil {
+			t.Fatal(err)
+		}
+		arr := <-gotPrompt
+		if len(arr) != 2 {
+			t.Fatalf("acp multimodal prompt len = %d, want 2: %+v", len(arr), arr)
+		}
+		if b0, _ := arr[0].(map[string]any); strVal(b0, "type") != "image" || strVal(b0, "data") != img.DataBase64 {
+			t.Fatalf("acp image block = %+v", b0)
+		}
+		if b1, _ := arr[1].(map[string]any); strVal(b1, "type") != "text" || strVal(b1, "text") != "inspect image" {
+			t.Fatalf("acp text block = %+v", b1)
+		}
+	})
+
+	// 2. Pi RPC multimodal prompt + SupportsApproval == false
+	t.Run("PiRPC", func(t *testing.T) {
+		pp := NewPipePair()
+		preset, _ := agentcli.FindPreset("pi")
+		gotMsg := make(chan map[string]any, 1)
+		go func() {
+			sc := bufio.NewScanner(pp.ServerReader)
+			wr := &lineWriter{w: pp.ServerWriter}
+			for sc.Scan() {
+				var m map[string]any
+				if json.Unmarshal(sc.Bytes(), &m) != nil {
+					continue
+				}
+				switch strVal(m, "type") {
+				case "get_state":
+					_ = wr.writeJSON(map[string]any{"id": m["id"], "type": "response", "command": "get_state", "success": true, "data": map[string]any{"sessionId": "pi-mm-1"}})
+				case "get_available_models", "get_commands":
+					_ = wr.writeJSON(map[string]any{"id": m["id"], "type": "response", "command": strVal(m, "type"), "success": true, "data": map[string]any{}})
+				case "prompt":
+					gotMsg <- m
+					_ = wr.writeJSON(map[string]any{"type": "agent_end"})
+				}
+			}
+		}()
+		sess, err := NewSessionWithTransport(ctx, pp.Client, SessionOpts{Agent: preset, Cwd: `D:\repo`})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		snap := waitSnap(t, sess, func(s Snapshot) bool { return s.SessionID == "pi-mm-1" }, "pi ready")
+		if snap.SupportsApproval {
+			t.Fatalf("expected Pi SupportsApproval == false")
+		}
+		if err := sess.SendPromptWithAttachments(ctx, "what is this", []ImageBlock{img}); err != nil {
+			t.Fatal(err)
+		}
+		m := <-gotMsg
+		imgs, _ := m["images"].([]any)
+		if strVal(m, "message") != "what is this" || len(imgs) != 1 {
+			t.Fatalf("pi multimodal payload = %+v", m)
+		}
+	})
+
+	// 3. Claude Stream-JSON multimodal prompt
+	t.Run("ClaudeStream", func(t *testing.T) {
+		pp := NewPipePair()
+		preset, _ := agentcli.FindPreset("claude")
+		gotMsg := make(chan map[string]any, 1)
+		go func() {
+			sc := bufio.NewScanner(pp.ServerReader)
+			wr := &lineWriter{w: pp.ServerWriter}
+			for sc.Scan() {
+				var m map[string]any
+				if json.Unmarshal(sc.Bytes(), &m) != nil {
+					continue
+				}
+				if strVal(m, "type") == "user" {
+					gotMsg <- m
+					_ = wr.writeJSON(map[string]any{"type": "result", "usage": map[string]any{"input_tokens": 10, "output_tokens": 2}})
+				}
+			}
+		}()
+		sess, err := NewSessionWithTransport(ctx, pp.Client, SessionOpts{Agent: preset, Cwd: `D:\repo`})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		if err := sess.SendPromptWithAttachments(ctx, "check screenshot", []ImageBlock{img}); err != nil {
+			t.Fatal(err)
+		}
+		m := <-gotMsg
+		msg := mapVal(m, "message")
+		content, _ := msg["content"].([]any)
+		if len(content) != 2 {
+			t.Fatalf("claude multimodal content len = %d, want 2: %+v", len(content), msg)
+		}
+	})
+
+	// 4. Codex App-Server multimodal prompt
+	t.Run("CodexRPC", func(t *testing.T) {
+		pp := NewPipePair()
+		preset, _ := agentcli.FindPreset("codex")
+		gotInput := make(chan []any, 1)
+		go func() {
+			sc := bufio.NewScanner(pp.ServerReader)
+			wr := &lineWriter{w: pp.ServerWriter}
+			for sc.Scan() {
+				var env rpcEnvelope
+				if json.Unmarshal(sc.Bytes(), &env) != nil {
+					continue
+				}
+				switch env.Method {
+				case "initialize", "thread/start", "model/list", "collaborationMode/list", "thread/list":
+					res := map[string]any{}
+					if env.Method == "thread/start" {
+						res = map[string]any{"thread": map[string]any{"id": "thr-mm"}}
+					}
+					_ = wr.writeJSON(map[string]any{"id": env.ID, "result": res})
+				case "turn/start":
+					var p map[string]any
+					_ = json.Unmarshal(env.Params, &p)
+					in, _ := p["input"].([]any)
+					gotInput <- in
+					_ = wr.writeJSON(map[string]any{"id": env.ID, "result": map[string]any{"turn": map[string]any{"id": "t-1"}}})
+					_ = wr.writeJSON(map[string]any{"method": "turn/completed", "params": map[string]any{}})
+				}
+			}
+		}()
+		sess, err := NewSessionWithTransport(ctx, pp.Client, SessionOpts{Agent: preset, Cwd: `D:\repo`})
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		waitSnap(t, sess, func(s Snapshot) bool { return s.SessionID == "thr-mm" }, "codex ready")
+		if err := sess.SendPromptWithAttachments(ctx, "fix bug", []ImageBlock{img}); err != nil {
+			t.Fatal(err)
+		}
+		in := <-gotInput
+		if len(in) != 2 {
+			t.Fatalf("codex multimodal input len = %d, want 2: %+v", len(in), in)
+		}
+		if b0, _ := in[0].(map[string]any); strVal(b0, "type") != "image" || !strings.HasPrefix(strVal(b0, "url"), "data:image/png;base64,") {
+			t.Fatalf("codex image input = %+v", b0)
+		}
+	})
+}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"strings"
 	"testing"
 	"time"
 
@@ -52,12 +53,30 @@ func TestAgentSessionPaneTimelineApprovalAndNav(t *testing.T) {
 		t.Fatalf("expected model pill in status strip: %v", tt.Texts())
 	}
 
-	// Scroll to top to click collapsed "Thinking" reasoning block.
+	// Scroll to top: completed work cycle starts collapsed; click Level 1 cycle, then Level 3 reasoning block.
 	pane.stickyBottom = false
 	pane.scroll.Y = 0
 	tt.Frame()
-	if err := tt.Click(i18n.T("gotta.proto.thinking")); err != nil {
-		t.Fatalf("click thinking failed: %v", err)
+	if tt.HasText(i18n.T("gotta.proto.reasoning")) {
+		t.Fatalf("expected completed work cycle to start collapsed, hiding nested reasoning")
+	}
+	cycleLbl := ""
+	prefix := strings.Split(i18n.T("gotta.proto.worked_for", "XX"), "XX")[0]
+	for _, txt := range tt.Texts() {
+		if strings.HasPrefix(txt, prefix) {
+			cycleLbl = txt
+			break
+		}
+	}
+	if cycleLbl == "" {
+		t.Fatalf("expected completed work cycle header starting with %q: %v", prefix, tt.Texts())
+	}
+	if err := tt.Click(cycleLbl); err != nil {
+		t.Fatalf("click work cycle header %q failed: %v", cycleLbl, err)
+	}
+	tt.Frame()
+	if err := tt.Click(i18n.T("gotta.proto.reasoning")); err != nil {
+		t.Fatalf("click nested reasoning failed: %v", err)
 	}
 	tt.Frame()
 	if !pane.expanded["th-1"] {

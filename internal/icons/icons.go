@@ -56,6 +56,7 @@ var glyphFiles = map[string]**ui.SVG{
 	"panel-left-open.svg":   &PanelLeftOpen,
 	"list-tree.svg":         &ListTree,
 	"terminal.svg":          &Terminal,
+	"brain.svg":             &Brain,
 	"monitor.svg":           &Monitor,
 	"globe.svg":             &Globe,
 	"settings.svg":          &Settings,
@@ -97,6 +98,7 @@ var (
 	PanelLeftOpen  *ui.SVG
 	ListTree       *ui.SVG
 	Terminal       *ui.SVG
+	Brain          *ui.SVG
 	Monitor        *ui.SVG
 	Globe          *ui.SVG
 	Settings       *ui.SVG

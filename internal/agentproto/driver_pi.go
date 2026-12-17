@@ -71,13 +71,43 @@ func (d *piDriver) Start(ctx context.Context, tr Transport, opts SessionOpts, em
 }
 
 func (d *piDriver) SendPrompt(ctx context.Context, text string) error {
+	return d.SendPromptWithImages(ctx, text, nil)
+}
+
+func (d *piDriver) SendPromptWithImages(ctx context.Context, text string, images []ImageBlock) error {
 	id := fmt.Sprintf("p-%d", d.nextID.Add(1))
 	d.emit(Event{Kind: "state", State: StateWorking})
-	return d.wr.writeJSON(map[string]any{
+	payload := map[string]any{
 		"id":      id,
 		"type":    "prompt",
 		"message": text,
-	})
+	}
+	if len(images) > 0 {
+		var imgs []map[string]any
+		var refs []string
+		for _, ib := range images {
+			if ib.DataBase64 != "" {
+				mime := strings.TrimSpace(ib.MIMEType)
+				if mime == "" {
+					mime = "image/png"
+				}
+				imgs = append(imgs, map[string]any{
+					"type":     "image",
+					"data":     ib.DataBase64,
+					"mimeType": mime,
+				})
+			} else if p := strings.TrimSpace(ib.Path); p != "" {
+				refs = append(refs, "@"+p)
+			}
+		}
+		if len(imgs) > 0 {
+			payload["images"] = imgs
+		}
+		if len(refs) > 0 {
+			payload["message"] = strings.Join(refs, " ") + "\n" + text
+		}
+	}
+	return d.wr.writeJSON(payload)
 }
 
 func (d *piDriver) RespondApproval(ctx context.Context, approvalID, optionID string, allow bool) error {
@@ -418,10 +448,14 @@ func (d *piDriver) readLoop() {
 				return
 			}
 			switch strVal(ame, "type") {
+			case "text_start":
+				d.emit(Event{Kind: "activity", Text: "__responding__"})
 			case "text_delta":
 				if delta := strVal(ame, "delta"); delta != "" {
 					d.emit(Event{Kind: "text_delta", Text: delta})
 				}
+			case "thinking_start":
+				d.emit(Event{Kind: "activity", Text: "__thinking__"})
 			case "thinking_delta":
 				if delta := strVal(ame, "delta"); delta != "" {
 					d.emit(Event{Kind: "thought_delta", Text: delta})

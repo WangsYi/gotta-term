@@ -142,6 +142,7 @@ type Snapshot struct {
 	State             State          `json:"state"`
 	Activity          string         `json:"activity,omitempty"`
 	Yolo              bool           `json:"yolo,omitempty"`
+	SupportsApproval  bool           `json:"supports_approval,omitempty"`
 	Mode              string         `json:"mode,omitempty"`
 	AvailableModes    []ModeOption   `json:"available_modes,omitempty"`
 	FastMode          bool           `json:"fast_mode,omitempty"`
@@ -241,6 +242,7 @@ type Event struct {
 	Modes            []ModeOption
 	FastMode         *bool
 	SupportsFastMode *bool
+	SupportsApproval *bool
 	ThinkingLevel    string
 	ThinkingLevels   []string
 	Entries          []Entry
@@ -285,6 +287,12 @@ type CommandDriver interface {
 type ModeDriver interface {
 	SetMode(ctx context.Context, mode string) error
 	SetFastMode(ctx context.Context, enabled bool) error
+}
+
+// MultimodalDriver is an optional interface implemented by drivers supporting
+// structured image blocks alongside user prompt text.
+type MultimodalDriver interface {
+	SendPromptWithImages(ctx context.Context, text string, images []ImageBlock) error
 }
 
 // SessionLister is an optional interface implemented by drivers that can query

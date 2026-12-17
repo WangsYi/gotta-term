@@ -36,8 +36,9 @@ type acpDriver struct {
 	mu              sync.Mutex
 	pending         map[int64]chan rpcEnvelope
 	approvals       map[string]json.RawMessage
-	closed          bool
-	modelConfigID   string
+	closed              bool
+	supportsImagePrompt bool
+	modelConfigID       string
 	thoughtConfigID string
 	modeConfigID    string
 	fastConfigID    string
@@ -52,6 +53,7 @@ func (d *acpDriver) Start(ctx context.Context, tr Transport, opts SessionOpts, e
 	d.emit = emit
 	d.pending = map[int64]chan rpcEnvelope{}
 	d.approvals = map[string]json.RawMessage{}
+	d.supportsImagePrompt = true
 
 	go d.readLoop()
 
@@ -169,17 +171,49 @@ func (d *acpDriver) call(ctx context.Context, method string, params any) (json.R
 }
 
 func (d *acpDriver) SendPrompt(ctx context.Context, text string) error {
+	return d.SendPromptWithImages(ctx, text, nil)
+}
+
+func (d *acpDriver) SendPromptWithImages(ctx context.Context, text string, images []ImageBlock) error {
 	d.mu.Lock()
 	sid := d.sessionID
+	canImg := d.supportsImagePrompt
 	d.mu.Unlock()
 	d.emit(Event{Kind: "state", State: StateWorking})
+
+	var blocks []map[string]any
+	var fallbackRefs []string
+	for _, ib := range images {
+		if canImg && ib.DataBase64 != "" {
+			mime := strings.TrimSpace(ib.MIMEType)
+			if mime == "" {
+				mime = "image/png"
+			}
+			blocks = append(blocks, map[string]any{
+				"type":     "image",
+				"data":     ib.DataBase64,
+				"mimeType": mime,
+			})
+		} else if p := strings.TrimSpace(ib.Path); p != "" {
+			fallbackRefs = append(fallbackRefs, "@"+p)
+		}
+	}
+	promptText := text
+	if len(fallbackRefs) > 0 {
+		if promptText != "" {
+			promptText = strings.Join(fallbackRefs, " ") + "\n" + promptText
+		} else {
+			promptText = strings.Join(fallbackRefs, " ")
+		}
+	}
+	if promptText != "" || len(blocks) == 0 {
+		blocks = append(blocks, map[string]any{"type": "text", "text": promptText})
+	}
 
 	go func() {
 		_, err := d.call(ctx, "session/prompt", map[string]any{
 			"sessionId": sid,
-			"prompt": []map[string]any{
-				{"type": "text", "text": text},
-			},
+			"prompt":    blocks,
 		})
 		if err != nil {
 			d.emit(Event{Kind: "error", Err: err.Error()})
@@ -669,6 +703,13 @@ func (d *acpDriver) parseInitResult(raw json.RawMessage) {
 		return
 	}
 	caps := mapVal(m, "agentCapabilities", "agent_capabilities")
+	if pc := mapVal(caps, "promptCapabilities", "prompt_capabilities"); pc != nil {
+		if imgFlag, ok := pc["image"].(bool); ok {
+			d.mu.Lock()
+			d.supportsImagePrompt = imgFlag
+			d.mu.Unlock()
+		}
+	}
 	if sc := mapVal(caps, "sessionCapabilities", "session_capabilities"); sc != nil {
 		if _, ok := sc["list"]; ok {
 			d.canListSessions = true

@@ -166,6 +166,10 @@ func (d *codexDriver) call(ctx context.Context, method string, params any) (json
 }
 
 func (d *codexDriver) SendPrompt(ctx context.Context, text string) error {
+	return d.SendPromptWithImages(ctx, text, nil)
+}
+
+func (d *codexDriver) SendPromptWithImages(ctx context.Context, text string, images []ImageBlock) error {
 	d.mu.Lock()
 	tid := d.threadID
 	mdl := strings.TrimSpace(d.opts.Model)
@@ -174,9 +178,26 @@ func (d *codexDriver) SendPrompt(ctx context.Context, text string) error {
 	fast := d.fastMode
 	d.mu.Unlock()
 	d.emit(Event{Kind: "state", State: StateWorking})
+	var inputs []map[string]any
+	for _, ib := range images {
+		if p := strings.TrimSpace(ib.Path); p != "" && !strings.HasPrefix(p, "/tmp/") {
+			inputs = append(inputs, map[string]any{"type": "localImage", "path": p})
+		} else if ib.DataBase64 != "" {
+			mime := strings.TrimSpace(ib.MIMEType)
+			if mime == "" {
+				mime = "image/png"
+			}
+			inputs = append(inputs, map[string]any{"type": "image", "url": "data:" + mime + ";base64," + ib.DataBase64})
+		} else if p != "" {
+			inputs = append(inputs, map[string]any{"type": "localImage", "path": p})
+		}
+	}
+	if text != "" || len(inputs) == 0 {
+		inputs = append(inputs, map[string]any{"type": "text", "text": text})
+	}
 	params := map[string]any{
 		"threadId": tid,
-		"input":    []map[string]any{{"type": "text", "text": text}},
+		"input":    inputs,
 	}
 	if mdl != "" {
 		params["model"] = mdl

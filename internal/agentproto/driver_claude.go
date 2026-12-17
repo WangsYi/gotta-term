@@ -39,12 +39,49 @@ func (d *claudeDriver) Start(ctx context.Context, tr Transport, opts SessionOpts
 }
 
 func (d *claudeDriver) SendPrompt(ctx context.Context, text string) error {
+	return d.SendPromptWithImages(ctx, text, nil)
+}
+
+func (d *claudeDriver) SendPromptWithImages(ctx context.Context, text string, images []ImageBlock) error {
 	d.emit(Event{Kind: "state", State: StateWorking})
+	var content any = text
+	if len(images) > 0 {
+		var blocks []map[string]any
+		var refs []string
+		for _, ib := range images {
+			if ib.DataBase64 != "" {
+				mime := strings.TrimSpace(ib.MIMEType)
+				if mime == "" {
+					mime = "image/png"
+				}
+				blocks = append(blocks, map[string]any{
+					"type": "image",
+					"source": map[string]any{
+						"type":       "base64",
+						"media_type": mime,
+						"data":       ib.DataBase64,
+					},
+				})
+			} else if p := strings.TrimSpace(ib.Path); p != "" {
+				refs = append(refs, "@"+p)
+			}
+		}
+		msgText := text
+		if len(refs) > 0 {
+			msgText = strings.Join(refs, " ") + "\n" + msgText
+		}
+		if msgText != "" {
+			blocks = append(blocks, map[string]any{"type": "text", "text": msgText})
+		}
+		if len(blocks) > 0 {
+			content = blocks
+		}
+	}
 	return d.wr.writeJSON(map[string]any{
 		"type": "user",
 		"message": map[string]any{
 			"role":    "user",
-			"content": text,
+			"content": content,
 		},
 	})
 }

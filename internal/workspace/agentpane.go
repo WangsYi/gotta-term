@@ -7,12 +7,14 @@ import (
 	"fmt"
 	"math"
 	"os"
+	pathpkg "path"
 	"path/filepath"
 	"strings"
 	"time"
 	"unicode/utf8"
 
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/agentcli"
@@ -37,7 +39,11 @@ type AgentSessionPane struct {
 	BinPath     string
 
 	Prompt               string
-	attachedFiles        []string
+	promptFocused        bool
+	promptHistory        []string
+	historyIdx           int
+	historyDraft         string
+	attachments          []*composerAttachment
 	imgCache             *mdImageCache
 	scroll               ui.ScrollState
 	wantFocus            bool
@@ -45,6 +51,8 @@ type AgentSessionPane struct {
 	lastEntryLen         int
 	prevMaxY             float32
 	expanded             map[string]bool
+	cycleOpen            map[string]bool
+	subGroupOpen         map[string]bool
 	copiedNotice         string
 	showResumePicker     bool
 	showModelPicker      bool
@@ -72,21 +80,33 @@ type AgentSessionPane struct {
 // NewAgentSessionPane constructs a UI pane bound to a live agentproto.Session.
 func NewAgentSessionPane(w *Workspace, sess *agentproto.Session, opts LaunchAgentRequest) *AgentSessionPane {
 	p := &AgentSessionPane{
-		W:             w,
-		Sess:          sess,
-		TargetID:      opts.TargetID,
-		AgentID:       opts.AgentID,
-		CwdDir:        opts.Cwd,
-		CustomLabel:   strings.TrimSpace(opts.Label),
-		BinPath:       opts.BinaryPath,
-		Prompt:        opts.DraftPrompt,
-		attachedFiles: append([]string(nil), opts.DraftFiles...),
-		imgCache:      newMDImageCache(),
-		wantFocus:     true,
-		stickyBottom:  true,
-		scroll:        ui.ScrollState{Y: math.MaxFloat32},
-		expanded:      map[string]bool{},
-		fileRefCache:  map[string]resolvedFileRef{},
+		W:            w,
+		Sess:         sess,
+		TargetID:     opts.TargetID,
+		AgentID:      opts.AgentID,
+		CwdDir:       opts.Cwd,
+		CustomLabel:  strings.TrimSpace(opts.Label),
+		BinPath:      opts.BinaryPath,
+		Prompt:       opts.DraftPrompt,
+		historyIdx:   -1,
+		imgCache:     newMDImageCache(),
+		wantFocus:    true,
+		stickyBottom: true,
+		scroll:       ui.ScrollState{Y: math.MaxFloat32},
+		expanded:     map[string]bool{},
+		cycleOpen:    map[string]bool{},
+		subGroupOpen: map[string]bool{},
+		fileRefCache: map[string]resolvedFileRef{},
+	}
+	for _, fp := range opts.DraftFiles {
+		p.attachLocalFiles([]string{fp})
+	}
+	if sess != nil {
+		for _, ent := range sess.Snapshot().Entries {
+			if ent.Kind == agentproto.EntryUser && strings.TrimSpace(ent.Text) != "" {
+				p.recordPromptHistory(ent.Text)
+			}
+		}
 	}
 	if p.TargetID == "" && sess != nil {
 		p.TargetID = sess.Snapshot().TargetID
@@ -208,7 +228,7 @@ func (p *AgentSessionPane) NavAgent() *navAgent {
 	if state == string(agentproto.StateExited) {
 		state = "done"
 	}
-	msg := snap.ActivityOrApproval()
+	msg := formatLiveActivity(snap.ActivityOrApproval(), snap.State)
 	return &navAgent{
 		name:  name,
 		state: state,
@@ -219,19 +239,45 @@ func (p *AgentSessionPane) NavAgent() *navAgent {
 
 func (p *AgentSessionPane) submitPrompt() {
 	txt := strings.TrimSpace(p.Prompt)
-	if txt == "" || p.Sess == nil {
+	imgs, refs, stillUploading := p.collectSubmitAttachments()
+	if stillUploading {
+		if p.W != nil {
+			p.W.say(i18n.T("gotta.composer.uploading_wait"))
+			p.W.changed()
+		}
 		return
 	}
+	if txt == "" && len(imgs) == 0 && len(refs) == 0 {
+		return
+	}
+	if txt != "" {
+		p.recordPromptHistory(txt)
+	}
+	wireText := txt
+	if len(refs) > 0 {
+		prefix := strings.Join(refs, " ")
+		if wireText != "" {
+			wireText = prefix + "\n" + wireText
+		} else {
+			wireText = prefix
+		}
+	}
 	p.Prompt = ""
+	p.historyIdx = -1
+	p.historyDraft = ""
+	p.attachments = nil
 	p.stickyBottom = true
 	p.scroll.Y = math.MaxFloat32
 	if p.W != nil {
 		p.W.changed()
 	}
+	if p.Sess == nil {
+		return
+	}
 	sess := p.Sess
 	w := p.W
 	go func() {
-		if err := sess.SendPrompt(context.Background(), txt); err != nil && w != nil {
+		if err := sess.SendPromptWithAttachments(context.Background(), wireText, imgs); err != nil && w != nil {
 			w.post(func() { w.say(err.Error()) })
 		}
 	}()
@@ -304,26 +350,19 @@ func (p *AgentSessionPane) View(c *ui.Context) ui.Element {
 					if len(snap.Entries) == 0 {
 						p.renderEmptyState(c, u, snap, brandCol)
 					} else {
-						for i := range snap.Entries {
-							p.renderEntry(c, u, snap.Entries[i], brandCol)
-						}
+						p.renderTimelineBlocks(c, u, snap, brandCol)
 					}
 
 					// Live activity footer inside timeline while working
 					if snap.State == agentproto.StateWorking || snap.State == agentproto.StateStarting {
-						act := strings.TrimSpace(snap.Activity)
-						if act == "" {
-							if snap.State == agentproto.StateStarting {
-								act = i18n.T("gotta.proto.starting")
-							} else {
-								act = i18n.T("gotta.proto.working_hint")
-							}
+						act := formatLiveActivity(snap.Activity, snap.State)
+						if act != "" {
+							ui.Row(c).FillWidth().Gap(8).Padding(2, 4).AlignItems(ui.Center).Children(func() {
+								ui.Spinner(c).Size(14, 14).TextColor(theme.StatusWorking(u))
+								ui.Text(c, act).FontSize(fonts.Scale(fonts.SizeCaption)).
+									TextColor(u.TextMuted).SingleLine().Ellipsis("…")
+							})
 						}
-						ui.Row(c).FillWidth().Gap(8).Padding(2, 4).AlignItems(ui.Center).Children(func() {
-							ui.Spinner(c).Size(14, 14).TextColor(theme.StatusWorking(u))
-							ui.Text(c, act).FontSize(fonts.Scale(fonts.SizeCaption)).
-								TextColor(u.TextMuted).SingleLine().Ellipsis("…")
-						})
 					}
 				})
 			})
@@ -373,10 +412,427 @@ func (p *AgentSessionPane) renderEmptyState(c *ui.Context, u *ui.Theme, snap age
 	})
 }
 
+func formatLiveActivity(raw string, st agentproto.State) string {
+	switch strings.TrimSpace(raw) {
+	case "__thinking__":
+		return i18n.T("gotta.proto.thinking_active")
+	case "__responding__":
+		return i18n.T("gotta.proto.responding_active")
+	}
+	return raw
+}
+
+func hasPermissionModes(proto string, modes []agentproto.ModeOption) bool {
+	if len(modes) == 0 {
+		return false
+	}
+	if proto == "claude-stream" || proto == "codex-rpc" {
+		return true
+	}
+	for _, m := range modes {
+		switch strings.ToLower(strings.TrimSpace(m.ID)) {
+		case "default", "dontask", "acceptedits", "bypasspermissions", "full-auto", "yolo", "on-request":
+			return true
+		}
+	}
+	return false
+}
+
+func isPermModeYolo(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "yolo", "bypasspermissions", "full-auto", "dontask":
+		return true
+	}
+	return false
+}
+
+type workSubGroup struct {
+	id      string
+	lead    agentproto.Entry
+	entries []agentproto.Entry
+}
+
+type workCycle struct {
+	id        string
+	entries   []agentproto.Entry
+	subGroups []workSubGroup
+	active    bool
+	durLabel  string
+}
+
+type timelineItem struct {
+	entry *agentproto.Entry
+	cycle *workCycle
+}
+
+func isWorkCycleEntry(k agentproto.EntryKind) bool {
+	return k == agentproto.EntryThought || k == agentproto.EntryToolCall || k == agentproto.EntryPlan
+}
+
+func formatCycleDuration(d time.Duration, steps int) string {
+	if d <= 0 {
+		if steps > 0 {
+			return i18n.T("gotta.proto.steps_count", steps)
+		}
+		return "1s"
+	}
+	secs := int(d.Round(time.Second).Seconds())
+	if secs < 1 {
+		secs = 1
+	}
+	if secs < 60 {
+		return fmt.Sprintf("%ds", secs)
+	}
+	mins := secs / 60
+	rem := secs % 60
+	return fmt.Sprintf("%dm%ds", mins, rem)
+}
+
+func groupTimelineItems(entries []agentproto.Entry, state agentproto.State) []timelineItem {
+	var items []timelineItem
+	n := len(entries)
+	for i := 0; i < n; {
+		ent := entries[i]
+		if !isWorkCycleEntry(ent.Kind) {
+			cp := ent
+			items = append(items, timelineItem{entry: &cp})
+			i++
+			continue
+		}
+		j := i
+		hasRunning := false
+		for j < n && isWorkCycleEntry(entries[j].Kind) {
+			if entries[j].Kind == agentproto.EntryToolCall && entries[j].ToolStatus == "running" {
+				hasRunning = true
+			}
+			j++
+		}
+		seg := entries[i:j]
+		active := hasRunning || (j == n && (state == agentproto.StateWorking || state == agentproto.StateStarting))
+		var endTS time.Time
+		if active {
+			endTS = time.Now()
+		} else if j < n && !entries[j].Timestamp.IsZero() {
+			endTS = entries[j].Timestamp
+		} else {
+			endTS = seg[len(seg)-1].Timestamp
+		}
+		var dur time.Duration
+		startTS := seg[0].Timestamp
+		if !startTS.IsZero() && !endTS.IsZero() && endTS.After(startTS) {
+			dur = endTS.Sub(startTS)
+		}
+		cid := "cyc-" + seg[0].ID
+		if cid == "cyc-" {
+			cid = fmt.Sprintf("cyc-%d", i)
+		}
+		var subs []workSubGroup
+		if len(seg) >= 2 {
+			const maxPerSub = 5
+			for k := 0; k < len(seg); {
+				endSub := k + maxPerSub
+				if endSub > len(seg) {
+					endSub = len(seg)
+				}
+				chunk := seg[k:endSub]
+				lead := chunk[0]
+				for _, ce := range chunk {
+					if ce.Kind == agentproto.EntryToolCall {
+						lead = ce
+						break
+					}
+				}
+				subs = append(subs, workSubGroup{
+					id:      fmt.Sprintf("%s:g%d", cid, len(subs)),
+					lead:    lead,
+					entries: chunk,
+				})
+				k = endSub
+			}
+		}
+		items = append(items, timelineItem{
+			cycle: &workCycle{
+				id:        cid,
+				entries:   seg,
+				subGroups: subs,
+				active:    active,
+				durLabel:  formatCycleDuration(dur, len(seg)),
+			},
+		})
+		i = j
+	}
+	return items
+}
+
+func toolStepIcon(ent agentproto.Entry) *ui.SVG {
+	if ent.Kind == agentproto.EntryThought {
+		return icons.Brain
+	}
+	if ent.Kind == agentproto.EntryPlan {
+		return icons.ListTree
+	}
+	k := strings.ToLower(strings.TrimSpace(ent.ToolKind))
+	nm := strings.ToLower(strings.TrimSpace(ent.ToolName))
+	switch {
+	case strings.Contains(k, "search") || strings.Contains(k, "grep") || strings.Contains(nm, "grep") || strings.Contains(nm, "search") || strings.Contains(nm, "find"):
+		return icons.Search
+	case strings.Contains(k, "read") || strings.Contains(k, "edit") || strings.Contains(k, "write") || strings.Contains(nm, "file") || strings.Contains(nm, "read"):
+		return icons.File
+	default:
+		return icons.Terminal
+	}
+}
+
+func (p *AgentSessionPane) renderTimelineBlocks(c *ui.Context, u *ui.Theme, snap agentproto.Snapshot, brandCol ui.Color) {
+	items := groupTimelineItems(snap.Entries, snap.State)
+	for _, it := range items {
+		if it.cycle != nil {
+			p.renderWorkCycleGroup(c, u, *it.cycle)
+			continue
+		}
+		if it.entry != nil {
+			p.renderEntry(c, u, *it.entry, brandCol)
+		}
+	}
+}
+
+func (p *AgentSessionPane) renderWorkCycleGroup(c *ui.Context, u *ui.Theme, cyc workCycle) {
+	open, set := p.cycleOpen[cyc.id]
+	if !set {
+		open = cyc.active
+	}
+	lbl := i18n.T("gotta.proto.worked_for", cyc.durLabel)
+	if cyc.active {
+		lbl = i18n.T("gotta.proto.working_for", cyc.durLabel)
+	}
+	ui.Column(c).FillWidth().Gap(4).Children(func() {
+		// Level 1: Work cycle summary header
+		hdr := ui.Row(c).FillWidth().Gap(6).Padding(2, 0).AlignItems(ui.Center).
+			Cursor(ui.CursorPointer).Unselectable()
+		hdrCol := u.TextMuted
+		if hdr.Hovered() {
+			hdrCol = u.Text
+		}
+		hdr.OnClick(func() {
+			p.cycleOpen[cyc.id] = !open
+			if p.W != nil {
+				p.W.changed()
+			}
+		}).Children(func() {
+			if cyc.active {
+				ui.Spinner(c).Size(12, 12).TextColor(theme.StatusWorking(u))
+			}
+			ui.Text(c, lbl).FontSize(fonts.Scale(fonts.SizeCaption)).
+				FontWeight(500).TextColor(hdrCol).SingleLine()
+			chev := icons.Chevron
+			if open {
+				chev = icons.ChevDown
+			}
+			ui.Icon(c, chev).Size(11, 11).TextColor(hdrCol.Alpha(0.75))
+		})
+		if !open {
+			return
+		}
+		// Level 2: Collapsible sub-groups (multi-step) or direct trace (1-step)
+		if len(cyc.subGroups) == 0 {
+			p.renderCycleStepsWithRail(c, u, cyc.entries)
+			return
+		}
+		ui.Column(c).FillWidth().PaddingStart(8).Gap(4).Children(func() {
+			for _, sg := range cyc.subGroups {
+				sg := sg
+				subOpen, subSet := p.subGroupOpen[sg.id]
+				if !subSet {
+					subOpen = true
+				}
+				leadTitle := strings.TrimSpace(sg.lead.ToolName)
+				if sg.lead.Kind == agentproto.EntryThought {
+					leadTitle = i18n.T("gotta.proto.reasoning")
+				} else if sg.lead.Kind == agentproto.EntryPlan {
+					leadTitle = i18n.T("gotta.proto.plan_title")
+				}
+				if det := singleLinePreview(sg.lead.ToolDetail, 72); det != "" {
+					if leadTitle != "" {
+						leadTitle += " " + det
+					} else {
+						leadTitle = det
+					}
+				} else if sg.lead.Kind == agentproto.EntryThought {
+					if prev := singleLinePreview(sg.lead.Text, 64); prev != "" {
+						leadTitle += " · " + prev
+					}
+				}
+				sRow := ui.Row(c).FillWidth().Gap(6).Padding(4, 6).Radius(6).
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).Unselectable()
+				if sRow.Hovered() {
+					sRow = sRow.Background(theme.PillHover(u))
+				} else {
+					sRow = sRow.Background(u.Text.Alpha(0.024))
+				}
+				sRow.OnClick(func() {
+					p.subGroupOpen[sg.id] = !subOpen
+					if p.W != nil {
+						p.W.changed()
+					}
+				}).Children(func() {
+					ui.Icon(c, toolStepIcon(sg.lead)).Size(12, 12).TextColor(u.TextMuted).Shrink(0)
+					ui.Text(c, leadTitle).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+						TextColor(u.TextMuted).Grow(1).MinWidth(40).SingleLine().Ellipsis("…")
+					ui.Text(c, i18n.T("gotta.proto.steps_count", len(sg.entries))).
+						FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted.Alpha(0.65)).
+						SingleLine().Shrink(0)
+					chev := icons.Chevron
+					if subOpen {
+						chev = icons.ChevDown
+					}
+					ui.Icon(c, chev).Size(10, 10).TextColor(u.TextMuted.Alpha(0.75)).Shrink(0)
+				})
+				if subOpen {
+					p.renderCycleStepsWithRail(c, u, sg.entries)
+				}
+			}
+		})
+	})
+}
+
+func (p *AgentSessionPane) renderCycleStepsWithRail(c *ui.Context, u *ui.Theme, entries []agentproto.Entry) {
+	ui.Row(c).FillWidth().PaddingStart(8).Gap(10).Children(func() {
+		ui.Box(c).Width(2).FillHeight().Radius(1).Background(u.Text.Alpha(0.14))
+		ui.Column(c).Grow(1).Gap(4).Children(func() {
+			for _, ent := range entries {
+				p.renderNestedStep(c, u, ent)
+			}
+		})
+	})
+}
+
+func (p *AgentSessionPane) renderNestedStep(c *ui.Context, u *ui.Theme, ent agentproto.Entry) {
+	switch ent.Kind {
+	case agentproto.EntryThought:
+		open := p.expanded[ent.ID]
+		preview := singleLinePreview(ent.Text, 84)
+		ui.Column(c).FillWidth().Gap(4).Children(func() {
+			hdr := ui.Row(c).FillWidth().Gap(6).Padding(2, 4).Radius(5).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).Unselectable()
+			if hdr.Hovered() {
+				hdr = hdr.Background(theme.PillHover(u))
+			}
+			hdr.OnClick(func() {
+				p.expanded[ent.ID] = !p.expanded[ent.ID]
+				if p.W != nil {
+					p.W.changed()
+				}
+			}).Children(func() {
+				ui.Icon(c, icons.Brain).Size(12, 12).TextColor(u.TextMuted).Shrink(0)
+				ui.Text(c, i18n.T("gotta.proto.reasoning")).FontSize(fonts.Scale(fonts.SizeBadge)).
+					FontWeight(500).TextColor(u.TextMuted).SingleLine().Shrink(0)
+				if !open && preview != "" {
+					ui.Text(c, preview).FontSize(fonts.Scale(fonts.SizeBadge)).
+						TextColor(u.TextMuted.Alpha(0.68)).Grow(1).MinWidth(30).SingleLine().Ellipsis("…")
+				} else {
+					ui.Spacer(c)
+				}
+				chev := icons.Chevron
+				if open {
+					chev = icons.ChevDown
+				}
+				ui.Icon(c, chev).Size(10, 10).TextColor(u.TextMuted.Alpha(0.7)).Shrink(0)
+			})
+			if open && strings.TrimSpace(ent.Text) != "" {
+				ui.Row(c).FillWidth().Gap(8).PaddingStart(6).
+					Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
+					ui.Box(c).Width(2).FillHeight().Radius(1).Background(u.Text.Alpha(0.12))
+					ui.Text(c, strings.TrimSpace(ent.Text)).FontSize(fonts.Scale(fonts.SizeCaption)).
+						TextColor(u.TextMuted).Grow(1).Wrap()
+				})
+			}
+		})
+
+	case agentproto.EntryToolCall:
+		open := p.expanded[ent.ID]
+		fileAbs, fileLine, fileCol, hasFile := p.resolveChatFileRef(ent.ToolDetail)
+		hasDetail := strings.TrimSpace(ent.ToolDetail) != ""
+		ui.Column(c).FillWidth().Gap(4).Children(func() {
+			hdr := ui.Row(c).FillWidth().Gap(6).Padding(3, 6).Radius(5).
+				AlignItems(ui.Center).Unselectable()
+			if hasDetail {
+				if hdr.Hovered() {
+					hdr = hdr.Background(theme.PillHover(u))
+				}
+				hdr = hdr.Cursor(ui.CursorPointer).OnClick(func() {
+					p.expanded[ent.ID] = !p.expanded[ent.ID]
+					if p.W != nil {
+						p.W.changed()
+					}
+				})
+			}
+			hdr.Children(func() {
+				switch ent.ToolStatus {
+				case "running":
+					ui.Spinner(c).Size(12, 12).TextColor(theme.StatusWorking(u))
+				case "failed":
+					ui.Icon(c, icons.Close).Size(12, 12).TextColor(theme.StatusError(u))
+				default:
+					ui.Icon(c, toolStepIcon(ent)).Size(12, 12).TextColor(u.TextMuted)
+				}
+				name := strings.TrimSpace(ent.ToolName)
+				if name == "" {
+					name = i18n.T("gotta.proto.tool_call")
+				}
+				ui.Text(c, name).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).
+					TextColor(u.TextMuted).SingleLine().Shrink(0)
+				if hasFile {
+					chipLbl := shortToolFileLabel(fileAbs, p.CWD(), fileLine)
+					fChip := ui.Row(c).Height(19).Padding(0, 6).Gap(4).Radius(4).
+						Background(u.Accent.Alpha(0.11)).AlignItems(ui.Center).
+						Cursor(ui.CursorPointer).Shrink(1).MinWidth(56).
+						Tooltip(i18n.T("gotta.chat.open_file_tip", fileAbs))
+					if fChip.Hovered() {
+						fChip = fChip.Background(u.Accent.Alpha(0.22))
+					}
+					fChip.OnClick(func() {
+						p.openChatFile(fileAbs, fileLine, fileCol)
+					}).Children(func() {
+						ui.Icon(c, icons.File).Size(10, 10).TextColor(u.Accent).Shrink(0)
+						ui.Text(c, chipLbl).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+							TextColor(u.Accent).SingleLine().Ellipsis("…")
+					})
+					ui.Spacer(c)
+				} else if preview := singleLinePreview(ent.ToolDetail, 76); preview != "" {
+					ui.Text(c, preview).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+						TextColor(u.TextMuted.Alpha(0.72)).Grow(1).MinWidth(30).SingleLine().Ellipsis("…")
+				} else {
+					ui.Spacer(c)
+				}
+				if hasDetail {
+					chev := icons.Chevron
+					if open {
+						chev = icons.ChevDown
+					}
+					ui.Icon(c, chev).Size(10, 10).TextColor(u.TextMuted.Alpha(0.7)).Shrink(0)
+				}
+			})
+			if open && hasDetail {
+				ui.Column(c).FillWidth().Padding(8, 12).Radius(6).
+					Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+					Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
+					ui.Text(c, trimToolOutput(ent.ToolDetail, 2400)).
+						Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+						TextColor(u.TextMuted).Wrap()
+				})
+			}
+		})
+
+	case agentproto.EntryPlan:
+		p.renderEntry(c, u, ent, u.Accent)
+	}
+}
+
 func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentproto.Entry, brandCol ui.Color) {
 	switch ent.Kind {
 	case agentproto.EntryUser:
-		// Delta document-flow prompt line: clean avatar pill + selectable prompt text + hover/context actions.
+		// Delta document-flow prompt line: clean avatar pill + selectable prompt text + attached images + hover/context actions.
+		cb := p.mdCallbacks()
 		row := ui.Row(c).FillWidth().Gap(10).Padding(2, 0).AlignItems(ui.Start)
 		rowHovered := row.Hovered()
 		row.Children(func() {
@@ -384,7 +840,7 @@ func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentprot
 				Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Unselectable().Children(func() {
 				ui.Text(c, "Y").FontSize(10).FontWeight(700).TextColor(u.Accent).SingleLine()
 			})
-			txtCol := ui.Column(c).Grow(1).Selectable().SelectionColor(u.Accent.Alpha(0.32))
+			txtCol := ui.Column(c).Grow(1).Gap(6).Selectable().SelectionColor(u.Accent.Alpha(0.32))
 			txtCol.ContextMenu(func(m *ui.Menu) {
 				if m.Item(i18n.T("gotta.proto.copy_msg")).Chosen() {
 					p.copyText(ent.Text)
@@ -402,8 +858,13 @@ func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentprot
 				m.Separator()
 				m.EditItems()
 			}).Children(func() {
-				ui.Text(c, ent.Text).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(500).
-					TextColor(u.Text).Wrap()
+				if strings.TrimSpace(ent.Text) != "" {
+					ui.Text(c, ent.Text).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(500).
+						TextColor(u.Text).Wrap()
+				}
+				for _, ib := range ent.Images {
+					renderImageBlock(c, u, p.imgCache, cb, ib)
+				}
 			})
 			if rowHovered {
 				ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Unselectable().Children(func() {
@@ -765,7 +1226,7 @@ func (p *AgentSessionPane) renderStatusStrip(c *ui.Context, u *ui.Theme, snap ag
 			ui.Box(c).Size(0, 0)
 		}
 
-		act := snap.ActivityOrApproval()
+		act := formatLiveActivity(snap.ActivityOrApproval(), snap.State)
 		if p.resuming {
 			act = i18n.T("gotta.composer.resuming")
 		}
@@ -788,66 +1249,6 @@ func (p *AgentSessionPane) renderStatusStrip(c *ui.Context, u *ui.Theme, snap ag
 				}
 			}).Children(func() {
 				ui.Icon(c, icons.JumpDown).Size(11, 11).TextColor(u.Text)
-			})
-		} else {
-			ui.Box(c).Size(0, 0)
-		}
-
-		// Live Context Window Occupancy Pill (clickable for breakdown + /compact)
-		usedCtx, winCtx, pctCtx := snap.EffectiveContextUsage()
-		if winCtx > 0 || pctCtx > 0 {
-			ctxCol := u.TextMuted
-			trackBg := u.Text.Alpha(0.12)
-			barCol := u.Accent
-			if pctCtx >= 85 {
-				ctxCol = theme.StatusError(u)
-				barCol = theme.StatusError(u)
-			} else if pctCtx >= 60 {
-				ctxCol = theme.StatusBlocked(u)
-				barCol = theme.StatusBlocked(u)
-			}
-			fillW := float32(28*pctCtx) / 100
-			if pctCtx > 0 && fillW < 3 {
-				fillW = 3
-			}
-			tip := fmt.Sprintf("%d%%", pctCtx)
-			if winCtx > 0 {
-				tip = i18n.T("gotta.composer.ctx_window_fmt", formatTokens(usedCtx), formatTokens(winCtx), pctCtx)
-			}
-			ctxBtn := ui.Row(c).Height(20).Padding(0, 6).Gap(5).Radius(5).
-				Background(u.Text.Alpha(0.05)).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
-				Tooltip(tip)
-			if ctxBtn.Hovered() {
-				ctxBtn = ctxBtn.Background(theme.PillHover(u))
-			}
-			ctxBtn.PopoverMenuButton(func(m *ui.Menu) {
-				if winCtx > 0 {
-					m.Item(i18n.T("gotta.composer.ctx_window_fmt", formatTokens(usedCtx), formatTokens(winCtx), pctCtx)).Disabled(true)
-				} else {
-					m.Item(fmt.Sprintf("%s: %d%%", i18n.T("gotta.composer.ctx_usage"), pctCtx)).Disabled(true)
-				}
-				if snap.Usage.InputTokens > 0 {
-					m.Item(i18n.T("gotta.composer.ctx_tokens_in", formatTokens(snap.Usage.InputTokens))).Disabled(true)
-				}
-				if snap.Usage.OutputTokens > 0 {
-					m.Item(i18n.T("gotta.composer.ctx_tokens_out", formatTokens(snap.Usage.OutputTokens))).Disabled(true)
-				}
-				if snap.Usage.CacheReadTokens > 0 {
-					m.Item(i18n.T("gotta.composer.ctx_cache_read", formatTokens(snap.Usage.CacheReadTokens))).Disabled(true)
-				}
-				m.Separator()
-				if m.Item(i18n.T("gotta.composer.ctx_compact_now")).Chosen() && p.Sess != nil {
-					go func() { _ = p.Sess.Compact(context.Background()) }()
-				}
-				if m.Item(i18n.T("gotta.composer.cmd_clear")).Chosen() && p.Sess != nil {
-					go func() { _ = p.Sess.Clear(context.Background()) }()
-				}
-			}).Children(func() {
-				ui.Box(c).Size(28, 4).Radius(2).Background(trackBg).Clip().Children(func() {
-					ui.Box(c).Size(fillW, 4).Radius(2).Background(barCol)
-				})
-				ui.Text(c, fmt.Sprintf("%d%%", pctCtx)).Font(fonts.Family).
-					FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(ctxCol).SingleLine()
 			})
 		} else {
 			ui.Box(c).Size(0, 0)
@@ -913,37 +1314,27 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 		cardBorder := theme.ComposerBorder(u)
 		card := ui.Column(c).FillWidth().MaxWidth(780).Padding(5, 10, 5, 10).Gap(2).
 			Radius(8).Background(theme.ComposerBg(u)).Border(1, cardBorder)
+		if dropped := card.DroppedFiles(); len(dropped) > 0 {
+			p.attachLocalFiles(dropped)
+		}
 		card.Children(func() {
-			// Attached @file chips
-			if len(p.attachedFiles) > 0 {
-				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-					for idx, fp := range p.attachedFiles {
-						idx, fp := idx, fp
-						chip := ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(5).
-							Background(theme.PillActive(u)).Border(1, theme.PillActiveBorder(u)).
-							AlignItems(ui.Center).Cursor(ui.CursorPointer)
-						chip.OnClick(func() {
-							p.attachedFiles = append(p.attachedFiles[:idx], p.attachedFiles[idx+1:]...)
-							if p.W != nil {
-								p.W.changed()
-							}
-						}).Children(func() {
-							ui.Icon(c, icons.File).Size(11, 11).TextColor(u.Accent)
-							ui.Text(c, filepath.Base(fp)).FontSize(fonts.Scale(fonts.SizeBadge)).
-								TextColor(u.Text).SingleLine()
-							ui.Icon(c, icons.Close).Size(10, 10).TextColor(u.TextMuted)
-						})
-					}
-				})
-			} else {
-				ui.Box(c).Size(0, 0)
-			}
+			// Attached images / @file chips (Orca-style preview strip)
+			p.renderAttachmentsStrip(c, u)
 
 			inp := ui.TextInput(c, &p.Prompt).FillWidth().Height(28).
 				FontSize(fonts.Scale(fonts.SizeItem)).
 				Placeholder(i18n.T("gotta.proto.followup_hint")).
 				Background(ui.Transparent).Border(0, ui.Transparent).
+				OnChange(func() {
+					if p.historyIdx >= 0 && p.historyIdx < len(p.promptHistory) && p.Prompt != p.promptHistory[p.historyIdx] {
+						p.historyIdx = -1
+					}
+				}).
+				OnPaste(func(string) bool {
+					return p.handleComposerPaste(c.Services())
+				}).
 				OnSubmit(func() { p.submitOrRunCommand() })
+			p.promptFocused = inp.Focused()
 			if p.wantFocus {
 				inp.Focus()
 				p.wantFocus = false
@@ -951,7 +1342,7 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 
 			// Whisper-quiet Delta x Kettu ghost control bar + circular primary action
 			ui.Row(c).FillWidth().Height(28).Gap(4).AlignItems(ui.Center).Children(func() {
-				// 1. [+] Unified ghost menu: Attach @file / Commands (/) / Resume / CLI split
+				// 1. [+] Unified ghost menu: Attach/Upload @file / Commands (/) / Resume / CLI split
 				attBtn := ui.Row(c).Size(24, 24).Radius(6).
 					Justify(ui.Center).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.composer.attach"))
@@ -959,11 +1350,15 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 					attBtn = attBtn.Background(theme.PillHover(u))
 				}
 				attBtn.PopoverMenuButton(func(m *ui.Menu) {
+					pickLbl := i18n.T("gotta.composer.pick_file")
+					if p.TargetID != "" && p.TargetID != "local" {
+						pickLbl = i18n.T("gotta.composer.pick_file_remote")
+					}
+					if m.Item(pickLbl).Chosen() {
+						p.pickAttachFile()
+					}
+					m.Separator()
 					if p.TargetID == "" || p.TargetID == "local" {
-						if m.Item(i18n.T("gotta.composer.pick_file")).Chosen() {
-							p.pickAttachFile()
-						}
-						m.Separator()
 						if ents, err := os.ReadDir(p.CWD()); err == nil {
 							cnt := 0
 							for _, ent := range ents {
@@ -976,7 +1371,7 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 								}
 								cnt++
 								if m.Item("@" + name).Chosen() {
-									p.attachFile(name)
+									p.attachLocalFiles([]string{name})
 								}
 							}
 						}
@@ -1140,16 +1535,25 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 					ui.Box(c).Size(0, 0)
 				}
 
-				// 5b. Execution / Permission / Collaboration Mode Ghost Picker
+				// 5b + 6. Capability-mapped Mode & Permission Controls
+				unifiedPerm := snap.SupportsApproval && hasPermissionModes(snap.Protocol, snap.AvailableModes)
 				if len(snap.AvailableModes) > 0 {
 					mdLbl := modeDisplayLabel(snap.Mode, snap.AvailableModes)
 					if mdLbl == "" {
 						mdLbl = i18n.T("gotta.composer.mode")
 					}
-					mdBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(3).Radius(6).
+					mdFg := u.TextMuted
+					mdBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(4).Radius(6).
 						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-					if mdBtn.Hovered() {
+					isYoloMode := unifiedPerm && (snap.Yolo || isPermModeYolo(snap.Mode))
+					if isYoloMode {
+						mdFg = theme.StatusBlocked(u)
+						mdBtn = mdBtn.Background(mdFg.Alpha(0.14))
+					} else if mdBtn.Hovered() {
 						mdBtn = mdBtn.Background(theme.PillHover(u))
+						if unifiedPerm {
+							mdFg = u.Text
+						}
 					}
 					mdBtn.PopoverMenuButton(func(m *ui.Menu) {
 						for _, md := range snap.AvailableModes {
@@ -1163,8 +1567,13 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 							}
 						}
 					}).Children(func() {
-						ui.Text(c, mdLbl).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
-						ui.Icon(c, icons.ChevDown).Size(9, 9).TextColor(u.TextMuted.Alpha(0.75)).Shrink(0)
+						if unifiedPerm {
+							ui.Icon(c, icons.Lock).Size(11, 11).TextColor(mdFg).Shrink(0)
+							ui.Text(c, mdLbl).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(mdFg).SingleLine()
+						} else {
+							ui.Text(c, mdLbl).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(mdFg).SingleLine()
+						}
+						ui.Icon(c, icons.ChevDown).Size(9, 9).TextColor(mdFg.Alpha(0.75)).Shrink(0)
 					})
 				} else {
 					ui.Box(c).Size(0, 0)
@@ -1197,28 +1606,33 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 					ui.Box(c).Size(0, 0)
 				}
 
-				// 6. Permission Ask / YOLO ghost toggle
-				permFg := u.TextMuted
-				permLbl := i18n.T("gotta.composer.ask_short")
-				permBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(4).Radius(6).
-					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-				if snap.Yolo {
-					permFg = theme.StatusBlocked(u)
-					permBtn = permBtn.Background(permFg.Alpha(0.14))
-					permLbl = i18n.T("gotta.composer.yolo_short")
-				} else if permBtn.Hovered() {
-					permBtn = permBtn.Background(theme.PillHover(u))
-					permFg = u.Text
-				}
-				permBtn.OnClick(func() {
-					if p.Sess != nil {
-						p.Sess.SetYolo(!snap.Yolo)
+				// 6. Separate Permission Ask / YOLO ghost toggle ONLY when agent supports approvals
+				// and does not already unify permissions inside AvailableModes (e.g. ACP agents).
+				if snap.SupportsApproval && !unifiedPerm {
+					permFg := u.TextMuted
+					permLbl := i18n.T("gotta.composer.ask_short")
+					permBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(4).Radius(6).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+					if snap.Yolo {
+						permFg = theme.StatusBlocked(u)
+						permBtn = permBtn.Background(permFg.Alpha(0.14))
+						permLbl = i18n.T("gotta.composer.yolo_short")
+					} else if permBtn.Hovered() {
+						permBtn = permBtn.Background(theme.PillHover(u))
+						permFg = u.Text
 					}
-				}).Children(func() {
-					ui.Icon(c, icons.Lock).Size(11, 11).TextColor(permFg).Shrink(0)
-					ui.Text(c, permLbl).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
-						TextColor(permFg).SingleLine()
-				})
+					permBtn.OnClick(func() {
+						if p.Sess != nil {
+							p.Sess.SetYolo(!snap.Yolo)
+						}
+					}).Children(func() {
+						ui.Icon(c, icons.Lock).Size(11, 11).TextColor(permFg).Shrink(0)
+						ui.Text(c, permLbl).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+							TextColor(permFg).SingleLine()
+					})
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
 
 				// 7. Circular primary Send / Stop action area (always 2 child slots for positional ID stability)
 				p.renderCircularActionButtons(c, u, snap)
@@ -1232,7 +1646,7 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 
 func (p *AgentSessionPane) renderCircularActionButtons(c *ui.Context, u *ui.Theme, snap agentproto.Snapshot) {
 	isRunning := snap.State == agentproto.StateWorking || snap.State == agentproto.StateBlocked
-	hasPrompt := strings.TrimSpace(p.Prompt) != ""
+	hasPrompt := strings.TrimSpace(p.Prompt) != "" || len(p.attachments) > 0
 	sendDisabled := p.Sess == nil || p.Sess.Exited()
 
 	drawSendBtn := func(active bool) {
@@ -1299,10 +1713,13 @@ func (p *AgentSessionPane) renderContextRing(c *ui.Context, u *ui.Theme, snap ag
 		return
 	}
 	ringCol := u.Accent
+	txtCol := u.TextMuted
 	if pctCtx >= 85 {
 		ringCol = theme.StatusError(u)
+		txtCol = ringCol
 	} else if pctCtx >= 60 {
 		ringCol = theme.StatusBlocked(u)
+		txtCol = ringCol
 	} else if pctCtx == 0 {
 		ringCol = u.TextMuted.Alpha(0.5)
 	}
@@ -1310,8 +1727,8 @@ func (p *AgentSessionPane) renderContextRing(c *ui.Context, u *ui.Theme, snap ag
 	if winCtx > 0 {
 		tip = i18n.T("gotta.composer.ctx_window_fmt", formatTokens(usedCtx), formatTokens(winCtx), pctCtx)
 	}
-	btn := ui.Row(c).Size(22, 22).Radius(11).Justify(ui.Center).AlignItems(ui.Center).
-		Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip)
+	btn := ui.Row(c).Height(22).Padding(0, 6, 0, 4).Gap(4).Radius(11).
+		AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip)
 	if btn.Hovered() {
 		btn = btn.Background(theme.PillHover(u))
 	}
@@ -1338,14 +1755,14 @@ func (p *AgentSessionPane) renderContextRing(c *ui.Context, u *ui.Theme, snap ag
 			go func() { _ = p.Sess.Clear(context.Background()) }()
 		}
 	}).Children(func() {
-		ui.Box(c).Size(16, 16).Draw(func(pt *ui.Painter, r ui.Rect) {
-			ring := ui.Rect{X: r.X + 2, Y: r.Y + 2, W: r.W - 4, H: r.H - 4}
+		ui.Box(c).Size(15, 15).Draw(func(pt *ui.Painter, r ui.Rect) {
+			ring := ui.Rect{X: r.X + 1.5, Y: r.Y + 1.5, W: r.W - 3, H: r.H - 3}
 			pt.Stroke(ring, u.Text.Alpha(0.18), ring.W/2, 1.8)
 			if pctCtx > 0 {
 				const segs = 24
 				cx := r.X + r.W/2
 				cy := r.Y + r.H/2
-				rad := (r.W - 4) / 2
+				rad := (r.W - 3) / 2
 				sweep := 2 * math.Pi * float64(pctCtx) / 100
 				nPts := int(math.Ceil(float64(segs) * float64(pctCtx) / 100))
 				if nPts < 2 {
@@ -1362,6 +1779,8 @@ func (p *AgentSessionPane) renderContextRing(c *ui.Context, u *ui.Theme, snap ag
 				pt.StrokePolyline(pts, 2.0, ringCol)
 			}
 		})
+		ui.Text(c, fmt.Sprintf("%d%%", pctCtx)).Font(fonts.Family).
+			FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).TextColor(txtCol).SingleLine()
 	})
 }
 
@@ -2289,6 +2708,65 @@ func (p *AgentSessionPane) popupKeys(c *ui.Context) {
 	}
 }
 
+func (p *AgentSessionPane) paneKeys(c *ui.Context) {
+	if p.hasActivePopup() {
+		p.popupKeys(c)
+		return
+	}
+	if (p.promptFocused || !c.FocusTakesText()) && (p.historyIdx >= 0 || !strings.Contains(p.Prompt, "\n")) {
+		c.OnShortcut(0, ui.KeyUp, func() { p.historyPrev() })
+		c.OnShortcut(0, ui.KeyDown, func() { p.historyNext() })
+	}
+}
+
+func (p *AgentSessionPane) recordPromptHistory(prompt string) {
+	txt := strings.TrimSpace(prompt)
+	if txt == "" {
+		return
+	}
+	if n := len(p.promptHistory); n > 0 && p.promptHistory[n-1] == txt {
+		return
+	}
+	p.promptHistory = append(p.promptHistory, txt)
+	if len(p.promptHistory) > 100 {
+		p.promptHistory = append([]string(nil), p.promptHistory[len(p.promptHistory)-100:]...)
+	}
+}
+
+func (p *AgentSessionPane) historyPrev() {
+	if len(p.promptHistory) == 0 {
+		return
+	}
+	if p.historyIdx < 0 {
+		p.historyDraft = p.Prompt
+		p.historyIdx = len(p.promptHistory) - 1
+	} else if p.historyIdx > 0 {
+		p.historyIdx--
+	}
+	p.Prompt = p.promptHistory[p.historyIdx]
+	p.wantFocus = true
+	if p.W != nil {
+		p.W.changed()
+	}
+}
+
+func (p *AgentSessionPane) historyNext() {
+	if p.historyIdx < 0 {
+		return
+	}
+	if p.historyIdx < len(p.promptHistory)-1 {
+		p.historyIdx++
+		p.Prompt = p.promptHistory[p.historyIdx]
+	} else {
+		p.historyIdx = -1
+		p.Prompt = p.historyDraft
+	}
+	p.wantFocus = true
+	if p.W != nil {
+		p.W.changed()
+	}
+}
+
 func (p *AgentSessionPane) allSlashCommands(snap agentproto.Snapshot) []agentproto.SlashCommand {
 	cmds := []agentproto.SlashCommand{
 		{Name: "compact", Description: i18n.T("gotta.composer.cmd_compact")},
@@ -2307,10 +2785,12 @@ func (p *AgentSessionPane) allSlashCommands(snap agentproto.Snapshot) []agentpro
 		cmds = append(cmds, agentproto.SlashCommand{Name: "think", Description: i18n.T("gotta.composer.thinking")})
 	}
 	cmds = append(cmds,
-		agentproto.SlashCommand{Name: "yolo", Description: i18n.T("gotta.composer.cmd_yolo")},
 		agentproto.SlashCommand{Name: "swarm", Description: i18n.T("gotta.composer.cmd_swarm")},
 		agentproto.SlashCommand{Name: "cli", Description: i18n.T("gotta.composer.cmd_cli")},
 	)
+	if snap.SupportsApproval {
+		cmds = append(cmds, agentproto.SlashCommand{Name: "yolo", Description: i18n.T("gotta.composer.cmd_yolo")})
+	}
 	seen := map[string]bool{}
 	for _, c := range cmds {
 		seen[c.Name] = true
@@ -2336,14 +2816,6 @@ func (p *AgentSessionPane) submitOrRunCommand() {
 			}
 			return
 		}
-	}
-	if len(p.attachedFiles) > 0 && trimmed != "" {
-		var refs []string
-		for _, fp := range p.attachedFiles {
-			refs = append(refs, "@"+fp)
-		}
-		p.Prompt = strings.Join(refs, " ") + "\n" + p.Prompt
-		p.attachedFiles = nil
 	}
 	p.submitPrompt()
 }
@@ -2420,7 +2892,14 @@ func (p *AgentSessionPane) tryHostSlash(name string, args []string) bool {
 		return true
 	case "yolo":
 		if p.Sess != nil {
-			next := !p.Sess.Snapshot().Yolo
+			snap := p.Sess.Snapshot()
+			if !snap.SupportsApproval {
+				if p.W != nil {
+					p.W.say(i18n.T("gotta.composer.unsupported_opt", i18n.T("gotta.composer.perm_yolo")))
+				}
+				return true
+			}
+			next := !snap.Yolo
 			p.Sess.SetYolo(next)
 			if p.W != nil {
 				if next {
@@ -2577,23 +3056,472 @@ func (p *AgentSessionPane) tryHostSlash(name string, args []string) bool {
 	return false
 }
 
-func (p *AgentSessionPane) attachFile(f string) {
-	for _, cur := range p.attachedFiles {
-		if cur == f {
-			return
+type composerAttachment struct {
+	id         string
+	kind       string // "image" | "file"
+	name       string
+	mime       string
+	localPath  string
+	remotePath string
+	data       []byte
+	img        ui.ImageSource
+	uploading  bool
+	err        string
+}
+
+var (
+	agentClipRead     = defaultAgentClipRead
+	agentUploadRemote func(p *AgentSessionPane, remoteName string, data []byte) (string, error)
+)
+
+func defaultAgentClipRead(svc ui.Services) (files []string, png []byte) {
+	defer func() { _ = recover() }()
+	d := svc.ReadClipboardData(transfer.FileList, transfer.PNG)
+	if fs, err := d.Files(); err == nil && len(fs) > 0 {
+		return fs, nil
+	}
+	if b, err := d.Read(transfer.PNG); err == nil && len(b) > 0 {
+		return nil, b
+	}
+	if fs, err := mygo.Clipboard.ReadFiles(); err == nil && len(fs) > 0 {
+		return fs, nil
+	}
+	if d, err := mygo.Clipboard.Read(transfer.PNG); err == nil {
+		if b, rerr := d.Read(transfer.PNG); rerr == nil && len(b) > 0 {
+			return nil, b
 		}
 	}
-	p.attachedFiles = append(p.attachedFiles, f)
+	return nil, nil
+}
+
+func isImageFileExt(p string) string {
+	switch strings.ToLower(filepath.Ext(p)) {
+	case ".png":
+		return "image/png"
+	case ".jpg", ".jpeg":
+		return "image/jpeg"
+	case ".gif":
+		return "image/gif"
+	case ".webp":
+		return "image/webp"
+	case ".svg":
+		return "image/svg+xml"
+	case ".bmp":
+		return "image/bmp"
+	}
+	return ""
+}
+
+func (p *AgentSessionPane) renderAttachmentsStrip(c *ui.Context, u *ui.Theme) {
+	if len(p.attachments) == 0 {
+		ui.Box(c).Size(0, 0)
+		return
+	}
+	ui.Row(c).FillWidth().Padding(2, 0, 6, 0).Gap(8).Wrap().Children(func() {
+		for idx, att := range p.attachments {
+			idx, att := idx, att
+			if att.kind == "image" && att.img != nil {
+				cardBg := theme.InputBg(u)
+				bdCol := theme.CardBorder(u)
+				if att.err != "" {
+					bdCol = theme.StatusError(u).Alpha(0.75)
+				}
+				chip := ui.Row(c).Height(52).Padding(4, 6).Gap(8).Radius(8).
+					Background(cardBg).Border(1, bdCol).AlignItems(ui.Center)
+				chip.Children(func() {
+					thumb := ui.Box(c).Size(44, 44).Radius(6).Clip().Cursor(ui.CursorPointer).
+						Tooltip(i18n.T("gotta.chat.click_zoom"))
+					thumb.OnClick(func() {
+						p.openLightbox(agentproto.ImageBlock{
+							Alt:        att.name,
+							MIMEType:   att.mime,
+							Path:       att.localPath,
+							DataBase64: base64.StdEncoding.EncodeToString(att.data),
+						}, att.img)
+					}).Children(func() {
+						ui.Image(c, att.img).Size(44, 44).Radius(5)
+					})
+					ui.Column(c).Gap(2).MaxWidth(130).Children(func() {
+						lbl := att.name
+						if lbl == "" {
+							lbl = i18n.T("gotta.composer.pasted_image")
+						}
+						ui.Text(c, lbl).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(500).
+							TextColor(u.Text).SingleLine().Ellipsis("…")
+						if att.uploading {
+							ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+								ui.Spinner(c).Size(10, 10).TextColor(theme.StatusWorking(u))
+								ui.Text(c, "…").FontSize(fonts.Scale(fonts.SizeBadge - 2)).TextColor(u.TextMuted).SingleLine()
+							})
+						} else if att.err != "" {
+							ui.Text(c, att.err).FontSize(fonts.Scale(fonts.SizeBadge - 2)).
+								TextColor(theme.StatusError(u)).SingleLine().Ellipsis("…")
+						} else if att.remotePath != "" {
+							ui.Text(c, att.remotePath).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 2)).
+								TextColor(u.TextMuted).SingleLine().Ellipsis("…")
+						}
+					})
+					rm := ui.Row(c).Size(18, 18).Radius(9).Justify(ui.Center).AlignItems(ui.Center).
+						Cursor(ui.CursorPointer)
+					if rm.Hovered() {
+						rm = rm.Background(theme.PillHover(u))
+					}
+					rm.OnClick(func() {
+						if idx >= 0 && idx < len(p.attachments) && p.attachments[idx] == att {
+							p.attachments = append(p.attachments[:idx], p.attachments[idx+1:]...)
+							if p.W != nil {
+								p.W.changed()
+							}
+						}
+					}).Children(func() {
+						ui.Icon(c, icons.Close).Size(10, 10).TextColor(u.TextMuted)
+					})
+				})
+				continue
+			}
+
+			bdCol := theme.CardBorder(u)
+			if att.err != "" {
+				bdCol = theme.StatusError(u).Alpha(0.75)
+			}
+			fChip := ui.Row(c).Height(26).Padding(0, 8).Gap(6).Radius(6).
+				Background(u.Accent.Alpha(0.11)).Border(1, bdCol).AlignItems(ui.Center)
+			tip := att.localPath
+			if att.remotePath != "" {
+				tip = att.remotePath
+			}
+			if tip != "" {
+				fChip = fChip.Tooltip(tip)
+			}
+			fChip.Children(func() {
+				if att.uploading {
+					ui.Spinner(c).Size(11, 11).TextColor(theme.StatusWorking(u))
+				} else {
+					ui.Icon(c, icons.File).Size(11, 11).TextColor(u.Accent).Shrink(0)
+				}
+				lbl := att.name
+				if lbl == "" {
+					lbl = att.remotePath
+				}
+				ui.Text(c, "@"+lbl).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+					TextColor(u.Accent).MaxWidth(180).SingleLine().Ellipsis("…")
+				rm := ui.Row(c).Size(16, 16).Radius(8).Justify(ui.Center).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer)
+				if rm.Hovered() {
+					rm = rm.Background(theme.PillHover(u))
+				}
+				rm.OnClick(func() {
+					if idx >= 0 && idx < len(p.attachments) && p.attachments[idx] == att {
+						p.attachments = append(p.attachments[:idx], p.attachments[idx+1:]...)
+						if p.W != nil {
+							p.W.changed()
+						}
+					}
+				}).Children(func() {
+					ui.Icon(c, icons.Close).Size(10, 10).TextColor(u.TextMuted)
+				})
+			})
+		}
+	})
+}
+
+func (p *AgentSessionPane) handleComposerPaste(svc ui.Services) bool {
+	files, png := agentClipRead(svc)
+	if len(files) > 0 {
+		p.attachLocalFiles(files)
+		return true
+	}
+	if len(png) > 0 {
+		name := fmt.Sprintf("pasted-%d.png", time.Now().UnixMilli())
+		p.attachRawBytes(name, "image/png", png)
+		return true
+	}
+	return false
+}
+
+func (p *AgentSessionPane) hasAttachmentPath(path string) bool {
+	for _, a := range p.attachments {
+		if (a.localPath != "" && strings.EqualFold(a.localPath, path)) ||
+			(a.remotePath != "" && a.remotePath == path) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *AgentSessionPane) attachLocalFiles(paths []string) {
+	isSSH := strings.HasPrefix(p.TargetID, "ssh:")
+	isWSL := strings.HasPrefix(p.TargetID, "wsl:")
+	isRemote := isSSH || isWSL
+	added := false
+	for _, raw := range paths {
+		fp := strings.TrimSpace(raw)
+		if fp == "" {
+			continue
+		}
+		// Already an in-target POSIX path (e.g. preserved from DraftFiles across agent switch).
+		if isRemote && strings.HasPrefix(fp, "/") && !strings.HasPrefix(fp, "//") {
+			if p.hasAttachmentPath(fp) {
+				continue
+			}
+			mime := isImageFileExt(fp)
+			kind := "file"
+			if mime != "" {
+				kind = "image"
+			}
+			p.attachments = append(p.attachments, &composerAttachment{
+				id:         fmt.Sprintf("att-%d", time.Now().UnixNano()),
+				kind:       kind,
+				name:       pathpkg.Base(fp),
+				mime:       mime,
+				remotePath: fp,
+			})
+			added = true
+			continue
+		}
+
+		// Local path or relative file reference.
+		resolved := fp
+		if !filepath.IsAbs(resolved) && !strings.HasPrefix(resolved, "//") {
+			if cwd := resolveLocalAgentCwd(p.CWD()); cwd != "" {
+				resolved = filepath.Join(cwd, resolved)
+			}
+		}
+		if !strings.HasPrefix(resolved, "//") {
+			resolved = filepath.Clean(resolved)
+		}
+		if p.hasAttachmentPath(resolved) {
+			continue
+		}
+		mime := isImageFileExt(resolved)
+		kind := "file"
+		if mime != "" {
+			kind = "image"
+		}
+		base := filepath.Base(resolved)
+		att := &composerAttachment{
+			id:        fmt.Sprintf("att-%d", time.Now().UnixNano()),
+			kind:      kind,
+			name:      base,
+			mime:      mime,
+			localPath: resolved,
+		}
+		// If file is already inside WSL UNC mount of the active distro, map its remote POSIX path directly.
+		if isWSL && strings.HasPrefix(strings.ToLower(resolved), "//wsl.localhost/") {
+			rest := strings.TrimPrefix(resolved, "//wsl.localhost/")
+			if _, posixPart, ok := strings.Cut(rest, "/"); ok {
+				att.remotePath = "/" + posixPart
+			}
+		}
+
+		var fileBytes []byte
+		fi, statErr := os.Stat(resolved)
+		if statErr == nil && !fi.IsDir() && fi.Size() <= 16<<20 {
+			if b, err := os.ReadFile(resolved); err == nil {
+				fileBytes = b
+				if kind == "image" {
+					att.data = b
+					if src, derr := ui.DecodeImage(b); derr == nil {
+						att.img = src
+					}
+				}
+			}
+		}
+		if isRemote && att.remotePath == "" && statErr == nil && !fi.IsDir() {
+			att.uploading = true
+			p.attachments = append(p.attachments, att)
+			p.uploadAttachmentAsync(att, fileBytes)
+		} else {
+			p.attachments = append(p.attachments, att)
+		}
+		added = true
+	}
+	if added && p.W != nil {
+		p.W.changed()
+	}
+}
+
+func (p *AgentSessionPane) attachRawBytes(name, mime string, data []byte) {
+	if len(data) == 0 {
+		return
+	}
+	if name == "" {
+		name = fmt.Sprintf("pasted-%d.png", time.Now().UnixMilli())
+	}
+	if mime == "" {
+		mime = "image/png"
+	}
+	pasteDir := filepath.Join(os.TempDir(), "gotta-paste")
+	_ = os.MkdirAll(pasteDir, 0o755)
+	localTmp := filepath.Join(pasteDir, name)
+	_ = os.WriteFile(localTmp, data, 0o600)
+
+	var src ui.ImageSource
+	if decoded, err := ui.DecodeImage(data); err == nil {
+		src = decoded
+	}
+	att := &composerAttachment{
+		id:        fmt.Sprintf("att-%d", time.Now().UnixNano()),
+		kind:      "image",
+		name:      name,
+		mime:      mime,
+		localPath: localTmp,
+		data:      append([]byte(nil), data...),
+		img:       src,
+	}
+	if strings.HasPrefix(p.TargetID, "ssh:") || strings.HasPrefix(p.TargetID, "wsl:") {
+		att.uploading = true
+		p.attachments = append(p.attachments, att)
+		p.uploadAttachmentAsync(att, att.data)
+	} else {
+		p.attachments = append(p.attachments, att)
+	}
 	if p.W != nil {
 		p.W.changed()
 	}
+}
+
+func (p *AgentSessionPane) uploadAttachmentAsync(att *composerAttachment, data []byte) {
+	targetID := p.TargetID
+	w := p.W
+	safeName := filepath.Base(att.name)
+	if safeName == "" || safeName == "." {
+		safeName = "file"
+	}
+	remoteName := fmt.Sprintf("/tmp/gotta-paste/%d-%s", time.Now().UnixMilli(), safeName)
+	localSrc := att.localPath
+
+	finish := func(remotePath string, err error) {
+		update := func() {
+			att.uploading = false
+			if err != nil {
+				att.err = err.Error()
+				if w != nil {
+					w.say(i18n.T("gotta.composer.attach_failed", err.Error()))
+				}
+			} else {
+				att.remotePath = remotePath
+			}
+			if w != nil {
+				w.changed()
+			}
+		}
+		if w != nil {
+			w.post(update)
+		} else {
+			update()
+		}
+	}
+
+	go func() {
+		payload := data
+		if len(payload) == 0 && localSrc != "" {
+			b, err := os.ReadFile(localSrc)
+			if err != nil {
+				finish("", err)
+				return
+			}
+			payload = b
+		}
+		if agentUploadRemote != nil {
+			rp, err := agentUploadRemote(p, remoteName, payload)
+			finish(rp, err)
+			return
+		}
+		switch {
+		case strings.HasPrefix(targetID, "wsl:"):
+			distro := strings.TrimPrefix(targetID, "wsl:")
+			uncDir := "//wsl.localhost/" + distro + "/tmp/gotta-paste"
+			uncFile := "//wsl.localhost/" + distro + remoteName
+			if err := vfs.Posix.MkdirAll(uncDir); err != nil {
+				finish("", err)
+				return
+			}
+			if err := vfs.Posix.Write(uncFile, payload); err != nil {
+				finish("", err)
+				return
+			}
+			finish(remoteName, nil)
+		case strings.HasPrefix(targetID, "ssh:"):
+			if w == nil {
+				finish("", fmt.Errorf("workspace unavailable"))
+				return
+			}
+			host := strings.TrimPrefix(targetID, "ssh:")
+			sc, _ := w.pool().Acquire(host, "", nil)
+			dialCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			derr := sc.Dial(dialCtx, nil)
+			cancel()
+			if derr != nil {
+				finish("", derr)
+				return
+			}
+			_, _ = sc.Exec("mkdir -p /tmp/gotta-paste", 10*time.Second)
+			if err := sc.Write(remoteName, payload); err != nil {
+				finish("", err)
+				return
+			}
+			finish(remoteName, nil)
+		default:
+			finish(localSrc, nil)
+		}
+	}()
+}
+
+func (p *AgentSessionPane) collectSubmitAttachments() ([]agentproto.ImageBlock, []string, bool) {
+	var imgs []agentproto.ImageBlock
+	var refs []string
+	for _, att := range p.attachments {
+		if att.uploading {
+			return nil, nil, true
+		}
+		if att.err != "" {
+			continue
+		}
+		effectivePath := att.localPath
+		if att.remotePath != "" {
+			effectivePath = att.remotePath
+		}
+		if att.kind == "image" && (len(att.data) > 0 || effectivePath != "") {
+			b64 := ""
+			if len(att.data) > 0 {
+				b64 = base64.StdEncoding.EncodeToString(att.data)
+			}
+			imgs = append(imgs, agentproto.ImageBlock{
+				Alt:        att.name,
+				MIMEType:   att.mime,
+				Path:       effectivePath,
+				DataBase64: b64,
+			})
+			continue
+		}
+		if effectivePath != "" {
+			refs = append(refs, "@"+effectivePath)
+		}
+	}
+	return imgs, refs, false
+}
+
+func (p *AgentSessionPane) attachmentPaths() []string {
+	var out []string
+	for _, att := range p.attachments {
+		if att.remotePath != "" {
+			out = append(out, att.remotePath)
+		} else if att.localPath != "" {
+			out = append(out, att.localPath)
+		}
+	}
+	return out
 }
 
 func (p *AgentSessionPane) pickAttachFile() {
 	if p.W == nil {
 		return
 	}
-	def := resolveLocalAgentCwd(p.CWD())
+	def := ""
+	if p.TargetID == "" || p.TargetID == "local" {
+		def = resolveLocalAgentCwd(p.CWD())
+	}
 	go func() {
 		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
 			Parent:      p.W.Win,
@@ -2601,7 +3529,7 @@ func (p *AgentSessionPane) pickAttachFile() {
 			DefaultPath: def,
 		})
 		if err == nil && len(paths) > 0 {
-			p.W.post(func() { p.attachFile(paths[0]) })
+			p.W.post(func() { p.attachLocalFiles(paths) })
 		}
 	}()
 }
@@ -2888,7 +3816,7 @@ func (p *AgentSessionPane) switchAgent(agentID, binPath, targetModel string) {
 		HandoffContext: handoff,
 		HandoffNotice:  notice,
 		DraftPrompt:    p.Prompt,
-		DraftFiles:     append([]string(nil), p.attachedFiles...),
+		DraftFiles:     p.attachmentPaths(),
 		Placement:      "replace",
 		ReplaceTab:     repTab,
 		ReplaceNode:    repNode,
@@ -3257,7 +4185,22 @@ func (w *Workspace) OpenAgentDemo() {
 			{
 				ID:         "tc-1",
 				Kind:       agentproto.EntryToolCall,
-				Timestamp:  time.Now().Add(-30 * time.Second),
+				Timestamp:  time.Now().Add(-36 * time.Second),
+				ToolName:   "bash",
+				ToolKind:   "execute",
+				ToolStatus: "completed",
+				ToolDetail: "go test ./internal/agentproto -run TestTransport",
+			},
+			{
+				ID:        "th-2",
+				Kind:      agentproto.EntryThought,
+				Timestamp: time.Now().Add(-32 * time.Second),
+				Text:      "Checking transport_windows.go lines 1-64 to confirm CreateNoWindow flags match ConPTY expectations.",
+			},
+			{
+				ID:         "tc-2",
+				Kind:       agentproto.EntryToolCall,
+				Timestamp:  time.Now().Add(-28 * time.Second),
 				ToolName:   "read_file",
 				ToolKind:   "read",
 				ToolStatus: "completed",
@@ -3406,6 +4349,39 @@ func (p *AgentSessionPane) OpenLightboxForScene() {
 func (p *AgentSessionPane) SetPromptForScene(s string) {
 	p.Prompt = s
 	p.wantFocus = true
+	if p.W != nil {
+		p.W.changed()
+	}
+}
+
+// ExpandWorkCycleForScene expands the first completed work cycle in the timeline (scenes/tests).
+func (p *AgentSessionPane) ExpandWorkCycleForScene() {
+	if p.Sess == nil {
+		return
+	}
+	for _, it := range groupTimelineItems(p.Sess.Snapshot().Entries, p.Sess.Snapshot().State) {
+		if it.cycle != nil {
+			p.cycleOpen[it.cycle.id] = true
+			for _, sg := range it.cycle.subGroups {
+				p.subGroupOpen[sg.id] = true
+			}
+			break
+		}
+	}
+	p.stickyBottom = false
+	p.scroll.Y = 0
+	if p.W != nil {
+		p.W.changed()
+	}
+}
+
+// OpenAttachDemoForScene populates the composer attachment strip with a sample pasted image
+// and a @file reference chip for screenshot inspection.
+func (p *AgentSessionPane) OpenAttachDemoForScene() {
+	const tinyPNGSVG = `<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96"><rect width="96" height="96" rx="14" fill="#1E293B"/><circle cx="48" cy="40" r="16" fill="#4D9BF5"/><rect x="20" y="64" width="56" height="12" rx="6" fill="#34D399"/></svg>`
+	p.attachments = nil
+	p.attachRawBytes("pasted-preview.svg", "image/svg+xml", []byte(tinyPNGSVG))
+	p.attachLocalFiles([]string{"internal/agentproto/driver_acp.go"})
 	if p.W != nil {
 		p.W.changed()
 	}

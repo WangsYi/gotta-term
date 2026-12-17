@@ -1,10 +1,16 @@
 package workspace
 
 import (
+	"bytes"
+	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -319,5 +325,301 @@ func TestChatMarkdownLinksFileRefsAndImageLightbox(t *testing.T) {
 	tt.Frame()
 	if pane.lightboxImg != nil {
 		t.Fatalf("expected Escape to close image lightbox overlay")
+	}
+}
+
+func TestMultiLevelWorkCycleFolding(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	defer w.CloseSources()
+
+	now := time.Now()
+	sess := agentproto.NewDemoSession(agentproto.Snapshot{
+		AgentID:  "pi",
+		Protocol: "pi-rpc",
+		TargetID: "local",
+		Cwd:      `D:\repo`,
+		State:    agentproto.StateWorking,
+		Activity: "__thinking__",
+		Entries: []agentproto.Entry{
+			{ID: "u-1", Kind: agentproto.EntryUser, Timestamp: now.Add(-50 * time.Second), Text: "First task"},
+			{ID: "th-1", Kind: agentproto.EntryThought, Timestamp: now.Add(-45 * time.Second), Text: "Done step reasoning."},
+			{ID: "tc-1", Kind: agentproto.EntryToolCall, Timestamp: now.Add(-40 * time.Second), ToolName: "bash", ToolStatus: "completed", ToolDetail: "echo step1"},
+			{ID: "a-1", Kind: agentproto.EntryAssistant, Timestamp: now.Add(-30 * time.Second), Text: "Completed first task."},
+			{ID: "u-2", Kind: agentproto.EntryUser, Timestamp: now.Add(-20 * time.Second), Text: "Second task"},
+			{ID: "th-2", Kind: agentproto.EntryThought, Timestamp: now.Add(-12 * time.Second), Text: "Active reasoning text"},
+			{ID: "tc-2", Kind: agentproto.EntryToolCall, Timestamp: now.Add(-8 * time.Second), ToolName: "bash", ToolStatus: "running", ToolDetail: "go test ./..."},
+			{ID: "th-3", Kind: agentproto.EntryThought, Timestamp: now.Add(-2 * time.Second), Text: "Follow-up reasoning"},
+		},
+	})
+	pane := NewAgentSessionPane(w, sess, LaunchAgentRequest{TargetID: "local", AgentID: "pi", Cwd: `D:\repo`})
+	w.pushTabIn(pane, "Pi", w.curSpaceKey())
+
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
+	tt.Frame()
+
+	// Completed cycle defaults collapsed ("echo step1" hidden), active trailing cycle defaults expanded ("go test ./..." visible).
+	if tt.HasText("echo step1") {
+		t.Fatalf("completed cycle steps should start collapsed: %v", tt.Texts())
+	}
+	if !tt.HasText("go test ./...") {
+		t.Fatalf("active trailing cycle should start expanded: %v", tt.Texts())
+	}
+	if !tt.HasText(i18n.T("gotta.proto.thinking_active")) {
+		t.Fatalf("expected mapped live thinking activity in UI: %v", tt.Texts())
+	}
+
+	// Level 2 toggle on active cycle hides nested steps while keeping Level 1 open.
+	if !pane.cycleOpen["cyc-th-2"] && !pane.cycleOpen["cyc-u-2"] {
+		// cyc-th-2 isn't stored in map yet (defaults true); subGroup "cyc-th-2:g0" defaults true.
+	}
+	if err := tt.Click(i18n.T("gotta.proto.steps_count", 3)); err != nil {
+		t.Fatalf("click level-2 sub-group failed: %v", err)
+	}
+	tt.Frame()
+	if tt.HasText("Follow-up reasoning") || tt.HasText("Active reasoning text") {
+		t.Fatalf("collapsing Level 2 sub-group should hide nested steps: %v", tt.Texts())
+	}
+
+	// Re-open Level 2 sub-group and verify Level 3 detail toggle on th-3.
+	if err := tt.Click(i18n.T("gotta.proto.steps_count", 3)); err != nil {
+		t.Fatalf("re-expand level-2 sub-group failed: %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click("Follow-up reasoning"); err != nil {
+		t.Fatalf("click Level 3 nested reasoning preview failed: %v", err)
+	}
+	tt.Frame()
+	if !pane.expanded["th-3"] {
+		t.Fatalf("expected Level 3 reasoning th-3 to expand on click")
+	}
+}
+
+func TestComposerPromptHistoryUpDown(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	defer w.CloseSources()
+
+	sess := agentproto.NewDemoSession(agentproto.Snapshot{
+		AgentID:  "pi",
+		Protocol: "pi-rpc",
+		State:    agentproto.StateIdle,
+	})
+	pane := NewAgentSessionPane(w, sess, LaunchAgentRequest{TargetID: "local", AgentID: "pi", Cwd: `D:\repo`})
+	w.pushTabIn(pane, "Pi", w.curSpaceKey())
+
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
+	tt.Frame()
+
+	pane.Prompt = "first prompt"
+	pane.submitOrRunCommand()
+	pane.Prompt = "second prompt"
+	pane.submitOrRunCommand()
+	pane.Prompt = "wip draft"
+	tt.Frame()
+
+	tt.Key(0, ui.KeyUp)
+	tt.Frame()
+	if pane.Prompt != "second prompt" {
+		t.Fatalf("1st KeyUp prompt = %q, want 'second prompt'", pane.Prompt)
+	}
+	tt.Key(0, ui.KeyUp)
+	tt.Frame()
+	if pane.Prompt != "first prompt" {
+		t.Fatalf("2nd KeyUp prompt = %q, want 'first prompt'", pane.Prompt)
+	}
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	if pane.Prompt != "second prompt" {
+		t.Fatalf("1st KeyDown prompt = %q, want 'second prompt'", pane.Prompt)
+	}
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	if pane.Prompt != "wip draft" {
+		t.Fatalf("2nd KeyDown prompt = %q, want restored draft 'wip draft'", pane.Prompt)
+	}
+
+	// Open slash popup -> Up/Down must control popup index instead of overwriting "/".
+	pane.Prompt = "/"
+	tt.Frame()
+	prevIdx := pane.slashIdx
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	if pane.Prompt != "/" || pane.slashIdx == prevIdx {
+		t.Fatalf("expected KeyDown with open slash popup to move slashIdx (%d->%d) without changing Prompt %q", prevIdx, pane.slashIdx, pane.Prompt)
+	}
+}
+
+func TestComposerStatusStripNoDuplicateContextAndApprovalGating(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	defer w.CloseSources()
+
+	// 1. ACP demo: "18%" appears ONCE in composer (not duplicated in bottom status strip),
+	// and Ask toggle is present because SupportsApproval=true & ACP modes are non-permission modes.
+	w.OpenAgentDemo()
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
+	tt.Frame()
+
+	pctCount := 0
+	for _, txt := range tt.Texts() {
+		if txt == "18%" || strings.Contains(txt, "18%") {
+			pctCount++
+		}
+	}
+	if pctCount != 1 {
+		t.Fatalf("expected context percentage '18%%' exactly once in UI, found %d times in %v", pctCount, tt.Texts())
+	}
+	if !tt.HasText(i18n.T("gotta.composer.ask_short")) {
+		t.Fatalf("expected Ask permission pill on ACP pane")
+	}
+
+	// 2. Pi pane: SupportsApproval=false -> Ask/YOLO pill must NOT appear, /yolo prints unsupported notice.
+	piSess := agentproto.NewDemoSession(agentproto.Snapshot{
+		AgentID:          "pi",
+		Protocol:         "pi-rpc",
+		State:            agentproto.StateIdle,
+		Mode:             "followUp",
+		AvailableModes:   []agentproto.ModeOption{{ID: "followUp", Name: "Follow-up"}},
+		SupportsApproval: false,
+	})
+	piPane := NewAgentSessionPane(w, piSess, LaunchAgentRequest{TargetID: "local", AgentID: "pi", Cwd: `D:\repo`})
+	w.pushTabIn(piPane, "Pi", w.curSpaceKey())
+	tt.Frame()
+
+	if tt.HasText(i18n.T("gotta.composer.ask_short")) || tt.HasText(i18n.T("gotta.composer.yolo_short")) {
+		t.Fatalf("Pi pane must not render Ask/YOLO permission toggle: %v", tt.Texts())
+	}
+	piPane.Prompt = "/yolo"
+	piPane.submitOrRunCommand()
+	if piPane.Sess.Snapshot().Yolo {
+		t.Fatalf("/yolo should be rejected on Pi where SupportsApproval=false")
+	}
+
+	// 3. Codex pane: SupportsApproval=true + permission AvailableModes -> unified permission+mode pill, NO duplicate Ask pill.
+	cxSess := agentproto.NewDemoSession(agentproto.Snapshot{
+		AgentID:          "codex",
+		Protocol:         "codex-rpc",
+		State:            agentproto.StateIdle,
+		Mode:             "default",
+		SupportsApproval: true,
+		AvailableModes: []agentproto.ModeOption{
+			{ID: "default", Name: "Default"},
+			{ID: "full-auto", Name: "Full Auto"},
+			{ID: "yolo", Name: "YOLO"},
+		},
+	})
+	cxPane := NewAgentSessionPane(w, cxSess, LaunchAgentRequest{TargetID: "local", AgentID: "codex", Cwd: `D:\repo`})
+	w.pushTabIn(cxPane, "Codex", w.curSpaceKey())
+	tt.Frame()
+
+	if tt.HasText(i18n.T("gotta.composer.ask_short")) {
+		t.Fatalf("Codex pane should unify permission+mode instead of showing duplicate Ask pill: %v", tt.Texts())
+	}
+	if !tt.HasText("Default") {
+		t.Fatalf("expected Codex unified permission/mode pill 'Default': %v", tt.Texts())
+	}
+}
+
+func TestComposerPasteImageAndFileAttachmentsLocalAndRemote(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	defer w.CloseSources()
+
+	var pngBuf bytes.Buffer
+	im := image.NewRGBA(image.Rect(0, 0, 4, 4))
+	im.Set(0, 0, color.RGBA{R: 0x4d, G: 0x9b, B: 0xf5, A: 0xff})
+	if err := png.Encode(&pngBuf, im); err != nil {
+		t.Fatal(err)
+	}
+	samplePNG := pngBuf.Bytes()
+
+	dir := t.TempDir()
+	localTxt := filepath.Join(dir, "notes.txt")
+	if err := os.WriteFile(localTxt, []byte("hello"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	origClip := agentClipRead
+	origUpload := agentUploadRemote
+	defer func() {
+		agentClipRead = origClip
+		agentUploadRemote = origUpload
+	}()
+
+	// 1. Test SSH remote paste of clipboard PNG -> async upload -> preview chip -> upload wait guard -> ready -> lightbox click
+	uploadedCh := make(chan string, 1)
+	releaseUpload := make(chan struct{})
+	agentUploadRemote = func(p *AgentSessionPane, remoteName string, data []byte) (string, error) {
+		<-releaseUpload
+		uploadedCh <- remoteName
+		return remoteName, nil
+	}
+	agentClipRead = func(ui.Services) ([]string, []byte) {
+		return nil, samplePNG
+	}
+
+	sshSess := agentproto.NewDemoSession(agentproto.Snapshot{
+		AgentID:  "opencode",
+		Protocol: "acp",
+		TargetID: "ssh:dgx-head",
+		Cwd:      "/home/wangs/proj",
+		State:    agentproto.StateIdle,
+	})
+	pane := NewAgentSessionPane(w, sshSess, LaunchAgentRequest{TargetID: "ssh:dgx-head", AgentID: "opencode", Cwd: "/home/wangs/proj"})
+	w.pushTabIn(pane, "Remote OC", w.curSpaceKey())
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
+	tt.Frame()
+
+	if !pane.handleComposerPaste(ui.Services{}) {
+		t.Fatalf("expected handleComposerPaste to handle PNG image")
+	}
+	// While upload is in flight, submit must block with uploading notice instead of dropping image.
+	pane.Prompt = "analyze"
+	pane.submitPrompt()
+	if len(pane.attachments) != 1 || pane.Prompt != "analyze" {
+		t.Fatalf("expected submit to wait while attachment is still uploading")
+	}
+	close(releaseUpload)
+	upPath := <-uploadedCh
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && pane.attachments[0].uploading {
+		tt.Frame()
+		time.Sleep(10 * time.Millisecond)
+	}
+	if pane.attachments[0].uploading || pane.attachments[0].remotePath != upPath {
+		t.Fatalf("expected uploaded remotePath %q, got %+v", upPath, pane.attachments[0])
+	}
+	if pane.attachments[0].img == nil {
+		t.Fatalf("expected pasted PNG bytes to decode into thumbnail ui.ImageSource")
+	}
+
+	// Paste a local file onto the remote pane too.
+	agentClipRead = func(ui.Services) ([]string, []byte) {
+		return []string{localTxt}, nil
+	}
+	agentUploadRemote = func(p *AgentSessionPane, remoteName string, data []byte) (string, error) {
+		return fmt.Sprintf("/tmp/gotta-paste/%s", filepath.Base(remoteName)), nil
+	}
+	if !pane.handleComposerPaste(ui.Services{}) {
+		t.Fatalf("expected handleComposerPaste to handle copied file list")
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && pane.attachments[1].uploading {
+		tt.Frame()
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.HasPrefix(pane.attachments[1].remotePath, "/tmp/gotta-paste/") {
+		t.Fatalf("expected remote uploaded file path, got %q", pane.attachments[1].remotePath)
+	}
+
+	tt.Frame()
+	if !tt.HasText("@notes.txt") {
+		t.Fatalf("expected remote file attachment chip '@notes.txt': %v", tt.Texts())
+	}
+
+	imgs, refs, waiting := pane.collectSubmitAttachments()
+	if waiting || len(imgs) != 1 || len(refs) != 1 || !strings.Contains(refs[0], "/tmp/gotta-paste/") {
+		t.Fatalf("unexpected collectSubmitAttachments result: imgs=%d refs=%v waiting=%v", len(imgs), refs, waiting)
 	}
 }

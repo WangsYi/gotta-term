@@ -745,6 +745,20 @@ var messages = map[string][2]string{
 	"gotta.chat.click_zoom":                {"Click to zoom", "点击放大查看"},
 	"gotta.chat.zoom_fit":                  {"Fit", "适应窗口"},
 	"gotta.chat.open_external":             {"Open externally", "在外部打开"},
+	"gotta.proto.thinking_active":          {"Thinking…", "正在思考…"},
+	"gotta.proto.responding_active":        {"Responding…", "正在回复…"},
+	"gotta.proto.worked_for":               {"Worked for {0}", "工作了 {0}"},
+	"gotta.proto.working_for":              {"Working {0}", "正在工作 {0}"},
+	"gotta.proto.reasoning":                {"Reasoning", "推理"},
+	"gotta.proto.steps_count":              {"{0} steps", "{0} 步"},
+	"gotta.composer.perm_ask":              {"Ask", "确认"},
+	"gotta.composer.perm_yolo":             {"YOLO", "免确认"},
+	"gotta.composer.perm_auto":             {"Auto Edit", "自动编辑"},
+	"gotta.composer.perm_plan":             {"Plan", "只读规划"},
+	"gotta.composer.pick_file_remote":      {"Upload local file / image…", "上传本地文件 / 图片…"},
+	"gotta.composer.uploading_wait":        {"Please wait for attachment upload to finish…", "附件仍在上传中，请稍候…"},
+	"gotta.composer.attach_failed":         {"Attachment upload failed: {0}", "附件上传失败: {0}"},
+	"gotta.composer.pasted_image":          {"Image attached", "已粘贴图片"},
 
 	// Gotta's own UI strings (authored; everything above the fold is
 	// the app's message table).

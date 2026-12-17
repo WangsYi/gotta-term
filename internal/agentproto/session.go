@@ -48,12 +48,13 @@ func NewSessionWithTransport(ctx context.Context, tr Transport, opts SessionOpts
 		snap: Snapshot{
 			AgentID:       opts.Agent.ID,
 			AgentName:     opts.Agent.Name,
-			Protocol:      drv.Name(),
-			TargetID:      opts.TargetID,
-			Cwd:           opts.Cwd,
-			State:         StateStarting,
-			Yolo:          opts.Yolo,
-			ThinkingLevel: opts.ThinkingLevel,
+			Protocol:         drv.Name(),
+			TargetID:         opts.TargetID,
+			Cwd:              opts.Cwd,
+			State:            StateStarting,
+			Yolo:             opts.Yolo,
+			SupportsApproval: drv.Name() != "Pi RPC",
+			ThinkingLevel:    opts.ThinkingLevel,
 			Usage:         Usage{Model: opts.Model},
 			StartedAt:     time.Now(),
 		},
@@ -95,6 +96,9 @@ func NewSessionWithTransport(ctx context.Context, tr Transport, opts SessionOpts
 // NewDemoSession creates a purely in-memory populated Session for GUI testing
 // and screenshot verification without spawning an external process.
 func NewDemoSession(snap Snapshot) *Session {
+	if !snap.SupportsApproval && snap.Protocol != "" && snap.Protocol != "pi-rpc" && snap.Protocol != "Pi RPC" {
+		snap.SupportsApproval = true
+	}
 	return &Session{
 		snap:    snap,
 		toolIdx: map[string]int{},
@@ -130,8 +134,15 @@ func (s *Session) Snapshot() Snapshot {
 
 // SendPrompt appends a user message and dispatches the turn to the protocol driver.
 func (s *Session) SendPrompt(ctx context.Context, text string) error {
+	return s.SendPromptWithAttachments(ctx, text, nil)
+}
+
+// SendPromptWithAttachments appends a user message (plus optional image blocks)
+// and dispatches it over MultimodalDriver when supported, else falling back to
+// referencing attached image file paths in text.
+func (s *Session) SendPromptWithAttachments(ctx context.Context, text string, images []ImageBlock) error {
 	text = strings.TrimSpace(text)
-	if text == "" {
+	if text == "" && len(images) == 0 {
 		return nil
 	}
 	s.mu.Lock()
@@ -140,13 +151,18 @@ func (s *Session) SendPrompt(ctx context.Context, text string) error {
 		return fmt.Errorf("agentproto: session closed")
 	}
 	s.seq++
-	s.snap.Entries = append(s.snap.Entries, Entry{
+	ent := Entry{
 		ID:        fmt.Sprintf("u-%d", s.seq),
 		Kind:      EntryUser,
 		Timestamp: time.Now(),
 		Text:      text,
-	})
+	}
+	if len(images) > 0 {
+		ent.Images = append([]ImageBlock(nil), images...)
+	}
+	s.snap.Entries = append(s.snap.Entries, ent)
 	s.snap.State = StateWorking
+	s.snap.Activity = ""
 	s.snap.TurnStartedAt = time.Now()
 	s.snap.Err = ""
 	drv := s.driver
@@ -161,19 +177,26 @@ func (s *Session) SendPrompt(ctx context.Context, text string) error {
 		s.recordedHistory = true
 	}
 	wireText := text
+	if wireText == "" && len(images) > 0 {
+		wireText = "Analyze the attached image."
+	}
 	if s.pendingHandoff != "" {
-		wireText = s.pendingHandoff + "\n\n---\nUser's next message (continue directly from the conversation above):\n" + text
+		wireText = s.pendingHandoff + "\n\n---\nUser's next message (continue directly from the conversation above):\n" + wireText
 		s.pendingHandoff = ""
 	}
 	s.mu.Unlock()
 	if sid != "" && shouldRecord {
+		titleSrc := text
+		if titleSrc == "" && len(images) > 0 {
+			titleSrc = "[Image] " + images[0].Alt
+		}
 		DefaultHistory().Record(SavedSession{
 			AgentID:      agID,
 			SessionID:    sid,
 			SessionFile:  sfile,
 			TargetID:     tgt,
 			Cwd:          cwd,
-			Title:        extractTextPreview(text, 64),
+			Title:        extractTextPreview(titleSrc, 64),
 			Model:        mdl,
 			MessageCount: 1,
 			Source:       "gotta",
@@ -182,6 +205,20 @@ func (s *Session) SendPrompt(ctx context.Context, text string) error {
 	s.notifyChange()
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if len(images) > 0 {
+		if md, ok := drv.(MultimodalDriver); ok {
+			return md.SendPromptWithImages(ctx, wireText, images)
+		}
+		var refs []string
+		for _, ib := range images {
+			if p := strings.TrimSpace(ib.Path); p != "" {
+				refs = append(refs, "@"+p)
+			}
+		}
+		if len(refs) > 0 {
+			wireText = strings.Join(refs, " ") + "\n" + wireText
+		}
 	}
 	return drv.SendPrompt(ctx, wireText)
 }
@@ -678,13 +715,26 @@ func (s *Session) applyEvent(ev Event) {
 		if s.snap.State != StateExited {
 			s.snap.State = ev.State
 		}
+		if ev.SupportsApproval != nil {
+			s.snap.SupportsApproval = *ev.SupportsApproval
+		}
+	case "approval_cap":
+		if ev.SupportsApproval != nil {
+			s.snap.SupportsApproval = *ev.SupportsApproval
+		}
 	case "activity":
 		s.snap.Activity = ev.Text
 	case "text_delta":
 		s.snap.State = StateWorking
+		if s.runningToolNameLocked() == "" {
+			s.snap.Activity = "__responding__"
+		}
 		s.appendTextDeltaLocked(EntryAssistant, ev.Text)
 	case "thought_delta":
 		s.snap.State = StateWorking
+		if s.runningToolNameLocked() == "" {
+			s.snap.Activity = "__thinking__"
+		}
 		s.appendTextDeltaLocked(EntryThought, ev.Text)
 	case "tool_start":
 		s.snap.State = StateWorking
@@ -692,8 +742,14 @@ func (s *Session) applyEvent(ev Event) {
 			s.snap.Activity = ev.ToolName
 		}
 		s.upsertToolLocked(ev)
-	case "tool_update", "tool_end":
+	case "tool_update":
 		s.upsertToolLocked(ev)
+	case "tool_end":
+		if ev.ToolStatus == "" {
+			ev.ToolStatus = "completed"
+		}
+		s.upsertToolLocked(ev)
+		s.snap.Activity = s.runningToolNameLocked()
 	case "plan":
 		if len(ev.PlanSteps) > 0 {
 			s.seq++
@@ -721,6 +777,15 @@ func (s *Session) applyEvent(ev Event) {
 		cp := ent
 		s.snap.PendingApproval = &cp
 	case "turn_done":
+		for i := len(s.snap.Entries) - 1; i >= 0; i-- {
+			e := &s.snap.Entries[i]
+			if e.Kind == EntryUser {
+				break
+			}
+			if e.Kind == EntryToolCall && e.ToolStatus == "running" {
+				e.ToolStatus = "completed"
+			}
+		}
 		if s.snap.State != StateExited {
 			s.snap.State = StateDone
 		}
@@ -760,6 +825,22 @@ func (s *Session) applyEvent(ev Event) {
 			fn()
 		}
 	}
+}
+
+func (s *Session) runningToolNameLocked() string {
+	for i := len(s.snap.Entries) - 1; i >= 0; i-- {
+		e := s.snap.Entries[i]
+		if e.Kind == EntryUser {
+			break
+		}
+		if e.Kind == EntryToolCall && e.ToolStatus == "running" {
+			if name := strings.TrimSpace(e.ToolName); name != "" {
+				return name
+			}
+			return "tool"
+		}
+	}
+	return ""
 }
 
 func (s *Session) appendTextDeltaLocked(kind EntryKind, delta string) {

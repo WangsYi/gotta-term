@@ -220,6 +220,18 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 				ap.SetPromptForScene(strings.TrimPrefix(a, "agent-prompt:"))
 			}
 		}
+	case a == "agent-expand-cycle":
+		if tb := ws.ActiveTab(); tb != nil && tb.Focused != nil {
+			if ap, ok := tb.Focused.Leaf.(*workspace.AgentSessionPane); ok {
+				ap.ExpandWorkCycleForScene()
+			}
+		}
+	case a == "agent-attach-demo":
+		if tb := ws.ActiveTab(); tb != nil && tb.Focused != nil {
+			if ap, ok := tb.Focused.Leaf.(*workspace.AgentSessionPane); ok {
+				ap.OpenAttachDemoForScene()
+			}
+		}
 	case a == "swarm-demo":
 		ws.OpenSwarmDemo()
 	case a == "mcp-hub":
