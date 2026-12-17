@@ -690,30 +690,41 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 			})
 			ui.Box(c).Width(2).Shrink(0)
 
-			if at != nil && at.Focused != nil && !isUtilityLeaf(at.Focused.Leaf) {
-				splitR := ui.Row(c).Size(28, 28).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
-					Cursor(ui.CursorPointer).Tooltip(i18n.T("terminal.menu.split_pane_right")).Label(i18n.T("terminal.menu.split_pane_right"))
+			canSplit := at != nil && at.Focused != nil && !isUtilityLeaf(at.Focused.Leaf)
+			splitR := ui.Row(c).Size(28, 28).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+				Tooltip(i18n.T("terminal.menu.split_pane_right")).Label(i18n.T("terminal.menu.split_pane_right"))
+			if canSplit {
+				splitR = splitR.Cursor(ui.CursorPointer)
 				if splitR.Hovered() {
 					splitR = splitR.Background(theme.PillHover(u))
 				}
 				splitR.OnClick(func() {
 					_ = at.Split(w, DirH, true)
-				}).Children(func() {
-					ui.Icon(c, icons.PanelRight).Size(13, 13).TextColor(u.TextMuted)
 				})
+			} else {
+				splitR = splitR.Opacity(0.30)
+			}
+			splitR.Children(func() {
+				ui.Icon(c, icons.PanelRight).Size(13, 13).TextColor(u.TextMuted)
+			})
 
-				splitD := ui.Row(c).Size(28, 28).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
-					Cursor(ui.CursorPointer).Tooltip(i18n.T("terminal.menu.split_pane_down")).Label(i18n.T("terminal.menu.split_pane_down"))
+			splitD := ui.Row(c).Size(28, 28).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+				Tooltip(i18n.T("terminal.menu.split_pane_down")).Label(i18n.T("terminal.menu.split_pane_down"))
+			if canSplit {
+				splitD = splitD.Cursor(ui.CursorPointer)
 				if splitD.Hovered() {
 					splitD = splitD.Background(theme.PillHover(u))
 				}
 				splitD.OnClick(func() {
 					_ = at.Split(w, DirV, true)
-				}).Children(func() {
-					ui.Icon(c, icons.PanelBottom).Size(13, 13).TextColor(u.TextMuted)
 				})
-				ui.Box(c).Width(4).Shrink(0)
+			} else {
+				splitD = splitD.Opacity(0.30)
 			}
+			splitD.Children(func() {
+				ui.Icon(c, icons.PanelBottom).Size(13, 13).TextColor(u.TextMuted)
+			})
+			ui.Box(c).Width(4).Shrink(0)
 
 			w.rightDrawerToggleButton(c, u)
 			ui.Box(c).Width(2).Shrink(0)
@@ -927,8 +938,12 @@ func (w *Workspace) topTabPill(c *ui.Context, th *theme.Theme, i int, width floa
 
 	if active {
 		el = el.Background(theme.PillActive(t)).Border(1, theme.CardBorder(t))
-	} else if hov {
-		el = el.Background(theme.PillHover(t))
+	} else {
+		bg := ui.Transparent
+		if hov {
+			bg = theme.PillHover(t)
+		}
+		el = el.Background(bg).Border(1, ui.Transparent)
 	}
 	el.Drag(i)
 	if _, over := ui.DragOver[int](el); over {
@@ -1099,8 +1114,12 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 	})
 	if active {
 		el = el.Background(theme.PillActive(t)).Border(1, theme.CardBorder(t))
-	} else if hov {
-		el = el.Background(theme.PillHover(t))
+	} else {
+		bg := ui.Transparent
+		if hov {
+			bg = theme.PillHover(t)
+		}
+		el = el.Background(bg).Border(1, ui.Transparent)
 	}
 	el.Drag(i)
 	if _, over := ui.DragOver[int](el); over {

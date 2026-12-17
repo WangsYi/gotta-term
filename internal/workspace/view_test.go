@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -305,6 +306,58 @@ func TestFocusedPaneGetsKeys(t *testing.T) {
 	for _, b := range right.Sess.Blocks() {
 		if b.Command == "echo left-only" {
 			t.Fatal("unfocused pane received the command")
+		}
+	}
+}
+
+func TestTopBarTabPositionsStayFixedAcrossTabSwitch(t *testing.T) {
+	testStore(t)
+	factory, _ := fakeFactory()
+	w := &Workspace{NewPane: factory, Active: -1}
+	defer w.CloseSources()
+	for _, dir := range []string{`d:\alpha`, `d:\beta`, `d:\gamma`} {
+		if err := w.AddTab(dir); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w.OpenNewSession("local", "")
+	if len(w.Tabs) != 4 {
+		t.Fatalf("tabs = %d, want 4", len(w.Tabs))
+	}
+
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 800)
+
+	// Measure top-bar tab rects (with explorer collapsed so navProjects doesn't
+	// overwrite tab.stripBounds) first on a terminal tab, then on NewSessionPane.
+	w.explorerOpen = false
+	w.Activate(2)
+	tt.Frame()
+	tt.Advance(400 * time.Millisecond)
+	for _, tb := range w.Tabs {
+		tb.stripBounds = ui.Rect{}
+	}
+	tt.Frame()
+
+	before := make([]ui.Rect, len(w.Tabs))
+	for i, tb := range w.Tabs {
+		before[i] = tb.stripBounds
+		if before[i].W <= 0 {
+			t.Fatalf("tab %d before bounds invalid: %+v", i, before[i])
+		}
+	}
+
+	w.Activate(3) // utility NewSessionPane tab
+	tt.Frame()
+	tt.Advance(400 * time.Millisecond)
+	for _, tb := range w.Tabs {
+		tb.stripBounds = ui.Rect{}
+	}
+	tt.Frame()
+
+	for i, tb := range w.Tabs {
+		after := tb.stripBounds
+		if math.Abs(float64(after.X-before[i].X)) >= 0.5 || math.Abs(float64(after.W-before[i].W)) >= 0.5 {
+			t.Fatalf("tab %d shifted when switching to utility tab: before=%+v after=%+v", i, before[i], after)
 		}
 	}
 }
