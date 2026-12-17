@@ -12,6 +12,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/agentcli"
+	"gotta/internal/agentproto"
 	"gotta/internal/config"
 	"gotta/internal/daemon"
 	"gotta/internal/i18n"
@@ -721,6 +722,11 @@ type LaunchAgentRequest struct {
 	ContinueLatest  bool
 	Model           string
 	ThinkingLevel   string
+	PriorEntries    []agentproto.Entry
+	HandoffContext  string
+	HandoffNotice   string
+	DraftPrompt     string
+	DraftFiles      []string
 	Placement       string    // "replace", "tab", "split-right", "split-below"
 	ReplaceTab      *Tab      // when Placement == "replace", target tab holding ReplaceNode
 	ReplaceNode     *PaneNode // when Placement == "replace", leaf to morph in-place

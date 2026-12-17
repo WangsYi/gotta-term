@@ -11,14 +11,16 @@ import (
 // Session owns the lifecycle and timeline state of one native structured coding
 // agent session (ACP, Pi RPC, Claude Stream-JSON, or Codex App-Server).
 type Session struct {
-	mu      sync.Mutex
-	driver  Driver
-	snap    Snapshot
-	closed  bool
-	onChg   []func()
-	onExit  []func()
-	seq     int
-	toolIdx map[string]int
+	mu              sync.Mutex
+	driver          Driver
+	snap            Snapshot
+	closed          bool
+	onChg           []func()
+	onExit          []func()
+	seq             int
+	toolIdx         map[string]int
+	pendingHandoff  string
+	recordedHistory bool
 }
 
 // NewSession spawns the agent binary via SpawnTransport and connects using the
@@ -40,8 +42,9 @@ func NewSessionWithTransport(ctx context.Context, tr Transport, opts SessionOpts
 		return nil, err
 	}
 	s := &Session{
-		driver:  drv,
-		toolIdx: map[string]int{},
+		driver:         drv,
+		toolIdx:        map[string]int{},
+		pendingHandoff: strings.TrimSpace(opts.HandoffContext),
 		snap: Snapshot{
 			AgentID:       opts.Agent.ID,
 			AgentName:     opts.Agent.Name,
@@ -60,6 +63,23 @@ func NewSessionWithTransport(ctx context.Context, tr Transport, opts SessionOpts
 	}
 	if s.snap.AgentName == "" {
 		s.snap.AgentName = opts.Agent.ID
+	}
+	if len(opts.PriorEntries) > 0 {
+		s.snap.Entries = cloneEntries(opts.PriorEntries)
+		s.seq = len(s.snap.Entries)
+		notice := strings.TrimSpace(opts.HandoffNotice)
+		if notice == "" && s.pendingHandoff != "" {
+			notice = fmt.Sprintf("Switched to %s — conversation context carried", s.snap.AgentName)
+		}
+		if notice != "" {
+			s.seq++
+			s.snap.Entries = append(s.snap.Entries, Entry{
+				ID:        fmt.Sprintf("sys-handoff-%d", s.seq),
+				Kind:      EntrySystem,
+				Timestamp: time.Now(),
+				Text:      notice,
+			})
+		}
 	}
 
 	if err := drv.Start(ctx, tr, opts, s.applyEvent); err != nil {
@@ -136,9 +156,17 @@ func (s *Session) SendPrompt(ctx context.Context, text string) error {
 	tgt := s.snap.TargetID
 	cwd := s.snap.Cwd
 	mdl := s.snap.Usage.Model
-	isFirstPrompt := len(s.snap.Entries) == 1
+	shouldRecord := !s.recordedHistory
+	if sid != "" && shouldRecord {
+		s.recordedHistory = true
+	}
+	wireText := text
+	if s.pendingHandoff != "" {
+		wireText = s.pendingHandoff + "\n\n---\nUser's next message (continue directly from the conversation above):\n" + text
+		s.pendingHandoff = ""
+	}
 	s.mu.Unlock()
-	if sid != "" && isFirstPrompt {
+	if sid != "" && shouldRecord {
 		DefaultHistory().Record(SavedSession{
 			AgentID:      agID,
 			SessionID:    sid,
@@ -155,7 +183,7 @@ func (s *Session) SendPrompt(ctx context.Context, text string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return drv.SendPrompt(ctx, text)
+	return drv.SendPrompt(ctx, wireText)
 }
 
 // RespondApproval resolves a pending permission/approval prompt on the session.
@@ -850,4 +878,108 @@ func findModelOption(models []ModelOption, query string) (ModelOption, bool) {
 		}
 	}
 	return ModelOption{}, false
+}
+
+// BuildHandoffContext distills a previous agent session snapshot into a compact,
+// self-contained conversation handoff block so a newly switched coding agent can
+// continue the conversation seamlessly with full prior context.
+func BuildHandoffContext(prev Snapshot) string {
+	hasTurn := false
+	var turns []string
+	for _, ent := range prev.Entries {
+		switch ent.Kind {
+		case EntryUser:
+			if t := strings.TrimSpace(ent.Text); t != "" {
+				hasTurn = true
+				turns = append(turns, "User:\n"+trimHandoffRunes(t, 2000))
+			}
+		case EntryAssistant:
+			if t := strings.TrimSpace(ent.Text); t != "" {
+				hasTurn = true
+				turns = append(turns, "Assistant:\n"+trimHandoffRunes(t, 3200))
+			}
+		case EntryToolCall:
+			name := strings.TrimSpace(ent.ToolName)
+			if name == "" {
+				name = "tool"
+			}
+			st := strings.TrimSpace(ent.ToolStatus)
+			if st == "" {
+				st = "completed"
+			}
+			line := fmt.Sprintf("Tool %s [%s]", name, st)
+			if detail := strings.Join(strings.Fields(ent.ToolDetail), " "); detail != "" {
+				line += ": " + trimHandoffRunes(detail, 240)
+			}
+			turns = append(turns, line)
+		case EntryPlan:
+			if len(ent.PlanSteps) > 0 {
+				var sb strings.Builder
+				sb.WriteString("Plan:")
+				for _, ps := range ent.PlanSteps {
+					fmt.Fprintf(&sb, "\n- [%s] %s", ps.Status, ps.Title)
+				}
+				turns = append(turns, sb.String())
+			}
+		}
+	}
+	if !hasTurn || len(turns) == 0 {
+		return ""
+	}
+
+	const maxBodyRunes = 10500
+	var kept []string
+	used := 0
+	trimmedEarlier := false
+	for i := len(turns) - 1; i >= 0; i-- {
+		t := turns[i]
+		n := len([]rune(t)) + 2
+		if len(kept) > 0 && used+n > maxBodyRunes {
+			trimmedEarlier = true
+			break
+		}
+		if len(kept) == 0 && n > maxBodyRunes {
+			t = trimHandoffRunes(t, maxBodyRunes-64)
+			trimmedEarlier = i > 0
+		}
+		kept = append(kept, t)
+		used += n
+	}
+	for l, r := 0, len(kept)-1; l < r; l, r = l+1, r-1 {
+		kept[l], kept[r] = kept[r], kept[l]
+	}
+
+	prevName := strings.TrimSpace(prev.AgentName)
+	if prevName == "" {
+		prevName = strings.TrimSpace(prev.AgentID)
+	}
+	if prevName == "" {
+		prevName = "previous agent"
+	}
+
+	var b strings.Builder
+	b.WriteString("<session-handoff>\n")
+	fmt.Fprintf(&b, "You are continuing an ongoing conversation transferred from %s", prevName)
+	if cwd := strings.TrimSpace(prev.Cwd); cwd != "" {
+		fmt.Fprintf(&b, " in workspace %s", cwd)
+	}
+	b.WriteString(".\nUse the history below as established context and continue directly with the user's next message without repeating completed work.\n")
+	if trimmedEarlier {
+		b.WriteString("\n[Earlier conversation turns omitted for brevity]\n")
+	}
+	b.WriteString("\n")
+	b.WriteString(strings.Join(kept, "\n\n"))
+	b.WriteString("\n</session-handoff>")
+	return b.String()
+}
+
+func trimHandoffRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes-1]) + "…"
 }

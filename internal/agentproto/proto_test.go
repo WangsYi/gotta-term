@@ -8,8 +8,10 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"gotta/internal/agentcli"
 )
@@ -833,5 +835,163 @@ func TestPiRPCLargeMessagesOver6MBAndEarlyExitError(t *testing.T) {
 			bad.Close()
 		}
 		t.Fatalf("expected startup error on immediate EOF before init-state response")
+	}
+}
+
+func TestBuildHandoffContextAndTransparentFirstTurnInjection(t *testing.T) {
+	// 1. Empty or system-only snapshots produce no noisy handoff block.
+	if got := BuildHandoffContext(Snapshot{AgentName: "Pi"}); got != "" {
+		t.Fatalf("expected empty handoff for empty snapshot, got %q", got)
+	}
+	if got := BuildHandoffContext(Snapshot{
+		AgentName: "Pi",
+		Entries:   []Entry{{ID: "s-1", Kind: EntrySystem, Text: "system notice only"}},
+	}); got != "" {
+		t.Fatalf("expected empty handoff for system-only snapshot, got %q", got)
+	}
+
+	// 2. Populated snapshot formats user, assistant, tool, and plan turns and trims oldest entries within rune budget.
+	huge := strings.Repeat("A", 3500)
+	prev := Snapshot{
+		AgentID:   "pi",
+		AgentName: "Pi",
+		Cwd:       `E:\work\warp-go`,
+		Entries: []Entry{
+			{ID: "u-old0", Kind: EntryUser, Text: "OLD_TURN_SHOULD_TRIM " + huge},
+			{ID: "a-old0", Kind: EntryAssistant, Text: "OLD_REPLY " + huge},
+			{ID: "u-old1", Kind: EntryUser, Text: "OLD_TURN_1 " + huge},
+			{ID: "a-old1", Kind: EntryAssistant, Text: "OLD_REPLY_1 " + huge},
+			{ID: "u-old2", Kind: EntryUser, Text: "OLD_TURN_2 " + huge},
+			{ID: "a-old2", Kind: EntryAssistant, Text: "OLD_REPLY_2 " + huge},
+			{ID: "u-1", Kind: EntryUser, Text: "Check transport_windows.go"},
+			{ID: "th-1", Kind: EntryThought, Text: "internal thought should stay out"},
+			{ID: "tc-1", Kind: EntryToolCall, ToolName: "read_file", ToolStatus: "completed", ToolDetail: "internal/agentproto/transport_windows.go:1-64"},
+			{ID: "pl-1", Kind: EntryPlan, PlanSteps: []PlanStep{{Title: "Patch wrapper", Status: "completed"}}},
+			{ID: "a-1", Kind: EntryAssistant, Text: "Patched SpawnTransport for .cmd shims."},
+		},
+	}
+	handoff := BuildHandoffContext(prev)
+	if !strings.Contains(handoff, "<session-handoff>") || !strings.Contains(handoff, "transferred from Pi") {
+		t.Fatalf("missing handoff header: %q", handoff)
+	}
+	if !strings.Contains(handoff, "Check transport_windows.go") || !strings.Contains(handoff, "Patched SpawnTransport") || !strings.Contains(handoff, "read_file [completed]") {
+		t.Fatalf("missing recent turns in handoff: %q", handoff)
+	}
+	if strings.Contains(handoff, "internal thought should stay out") {
+		t.Fatalf("thought entries must not bloat handoff context")
+	}
+	if !strings.Contains(handoff, "Earlier conversation turns omitted") {
+		t.Fatalf("expected omission marker when huge old turns exceed budget")
+	}
+	if utf8.RuneCountInString(handoff) > 12000 {
+		t.Fatalf("handoff exceeded rune budget: %d", utf8.RuneCountInString(handoff))
+	}
+
+	// 3. NewSessionWithTransport preserves prior entries + notice divider and injects handoff ONLY on first wire prompt.
+	pp := NewPipePair()
+	preset, _ := agentcli.FindPreset("pi")
+	var mu sync.Mutex
+	var wirePrompts []string
+	go func() {
+		sc := bufio.NewScanner(pp.ServerReader)
+		wr := &lineWriter{w: pp.ServerWriter}
+		for sc.Scan() {
+			var cmd map[string]any
+			if json.Unmarshal(sc.Bytes(), &cmd) != nil {
+				continue
+			}
+			switch strVal(cmd, "type") {
+			case "get_state":
+				_ = wr.writeJSON(map[string]any{
+					"id":      strVal(cmd, "id"),
+					"type":    "response",
+					"command": "get_state",
+					"success": true,
+					"data":    map[string]any{"sessionId": "pi-handoff", "model": map[string]any{"id": "qwen4", "provider": "litellm"}},
+				})
+			case "get_available_models":
+				_ = wr.writeJSON(map[string]any{
+					"id":      strVal(cmd, "id"),
+					"type":    "response",
+					"command": "get_available_models",
+					"success": true,
+					"data":    map[string]any{"models": []map[string]any{{"id": "qwen4", "provider": "litellm"}}},
+				})
+			case "get_messages":
+				_ = wr.writeJSON(map[string]any{
+					"id":      strVal(cmd, "id"),
+					"type":    "response",
+					"command": "get_messages",
+					"success": true,
+					"data":    map[string]any{"messages": []any{}},
+				})
+			case "prompt":
+				mu.Lock()
+				wirePrompts = append(wirePrompts, strVal(cmd, "message"))
+				mu.Unlock()
+				_ = wr.writeJSON(map[string]any{"type": "agent_start"})
+				_ = wr.writeJSON(map[string]any{"type": "turn_end", "message": map[string]any{}})
+				_ = wr.writeJSON(map[string]any{"type": "agent_settled"})
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	sess, err := NewSessionWithTransport(ctx, pp.Client, SessionOpts{
+		Agent:          preset,
+		TargetID:       "local",
+		Cwd:            `E:\work\warp-go`,
+		PriorEntries:   prev.Entries,
+		HandoffContext: handoff,
+		HandoffNotice:  "Switched from Claude Code to Pi — conversation context carried",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	snap := waitSnap(t, sess, func(s Snapshot) bool {
+		return s.SessionID == "pi-handoff" && len(s.Entries) == len(prev.Entries)+1
+	}, "handoff prior entries preserved")
+	lastEnt := snap.Entries[len(snap.Entries)-1]
+	if lastEnt.Kind != EntrySystem || !strings.Contains(lastEnt.Text, "Switched from Claude Code to Pi") {
+		t.Fatalf("expected EntrySystem handoff notice, got %+v", lastEnt)
+	}
+
+	if err := sess.SendPrompt(ctx, "Now run go test"); err != nil {
+		t.Fatal(err)
+	}
+	snap = waitSnap(t, sess, func(s Snapshot) bool {
+		mu.Lock()
+		n := len(wirePrompts)
+		mu.Unlock()
+		return n == 1 && s.State == StateDone
+	}, "first handoff prompt settled")
+
+	// Clean UI entry, full handoff context on wire!
+	firstUser := snap.Entries[len(snap.Entries)-1]
+	if firstUser.Kind != EntryUser || firstUser.Text != "Now run go test" {
+		t.Fatalf("expected clean EntryUser text, got %+v", firstUser)
+	}
+
+	if err := sess.SendPrompt(ctx, "Second turn message"); err != nil {
+		t.Fatal(err)
+	}
+	waitSnap(t, sess, func(s Snapshot) bool {
+		mu.Lock()
+		n := len(wirePrompts)
+		mu.Unlock()
+		return n == 2
+	}, "second wire prompt sent")
+
+	mu.Lock()
+	p1, p2 := wirePrompts[0], wirePrompts[1]
+	mu.Unlock()
+	if !strings.Contains(p1, "<session-handoff>") || !strings.HasSuffix(p1, "Now run go test") {
+		t.Fatalf("first wire prompt missing transparent handoff: %q", p1)
+	}
+	if strings.Contains(p2, "<session-handoff>") || p2 != "Second turn message" {
+		t.Fatalf("second wire prompt should NOT re-inject handoff, got %q", p2)
 	}
 }

@@ -202,6 +202,24 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 				ap.OpenSlashCommandForScene("resume")
 			}
 		}
+	case a == "acp-model":
+		if tb := ws.ActiveTab(); tb != nil && tb.Focused != nil {
+			if ap, ok := tb.Focused.Leaf.(*workspace.AgentSessionPane); ok {
+				ap.OpenSlashCommandForScene("model")
+			}
+		}
+	case a == "agent-lightbox":
+		if tb := ws.ActiveTab(); tb != nil && tb.Focused != nil {
+			if ap, ok := tb.Focused.Leaf.(*workspace.AgentSessionPane); ok {
+				ap.OpenLightboxForScene()
+			}
+		}
+	case strings.HasPrefix(a, "agent-prompt:"):
+		if tb := ws.ActiveTab(); tb != nil && tb.Focused != nil {
+			if ap, ok := tb.Focused.Leaf.(*workspace.AgentSessionPane); ok {
+				ap.SetPromptForScene(strings.TrimPrefix(a, "agent-prompt:"))
+			}
+		}
 	case a == "swarm-demo":
 		ws.OpenSwarmDemo()
 	case a == "mcp-hub":

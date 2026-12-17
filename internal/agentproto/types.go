@@ -213,6 +213,9 @@ type SessionOpts struct {
 	ContinueLatest  bool
 	Model           string
 	ThinkingLevel   string
+	PriorEntries    []Entry          // carried timeline when switching agents mid-session
+	HandoffContext  string           // structured transcript prepended transparently on first prompt
+	HandoffNotice   string           // optional EntrySystem divider added after PriorEntries
 	MCPServers      []map[string]any // optional MCP server entries for ACP session/new
 	ClaudeMCPConfig string           // optional temp file path for claude --mcp-config
 	ExtraEnv        []string         // optional KEY=VALUE env pairs (e.g. GOTTA_MCP_URL/TOKEN)

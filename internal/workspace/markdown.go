@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -22,6 +23,17 @@ import (
 	"gotta/internal/icons"
 	"gotta/internal/theme"
 )
+
+type mdCallbacks struct {
+	cwd        string
+	copyText   func(string)
+	quoteText  func(string)
+	openURL    func(string)
+	openFile   func(path string, line, col int)
+	openImage  func(ib agentproto.ImageBlock, src ui.ImageSource)
+	resolveRef func(raw string) (absPath string, line, col int, ok bool)
+	w          *Workspace
+}
 
 type cachedImageEntry struct {
 	src     ui.ImageSource
@@ -157,15 +169,15 @@ func loadImageBytes(ref, cwd string) ([]byte, error) {
 	return io.ReadAll(io.LimitReader(f, 16<<20))
 }
 
-func renderImageBlock(c *ui.Context, u *ui.Theme, cache *mdImageCache, cwd string, ib agentproto.ImageBlock, w *Workspace) {
+func renderImageBlock(c *ui.Context, u *ui.Theme, cache *mdImageCache, cb mdCallbacks, ib agentproto.ImageBlock) {
 	if cache == nil {
 		cache = newMDImageCache()
 	}
 	var notify func()
-	if w != nil {
-		notify = func() { w.post(func() { w.changed() }) }
+	if cb.w != nil {
+		notify = func() { cb.w.post(func() { cb.w.changed() }) }
 	}
-	ent := cache.resolve(ib, cwd, notify)
+	ent := cache.resolve(ib, cb.cwd, notify)
 	if ent == nil {
 		return
 	}
@@ -214,8 +226,35 @@ func renderImageBlock(c *ui.Context, u *ui.Theme, cache *mdImageCache, cwd strin
 		dh = 24
 	}
 	ui.Column(c).Gap(4).Children(func() {
-		ui.Box(c).Padding(4, 4).Radius(8).Background(theme.InputBg(u)).
-			Border(1, theme.CardBorder(u)).Clip().Children(func() {
+		imgBox := ui.Box(c).Padding(4, 4).Radius(8).Background(theme.InputBg(u)).
+			Border(1, theme.CardBorder(u)).Clip().
+			Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.chat.click_zoom"))
+		if imgBox.Hovered() {
+			imgBox = imgBox.Border(1, u.Accent.Alpha(0.60))
+		}
+		imgBox.OnClick(func() {
+			if cb.openImage != nil {
+				cb.openImage(ib, ent.src)
+			}
+		}).ContextMenu(func(m *ui.Menu) {
+			if m.Item(i18n.T("gotta.chat.click_zoom")).Chosen() && cb.openImage != nil {
+				cb.openImage(ib, ent.src)
+			}
+			srcRef := strings.TrimSpace(ib.Path)
+			if srcRef == "" {
+				srcRef = strings.TrimSpace(ib.URL)
+			}
+			if srcRef != "" && cb.copyText != nil {
+				if m.Item(i18n.T("gotta.chat.copy_path")).Chosen() {
+					cb.copyText(srcRef)
+				}
+			}
+			if ib.URL != "" && ui.SafeToOpen(ib.URL) && cb.openURL != nil {
+				if m.Item(i18n.T("gotta.chat.open_external")).Chosen() {
+					cb.openURL(ib.URL)
+				}
+			}
+		}).Children(func() {
 			ui.Image(c, ent.src).Size(dw, dh).Radius(5)
 		})
 		if alt := strings.TrimSpace(ib.Alt); alt != "" {
@@ -249,7 +288,7 @@ type mdBlock struct {
 	img     agentproto.ImageBlock
 }
 
-func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache, cwd string, onCopy func(string), w *Workspace) {
+func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache, cb mdCallbacks) {
 	blocks := parseMarkdownBlocks(text)
 	if len(blocks) == 0 {
 		return
@@ -270,13 +309,13 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 				default:
 					sz = 14
 				}
-				renderInlineMarkdown(c, u, blk.text, fonts.Scale(sz), 700, u.Text)
+				renderInlineMarkdown(c, u, blk.text, fonts.Scale(sz), 700, u.Text, cb)
 
 			case mdCode:
 				ui.Column(c).FillWidth().Radius(8).Background(theme.InputBg(u)).
 					Border(1, theme.CardBorder(u)).Children(func() {
 					ui.Row(c).FillWidth().Height(26).Padding(0, 10).
-						Background(u.Text.Alpha(0.03)).AlignItems(ui.Center).Children(func() {
+						Background(u.Text.Alpha(0.03)).AlignItems(ui.Center).Unselectable().Children(func() {
 						lang := blk.lang
 						if lang == "" {
 							lang = "code"
@@ -284,14 +323,14 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 						ui.Text(c, lang).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
 							TextColor(u.TextMuted).SingleLine()
 						ui.Spacer(c)
-						cb := ui.Row(c).Height(20).Padding(0, 6).Gap(4).Radius(4).
+						cbBtn := ui.Row(c).Height(20).Padding(0, 6).Gap(4).Radius(4).
 							AlignItems(ui.Center).Cursor(ui.CursorPointer)
-						if cb.Hovered() {
-							cb = cb.Background(theme.PillHover(u))
+						if cbBtn.Hovered() {
+							cbBtn = cbBtn.Background(theme.PillHover(u))
 						}
-						cb.OnClick(func() {
-							if onCopy != nil {
-								onCopy(blk.text)
+						cbBtn.OnClick(func() {
+							if cb.copyText != nil {
+								cb.copyText(blk.text)
 							}
 						}).Children(func() {
 							ui.Icon(c, icons.Copy).Size(11, 11).TextColor(u.TextMuted)
@@ -299,7 +338,18 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 								TextColor(u.TextMuted).SingleLine()
 						})
 					})
-					ui.Column(c).FillWidth().Padding(8, 12, 10, 12).Children(func() {
+					codeBody := ui.Column(c).FillWidth().Padding(8, 12, 10, 12).
+						Selectable().SelectionColor(u.Accent.Alpha(0.32))
+					codeBody.ContextMenu(func(m *ui.Menu) {
+						if m.Item(i18n.T("gotta.chat.copy_code")).Chosen() && cb.copyText != nil {
+							cb.copyText(blk.text)
+						}
+						if cb.quoteText != nil && m.Item(i18n.T("gotta.chat.quote")).Chosen() {
+							cb.quoteText("```" + blk.lang + "\n" + blk.text + "\n```")
+						}
+						m.Separator()
+						m.EditItems()
+					}).Children(func() {
 						ui.Text(c, blk.text).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeCaption)).
 							TextColor(u.Text).Wrap()
 					})
@@ -309,13 +359,13 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 				ui.Box(c).FillWidth().Height(1).Margin(4, 0).Background(theme.ChromeDivider(u))
 
 			case mdImage:
-				renderImageBlock(c, u, cache, cwd, blk.img, w)
+				renderImageBlock(c, u, cache, cb, blk.img)
 
 			case mdQuote:
 				ui.Row(c).FillWidth().Gap(10).Padding(2, 0).Children(func() {
 					ui.Box(c).Width(3).FillHeight().Radius(1.5).Background(u.Accent.Alpha(0.45))
 					ui.Column(c).Grow(1).Children(func() {
-						renderInlineMarkdown(c, u, blk.text, fonts.Scale(fonts.SizeCaption), 400, u.TextMuted)
+						renderInlineMarkdown(c, u, blk.text, fonts.Scale(fonts.SizeCaption), 400, u.TextMuted, cb)
 					})
 				})
 
@@ -330,19 +380,19 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 							bg = boxCol.Alpha(0.16)
 						}
 						ui.Row(c).Size(15, 15).Margin(2, 0, 0, 0).Radius(4).Background(bg).
-							Border(1, boxCol).Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Children(func() {
+							Border(1, boxCol).Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Unselectable().Children(func() {
 							if *blk.checked {
 								ui.Icon(c, icons.Check).Size(10, 10).TextColor(boxCol)
 							}
 						})
 					case blk.ordered:
 						ui.Text(c, blk.ordIdx).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
-							TextColor(u.TextMuted).MinWidth(18).SingleLine().Shrink(0)
+							TextColor(u.TextMuted).MinWidth(18).SingleLine().Shrink(0).Unselectable()
 					default:
 						ui.Box(c).Size(5, 5).Margin(7, 4, 0, 4).Radius(2.5).Background(u.TextMuted.Alpha(0.75)).Shrink(0)
 					}
 					ui.Column(c).Grow(1).Children(func() {
-						renderInlineMarkdown(c, u, blk.text, fonts.Scale(fonts.SizeItem), 400, u.Text)
+						renderInlineMarkdown(c, u, blk.text, fonts.Scale(fonts.SizeItem), 400, u.Text, cb)
 					})
 				})
 
@@ -363,7 +413,7 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 							for _, cell := range row {
 								cell := cell
 								ui.Column(c).Grow(1).MinWidth(40).Children(func() {
-									renderInlineMarkdown(c, u, cell, fonts.Scale(fonts.SizeCaption), weight, fg)
+									renderInlineMarkdown(c, u, cell, fonts.Scale(fonts.SizeCaption), weight, fg, cb)
 								})
 							}
 						})
@@ -374,7 +424,7 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 				})
 
 			default:
-				renderInlineMarkdown(c, u, blk.text, fonts.Scale(fonts.SizeItem), 400, u.Text)
+				renderInlineMarkdown(c, u, blk.text, fonts.Scale(fonts.SizeItem), 400, u.Text, cb)
 			}
 		}
 	})
@@ -609,6 +659,66 @@ type inlineRun struct {
 	url    string
 }
 
+func isURLBoundaryByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '<' || b == '>' || b == '"' || b == '\'' || b == '`'
+}
+
+func isURLWordBefore(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+func trimURLSuffix(raw string) string {
+	for raw != "" {
+		last := raw[len(raw)-1]
+		switch last {
+		case '.', ',', ';', ':', '!', '?', ']':
+			raw = raw[:len(raw)-1]
+		case ')':
+			if strings.Count(raw, "(") >= strings.Count(raw, ")") {
+				return raw
+			}
+			raw = raw[:len(raw)-1]
+		default:
+			return raw
+		}
+	}
+	return raw
+}
+
+func scanBareURL(s string, start int) (urlStr string, end int, ok bool) {
+	if !strings.HasPrefix(s[start:], "https://") && !strings.HasPrefix(s[start:], "http://") {
+		return "", start, false
+	}
+	if start > 0 && isURLWordBefore(s[start-1]) {
+		return "", start, false
+	}
+	i := start
+	for i < len(s) {
+		r, w := rune(s[i]), 1
+		if s[i] >= 0x80 {
+			for _, rr := range s[i:] {
+				r = rr
+				w = len(string(rr))
+				break
+			}
+			if strings.ContainsRune("，。；：！？（）【】「」》》、", r) || unicode.IsSpace(r) {
+				break
+			}
+			i += w
+			continue
+		}
+		if isURLBoundaryByte(s[i]) {
+			break
+		}
+		i++
+	}
+	u := trimURLSuffix(s[start:i])
+	if len(u) <= len("https://") {
+		return "", start, false
+	}
+	return u, start + len(u), true
+}
+
 func parseInlineRuns(s string) []inlineRun {
 	var runs []inlineRun
 	flushPlain := func(p string) {
@@ -628,6 +738,14 @@ func parseInlineRuns(s string) []inlineRun {
 				plainStart = i
 				continue
 			}
+		}
+		// Bare web URLs http:// or https://
+		if urlStr, urlEnd, ok := scanBareURL(s, i); ok {
+			flushPlain(s[plainStart:i])
+			runs = append(runs, inlineRun{text: urlStr, url: urlStr})
+			i = urlEnd
+			plainStart = i
+			continue
 		}
 		// Bold **...**
 		if strings.HasPrefix(s[i:], "**") {
@@ -681,19 +799,162 @@ func parseInlineRuns(s string) []inlineRun {
 	return runs
 }
 
-func renderInlineMarkdown(c *ui.Context, u *ui.Theme, text string, size float32, baseWeight int, baseCol ui.Color) {
+// parseFileRef parses a path[:line[:col]] or path[:line-endLine] or file:// URL.
+// Windows drive prefixes ("C:\...", "E:/...") are preserved.
+func parseFileRef(raw string) (path string, line, col int, ok bool) {
+	s := strings.TrimSpace(raw)
+	s = strings.Trim(s, `"'<>()`)
+	if s == "" || strings.ContainsAny(s, "\r\n\t ") {
+		return "", 0, 0, false
+	}
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") ||
+		strings.HasPrefix(low, "mailto:") || strings.HasPrefix(low, "data:") ||
+		strings.HasPrefix(low, "javascript:") {
+		return "", 0, 0, false
+	}
+	if strings.HasPrefix(s, "-") {
+		return "", 0, 0, false
+	}
+
+	if strings.HasPrefix(low, "file:///") {
+		s = strings.TrimPrefix(s[8:], "/")
+		if len(s) >= 2 && unicode.IsLetter(rune(s[0])) && s[1] == ':' {
+			// E:/foo -> keep as Windows path
+		} else {
+			s = "/" + s
+		}
+		if base, frag, hasFrag := strings.Cut(s, "#"); hasFrag {
+			s = base
+			frag = strings.TrimPrefix(strings.ToUpper(frag), "L")
+			if rangeStart, _, hasDash := strings.Cut(frag, "-"); hasDash {
+				frag = rangeStart
+			}
+			if lp, cp, hasCol := strings.Cut(frag, ":C"); hasCol {
+				if n, err := strconv.Atoi(lp); err == nil && n > 0 {
+					line = n
+				}
+				if n, err := strconv.Atoi(cp); err == nil && n > 0 {
+					col = n
+				}
+			} else if n, err := strconv.Atoi(frag); err == nil && n > 0 {
+				line = n
+			}
+		}
+	}
+
+	// Preserve Windows drive colon at index 1 ("C:\...") when stripping :line[:col].
+	minColon := 0
+	if len(s) >= 2 && unicode.IsLetter(rune(s[0])) && s[1] == ':' {
+		minColon = 2
+	}
+	for strip := 0; strip < 2; strip++ {
+		idx := strings.LastIndexByte(s, ':')
+		if idx <= minColon {
+			break
+		}
+		tail := s[idx+1:]
+		if tail == "" {
+			break
+		}
+		if startPart, endPart, hasDash := strings.Cut(tail, "-"); hasDash {
+			n1, err1 := strconv.Atoi(startPart)
+			_, err2 := strconv.Atoi(endPart)
+			if err1 == nil && err2 == nil && n1 > 0 && line == 0 {
+				line = n1
+				s = s[:idx]
+				continue
+			}
+			break
+		}
+		n, err := strconv.Atoi(tail)
+		if err != nil || n <= 0 {
+			break
+		}
+		if line == 0 {
+			line = n
+		} else if col == 0 {
+			// Second strip moved left: previous value was col, this one is line.
+			col = line
+			line = n
+		}
+		s = s[:idx]
+	}
+
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return "", 0, 0, false
+	}
+	hasSep := strings.ContainsAny(s, `/\`)
+	hasExt := false
+	base := filepath.Base(s)
+	if dot := strings.LastIndexByte(base, '.'); dot > 0 && dot < len(base)-1 {
+		ext := base[dot+1:]
+		if len(ext) >= 1 && len(ext) <= 10 {
+			hasExt = true
+			for _, r := range ext {
+				if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+					hasExt = false
+					break
+				}
+			}
+		}
+	}
+	if !hasSep && !hasExt {
+		switch strings.ToLower(base) {
+		case "makefile", "dockerfile", "agents.md", "go.mod", "go.sum", "license":
+		default:
+			return "", 0, 0, false
+		}
+	}
+	return s, line, col, true
+}
+
+func renderInlineMarkdown(c *ui.Context, u *ui.Theme, text string, size float32, baseWeight int, baseCol ui.Color, cb mdCallbacks) {
 	runs := parseInlineRuns(text)
 	if len(runs) == 0 {
 		return
 	}
-	hasLink := false
-	for _, r := range runs {
-		if r.url != "" {
-			hasLink = true
-			break
-		}
+
+	type resolvedInline struct {
+		run      inlineRun
+		isWeb    bool
+		isFile   bool
+		fileAbs  string
+		fileLine int
+		fileCol  int
 	}
-	if !hasLink {
+
+	resolved := make([]resolvedInline, len(runs))
+	hasInteractive := false
+	for i, r := range runs {
+		ri := resolvedInline{run: r}
+		if r.url != "" {
+			if ui.SafeToOpen(r.url) {
+				ri.isWeb = true
+				hasInteractive = true
+			} else if cb.resolveRef != nil {
+				if abs, ln, col, ok := cb.resolveRef(r.url); ok {
+					ri.isFile = true
+					ri.fileAbs = abs
+					ri.fileLine = ln
+					ri.fileCol = col
+					hasInteractive = true
+				}
+			}
+		} else if r.code && cb.resolveRef != nil {
+			if abs, ln, col, ok := cb.resolveRef(r.text); ok {
+				ri.isFile = true
+				ri.fileAbs = abs
+				ri.fileLine = ln
+				ri.fileCol = col
+				hasInteractive = true
+			}
+		}
+		resolved[i] = ri
+	}
+
+	if !hasInteractive {
 		spans := make([]ui.Span, len(runs))
 		for i, r := range runs {
 			sp := ui.Span{
@@ -726,10 +987,59 @@ func renderInlineMarkdown(c *ui.Context, u *ui.Theme, text string, size float32,
 	}
 
 	ui.RichText(c).FontSize(size).FontWeight(baseWeight).TextColor(baseCol).Wrap().Children(func() {
-		for _, r := range runs {
-			r := r
-			if r.url != "" {
-				ui.Link(c, r.text, r.url).FontSize(size).TextColor(u.Accent)
+		for _, ri := range resolved {
+			ri := ri
+			r := ri.run
+			if ri.isWeb {
+				lnk := ui.Text(c, r.text).FontSize(size).TextColor(u.Accent).
+					Underline().Cursor(ui.CursorPointer).Tooltip(r.url)
+				if lnk.Hovered() {
+					lnk = lnk.TextColor(u.Accent.Alpha(0.78))
+				}
+				lnk.OnClick(func() {
+					if cb.openURL != nil {
+						cb.openURL(r.url)
+					} else if cb.w != nil {
+						cb.w.openExternalURL(r.url)
+					}
+				}).ContextMenu(func(m *ui.Menu) {
+					if m.Item(i18n.T("gotta.chat.open_link")).Chosen() {
+						if cb.openURL != nil {
+							cb.openURL(r.url)
+						} else if cb.w != nil {
+							cb.w.openExternalURL(r.url)
+						}
+					}
+					if cb.copyText != nil && m.Item(i18n.T("gotta.chat.copy_link")).Chosen() {
+						cb.copyText(r.url)
+					}
+					m.Separator()
+					m.EditItems()
+				})
+				continue
+			}
+			if ri.isFile {
+				fEl := ui.Text(c, r.text).Font(fonts.Family).FontSize(size).
+					Background(u.Accent.Alpha(0.11)).Radius(4).
+					TextColor(u.Accent).Underline().Cursor(ui.CursorPointer).
+					Tooltip(i18n.T("gotta.chat.open_file_tip", ri.fileAbs))
+				if fEl.Hovered() {
+					fEl = fEl.Background(u.Accent.Alpha(0.22))
+				}
+				fEl.OnClick(func() {
+					if cb.openFile != nil {
+						cb.openFile(ri.fileAbs, ri.fileLine, ri.fileCol)
+					}
+				}).ContextMenu(func(m *ui.Menu) {
+					if cb.openFile != nil && m.Item(i18n.T("gotta.chat.open_file")).Chosen() {
+						cb.openFile(ri.fileAbs, ri.fileLine, ri.fileCol)
+					}
+					if cb.copyText != nil && m.Item(i18n.T("gotta.chat.copy_path")).Chosen() {
+						cb.copyText(ri.fileAbs)
+					}
+					m.Separator()
+					m.EditItems()
+				})
 				continue
 			}
 			el := ui.Text(c, r.text).FontSize(size)
@@ -737,8 +1047,10 @@ func renderInlineMarkdown(c *ui.Context, u *ui.Theme, text string, size float32,
 				el = el.FontWeight(700)
 			}
 			if r.italic {
-				// Fallback slight muted/emphasis when italic span is inside Children.
 				el = el.TextColor(baseCol.Alpha(0.9))
+			}
+			if r.strike {
+				el = el.TextColor(u.TextMuted)
 			}
 			if r.code {
 				el = el.Font(fonts.Family).Background(theme.InputBg(u)).Radius(4).TextColor(u.Accent)

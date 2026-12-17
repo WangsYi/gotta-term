@@ -3,6 +3,7 @@ package workspace
 import (
 	"fmt"
 	"math"
+	"strings"
 
 	"github.com/egoist/mygo/ui"
 
@@ -222,7 +223,12 @@ func (w *Workspace) updateDialog(c *ui.Context) {
 }
 
 func (w *Workspace) openExternalURL(rawURL string) {
-	if rawURL == "" {
+	rawURL = strings.TrimSpace(rawURL)
+	if rawURL == "" || !ui.SafeToOpen(rawURL) {
+		return
+	}
+	if w != nil && w.onOpenURL != nil {
+		w.onOpenURL(rawURL)
 		return
 	}
 	w.workMu.Lock()

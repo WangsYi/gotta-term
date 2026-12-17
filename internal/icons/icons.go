@@ -38,6 +38,7 @@ var glyphFiles = map[string]**ui.SVG{
 	"bookmark_filled.svg":   &BookmarkFill,
 	"filter-funnel.svg":     &Filter,
 	"arrow-narrow-down.svg": &JumpDown,
+	"arrow-up.svg":          &ArrowUp,
 	"lock-unlocked-01.svg":  &Lock,
 	"hamburger.svg":         &Menu,
 	"grip.svg":              &Grip,
@@ -78,6 +79,7 @@ var (
 	BookmarkFill *ui.SVG
 	Filter       *ui.SVG
 	JumpDown     *ui.SVG
+	ArrowUp      *ui.SVG
 	Lock         *ui.SVG
 	Menu           *ui.SVG
 	Grip           *ui.SVG

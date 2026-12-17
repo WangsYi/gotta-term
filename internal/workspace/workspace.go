@@ -17,6 +17,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"gotta/internal/agentproto"
 	"gotta/internal/agentrules"
 	"gotta/internal/editorpane"
 	"gotta/internal/gitcmd"
@@ -249,6 +250,13 @@ type Workspace struct {
 	mcpStore *mcphub.Store
 	mcpHub   *mcphub.Server
 	swarmMgr *swarm.Manager
+
+	// Cached live ModelOption slices per (targetID + "|" + agentID) so the
+	// 2-column agent/model switcher can show previously visited agents' real
+	// models without inventing fake defaults.
+	agentModelCache map[string][]agentproto.ModelOption
+	// Test seam: intercepts external URL clicks in headless tests.
+	onOpenURL func(string)
 }
 
 // New returns a workspace with one tab on the default shell in dir.
@@ -1693,4 +1701,50 @@ func (w *Workspace) changed() {
 	if inv != nil {
 		inv()
 	}
+}
+
+func agentModelCacheKey(targetID, agentID string) string {
+	t := strings.TrimSpace(targetID)
+	if t == "" {
+		t = "local"
+	}
+	return t + "|" + strings.ToLower(strings.TrimSpace(agentID))
+}
+
+// CacheAgentModels stores the live ModelOption slice last reported for (targetID, agentID)
+// so switching back or inspecting another installed agent in the switcher can show its real models.
+func (w *Workspace) CacheAgentModels(targetID, agentID string, models []agentproto.ModelOption) {
+	if w == nil || len(models) == 0 || strings.TrimSpace(agentID) == "" {
+		return
+	}
+	if w.agentModelCache == nil {
+		w.agentModelCache = map[string][]agentproto.ModelOption{}
+	}
+	cp := make([]agentproto.ModelOption, len(models))
+	for i, m := range models {
+		cp[i] = m
+		if len(m.ThinkingLevels) > 0 {
+			cp[i].ThinkingLevels = append([]string(nil), m.ThinkingLevels...)
+		}
+	}
+	w.agentModelCache[agentModelCacheKey(targetID, agentID)] = cp
+}
+
+// CachedAgentModels returns a copy of previously cached live models for (targetID, agentID).
+func (w *Workspace) CachedAgentModels(targetID, agentID string) []agentproto.ModelOption {
+	if w == nil || w.agentModelCache == nil {
+		return nil
+	}
+	src := w.agentModelCache[agentModelCacheKey(targetID, agentID)]
+	if len(src) == 0 {
+		return nil
+	}
+	cp := make([]agentproto.ModelOption, len(src))
+	for i, m := range src {
+		cp[i] = m
+		if len(m.ThinkingLevels) > 0 {
+			cp[i].ThinkingLevels = append([]string(nil), m.ThinkingLevels...)
+		}
+	}
+	return cp
 }
