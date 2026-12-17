@@ -25,6 +25,9 @@ var (
 )
 
 func setupTray() {
+	if appTray != nil {
+		return
+	}
 	if runtime.GOOS != "windows" {
 		return
 	}
@@ -108,6 +111,9 @@ func buildTrayMenu() *mygo.Menu {
 func showOrFocusMainWindow() *workspace.Workspace {
 	for _, w := range wins {
 		if w != nil && w.Win != nil && !w.Win.IsDestroyed() {
+			if w.Win.IsMinimized() {
+				w.Win.Restore()
+			}
 			w.Win.Show()
 			w.Win.Focus()
 			return w

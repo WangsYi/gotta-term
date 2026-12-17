@@ -35,7 +35,16 @@ import (
 //go:embed mygo.json
 var embeddedMygoJSON []byte
 
-var updatingExit atomic.Bool
+var (
+	updatingExit atomic.Bool
+	appReady     atomic.Bool
+)
+
+func shouldEnforceSingleInstance() bool {
+	return os.Getenv("GOTTA_SCENE") == "" &&
+		os.Getenv("GOTTA_DEMO") == "" &&
+		os.Getenv("GOTTA_ALLOW_MULTI") == ""
+}
 
 func initRuntimeVersion() {
 	if v := strings.TrimSpace(mygo.App.Version()); v != "" {
@@ -216,6 +225,18 @@ func main() {
 		cli.AttachConsoleIfCLI()
 		os.Exit(cli.Run(context.Background(), os.Args[1:], os.Stdin, os.Stdout, os.Stderr))
 	}
+	mygo.App.SetName("gotta")
+	if shouldEnforceSingleInstance() {
+		if !mygo.App.RequestSingleInstanceLock() {
+			return
+		}
+		mygo.App.OnSecondInstance(func(args []string, workingDir string) {
+			if !appReady.Load() {
+				return
+			}
+			showOrFocusMainWindow()
+		})
+	}
 	go updater.CleanupLeftovers()
 	fonts.Register()
 	fonts.Warm()         // list the system's fonts off the UI thread for the picker
@@ -290,6 +311,7 @@ func main() {
 		setupTray()
 		ws.StartDaemon()
 		newWindow(ws)
+		appReady.Store(true)
 		runScenes(ws)
 		if autoCheck.Load() && os.Getenv("GOTTA_NO_AUTO_UPDATE") == "" {
 			upd.StartBackground(8*time.Second, 12*time.Hour)
