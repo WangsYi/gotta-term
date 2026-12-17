@@ -56,6 +56,7 @@ type AgentSessionPane struct {
 	remoteSessions   []agentproto.SavedSession
 	remoteFetching   bool
 	lastRemoteFetch  time.Time
+	probedAgents     bool
 }
 
 // NewAgentSessionPane constructs a UI pane bound to a live agentproto.Session.
@@ -679,6 +680,66 @@ func (p *AgentSessionPane) renderStatusStrip(c *ui.Context, u *ui.Theme, snap ag
 			ui.Box(c).Size(0, 0)
 		}
 
+		// Live Context Window Occupancy Pill (clickable for breakdown + /compact)
+		usedCtx, winCtx, pctCtx := snap.EffectiveContextUsage()
+		if winCtx > 0 || pctCtx > 0 {
+			ctxCol := u.TextMuted
+			trackBg := u.Text.Alpha(0.12)
+			barCol := u.Accent
+			if pctCtx >= 85 {
+				ctxCol = theme.StatusError(u)
+				barCol = theme.StatusError(u)
+			} else if pctCtx >= 60 {
+				ctxCol = theme.StatusBlocked(u)
+				barCol = theme.StatusBlocked(u)
+			}
+			fillW := float32(28*pctCtx) / 100
+			if pctCtx > 0 && fillW < 3 {
+				fillW = 3
+			}
+			tip := fmt.Sprintf("%d%%", pctCtx)
+			if winCtx > 0 {
+				tip = i18n.T("gotta.composer.ctx_window_fmt", formatTokens(usedCtx), formatTokens(winCtx), pctCtx)
+			}
+			ctxBtn := ui.Row(c).Height(20).Padding(0, 6).Gap(5).Radius(5).
+				Background(u.Text.Alpha(0.05)).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+				Tooltip(tip)
+			if ctxBtn.Hovered() {
+				ctxBtn = ctxBtn.Background(theme.PillHover(u))
+			}
+			ctxBtn.PopoverMenuButton(func(m *ui.Menu) {
+				if winCtx > 0 {
+					m.Item(i18n.T("gotta.composer.ctx_window_fmt", formatTokens(usedCtx), formatTokens(winCtx), pctCtx)).Disabled(true)
+				} else {
+					m.Item(fmt.Sprintf("%s: %d%%", i18n.T("gotta.composer.ctx_usage"), pctCtx)).Disabled(true)
+				}
+				if snap.Usage.InputTokens > 0 {
+					m.Item(i18n.T("gotta.composer.ctx_tokens_in", formatTokens(snap.Usage.InputTokens))).Disabled(true)
+				}
+				if snap.Usage.OutputTokens > 0 {
+					m.Item(i18n.T("gotta.composer.ctx_tokens_out", formatTokens(snap.Usage.OutputTokens))).Disabled(true)
+				}
+				if snap.Usage.CacheReadTokens > 0 {
+					m.Item(i18n.T("gotta.composer.ctx_cache_read", formatTokens(snap.Usage.CacheReadTokens))).Disabled(true)
+				}
+				m.Separator()
+				if m.Item(i18n.T("gotta.composer.ctx_compact_now")).Chosen() && p.Sess != nil {
+					go func() { _ = p.Sess.Compact(context.Background()) }()
+				}
+				if m.Item(i18n.T("gotta.composer.cmd_clear")).Chosen() && p.Sess != nil {
+					go func() { _ = p.Sess.Clear(context.Background()) }()
+				}
+			}).Children(func() {
+				ui.Box(c).Size(28, 4).Radius(2).Background(trackBg).Clip().Children(func() {
+					ui.Box(c).Size(fillW, 4).Radius(2).Background(barCol)
+				})
+				ui.Text(c, fmt.Sprintf("%d%%", pctCtx)).Font(fonts.Family).
+					FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(ctxCol).SingleLine()
+			})
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
+
 		if snap.Usage.InputTokens+snap.Usage.OutputTokens > 0 {
 			tok := fmt.Sprintf("↑%s ↓%s", formatTokens(snap.Usage.InputTokens), formatTokens(snap.Usage.OutputTokens))
 			ui.Text(c, tok).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine().Shrink(0)
@@ -909,35 +970,119 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 				// 3. Hairline vertical separator
 				ui.Box(c).Size(1, 12).Background(theme.ChromeDivider(u)).Margin(0, 2)
 
-				// 4. Live Dynamic Model ghost picker
+				// 4. Unified Agent + Live Model + Modes/Thinking/Fast Popover (Kettu / Orca style)
 				mdlName := shortModelLabel(snap.Usage.Model, snap.AvailableModels)
 				if mdlName == "" {
-					mdlName = i18n.T("gotta.composer.model")
+					mdlName = p.Title()
 				}
+				thinkOpts := thinkingOptionsFor(snap)
 				mdlBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(4).Radius(6).
-					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(1).MinWidth(135)
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(1).MinWidth(100)
 				if mdlBtn.Hovered() {
 					mdlBtn = mdlBtn.Background(theme.PillHover(u))
 				}
 				mdlBtn.PopoverMenuButton(func(m *ui.Menu) {
-					if len(snap.AvailableModels) == 0 {
+					// 4a. Live Models reported by current agent
+					if len(snap.AvailableModels) > 0 {
+						for _, opt := range snap.AvailableModels {
+							opt := opt
+							lbl := opt.DisplayName()
+							if opt.Provider != "" && !strings.Contains(strings.ToLower(lbl), strings.ToLower(opt.Provider)) {
+								lbl += "  ·  " + opt.Provider
+							}
+							if opt.ContextWindow > 0 {
+								lbl += " (" + formatTokens(opt.ContextWindow) + ")"
+							}
+							if m.Item(lbl).Checked(modelOptionActive(snap.Usage.Model, opt)).Chosen() && p.Sess != nil {
+								go func() { _ = p.Sess.SetModel(context.Background(), opt.ID) }()
+							}
+						}
+					} else {
 						if snap.Usage.Model != "" {
 							m.Item(snap.Usage.Model).Checked(true).Disabled(true)
+						} else {
+							m.Item(i18n.T("gotta.composer.no_models")).Disabled(true)
+						}
+					}
+
+					// 4b. Thinking Strength / Effort submenu right inside model dropdown
+					if len(thinkOpts) > 0 {
+						m.Separator()
+						m.Submenu(i18n.T("gotta.composer.thinking"), func(sm *ui.Menu) {
+							for _, lvl := range thinkOpts {
+								lvl := lvl
+								if sm.Item(lvl).Checked(strings.EqualFold(snap.ThinkingLevel, lvl)).Chosen() && p.Sess != nil {
+									go func() { _ = p.Sess.SetThinking(context.Background(), lvl) }()
+								}
+							}
+						})
+					}
+
+					// 4c. Execution / Permission / Collaboration Modes & Fast Tier
+					if len(snap.AvailableModes) > 0 {
+						if len(thinkOpts) == 0 {
 							m.Separator()
 						}
-						m.Item(i18n.T("gotta.composer.no_models")).Disabled(true)
-						return
+						m.Submenu(i18n.T("gotta.composer.mode"), func(sm *ui.Menu) {
+							for _, md := range snap.AvailableModes {
+								md := md
+								lbl := md.DisplayName()
+								if md.Description != "" {
+									lbl += "  ·  " + md.Description
+								}
+								if sm.Item(lbl).Checked(strings.EqualFold(snap.Mode, md.ID)).Chosen() && p.Sess != nil {
+									go func() { _ = p.Sess.SetMode(context.Background(), md.ID) }()
+								}
+							}
+						})
 					}
-					for _, opt := range snap.AvailableModels {
-						opt := opt
-						lbl := opt.DisplayName()
-						if opt.Provider != "" && !strings.Contains(strings.ToLower(lbl), strings.ToLower(opt.Provider)) {
-							lbl += "  ·  " + opt.Provider
+					if snap.SupportsFastMode {
+						if len(thinkOpts) == 0 && len(snap.AvailableModes) == 0 {
+							m.Separator()
 						}
-						if m.Item(lbl).Checked(modelOptionActive(snap.Usage.Model, opt)).Chosen() && p.Sess != nil {
-							go func() { _ = p.Sess.SetModel(context.Background(), opt.ID) }()
+						if m.Item(i18n.T("gotta.composer.fast_mode")).Checked(snap.FastMode).Chosen() && p.Sess != nil {
+							next := !snap.FastMode
+							go func() { _ = p.Sess.SetFastMode(context.Background(), next) }()
 						}
 					}
+
+					// 4d. In-place Switch Agent across installed structured CLIs
+					installed, missing := p.targetAgents()
+					m.Separator()
+					m.Submenu(i18n.T("gotta.composer.switch_agent"), func(sm *ui.Menu) {
+						for _, ag := range installed {
+							ag := ag
+							if !ag.Preset.SupportsStructured() {
+								continue
+							}
+							lbl := ag.Preset.Name
+							if b := ag.Preset.ProtocolBadge(); b != "" {
+								lbl += "  ·  " + b
+							}
+							if sm.Item(lbl).Checked(strings.EqualFold(ag.Preset.ID, p.AgentID)).Chosen() {
+								if !strings.EqualFold(ag.Preset.ID, p.AgentID) {
+									p.switchAgent(ag.Preset.ID, ag.Path)
+								}
+							}
+						}
+						if len(missing) > 0 {
+							sm.Separator()
+							sm.Submenu(i18n.T("gotta.newsession.not_installed"), func(mm *ui.Menu) {
+								for _, ag := range missing {
+									ag := ag
+									if ag.Preset.SupportsStructured() {
+										mm.Item(ag.Preset.Name).Disabled(true)
+									}
+								}
+							})
+						}
+						if p.W != nil {
+							sm.Separator()
+							if sm.Item(i18n.T("gotta.env.sidebar_hub")).Chosen() {
+								p.W.OpenAgentsPage(p.TargetID)
+							}
+						}
+					})
 				}).Children(func() {
 					ui.Icon(c, icons.ForAgent(p.AgentID)).Size(12, 12).TextColor(brandCol).Shrink(0)
 					ui.Text(c, mdlName).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).
@@ -947,29 +1092,89 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 
 				ui.Spacer(c)
 
-				// 5. Dynamic Thinking ghost picker
-				thinkOpts := thinkingOptionsFor(snap)
-				thinkLvl := snap.ThinkingLevel
-				if thinkLvl == "" {
-					thinkLvl = "auto"
-				}
-				thBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(3).Radius(6).
-					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-				if thBtn.Hovered() {
-					thBtn = thBtn.Background(theme.PillHover(u))
-				}
-				thBtn.PopoverMenuButton(func(m *ui.Menu) {
-					for _, lvl := range thinkOpts {
-						lvl := lvl
-						if m.Item(lvl).Checked(snap.ThinkingLevel == lvl).Chosen() && p.Sess != nil {
-							go func() { _ = p.Sess.SetThinking(context.Background(), lvl) }()
-						}
+				// 5a. Fast Speed Tier Ghost Toggle (Codex serviceTier=fast / Claude /fast / ACP)
+				if snap.SupportsFastMode {
+					fastFg := u.TextMuted
+					fastBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(3).Radius(6).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+						Tooltip(i18n.T("gotta.composer.cmd_fast"))
+					if snap.FastMode {
+						fastFg = theme.StatusBlocked(u)
+						fastBtn = fastBtn.Background(fastFg.Alpha(0.14))
+					} else if fastBtn.Hovered() {
+						fastBtn = fastBtn.Background(theme.PillHover(u))
+						fastFg = u.Text
 					}
-				}).Children(func() {
-					ui.Text(c, i18n.T("gotta.composer.thinking")+":"+thinkLvl).
-						FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
-					ui.Icon(c, icons.ChevDown).Size(9, 9).TextColor(u.TextMuted.Alpha(0.75)).Shrink(0)
-				})
+					fastBtn.OnClick(func() {
+						if p.Sess != nil {
+							next := !snap.FastMode
+							go func() { _ = p.Sess.SetFastMode(context.Background(), next) }()
+						}
+					}).Children(func() {
+						ui.Icon(c, icons.ChevEnd).Size(10, 10).TextColor(fastFg).Shrink(0)
+						ui.Text(c, i18n.T("gotta.composer.fast_mode")).FontSize(fonts.Scale(fonts.SizeBadge)).
+							FontWeight(600).TextColor(fastFg).SingleLine()
+					})
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
+
+				// 5b. Execution / Permission / Collaboration Mode Ghost Picker
+				if len(snap.AvailableModes) > 0 {
+					mdLbl := modeDisplayLabel(snap.Mode, snap.AvailableModes)
+					if mdLbl == "" {
+						mdLbl = i18n.T("gotta.composer.mode")
+					}
+					mdBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(3).Radius(6).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+					if mdBtn.Hovered() {
+						mdBtn = mdBtn.Background(theme.PillHover(u))
+					}
+					mdBtn.PopoverMenuButton(func(m *ui.Menu) {
+						for _, md := range snap.AvailableModes {
+							md := md
+							lbl := md.DisplayName()
+							if md.Description != "" {
+								lbl += "  ·  " + md.Description
+							}
+							if m.Item(lbl).Checked(strings.EqualFold(snap.Mode, md.ID)).Chosen() && p.Sess != nil {
+								go func() { _ = p.Sess.SetMode(context.Background(), md.ID) }()
+							}
+						}
+					}).Children(func() {
+						ui.Text(c, mdLbl).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
+						ui.Icon(c, icons.ChevDown).Size(9, 9).TextColor(u.TextMuted.Alpha(0.75)).Shrink(0)
+					})
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
+
+				// 5c. Dynamic Thinking Strength Ghost Picker
+				if len(thinkOpts) > 0 {
+					thinkLvl := snap.ThinkingLevel
+					if thinkLvl == "" {
+						thinkLvl = "auto"
+					}
+					thBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(3).Radius(6).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+					if thBtn.Hovered() {
+						thBtn = thBtn.Background(theme.PillHover(u))
+					}
+					thBtn.PopoverMenuButton(func(m *ui.Menu) {
+						for _, lvl := range thinkOpts {
+							lvl := lvl
+							if m.Item(lvl).Checked(strings.EqualFold(snap.ThinkingLevel, lvl)).Chosen() && p.Sess != nil {
+								go func() { _ = p.Sess.SetThinking(context.Background(), lvl) }()
+							}
+						}
+					}).Children(func() {
+						ui.Text(c, i18n.T("gotta.composer.thinking")+":"+thinkLvl).
+							FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
+						ui.Icon(c, icons.ChevDown).Size(9, 9).TextColor(u.TextMuted.Alpha(0.75)).Shrink(0)
+					})
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
 
 				// 6. Permission Ask / YOLO ghost toggle
 				permFg := u.TextMuted
@@ -1551,12 +1756,23 @@ func (p *AgentSessionPane) allSlashCommands(snap agentproto.Snapshot) []agentpro
 		{Name: "compact", Description: i18n.T("gotta.composer.cmd_compact")},
 		{Name: "clear", Description: i18n.T("gotta.composer.cmd_clear")},
 		{Name: "resume", Description: i18n.T("gotta.composer.cmd_resume")},
+		{Name: "agent", Description: i18n.T("gotta.composer.cmd_agent")},
 		{Name: "model", Description: i18n.T("gotta.composer.model")},
-		{Name: "think", Description: i18n.T("gotta.composer.thinking")},
-		{Name: "yolo", Description: i18n.T("gotta.composer.cmd_yolo")},
-		{Name: "swarm", Description: i18n.T("gotta.composer.cmd_swarm")},
-		{Name: "cli", Description: i18n.T("gotta.composer.cmd_cli")},
 	}
+	if len(snap.AvailableModes) > 0 {
+		cmds = append(cmds, agentproto.SlashCommand{Name: "mode", Description: i18n.T("gotta.composer.cmd_mode")})
+	}
+	if snap.SupportsFastMode {
+		cmds = append(cmds, agentproto.SlashCommand{Name: "fast", Description: i18n.T("gotta.composer.cmd_fast")})
+	}
+	if len(thinkingOptionsFor(snap)) > 0 {
+		cmds = append(cmds, agentproto.SlashCommand{Name: "think", Description: i18n.T("gotta.composer.thinking")})
+	}
+	cmds = append(cmds,
+		agentproto.SlashCommand{Name: "yolo", Description: i18n.T("gotta.composer.cmd_yolo")},
+		agentproto.SlashCommand{Name: "swarm", Description: i18n.T("gotta.composer.cmd_swarm")},
+		agentproto.SlashCommand{Name: "cli", Description: i18n.T("gotta.composer.cmd_cli")},
+	)
 	seen := map[string]bool{}
 	for _, c := range cmds {
 		seen[c.Name] = true
@@ -1707,21 +1923,25 @@ func (p *AgentSessionPane) tryHostSlash(name string, args []string) bool {
 	case "think", "thinking":
 		if p.Sess != nil {
 			snap := p.Sess.Snapshot()
+			opts := thinkingOptionsFor(snap)
+			if len(opts) == 0 {
+				if p.W != nil {
+					p.W.say(i18n.T("gotta.composer.unsupported_opt", i18n.T("gotta.composer.thinking")))
+				}
+				return true
+			}
 			lvl := ""
 			if len(args) > 0 {
 				lvl = strings.TrimSpace(args[0])
 			} else {
-				opts := thinkingOptionsFor(snap)
-				if len(opts) > 0 {
-					idx := -1
-					for i, o := range opts {
-						if strings.EqualFold(o, snap.ThinkingLevel) {
-							idx = i
-							break
-						}
+				idx := -1
+				for i, o := range opts {
+					if strings.EqualFold(o, snap.ThinkingLevel) {
+						idx = i
+						break
 					}
-					lvl = opts[(idx+1)%len(opts)]
 				}
+				lvl = opts[(idx+1)%len(opts)]
 			}
 			if lvl != "" {
 				go func() { _ = p.Sess.SetThinking(context.Background(), lvl) }()
@@ -1734,6 +1954,88 @@ func (p *AgentSessionPane) tryHostSlash(name string, args []string) bool {
 	case "swarm":
 		if p.W != nil {
 			p.W.OpenSwarmPage()
+		}
+		return true
+	case "agent":
+		if len(args) > 0 {
+			q := strings.ToLower(strings.TrimSpace(args[0]))
+			installed, _ := p.targetAgents()
+			for _, ag := range installed {
+				if ag.Preset.SupportsStructured() && (strings.EqualFold(ag.Preset.ID, q) || strings.Contains(strings.ToLower(ag.Preset.Name), q)) {
+					p.switchAgent(ag.Preset.ID, ag.Path)
+					return true
+				}
+			}
+			if pre, ok := agentcli.FindPreset(q); ok && pre.SupportsStructured() {
+				p.switchAgent(pre.ID, "")
+				return true
+			}
+		}
+		if p.W != nil {
+			p.W.OpenAgentsPage(p.TargetID)
+		}
+		return true
+	case "mode":
+		if p.Sess != nil {
+			snap := p.Sess.Snapshot()
+			if len(snap.AvailableModes) == 0 {
+				if p.W != nil {
+					p.W.say(i18n.T("gotta.composer.unsupported_opt", i18n.T("gotta.composer.mode")))
+				}
+				return true
+			}
+			target := ""
+			if len(args) > 0 {
+				q := strings.TrimSpace(strings.Join(args, " "))
+				for _, m := range snap.AvailableModes {
+					if strings.EqualFold(m.ID, q) || strings.EqualFold(m.Name, q) {
+						target = m.ID
+						break
+					}
+				}
+				if target == "" {
+					target = q
+				}
+			} else {
+				idx := -1
+				for i, m := range snap.AvailableModes {
+					if strings.EqualFold(m.ID, snap.Mode) {
+						idx = i
+						break
+					}
+				}
+				target = snap.AvailableModes[(idx+1)%len(snap.AvailableModes)].ID
+			}
+			if target != "" {
+				go func() { _ = p.Sess.SetMode(context.Background(), target) }()
+				if p.W != nil {
+					p.W.say(i18n.T("gotta.composer.mode_hint", modeDisplayLabel(target, snap.AvailableModes)))
+				}
+			}
+		}
+		return true
+	case "fast":
+		if p.Sess != nil {
+			snap := p.Sess.Snapshot()
+			if !snap.SupportsFastMode {
+				if p.W != nil {
+					p.W.say(i18n.T("gotta.composer.unsupported_opt", i18n.T("gotta.composer.fast_mode")))
+				}
+				return true
+			}
+			next := !snap.FastMode
+			if len(args) > 0 {
+				a := strings.ToLower(strings.TrimSpace(args[0]))
+				next = (a == "on" || a == "1" || a == "true")
+			}
+			go func() { _ = p.Sess.SetFastMode(context.Background(), next) }()
+			if p.W != nil {
+				if next {
+					p.W.say(i18n.T("gotta.composer.fast_on"))
+				} else {
+					p.W.say(i18n.T("gotta.composer.fast_off"))
+				}
+			}
 		}
 		return true
 	case "cli":
@@ -1970,6 +2272,99 @@ func resolveModelChoice(models []agentproto.ModelOption, query string) string {
 	return q
 }
 
+func (p *AgentSessionPane) targetAgents() (installed, missing []agentcli.DetectedAgent) {
+	if p.W == nil {
+		return nil, nil
+	}
+	tgtID := p.TargetID
+	if tgtID == "" {
+		tgtID = "local"
+	}
+	for _, tgt := range p.W.ListEnvTargets() {
+		if tgt.ID == tgtID {
+			if !tgt.Probed && !p.probedAgents {
+				p.probedAgents = true
+				p.W.ProbeEnvironment(tgtID)
+			}
+			for _, ag := range tgt.Probe.Agents {
+				if ag.Installed {
+					installed = append(installed, ag)
+				} else {
+					missing = append(missing, ag)
+				}
+			}
+			break
+		}
+	}
+	if len(installed) == 0 && len(missing) == 0 && (tgtID == "" || tgtID == "local") {
+		for _, pre := range agentcli.Catalog() {
+			if det, ok := agentcli.ResolvePreset(pre.ID); ok && det.Installed {
+				installed = append(installed, det)
+			} else {
+				missing = append(missing, agentcli.DetectedAgent{Preset: pre})
+			}
+		}
+	}
+	return installed, missing
+}
+
+func (p *AgentSessionPane) switchAgent(agentID, binPath string) {
+	if p.W == nil || strings.TrimSpace(agentID) == "" {
+		return
+	}
+	pre, ok := agentcli.FindPreset(agentID)
+	name := agentID
+	if ok {
+		name = pre.Name
+	}
+	var repTab *Tab
+	var repNode *PaneNode
+	for _, tb := range p.W.Tabs {
+		if tb == nil {
+			continue
+		}
+		for _, l := range tb.Leaves() {
+			if l.Leaf == p {
+				repTab = tb
+				repNode = l
+				break
+			}
+		}
+	}
+	var yolo bool
+	if p.Sess != nil {
+		yolo = p.Sess.Snapshot().Yolo
+	}
+	p.resuming = true
+	p.showResumePicker = false
+	p.showModelPicker = false
+	p.W.say(i18n.T("gotta.composer.switching_agent", name))
+	p.W.changed()
+	p.W.LaunchStructuredAgent(LaunchAgentRequest{
+		TargetID:    p.TargetID,
+		AgentID:     agentID,
+		BinaryPath:  binPath,
+		Cwd:         p.CWD(),
+		Yolo:        yolo,
+		Placement:   "replace",
+		ReplaceTab:  repTab,
+		ReplaceNode: repNode,
+	})
+}
+
+func modeDisplayLabel(mode string, modes []agentproto.ModeOption) string {
+	m := strings.TrimSpace(mode)
+	if m == "" {
+		return ""
+	}
+	for _, opt := range modes {
+		if strings.EqualFold(opt.ID, m) {
+			return opt.DisplayName()
+		}
+	}
+	return m
+}
+
 func thinkingOptionsFor(snap agentproto.Snapshot) []string {
 	if len(snap.AvailableThinking) > 0 {
 		return snap.AvailableThinking
@@ -1979,7 +2374,7 @@ func thinkingOptionsFor(snap agentproto.Snapshot) []string {
 			return opt.ThinkingLevels
 		}
 	}
-	return []string{"off", "low", "medium", "high"}
+	return nil
 }
 
 // LaunchStructuredAgent starts a coding agent in Kettu native structured protocol
@@ -2201,19 +2596,30 @@ func (w *Workspace) OpenAgentDemo() {
 		TargetID:      "local",
 		Cwd:           `E:\work\warp-go`,
 		SessionID:     "demo-acp-01",
-		State:         agentproto.StateBlocked,
-		Activity:      "Waiting approval: go test ./...",
-		ThinkingLevel: "medium",
+		State:             agentproto.StateBlocked,
+		Activity:          "Waiting approval: go test ./...",
+		Mode:              "code",
+		AvailableModes: []agentproto.ModeOption{
+			{ID: "code", Name: "Code", Description: "Full editing & tools"},
+			{ID: "plan", Name: "Plan", Description: "Design before edits"},
+			{ID: "ask", Name: "Ask", Description: "Read-only answers"},
+		},
+		SupportsFastMode:  false,
+		ThinkingLevel:     "medium",
 		AvailableThinking: []string{"off", "low", "medium", "high"},
+		ContextWindow:     200000,
 		AvailableModels: []agentproto.ModelOption{
-			{ID: "gemini-2.5-pro", Name: "Gemini 2.5 Pro", Provider: "google"},
-			{ID: "gemini-2.5-flash", Name: "Gemini 2.5 Flash", Provider: "google"},
-			{ID: "claude-sonnet-4", Name: "Claude Sonnet 4", Provider: "anthropic"},
+			{ID: "gemini-2.5-pro", Name: "Gemini 2.5 Pro", Provider: "google", ContextWindow: 1000000},
+			{ID: "gemini-2.5-flash", Name: "Gemini 2.5 Flash", Provider: "google", ContextWindow: 1000000},
+			{ID: "claude-sonnet-4", Name: "Claude Sonnet 4", Provider: "anthropic", ContextWindow: 200000},
 		},
 		Usage: agentproto.Usage{
-			InputTokens:  12400,
-			OutputTokens: 1850,
-			Model:        "gemini-2.5-pro",
+			InputTokens:     12400,
+			OutputTokens:    1850,
+			ContextTokens:   36800,
+			CacheReadTokens: 8200,
+			ContextPct:      18,
+			Model:           "gemini-2.5-pro",
 		},
 		Entries: []agentproto.Entry{
 			{

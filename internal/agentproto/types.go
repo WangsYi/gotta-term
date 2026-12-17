@@ -75,6 +75,21 @@ func (m ModelOption) DisplayName() string {
 	return strings.TrimSpace(m.ID)
 }
 
+// ModeOption describes one execution / permission / steering mode exposed by an agent.
+type ModeOption struct {
+	ID          string `json:"id"`
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+// DisplayName returns the human-friendly label for a ModeOption.
+func (m ModeOption) DisplayName() string {
+	if n := strings.TrimSpace(m.Name); n != "" {
+		return n
+	}
+	return strings.TrimSpace(m.ID)
+}
+
 // ImageBlock captures an image returned natively by an agent protocol (ACP,
 // Claude Stream-JSON, Pi RPC, Codex App-Server) or inline markdown.
 type ImageBlock struct {
@@ -105,10 +120,12 @@ type Entry struct {
 
 // Usage captures model and token metrics reported by the protocol.
 type Usage struct {
-	InputTokens  int    `json:"input_tokens,omitempty"`
-	OutputTokens int    `json:"output_tokens,omitempty"`
-	ContextPct   int    `json:"context_pct,omitempty"`
-	Model        string `json:"model,omitempty"`
+	InputTokens     int    `json:"input_tokens,omitempty"`
+	OutputTokens    int    `json:"output_tokens,omitempty"`
+	ContextTokens   int    `json:"context_tokens,omitempty"`
+	CacheReadTokens int    `json:"cache_read_tokens,omitempty"`
+	ContextPct      int    `json:"context_pct,omitempty"`
+	Model           string `json:"model,omitempty"`
 }
 
 // Snapshot is an immutable point-in-time view of a structured agent session
@@ -124,6 +141,10 @@ type Snapshot struct {
 	State             State          `json:"state"`
 	Activity          string         `json:"activity,omitempty"`
 	Yolo              bool           `json:"yolo,omitempty"`
+	Mode              string         `json:"mode,omitempty"`
+	AvailableModes    []ModeOption   `json:"available_modes,omitempty"`
+	FastMode          bool           `json:"fast_mode,omitempty"`
+	SupportsFastMode  bool           `json:"supports_fast_mode,omitempty"`
 	ThinkingLevel     string         `json:"thinking_level,omitempty"`
 	AvailableThinking []string       `json:"available_thinking,omitempty"`
 	AvailableModels   []ModelOption  `json:"available_models,omitempty"`
@@ -135,6 +156,29 @@ type Snapshot struct {
 	Err               string         `json:"err,omitempty"`
 	StartedAt         time.Time      `json:"started_at"`
 	TurnStartedAt     time.Time      `json:"turn_started_at,omitempty"`
+}
+
+// EffectiveContextUsage returns (usedTokens, contextWindow, percent) derived
+// from the best available context occupancy and cumulative usage signals.
+func (s Snapshot) EffectiveContextUsage() (used, window, pct int) {
+	window = s.ContextWindow
+	used = s.Usage.ContextTokens
+	if used <= 0 {
+		used = s.Usage.InputTokens
+	}
+	pct = s.Usage.ContextPct
+	if pct <= 0 && window > 0 && used > 0 {
+		pct = used * 100 / window
+		if pct > 100 {
+			pct = 100
+		}
+	}
+	if pct > 100 {
+		pct = 100
+	} else if pct < 0 {
+		pct = 0
+	}
+	return used, window, pct
 }
 
 // ActivityOrApproval returns the most urgent concise status line for sidebars
@@ -176,29 +220,33 @@ type SessionOpts struct {
 
 // Event is an internal normalized wire event emitted by a protocol Driver.
 type Event struct {
-	Kind           string
-	State          State
-	Text           string
-	SessionID      string
-	SessionFile    string
-	Model          string
-	Models         []ModelOption
-	ThinkingLevel  string
-	ThinkingLevels []string
-	Entries        []Entry
-	ContextWindow  int
-	ToolID         string
-	ToolName       string
-	ToolKind       string
-	ToolStatus     string
-	ToolDetail     string
-	PlanSteps      []PlanStep
-	ApprovalID     string
-	Options        []ApprovalOption
-	Usage          *Usage
-	Commands       []SlashCommand
-	Image          *ImageBlock
-	Err            string
+	Kind             string
+	State            State
+	Text             string
+	SessionID        string
+	SessionFile      string
+	Model            string
+	Models           []ModelOption
+	Mode             string
+	Modes            []ModeOption
+	FastMode         *bool
+	SupportsFastMode *bool
+	ThinkingLevel    string
+	ThinkingLevels   []string
+	Entries          []Entry
+	ContextWindow    int
+	ToolID           string
+	ToolName         string
+	ToolKind         string
+	ToolStatus       string
+	ToolDetail       string
+	PlanSteps        []PlanStep
+	ApprovalID       string
+	Options          []ApprovalOption
+	Usage            *Usage
+	Commands         []SlashCommand
+	Image            *ImageBlock
+	Err              string
 }
 
 // Driver translates between one wire protocol (ACP, Pi RPC, Claude Stream,
@@ -220,6 +268,13 @@ type CommandDriver interface {
 	SetThinking(ctx context.Context, level string) error
 	Compact(ctx context.Context) error
 	ClearSession(ctx context.Context) error
+}
+
+// ModeDriver is an optional interface implemented by drivers that support
+// execution/permission/collaboration mode switching and/or Fast speed tier.
+type ModeDriver interface {
+	SetMode(ctx context.Context, mode string) error
+	SetFastMode(ctx context.Context, enabled bool) error
 }
 
 // SessionLister is an optional interface implemented by drivers that can query

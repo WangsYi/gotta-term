@@ -25,6 +25,15 @@ type codexDriver struct {
 	pending   map[int64]chan rpcEnvelope
 	approvals map[string]json.RawMessage
 	closed    bool
+	mode      string
+	fastMode  bool
+}
+
+var defaultCodexModes = []ModeOption{
+	{ID: "default", Name: "Default", Description: "Ask before untrusted commands & writes"},
+	{ID: "plan", Name: "Plan", Description: "Read-only sandbox & planning mode"},
+	{ID: "auto", Name: "Auto Edit", Description: "Workspace-write sandbox, approve on failure"},
+	{ID: "yolo", Name: "Full Access", Description: "Never ask, full disk access"},
 }
 
 func (d *codexDriver) Name() string { return "Codex RPC" }
@@ -94,8 +103,18 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 	}
 	d.mu.Lock()
 	d.threadID = threadID
+	initMode := "default"
+	if opts.Yolo {
+		initMode = "yolo"
+	}
+	d.mode = initMode
 	d.mu.Unlock()
 	emit(Event{Kind: "session_id", SessionID: threadID})
+	supFast := true
+	fastOff := false
+	emit(Event{Kind: "mode", Mode: initMode, Modes: defaultCodexModes})
+	emit(Event{Kind: "fast_mode", FastMode: &fastOff, SupportsFastMode: &supFast})
+	emit(Event{Kind: "thinking", ThinkingLevels: []string{"low", "medium", "high", "xhigh"}})
 	if len(resumedHistory) == 0 && strings.TrimSpace(opts.ResumeSessionID) != "" {
 		resumedHistory = LoadLocalHistoryEntries("codex", threadID, cwd)
 	}
@@ -104,6 +123,7 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 	}
 	emit(Event{Kind: "state", State: StateIdle})
 	go d.fetchModels()
+	go d.fetchCollaborationModes()
 	return nil
 }
 
@@ -150,6 +170,8 @@ func (d *codexDriver) SendPrompt(ctx context.Context, text string) error {
 	tid := d.threadID
 	mdl := strings.TrimSpace(d.opts.Model)
 	effort := strings.TrimSpace(d.opts.ThinkingLevel)
+	mode := d.mode
+	fast := d.fastMode
 	d.mu.Unlock()
 	d.emit(Event{Kind: "state", State: StateWorking})
 	params := map[string]any{
@@ -161,6 +183,20 @@ func (d *codexDriver) SendPrompt(ctx context.Context, text string) error {
 	}
 	if effort != "" && effort != "off" {
 		params["effort"] = effort
+	}
+	if fast {
+		params["serviceTier"] = "fast"
+	}
+	switch mode {
+	case "plan":
+		params["approvalPolicy"] = "on-request"
+		params["sandboxPolicy"] = map[string]any{"type": "readOnly"}
+	case "auto":
+		params["approvalPolicy"] = "on-failure"
+		params["sandboxPolicy"] = map[string]any{"type": "workspaceWrite"}
+	case "yolo":
+		params["approvalPolicy"] = "never"
+		params["sandboxPolicy"] = map[string]any{"type": "dangerFullAccess"}
 	}
 	res, err := d.call(ctx, "turn/start", params)
 	if err != nil {
@@ -215,7 +251,17 @@ func (d *codexDriver) Cancel(ctx context.Context) error {
 func (d *codexDriver) SetYolo(enabled bool) {
 	d.mu.Lock()
 	d.opts.Yolo = enabled
+	newMode := d.mode
+	if enabled {
+		newMode = "yolo"
+	} else if d.mode == "yolo" || d.mode == "" {
+		newMode = "default"
+	}
+	d.mode = newMode
 	d.mu.Unlock()
+	if newMode != "" {
+		d.emit(Event{Kind: "mode", Mode: newMode})
+	}
 }
 
 func (d *codexDriver) SetModel(_ context.Context, model string) error {
@@ -224,6 +270,7 @@ func (d *codexDriver) SetModel(_ context.Context, model string) error {
 	d.mu.Unlock()
 	if model != "" {
 		d.emit(Event{Kind: "model", Model: model})
+		d.emit(Event{Kind: "system", Text: "Model switched to " + model})
 	}
 	return nil
 }
@@ -232,6 +279,37 @@ func (d *codexDriver) SetThinking(_ context.Context, level string) error {
 	d.mu.Lock()
 	d.opts.ThinkingLevel = strings.TrimSpace(level)
 	d.mu.Unlock()
+	if level != "" {
+		d.emit(Event{Kind: "thinking", ThinkingLevel: level})
+		d.emit(Event{Kind: "system", Text: "Thinking effort: " + level})
+	}
+	return nil
+}
+
+func (d *codexDriver) SetMode(_ context.Context, mode string) error {
+	mode = strings.TrimSpace(mode)
+	if mode == "" {
+		return nil
+	}
+	d.mu.Lock()
+	d.mode = mode
+	d.opts.Yolo = (mode == "yolo")
+	d.mu.Unlock()
+	d.emit(Event{Kind: "mode", Mode: mode})
+	d.emit(Event{Kind: "system", Text: "Mode switched to " + mode})
+	return nil
+}
+
+func (d *codexDriver) SetFastMode(_ context.Context, enabled bool) error {
+	d.mu.Lock()
+	d.fastMode = enabled
+	d.mu.Unlock()
+	d.emit(Event{Kind: "fast_mode", FastMode: &enabled})
+	if enabled {
+		d.emit(Event{Kind: "system", Text: "Fast tier enabled (serviceTier=fast)"})
+	} else {
+		d.emit(Event{Kind: "system", Text: "Fast tier disabled"})
+	}
 	return nil
 }
 
@@ -346,6 +424,26 @@ func (d *codexDriver) readLoop() {
 			}
 		case "turn/completed":
 			d.emit(Event{Kind: "turn_done"})
+		case "thread/tokenUsage/updated":
+			if tu := mapVal(params, "tokenUsage"); tu != nil {
+				tot := mapVal(tu, "total")
+				last := mapVal(tu, "last")
+				ctxWin := intVal(tu, "modelContextWindow")
+				ctxTok := intVal(last, "totalTokens")
+				if ctxTok <= 0 {
+					ctxTok = intVal(last, "inputTokens") + intVal(last, "outputTokens")
+				}
+				d.emit(Event{
+					Kind:          "usage",
+					ContextWindow: ctxWin,
+					Usage: &Usage{
+						InputTokens:     intVal(tot, "inputTokens"),
+						OutputTokens:    intVal(tot, "outputTokens"),
+						ContextTokens:   ctxTok,
+						CacheReadTokens: intVal(tot, "cachedInputTokens"),
+					},
+				})
+			}
 		case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
 			d.mu.Lock()
 			yolo := d.opts.Yolo
@@ -425,10 +523,49 @@ func (d *codexDriver) fetchModels() {
 			ID:             id,
 			Name:           strVal(mm, "displayName", "name"),
 			ThinkingLevels: efforts,
+			ContextWindow:  intVal(mm, "contextWindow", "maxContextWindow"),
 		})
 	}
 	if len(list) > 0 {
 		d.emit(Event{Kind: "models", Models: list})
+	}
+}
+
+func (d *codexDriver) fetchCollaborationModes() {
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	res, err := d.call(ctx, "collaborationMode/list", map[string]any{})
+	if err != nil || len(res) == 0 {
+		return
+	}
+	var m map[string]any
+	if json.Unmarshal(res, &m) != nil {
+		return
+	}
+	seen := map[string]bool{}
+	var modes []ModeOption
+	for _, base := range defaultCodexModes {
+		seen[base.ID] = true
+		modes = append(modes, base)
+	}
+	for _, item := range sliceVal(m, "data", "modes") {
+		mm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		id := strVal(mm, "mode", "id", "name")
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		modes = append(modes, ModeOption{
+			ID:          id,
+			Name:        strVal(mm, "name", "displayName"),
+			Description: strVal(mm, "description"),
+		})
+	}
+	if len(modes) > len(defaultCodexModes) {
+		d.emit(Event{Kind: "mode", Modes: modes})
 	}
 }
 

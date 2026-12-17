@@ -3,16 +3,22 @@ package agentproto
 import (
 	"context"
 	"encoding/json"
+	"fmt"
+	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 type claudeDriver struct {
-	tr     Transport
-	wr     *lineWriter
-	opts   SessionOpts
-	emit   func(Event)
-	mu     sync.Mutex
-	closed bool
+	tr       Transport
+	wr       *lineWriter
+	opts     SessionOpts
+	emit     func(Event)
+	mu       sync.Mutex
+	closed   bool
+	mode     string
+	fastMode bool
+	reqSeq   atomic.Int64
 }
 
 func (d *claudeDriver) Name() string { return "Stream JSON" }
@@ -71,6 +77,11 @@ func (d *claudeDriver) SetYolo(enabled bool) {
 	d.mu.Lock()
 	d.opts.Yolo = enabled
 	d.mu.Unlock()
+	if enabled {
+		_ = d.SetMode(context.Background(), "bypassPermissions")
+	} else {
+		_ = d.SetMode(context.Background(), "default")
+	}
 }
 
 func (d *claudeDriver) SetModel(ctx context.Context, model string) error {
@@ -80,9 +91,49 @@ func (d *claudeDriver) SetModel(ctx context.Context, model string) error {
 	return d.SendPrompt(ctx, "/model "+model)
 }
 
-func (d *claudeDriver) SetThinking(context.Context, string) error { return nil }
-func (d *claudeDriver) Compact(ctx context.Context) error          { return d.SendPrompt(ctx, "/compact") }
-func (d *claudeDriver) ClearSession(ctx context.Context) error     { return d.SendPrompt(ctx, "/clear") }
+func (d *claudeDriver) SetThinking(ctx context.Context, level string) error {
+	level = strings.TrimSpace(level)
+	if level == "" {
+		return nil
+	}
+	d.emit(Event{Kind: "thinking", ThinkingLevel: level})
+	return d.SendPrompt(ctx, "/effort "+level)
+}
+
+func (d *claudeDriver) SetMode(_ context.Context, mode string) error {
+	mode = strings.TrimSpace(mode)
+	if mode == "" {
+		return nil
+	}
+	d.mu.Lock()
+	d.mode = mode
+	d.opts.Yolo = (mode == "bypassPermissions")
+	d.mu.Unlock()
+	d.emit(Event{Kind: "mode", Mode: mode})
+	return d.wr.writeJSON(map[string]any{
+		"type":       "control_request",
+		"request_id": fmt.Sprintf("cl-mode-%d", d.reqSeq.Add(1)),
+		"request": map[string]any{
+			"subtype": "set_permission_mode",
+			"mode":    mode,
+		},
+	})
+}
+
+func (d *claudeDriver) SetFastMode(ctx context.Context, enabled bool) error {
+	d.mu.Lock()
+	changed := d.fastMode != enabled
+	d.fastMode = enabled
+	d.mu.Unlock()
+	d.emit(Event{Kind: "fast_mode", FastMode: &enabled})
+	if changed {
+		return d.SendPrompt(ctx, "/fast")
+	}
+	return nil
+}
+
+func (d *claudeDriver) Compact(ctx context.Context) error      { return d.SendPrompt(ctx, "/compact") }
+func (d *claudeDriver) ClearSession(ctx context.Context) error { return d.SendPrompt(ctx, "/clear") }
 
 func (d *claudeDriver) Close() error {
 	d.mu.Lock()
@@ -130,6 +181,28 @@ func (d *claudeDriver) readLoop() {
 				}
 			}
 			d.emit(Event{Kind: "models", Models: clModels})
+			clModes := []ModeOption{
+				{ID: "default", Name: "Default", Description: "Ask before edits and commands"},
+				{ID: "acceptEdits", Name: "Accept Edits", Description: "Auto-approve file edits"},
+				{ID: "plan", Name: "Plan", Description: "Read-only planning mode"},
+				{ID: "bypassPermissions", Name: "Bypass", Description: "Skip all permission prompts"},
+			}
+			curMode := strVal(m, "permissionMode")
+			if curMode == "" {
+				if d.opts.Yolo {
+					curMode = "bypassPermissions"
+				} else {
+					curMode = "default"
+				}
+			}
+			d.mu.Lock()
+			d.mode = curMode
+			d.mu.Unlock()
+			d.emit(Event{Kind: "mode", Mode: curMode, Modes: clModes})
+			d.emit(Event{Kind: "thinking", ThinkingLevels: []string{"low", "medium", "high", "max"}})
+			supFast := true
+			fastOff := false
+			d.emit(Event{Kind: "fast_mode", FastMode: &fastOff, SupportsFastMode: &supFast})
 
 		case "stream_event":
 			ev := mapVal(m, "event")
@@ -231,12 +304,33 @@ func (d *claudeDriver) readLoop() {
 			})
 
 		case "result":
+			ctxWin := 0
+			if mu := mapVal(m, "modelUsage"); mu != nil {
+				for _, raw := range mu {
+					if mm, ok := raw.(map[string]any); ok {
+						if cw := intVal(mm, "contextWindow"); cw > ctxWin {
+							ctxWin = cw
+						}
+					}
+				}
+			}
+			if ctxWin == 0 {
+				ctxWin = 200000
+			}
 			if u := mapVal(m, "usage"); u != nil {
+				inTok := intVal(u, "input_tokens")
+				outTok := intVal(u, "output_tokens")
+				cacheRead := intVal(u, "cache_read_input_tokens")
+				cacheCreate := intVal(u, "cache_creation_input_tokens")
+				ctxTok := inTok + cacheRead + cacheCreate
 				d.emit(Event{
-					Kind: "usage",
+					Kind:          "usage",
+					ContextWindow: ctxWin,
 					Usage: &Usage{
-						InputTokens:  intVal(u, "input_tokens"),
-						OutputTokens: intVal(u, "output_tokens"),
+						InputTokens:     inTok,
+						OutputTokens:    outTok,
+						ContextTokens:   ctxTok,
+						CacheReadTokens: cacheRead,
 					},
 				})
 			}

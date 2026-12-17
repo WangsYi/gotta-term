@@ -73,11 +73,22 @@ func TestACPDriverLifecycleAndPermissionApproval(t *testing.T) {
 							},
 						},
 						"modes": map[string]any{
-							"currentModeId": "medium",
+							"currentModeId": "code",
 							"availableModes": []map[string]any{
-								{"id": "low"},
-								{"id": "medium"},
-								{"id": "high"},
+								{"id": "code", "name": "Code"},
+								{"id": "plan", "name": "Plan"},
+							},
+						},
+						"configOptions": []map[string]any{
+							{
+								"id":           "thought_level",
+								"category":     "thought_level",
+								"currentValue": "medium",
+								"options": []map[string]any{
+									{"value": "low"},
+									{"value": "medium"},
+									{"value": "high"},
+								},
 							},
 						},
 					},
@@ -158,6 +169,17 @@ func TestACPDriverLifecycleAndPermissionApproval(t *testing.T) {
 					})
 					_ = wr.writeJSON(map[string]any{
 						"jsonrpc": "2.0",
+						"method":  "session/update",
+						"params": map[string]any{
+							"update": map[string]any{
+								"sessionUpdate": "usage_update",
+								"used":          42000,
+								"size":          200000,
+							},
+						},
+					})
+					_ = wr.writeJSON(map[string]any{
+						"jsonrpc": "2.0",
 						"id":      promptID,
 						"result":  map[string]any{"stopReason": "end_turn"},
 					})
@@ -183,8 +205,11 @@ func TestACPDriverLifecycleAndPermissionApproval(t *testing.T) {
 	if len(snap.AvailableModels) != 2 || snap.Usage.Model != "gemini-2.5-pro" {
 		t.Fatalf("expected ACP session/new models populated: %+v", snap)
 	}
+	if snap.Mode != "code" || len(snap.AvailableModes) != 2 {
+		t.Fatalf("expected ACP modes populated: mode=%q modes=%+v", snap.Mode, snap.AvailableModes)
+	}
 	if snap.ThinkingLevel != "medium" || len(snap.AvailableThinking) != 3 {
-		t.Fatalf("expected ACP modes populated: %+v", snap)
+		t.Fatalf("expected ACP configOptions thinking populated: %+v", snap)
 	}
 	remote := sess.ListRemoteSessions(ctx)
 	if len(remote) != 1 || remote[0].SessionID != "acp-old-9" {
@@ -210,6 +235,9 @@ func TestACPDriverLifecycleAndPermissionApproval(t *testing.T) {
 
 	if snap.SessionID != "acp-sess-1" {
 		t.Fatalf("sessionID = %q, want acp-sess-1", snap.SessionID)
+	}
+	if used, win, pct := snap.EffectiveContextUsage(); used != 42000 || win != 200000 || pct != 21 {
+		t.Fatalf("ACP EffectiveContextUsage = (%d, %d, %d), want (42000, 200000, 21)", used, win, pct)
 	}
 	var gotThought, gotToolDone, gotAssistant bool
 	for _, e := range snap.Entries {
@@ -257,6 +285,7 @@ func TestPiRPCDriverStreamingAndTools(t *testing.T) {
 						"sessionId":     "pi-1",
 						"sessionFile":   `/tmp/pi-1.jsonl`,
 						"thinkingLevel": "high",
+						"steeringMode":  "all",
 						"model": map[string]any{
 							"id":            "gemini-4",
 							"name":          "Gemini 4",
@@ -320,8 +349,8 @@ func TestPiRPCDriverStreamingAndTools(t *testing.T) {
 					"command": "get_session_stats",
 					"success": true,
 					"data": map[string]any{
-						"tokens":       map[string]any{"input": 120, "output": 45},
-						"contextUsage": map[string]any{"contextWindow": 1000000, "percent": 12},
+						"tokens":       map[string]any{"input": 120, "output": 45, "cacheRead": 500},
+						"contextUsage": map[string]any{"tokens": 120000, "contextWindow": 1000000, "percent": 12},
 					},
 				})
 			case "set_model":
@@ -339,6 +368,13 @@ func TestPiRPCDriverStreamingAndTools(t *testing.T) {
 					"command": "set_thinking_level",
 					"success": false,
 					"error":   "Reasoning disabled for Kimi K3",
+				})
+			case "set_steering_mode":
+				_ = wr.writeJSON(map[string]any{
+					"id":      strVal(cmd, "id"),
+					"type":    "response",
+					"command": "set_steering_mode",
+					"success": true,
 				})
 			case "prompt":
 				_ = wr.writeJSON(map[string]any{"type": "agent_start"})
@@ -385,9 +421,13 @@ func TestPiRPCDriverStreamingAndTools(t *testing.T) {
 	snap := waitSnap(t, sess, func(s Snapshot) bool {
 		return len(s.AvailableModels) == 2 && len(s.AvailableCommands) == 2 && len(s.Entries) >= 3
 	}, "pi metadata & history")
-	if snap.Usage.Model != "google-ai/gemini-4" || snap.SessionFile != `/tmp/pi-1.jsonl` || snap.ThinkingLevel != "high" {
+	if snap.Usage.Model != "google-ai/gemini-4" || snap.SessionFile != `/tmp/pi-1.jsonl` || snap.ThinkingLevel != "high" || snap.Mode != "all" || len(snap.AvailableModes) != 2 {
 		t.Fatalf("unexpected initial pi snapshot: %+v", snap)
 	}
+	if err := sess.SetMode(ctx, "one-at-a-time"); err != nil {
+		t.Fatal(err)
+	}
+	snap = waitSnap(t, sess, func(s Snapshot) bool { return s.Mode == "one-at-a-time" }, "pi set_steering_mode")
 	if err := sess.SetModel(ctx, "kimi-coding/k3"); err != nil {
 		t.Fatal(err)
 	}
@@ -409,7 +449,7 @@ func TestPiRPCDriverStreamingAndTools(t *testing.T) {
 		t.Fatal(err)
 	}
 	snap = waitSnap(t, sess, func(s Snapshot) bool { return s.State == StateDone }, "pi settled")
-	if snap.Usage.InputTokens != 120 || snap.Usage.OutputTokens != 45 || snap.ContextWindow == 0 {
+	if snap.Usage.InputTokens != 120 || snap.Usage.OutputTokens != 45 || snap.ContextWindow == 0 || snap.Usage.ContextTokens != 120000 {
 		t.Fatalf("unexpected usage/context: %+v", snap)
 	}
 	if len(snap.Entries) < 6 {
@@ -452,8 +492,16 @@ func TestClaudeStreamDriverPermissionAndUsage(t *testing.T) {
 				})
 				_ = wr.writeJSON(map[string]any{
 					"type":  "result",
-					"usage": map[string]any{"input_tokens": 500, "output_tokens": 80},
+					"usage": map[string]any{"input_tokens": 500, "output_tokens": 80, "cache_read_input_tokens": 12000},
+					"modelUsage": map[string]any{
+						"claude-sonnet-4": map[string]any{"contextWindow": 200000},
+					},
 				})
+			case "control_request":
+				req := mapVal(m, "request")
+				if strVal(req, "subtype") == "set_permission_mode" && strVal(req, "mode") == "plan" {
+					_ = wr.writeJSON(map[string]any{"type": "system", "subtype": "ack", "session_id": "cl-9", "permissionMode": "plan"})
+				}
 			}
 		}
 	}()
@@ -470,8 +518,17 @@ func TestClaudeStreamDriverPermissionAndUsage(t *testing.T) {
 	snap := waitSnap(t, sess, func(s Snapshot) bool { return s.State == StateBlocked }, "claude control_request")
 	_ = sess.RespondApproval(snap.PendingApproval.ApprovalID, "allow", "Allow", true)
 	snap = waitSnap(t, sess, func(s Snapshot) bool { return s.State == StateDone }, "claude done")
-	if snap.Usage.Model != "claude-sonnet-4" || snap.Usage.OutputTokens != 80 || len(snap.AvailableModels) < 4 || len(snap.AvailableCommands) != 2 {
+	if snap.Usage.Model != "claude-sonnet-4" || snap.Usage.OutputTokens != 80 || len(snap.AvailableModels) < 4 || len(snap.AvailableCommands) != 2 || !snap.SupportsFastMode {
 		t.Fatalf("unexpected claude snapshot: %+v", snap)
+	}
+	if used, win, pct := snap.EffectiveContextUsage(); used != 12500 || win != 200000 || pct != 6 {
+		t.Fatalf("claude EffectiveContextUsage = (%d, %d, %d), want (12500, 200000, 6)", used, win, pct)
+	}
+	if err := sess.SetMode(ctx, "plan"); err != nil {
+		t.Fatal(err)
+	}
+	if s := sess.Snapshot(); s.Mode != "plan" {
+		t.Fatalf("claude mode after SetMode(plan) = %q", s.Mode)
 	}
 }
 
@@ -479,6 +536,7 @@ func TestCodexRPCDriverHandshakeAndDelta(t *testing.T) {
 	pp := NewPipePair()
 	preset, _ := agentcli.FindPreset("codex")
 
+	fastTurnCh := make(chan string, 1)
 	go func() {
 		sc := bufio.NewScanner(pp.ServerReader)
 		wr := &lineWriter{w: pp.ServerWriter}
@@ -501,6 +559,15 @@ func TestCodexRPCDriverHandshakeAndDelta(t *testing.T) {
 						},
 					},
 				})
+			case "collaborationMode/list":
+				_ = wr.writeJSON(map[string]any{
+					"id": env.ID,
+					"result": map[string]any{
+						"data": []map[string]any{
+							{"mode": "pair", "name": "Pair", "description": "Collaborative pairing"},
+						},
+					},
+				})
 			case "thread/list":
 				_ = wr.writeJSON(map[string]any{
 					"id": env.ID,
@@ -511,7 +578,20 @@ func TestCodexRPCDriverHandshakeAndDelta(t *testing.T) {
 					},
 				})
 			case "turn/start":
+				var p map[string]any
+				_ = json.Unmarshal(env.Params, &p)
+				fastTurnCh <- strVal(p, "serviceTier")
 				_ = wr.writeJSON(map[string]any{"id": env.ID, "result": map[string]any{"turn": map[string]any{"id": "turn-1"}}})
+				_ = wr.writeJSON(map[string]any{
+					"method": "thread/tokenUsage/updated",
+					"params": map[string]any{
+						"tokenUsage": map[string]any{
+							"modelContextWindow": 258000,
+							"last":               map[string]any{"totalTokens": 51600},
+							"total":              map[string]any{"inputTokens": 48000, "outputTokens": 3600},
+						},
+					},
+				})
 				_ = wr.writeJSON(map[string]any{
 					"method": "item/agentMessage/delta",
 					"params": map[string]any{"delta": "Done refactoring."},
@@ -531,14 +611,31 @@ func TestCodexRPCDriverHandshakeAndDelta(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer sess.Close()
-	waitSnap(t, sess, func(s Snapshot) bool { return len(s.AvailableModels) == 1 }, "codex model/list")
+	snapInit := waitSnap(t, sess, func(s Snapshot) bool {
+		return len(s.AvailableModels) == 1 && len(s.AvailableModes) >= 5
+	}, "codex model/list + collaborationMode/list")
+	if !snapInit.SupportsFastMode {
+		t.Fatalf("expected codex SupportsFastMode=true")
+	}
+	if err := sess.SetFastMode(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.SetMode(ctx, "plan"); err != nil {
+		t.Fatal(err)
+	}
 	if threads := sess.ListRemoteSessions(ctx); len(threads) != 1 || threads[0].SessionID != "thr-prev" {
 		t.Fatalf("codex ListRemoteSessions = %+v, want thr-prev", threads)
 	}
 	_ = sess.SendPrompt(ctx, "refactor")
+	if tier := <-fastTurnCh; tier != "fast" {
+		t.Fatalf("expected codex turn/start serviceTier=fast, got %q", tier)
+	}
 	snap := waitSnap(t, sess, func(s Snapshot) bool { return s.State == StateDone }, "codex turn completed")
-	if snap.SessionID != "thr-1" {
-		t.Fatalf("threadID = %q, want thr-1", snap.SessionID)
+	if snap.SessionID != "thr-1" || snap.Mode != "plan" || !snap.FastMode {
+		t.Fatalf("unexpected codex state: id=%q mode=%q fast=%v", snap.SessionID, snap.Mode, snap.FastMode)
+	}
+	if used, win, pct := snap.EffectiveContextUsage(); used != 51600 || win != 258000 || pct != 20 {
+		t.Fatalf("codex EffectiveContextUsage = (%d, %d, %d), want (51600, 258000, 20)", used, win, pct)
 	}
 	if got := snap.Entries[len(snap.Entries)-1].Text; got != "Done refactoring." {
 		t.Fatalf("last entry = %q", got)
@@ -605,16 +702,17 @@ func TestRealPiRPCWhenRequested(t *testing.T) {
 	defer sess.Close()
 
 	snap := waitSnap(t, sess, func(s Snapshot) bool {
-		return len(s.AvailableModels) > 0 && len(s.AvailableCommands) > 0 && (resumeFile == "" || len(s.Entries) > 0)
-	}, "live pi metadata + resumed history")
-	if snap.SessionID == "" || snap.Usage.Model == "" || len(snap.AvailableModels) == 0 || len(snap.AvailableCommands) == 0 {
+		return len(s.AvailableModels) > 0 && len(s.AvailableCommands) > 0 && len(s.AvailableModes) > 0 && s.ContextWindow > 0 && (resumeFile == "" || len(s.Entries) > 0)
+	}, "live pi metadata + modes + context + resumed history")
+	if snap.SessionID == "" || snap.Usage.Model == "" || len(snap.AvailableModels) == 0 || len(snap.AvailableCommands) == 0 || snap.ContextWindow <= 0 {
 		t.Fatalf("unexpected live pi snapshot: %+v", snap)
 	}
 	if resumeFile != "" && len(snap.Entries) == 0 {
 		t.Fatalf("resumed %s but Entries stayed empty", resumeFile)
 	}
-	t.Logf("LIVE PI RPC: id=%s model=%s thinking=%s models=%d cmds=%d entries=%d",
-		snap.SessionID, snap.Usage.Model, snap.ThinkingLevel, len(snap.AvailableModels), len(snap.AvailableCommands), len(snap.Entries))
+	used, win, pct := snap.EffectiveContextUsage()
+	t.Logf("LIVE PI RPC: id=%s model=%s mode=%s thinking=%s models=%d cmds=%d ctx=%d/%d (%d%%) entries=%d",
+		snap.SessionID, snap.Usage.Model, snap.Mode, snap.ThinkingLevel, len(snap.AvailableModels), len(snap.AvailableCommands), used, win, pct, len(snap.Entries))
 
 	// Also verify resuming a huge real session (>3 MB if present) returns history + models,
 	// and resuming a nonexistent session fails cleanly instead of silently opening an empty pane.

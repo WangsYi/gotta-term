@@ -96,6 +96,7 @@ func (s *Session) Snapshot() Snapshot {
 			cp.Entries[i].Images = append([]ImageBlock(nil), cp.Entries[i].Images...)
 		}
 	}
+	cp.AvailableModes = append([]ModeOption(nil), s.snap.AvailableModes...)
 	cp.AvailableThinking = append([]string(nil), s.snap.AvailableThinking...)
 	cp.AvailableModels = cloneModelOptions(s.snap.AvailableModels)
 	cp.AvailableCommands = append([]SlashCommand(nil), s.snap.AvailableCommands...)
@@ -226,6 +227,9 @@ func (s *Session) SetModel(ctx context.Context, model string) error {
 	if opt, ok := findModelOption(s.snap.AvailableModels, model); ok {
 		if len(opt.ThinkingLevels) > 0 {
 			s.snap.AvailableThinking = append([]string(nil), opt.ThinkingLevels...)
+		} else if modelsTrackThinking(s.snap.AvailableModels, s.snap.Protocol) {
+			s.snap.AvailableThinking = nil
+			s.snap.ThinkingLevel = ""
 		}
 		if opt.ContextWindow > 0 {
 			s.snap.ContextWindow = opt.ContextWindow
@@ -262,6 +266,51 @@ func (s *Session) SetThinking(ctx context.Context, level string) error {
 			ctx = context.Background()
 		}
 		if err := cd.SetThinking(ctx, level); err != nil {
+			s.recordSystemError(err)
+			return err
+		}
+	}
+	return nil
+}
+
+// SetMode switches the active execution, permission, or collaboration mode.
+func (s *Session) SetMode(ctx context.Context, mode string) error {
+	mode = strings.TrimSpace(mode)
+	if s == nil || mode == "" {
+		return nil
+	}
+	s.mu.Lock()
+	s.snap.Mode = mode
+	drv := s.driver
+	s.mu.Unlock()
+	s.notifyChange()
+	if md, ok := drv.(ModeDriver); ok {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if err := md.SetMode(ctx, mode); err != nil {
+			s.recordSystemError(err)
+			return err
+		}
+	}
+	return nil
+}
+
+// SetFastMode toggles fast speed tier on supported agents (e.g. Codex serviceTier=fast, Claude /fast).
+func (s *Session) SetFastMode(ctx context.Context, enabled bool) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	s.snap.FastMode = enabled
+	drv := s.driver
+	s.mu.Unlock()
+	s.notifyChange()
+	if md, ok := drv.(ModeDriver); ok {
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		if err := md.SetFastMode(ctx, enabled); err != nil {
 			s.recordSystemError(err)
 			return err
 		}
@@ -493,6 +542,20 @@ func (s *Session) applyEvent(ev Event) {
 				s.snap.ContextWindow = opt.ContextWindow
 			}
 		}
+	case "mode":
+		if ev.Mode != "" {
+			s.snap.Mode = ev.Mode
+		}
+		if len(ev.Modes) > 0 {
+			s.snap.AvailableModes = append([]ModeOption(nil), ev.Modes...)
+		}
+	case "fast_mode":
+		if ev.FastMode != nil {
+			s.snap.FastMode = *ev.FastMode
+		}
+		if ev.SupportsFastMode != nil {
+			s.snap.SupportsFastMode = *ev.SupportsFastMode
+		}
 	case "thinking":
 		if ev.ThinkingLevel != "" {
 			s.snap.ThinkingLevel = ev.ThinkingLevel
@@ -544,6 +607,9 @@ func (s *Session) applyEvent(ev Event) {
 			if opt, ok := findModelOption(s.snap.AvailableModels, ev.Model); ok {
 				if len(opt.ThinkingLevels) > 0 {
 					s.snap.AvailableThinking = append([]string(nil), opt.ThinkingLevels...)
+				} else if modelsTrackThinking(s.snap.AvailableModels, s.snap.Protocol) {
+					s.snap.AvailableThinking = nil
+					s.snap.ThinkingLevel = ""
 				}
 				if opt.ContextWindow > 0 {
 					s.snap.ContextWindow = opt.ContextWindow
@@ -561,8 +627,20 @@ func (s *Session) applyEvent(ev Event) {
 			if ev.Usage.OutputTokens > 0 {
 				s.snap.Usage.OutputTokens = ev.Usage.OutputTokens
 			}
+			if ev.Usage.ContextTokens > 0 {
+				s.snap.Usage.ContextTokens = ev.Usage.ContextTokens
+			}
+			if ev.Usage.CacheReadTokens > 0 {
+				s.snap.Usage.CacheReadTokens = ev.Usage.CacheReadTokens
+			}
 			if ev.Usage.ContextPct > 0 {
 				s.snap.Usage.ContextPct = ev.Usage.ContextPct
+			} else if s.snap.ContextWindow > 0 && s.snap.Usage.ContextTokens > 0 {
+				pct := s.snap.Usage.ContextTokens * 100 / s.snap.ContextWindow
+				if pct > 100 {
+					pct = 100
+				}
+				s.snap.Usage.ContextPct = pct
 			}
 			if ev.Usage.Model != "" {
 				s.snap.Usage.Model = ev.Usage.Model
@@ -741,6 +819,18 @@ func cloneEntries(src []Entry) []Entry {
 		}
 	}
 	return out
+}
+
+func modelsTrackThinking(models []ModelOption, proto string) bool {
+	if proto == "pi-rpc" {
+		return true
+	}
+	for _, m := range models {
+		if len(m.ThinkingLevels) > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func findModelOption(models []ModelOption, query string) (ModelOption, bool) {

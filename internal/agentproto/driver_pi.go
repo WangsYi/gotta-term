@@ -160,6 +160,24 @@ func (d *piDriver) SetThinking(_ context.Context, level string) error {
 	})
 }
 
+func (d *piDriver) SetMode(_ context.Context, mode string) error {
+	mode = strings.TrimSpace(mode)
+	if mode == "" {
+		return nil
+	}
+	id := fmt.Sprintf("sm-%d", d.nextID.Add(1))
+	d.mu.Lock()
+	d.pendingHint[id] = mode
+	d.mu.Unlock()
+	return d.wr.writeJSON(map[string]any{
+		"id":   id,
+		"type": "set_steering_mode",
+		"mode": mode,
+	})
+}
+
+func (d *piDriver) SetFastMode(context.Context, bool) error { return nil }
+
 func (d *piDriver) Compact(_ context.Context) error {
 	return d.wr.writeJSON(map[string]any{
 		"id":   fmt.Sprintf("cmp-%d", d.nextID.Add(1)),
@@ -211,8 +229,8 @@ func (d *piDriver) handleResponse(m map[string]any) {
 			d.mu.Unlock()
 			d.signalReady()
 		}
-		if cmd == "set_model" || cmd == "set_thinking_level" {
-			_ = d.wr.writeJSON(map[string]any{"id": "refresh-state", "type": "get_state"})
+		if cmd == "set_model" || cmd == "set_thinking_level" || cmd == "set_steering_mode" {
+			d.writeAsync(map[string]any{"id": "refresh-state", "type": "get_state"})
 		}
 		d.emit(Event{Kind: "error", State: StateIdle, Err: errMsg})
 		return
@@ -249,6 +267,12 @@ func (d *piDriver) handleResponse(m map[string]any) {
 			if th != "" || len(levels) > 0 {
 				d.emit(Event{Kind: "thinking", ThinkingLevel: th, ThinkingLevels: levels})
 			}
+			sm := strVal(data, "steeringMode")
+			piModes := []ModeOption{
+				{ID: "all", Name: "Steer: All", Description: "Deliver all queued steering messages"},
+				{ID: "one-at-a-time", Name: "Steer: Sequential", Description: "Deliver one steering message per turn"},
+			}
+			d.emit(Event{Kind: "mode", Mode: sm, Modes: piModes})
 		}
 		if reqID == "init-state" {
 			d.mu.Lock()
@@ -310,9 +334,11 @@ func (d *piDriver) handleResponse(m map[string]any) {
 				Kind:          "usage",
 				ContextWindow: intVal(cu, "contextWindow"),
 				Usage: &Usage{
-					InputTokens:  intVal(tok, "input"),
-					OutputTokens: intVal(tok, "output"),
-					ContextPct:   intVal(cu, "percent"),
+					InputTokens:     intVal(tok, "input"),
+					OutputTokens:    intVal(tok, "output"),
+					ContextTokens:   intVal(cu, "tokens"),
+					CacheReadTokens: intVal(tok, "cacheRead"),
+					ContextPct:      intVal(cu, "percent"),
 				},
 			})
 		}
@@ -344,15 +370,28 @@ func (d *piDriver) handleResponse(m map[string]any) {
 			d.emit(Event{Kind: "thinking", ThinkingLevel: hint})
 			d.emit(Event{Kind: "system", Text: "Thinking level: " + hint})
 		}
-		_ = d.wr.writeJSON(map[string]any{"id": "refresh-state", "type": "get_state"})
+		d.writeAsync(map[string]any{"id": "refresh-state", "type": "get_state"})
+
+	case cmd == "set_steering_mode":
+		if hint != "" {
+			d.emit(Event{Kind: "mode", Mode: hint})
+			d.emit(Event{Kind: "system", Text: "Steering mode: " + hint})
+		}
+		d.writeAsync(map[string]any{"id": "refresh-state", "type": "get_state"})
 
 	case cmd == "compact":
 		d.emit(Event{Kind: "system", Text: "Context compacted"})
-		_ = d.wr.writeJSON(map[string]any{"id": "turn-stats", "type": "get_session_stats"})
+		d.writeAsync(map[string]any{"id": "turn-stats", "type": "get_session_stats"})
 
 	case cmd == "new_session":
-		_ = d.wr.writeJSON(map[string]any{"id": "refresh-state", "type": "get_state"})
+		d.writeAsync(map[string]any{"id": "refresh-state", "type": "get_state"})
 	}
+}
+
+func (d *piDriver) writeAsync(v any) {
+	go func() {
+		_ = d.wr.writeJSON(v)
+	}()
 }
 
 func (d *piDriver) readLoop() {
@@ -440,7 +479,7 @@ func (d *piDriver) readLoop() {
 
 		case "agent_end", "agent_settled":
 			d.emit(Event{Kind: "turn_done"})
-			_ = d.wr.writeJSON(map[string]any{"id": "turn-stats", "type": "get_session_stats"})
+			d.writeAsync(map[string]any{"id": "turn-stats", "type": "get_session_stats"})
 
 		case "extension_ui_request":
 			method := strVal(m, "method")
@@ -451,7 +490,7 @@ func (d *piDriver) readLoop() {
 				yolo := d.opts.Yolo
 				d.mu.Unlock()
 				if yolo {
-					_ = d.wr.writeJSON(map[string]any{
+					d.writeAsync(map[string]any{
 						"type":      "extension_ui_response",
 						"id":        reqID,
 						"confirmed": true,
