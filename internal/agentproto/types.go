@@ -129,6 +129,14 @@ type Usage struct {
 	Model           string `json:"model,omitempty"`
 }
 
+// QueuedPrompt is a user message waiting to be sent when the active turn finishes.
+type QueuedPrompt struct {
+	ID        string       `json:"id"`
+	Text      string       `json:"text"`
+	Images    []ImageBlock `json:"images,omitempty"`
+	CreatedAt time.Time    `json:"created_at"`
+}
+
 // Snapshot is an immutable point-in-time view of a structured agent session
 // safe to read directly from the UI thread without locking.
 type Snapshot struct {
@@ -155,6 +163,7 @@ type Snapshot struct {
 	ContextWindow     int            `json:"context_window,omitempty"`
 	Usage             Usage          `json:"usage,omitempty"`
 	Entries           []Entry        `json:"entries"`
+	QueuedPrompts     []QueuedPrompt `json:"queued_prompts,omitempty"`
 	PendingApproval   *Entry         `json:"pending_approval,omitempty"`
 	Err               string         `json:"err,omitempty"`
 	StartedAt         time.Time      `json:"started_at"`
@@ -165,31 +174,51 @@ type Snapshot struct {
 // snapshot, resolving explicit Capabilities, registered ProtocolSpec defaults,
 // and legacy SupportsApproval/SupportsFastMode fields consistently.
 func (s Snapshot) EffectiveCapabilities() Capabilities {
+	var caps Capabilities
 	if !s.Capabilities.isZero() {
-		return s.Capabilities
-	}
-	caps := Capabilities{
-		Permission:      PermissionToggle,
-		Models:          true,
-		Thinking:        true,
-		Modes:           true,
-		MultimodalImage: true,
-		Compact:         true,
-		Clear:           true,
-		Resume:          true,
-	}
-	if spec, ok := LookupProtocol(s.Protocol); ok {
-		caps = spec.Capabilities
-	}
-	if s.SupportsFastMode {
-		caps.FastMode = true
-	}
-	if !s.SupportsApproval && s.Capabilities.isZero() {
-		if _, ok := LookupProtocol(s.Protocol); !ok {
-			caps.Permission = PermissionToggle
+		caps = s.Capabilities
+	} else {
+		caps = Capabilities{
+			Permission:      PermissionToggle,
+			Models:          true,
+			Thinking:        true,
+			Modes:           true,
+			MultimodalImage: true,
+			Compact:         true,
+			Clear:           true,
+			Resume:          true,
+		}
+		if spec, ok := LookupProtocol(s.Protocol); ok {
+			caps = spec.Capabilities
+		}
+		if s.SupportsFastMode {
+			caps.FastMode = true
+		}
+		if !s.SupportsApproval && s.Capabilities.isZero() {
+			if _, ok := LookupProtocol(s.Protocol); !ok {
+				caps.Permission = PermissionToggle
+			}
 		}
 	}
+	if caps.Permission == PermissionToggle && modesIncludePermission(s.AvailableModes) {
+		caps.Permission = PermissionUnifiedMode
+	}
 	return caps
+}
+
+func modesIncludePermission(modes []ModeOption) bool {
+	for _, m := range modes {
+		id := strings.ToLower(strings.TrimSpace(m.ID))
+		nm := strings.ToLower(strings.TrimSpace(m.Name))
+		switch id {
+		case "default", "auto", "accept_edits", "acceptedits", "dontask", "dont_ask", "bypasspermissions", "bypass_permissions", "full-auto", "yolo", "on-request":
+			return true
+		}
+		if strings.Contains(nm, "accept edit") || strings.Contains(nm, "bypass") || strings.Contains(nm, "full access") || strings.Contains(nm, "full auto") {
+			return true
+		}
+	}
+	return false
 }
 
 // EffectiveContextUsage returns (usedTokens, contextWindow, percent) derived
@@ -327,6 +356,12 @@ type ModeDriver interface {
 // structured image blocks alongside user prompt text.
 type MultimodalDriver interface {
 	SendPromptWithImages(ctx context.Context, text string, images []ImageBlock) error
+}
+
+// SteerDriver is an optional interface implemented by drivers that support
+// injecting a steering message into an active turn (e.g. Pi RPC "steer").
+type SteerDriver interface {
+	SendSteer(ctx context.Context, text string, images []ImageBlock) error
 }
 
 // SessionLister is an optional interface implemented by drivers that can query

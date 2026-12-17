@@ -686,4 +686,28 @@ func TestAgentPaneRendersFromCapabilitiesOnly(t *testing.T) {
 	if tt.HasText(i18n.T("gotta.composer.ask_short")) {
 		t.Fatalf("PermissionUnifiedMode synthetic pane should not render duplicate Ask pill: %v", tt.Texts())
 	}
+
+	// ACP agent with permission-semantic modes (like Antigravity Default/Accept edits/Auto/Plan)
+	// must unify permission into the Mode selector instead of showing a duplicate Ask/YOLO pill.
+	agySess := agentproto.NewDemoSession(agentproto.Snapshot{
+		AgentID:  "agy",
+		Protocol: "acp",
+		TargetID: "local",
+		Cwd:      `D:\repo`,
+		State:    agentproto.StateIdle,
+		Mode:     "auto",
+		AvailableModes: []agentproto.ModeOption{
+			{ID: "default", Name: "Default"},
+			{ID: "acceptEdits", Name: "Accept edits"},
+			{ID: "auto", Name: "Auto"},
+			{ID: "plan", Name: "Plan"},
+		},
+		Usage: agentproto.Usage{Model: "gemini-4-neon"},
+	})
+	agyPane := NewAgentSessionPane(w, agySess, LaunchAgentRequest{TargetID: "local", AgentID: "agy", Cwd: `D:\repo`})
+	w.pushTabIn(agyPane, "AgyPerm", w.curSpaceKey())
+	tt.Frame()
+	if tt.HasText(i18n.T("gotta.composer.ask_short")) || !tt.HasText("Auto") {
+		t.Fatalf("ACP pane with permission modes should unify Ask/YOLO into Auto pill: %v", tt.Texts())
+	}
 }
