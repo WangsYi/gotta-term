@@ -134,18 +134,48 @@ func TestAgentComposerMarkdownImageSlashAndToggles(t *testing.T) {
 		t.Fatalf("expected /compact system entry in timeline: %v", tt.Texts())
 	}
 
-	// Dynamic models populated (no fake hardcoded defaults); /model switches live; /model alone opens inline picker.
+	// Seed resumable sessions in two directories (current dir vs another dir) & test keyboard navigation.
+	pane.remoteSessions = []agentproto.SavedSession{
+		{
+			AgentID:      "agy",
+			SessionID:    "sess-cur-1",
+			TargetID:     "local",
+			Cwd:          `E:\work\warp-go`,
+			Title:        "CurrentDir Session Alpha",
+			Model:        "gemini-2.5-pro",
+			MessageCount: 4,
+			UpdatedAt:    time.Now().Add(-2 * time.Minute),
+		},
+		{
+			AgentID:      "agy",
+			SessionID:    "sess-other-2",
+			TargetID:     "local",
+			Cwd:          `D:\other\project`,
+			Title:        "OtherDir Session Beta",
+			Model:        "gemini-2.5-flash",
+			MessageCount: 4,
+			UpdatedAt:    time.Now().Add(-1 * time.Minute),
+		},
+	}
+
+	// /model + Up/Down/Enter keyboard selection
 	pane.Prompt = "/model"
 	pane.submitOrRunCommand()
 	tt.Frame()
 	if !pane.showModelPicker || !tt.HasText("Gemini 2.5 Flash") {
 		t.Fatalf("expected inline model picker with Gemini 2.5 Flash: %v", tt.Texts())
 	}
-	pane.Prompt = "/model gemini-2.5-flash"
-	pane.submitOrRunCommand()
+	startIdx := pane.modelIdx
+	tt.Key(0, ui.KeyDown)
 	tt.Frame()
-	if pane.Sess.Snapshot().Usage.Model != "gemini-2.5-flash" {
-		t.Fatalf("expected model switched to gemini-2.5-flash, got %q", pane.Sess.Snapshot().Usage.Model)
+	if pane.modelIdx == startIdx {
+		t.Fatalf("expected KeyDown to move modelIdx from %d", startIdx)
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if pane.showModelPicker || pane.Sess.Snapshot().Usage.Model != "gemini-2.5-flash" {
+		t.Fatalf("expected Enter in model picker to switch to gemini-2.5-flash, show=%v model=%q",
+			pane.showModelPicker, pane.Sess.Snapshot().Usage.Model)
 	}
 
 	// /think cycles thinking level (medium -> high).
@@ -156,12 +186,60 @@ func TestAgentComposerMarkdownImageSlashAndToggles(t *testing.T) {
 		t.Fatalf("expected /think cycle medium->high, got %q", pane.Sess.Snapshot().ThinkingLevel)
 	}
 
-	// /resume (no args) opens inline session picker.
+	// /resume (no args) defaults to current directory only, excluding OtherDir Session Beta.
 	pane.Prompt = "/resume"
 	pane.submitOrRunCommand()
 	tt.Frame()
 	if !pane.showResumePicker || !tt.HasText(i18n.T("gotta.composer.pick_session")) {
 		t.Fatalf("expected /resume inline picker: %v", tt.Texts())
+	}
+	if !tt.HasText("CurrentDir Session Alpha") || tt.HasText("OtherDir Session Beta") {
+		t.Fatalf("expected only current-dir sessions by default; alpha=%v beta=%v",
+			tt.HasText("CurrentDir Session Alpha"), tt.HasText("OtherDir Session Beta"))
+	}
+
+	// Up/Down moves resumeIdx across [Continue latest, CurrentDir Session Alpha].
+	if pane.resumeIdx != 0 {
+		t.Fatalf("initial resumeIdx = %d, want 0", pane.resumeIdx)
+	}
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	if pane.resumeIdx != 1 {
+		t.Fatalf("resumeIdx after KeyDown = %d, want 1", pane.resumeIdx)
+	}
+	tt.Key(0, ui.KeyUp)
+	tt.Frame()
+	if pane.resumeIdx != 0 {
+		t.Fatalf("resumeIdx after KeyUp = %d, want 0", pane.resumeIdx)
+	}
+
+	// Tab toggles scope to All directories, revealing OtherDir Session Beta.
+	tt.Key(0, ui.KeyTab)
+	tt.Frame()
+	if !pane.resumeAllDirs || !tt.HasText("OtherDir Session Beta") {
+		t.Fatalf("expected KeyTab to toggle resumeAllDirs and reveal Beta: all=%v texts=%v",
+			pane.resumeAllDirs, tt.Texts())
+	}
+
+	// Escape closes the resume picker.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if pane.showResumePicker {
+		t.Fatalf("expected KeyEscape to close resume picker")
+	}
+
+	// Slash popup Up/Down + Escape.
+	pane.Prompt = "/"
+	tt.Frame()
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	if pane.slashIdx != 1 {
+		t.Fatalf("slashIdx after KeyDown = %d, want 1", pane.slashIdx)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if pane.Prompt != "" {
+		t.Fatalf("expected KeyEscape to clear slash prompt, got %q", pane.Prompt)
 	}
 
 	// /clear resets entries and logs confirmation.

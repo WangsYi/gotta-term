@@ -615,4 +615,125 @@ func TestRealPiRPCWhenRequested(t *testing.T) {
 	}
 	t.Logf("LIVE PI RPC: id=%s model=%s thinking=%s models=%d cmds=%d entries=%d",
 		snap.SessionID, snap.Usage.Model, snap.ThinkingLevel, len(snap.AvailableModels), len(snap.AvailableCommands), len(snap.Entries))
+
+	// Also verify resuming a huge real session (>3 MB if present) returns history + models,
+	// and resuming a nonexistent session fails cleanly instead of silently opening an empty pane.
+	if home != "" {
+		for _, ss := range scanPiSessions(filepath.Join(home, ".pi", "agent", "sessions"), 40) {
+			if st, err := os.Stat(ss.SessionFile); err == nil && st.Size() > 3*1024*1024 {
+				bigCtx, bigCancel := context.WithTimeout(context.Background(), 25*time.Second)
+				bigSess, berr := NewSession(bigCtx, SessionOpts{
+					Agent:           det.Preset,
+					BinaryPath:      det.Path,
+					TargetID:        "local",
+					Cwd:             ss.Cwd,
+					ResumeSessionID: ss.SessionFile,
+				})
+				bigCancel()
+				if berr != nil {
+					t.Fatalf("resume large session %s failed: %v", ss.SessionFile, berr)
+				}
+				bigSnap := waitSnap(t, bigSess, func(s Snapshot) bool {
+					return len(s.AvailableModels) > 0 && len(s.Entries) > 0
+				}, "large pi session models + history")
+				bigSess.Close()
+				t.Logf("LARGE LIVE PI RPC (%d KB): models=%d entries=%d", st.Size()/1024, len(bigSnap.AvailableModels), len(bigSnap.Entries))
+				break
+			}
+		}
+	}
+	badCtx, badCancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer badCancel()
+	badSess, berr := NewSession(badCtx, SessionOpts{
+		Agent:           det.Preset,
+		BinaryPath:      det.Path,
+		TargetID:        "local",
+		Cwd:             `E:\work\warp-go`,
+		ResumeSessionID: "00000000-0000-0000-0000-nonexistent",
+	})
+	if badSess != nil {
+		badSess.Close()
+	}
+	if berr == nil {
+		t.Fatalf("expected error when resuming nonexistent Pi session ID")
+	}
+	t.Logf("NONEXISTENT PI RESUME ERROR (expected): %v", berr)
+}
+
+func TestPiRPCLargeMessagesOver6MBAndEarlyExitError(t *testing.T) {
+	pp := NewPipePair()
+	preset, _ := agentcli.FindPreset("pi")
+
+	// 1. Over-6MB single-line get_messages response (>4MB bufio.Scanner cap) must succeed.
+	bigText := strings.Repeat("x", 6*1024*1024+1024)
+	go func() {
+		sc := bufio.NewScanner(pp.ServerReader)
+		wr := &lineWriter{w: pp.ServerWriter}
+		for sc.Scan() {
+			var cmd map[string]any
+			if json.Unmarshal(sc.Bytes(), &cmd) != nil {
+				continue
+			}
+			switch strVal(cmd, "type") {
+			case "get_state":
+				_ = wr.writeJSON(map[string]any{
+					"id":      strVal(cmd, "id"),
+					"type":    "response",
+					"command": "get_state",
+					"success": true,
+					"data":    map[string]any{"sessionId": "pi-big", "model": map[string]any{"id": "qwen4", "provider": "litellm"}},
+				})
+			case "get_available_models":
+				_ = wr.writeJSON(map[string]any{
+					"id":      strVal(cmd, "id"),
+					"type":    "response",
+					"command": "get_available_models",
+					"success": true,
+					"data":    map[string]any{"models": []map[string]any{{"id": "qwen4", "provider": "litellm"}}},
+				})
+			case "get_messages":
+				_ = wr.writeJSON(map[string]any{
+					"id":      strVal(cmd, "id"),
+					"type":    "response",
+					"command": "get_messages",
+					"success": true,
+					"data": map[string]any{
+						"messages": []map[string]any{
+							{"role": "user", "content": "large prompt"},
+							{"role": "assistant", "content": bigText},
+						},
+					},
+				})
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	sess, err := NewSessionWithTransport(ctx, pp.Client, SessionOpts{Agent: preset, Cwd: `D:\repo`})
+	if err != nil {
+		t.Fatalf("NewSessionWithTransport(big pi) failed: %v", err)
+	}
+	snap := waitSnap(t, sess, func(s Snapshot) bool {
+		return len(s.AvailableModels) == 1 && len(s.Entries) == 2
+	}, "over-6MB get_messages + models")
+	sess.Close()
+	if snap.Entries[0].Text != "large prompt" || len(snap.Entries[1].Text) < 6*1024*1024 {
+		t.Fatalf("unexpected big history lengths: e0=%q len(e1)=%d", snap.Entries[0].Text, len(snap.Entries[1].Text))
+	}
+
+	// 2. Early EOF without answering init-state must return a startup error.
+	ppErr := NewPipePair()
+	go func() {
+		_ = ppErr.ServerWriter.Close()
+		_ = ppErr.ServerReader.Close()
+	}()
+	badCtx, badCancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer badCancel()
+	if bad, err := NewSessionWithTransport(badCtx, ppErr.Client, SessionOpts{Agent: preset, Cwd: `D:\repo`}); err == nil {
+		if bad != nil {
+			bad.Close()
+		}
+		t.Fatalf("expected startup error on immediate EOF before init-state response")
+	}
 }

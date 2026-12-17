@@ -70,6 +70,10 @@ func (p *pipeTransport) Close() error {
 }
 func (p *pipeTransport) Wait() error { return nil }
 
+type stderrTailer interface {
+	StderrTail() string
+}
+
 type execTransport struct {
 	cmd       *exec.Cmd
 	stdout    io.ReadCloser
@@ -77,6 +81,14 @@ type execTransport struct {
 	closeOnce sync.Once
 	waitOnce  sync.Once
 	waitErr   error
+	stderrMu  sync.Mutex
+	stderrBuf []byte
+}
+
+func (t *execTransport) StderrTail() string {
+	t.stderrMu.Lock()
+	defer t.stderrMu.Unlock()
+	return strings.TrimSpace(string(t.stderrBuf))
 }
 
 func (t *execTransport) Reader() io.Reader { return t.stdout }
@@ -187,11 +199,26 @@ func SpawnTransport(ctx context.Context, opts SessionOpts) (Transport, error) {
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
+	tr := &execTransport{cmd: cmd, stdout: stdout, stdin: stdin}
 	go func() {
-		_, _ = io.Copy(io.Discard, stderr)
+		buf := make([]byte, 2048)
+		for {
+			n, rerr := stderr.Read(buf)
+			if n > 0 {
+				tr.stderrMu.Lock()
+				tr.stderrBuf = append(tr.stderrBuf, buf[:n]...)
+				if len(tr.stderrBuf) > 2048 {
+					tr.stderrBuf = append([]byte(nil), tr.stderrBuf[len(tr.stderrBuf)-2048:]...)
+				}
+				tr.stderrMu.Unlock()
+			}
+			if rerr != nil {
+				break
+			}
+		}
 	}()
 	_ = ctx // process lifetime is governed explicitly by Transport.Close()
-	return &execTransport{cmd: cmd, stdout: stdout, stdin: stdin}, nil
+	return tr, nil
 }
 
 func resolveSSHExecutable() string {

@@ -19,6 +19,8 @@ type piDriver struct {
 	mu              sync.Mutex
 	ready           chan struct{}
 	readyOnce       sync.Once
+	initOK          bool
+	startErr        error
 	closed          bool
 	availableModels []ModelOption
 	currentProvider string
@@ -51,6 +53,16 @@ func (d *piDriver) Start(ctx context.Context, tr Transport, opts SessionOpts, em
 
 	select {
 	case <-readyCh:
+		d.mu.Lock()
+		serr := d.startErr
+		ok := d.initOK
+		d.mu.Unlock()
+		if serr != nil {
+			return serr
+		}
+		if !ok {
+			return fmt.Errorf("pi rpc exited before completing initialization")
+		}
 		emit(Event{Kind: "state", State: StateIdle})
 		return nil
 	case <-ctx.Done():
@@ -194,6 +206,9 @@ func (d *piDriver) handleResponse(m map[string]any) {
 			errMsg = cmd + ": " + errMsg
 		}
 		if reqID == "init-state" {
+			d.mu.Lock()
+			d.initOK = true
+			d.mu.Unlock()
 			d.signalReady()
 		}
 		if cmd == "set_model" || cmd == "set_thinking_level" {
@@ -236,6 +251,9 @@ func (d *piDriver) handleResponse(m map[string]any) {
 			}
 		}
 		if reqID == "init-state" {
+			d.mu.Lock()
+			d.initOK = true
+			d.mu.Unlock()
 			d.signalReady()
 		}
 
@@ -349,6 +367,9 @@ func (d *piDriver) readLoop() {
 			d.handleResponse(m)
 
 		case "agent_start", "turn_start":
+			d.mu.Lock()
+			d.initOK = true
+			d.mu.Unlock()
 			d.signalReady()
 			d.emit(Event{Kind: "state", State: StateWorking})
 
@@ -459,12 +480,27 @@ func (d *piDriver) readLoop() {
 			}
 		}
 	})
-	_ = d.tr.Wait()
-	d.signalReady()
+	waitErr := d.tr.Wait()
 	d.mu.Lock()
 	closed := d.closed
+	initOK := d.initOK
+	if !closed && !initOK && d.startErr == nil {
+		tail := ""
+		if st, ok := d.tr.(stderrTailer); ok {
+			tail = st.StderrTail()
+		}
+		switch {
+		case tail != "":
+			d.startErr = fmt.Errorf("pi rpc exited during startup: %s", tail)
+		case waitErr != nil:
+			d.startErr = fmt.Errorf("pi rpc exited during startup: %w", waitErr)
+		default:
+			d.startErr = fmt.Errorf("pi rpc exited before completing initialization")
+		}
+	}
 	d.mu.Unlock()
-	if !closed {
+	d.signalReady()
+	if !closed && initOK {
 		d.emit(Event{Kind: "exited"})
 	}
 }
@@ -503,12 +539,28 @@ func parsePiModelOption(mo map[string]any) ModelOption {
 }
 
 func parsePiHistoryMessages(msgs []any) []Entry {
+	const maxHistoryMessages = 200
 	var out []Entry
+	if len(msgs) > maxHistoryMessages {
+		out = append(out, Entry{
+			ID:   "pi-hist-note",
+			Kind: EntrySystem,
+			Text: fmt.Sprintf("Showing latest %d of %d messages from resumed session", maxHistoryMessages, len(msgs)),
+		})
+		msgs = msgs[len(msgs)-maxHistoryMessages:]
+	}
 	toolIdx := map[string]int{}
 	seq := 0
 	nextID := func(pfx string) string {
 		seq++
 		return fmt.Sprintf("%s-%d", pfx, seq)
+	}
+	truncRunes := func(s string, max int) string {
+		r := []rune(s)
+		if len(r) <= max {
+			return s
+		}
+		return string(r[:max]) + "\n…"
 	}
 	for _, raw := range msgs {
 		msg, ok := raw.(map[string]any)
@@ -537,7 +589,7 @@ func parsePiHistoryMessages(msgs []any) []Entry {
 				switch strVal(bm, "type") {
 				case "thinking":
 					if th := strVal(bm, "thinking", "text"); th != "" {
-						out = append(out, Entry{ID: nextID("pi-th"), Kind: EntryThought, Text: th})
+						out = append(out, Entry{ID: nextID("pi-th"), Kind: EntryThought, Text: truncRunes(th, 4000)})
 					}
 				case "text":
 					txtBuf.WriteString(strVal(bm, "text"))
@@ -557,7 +609,7 @@ func parsePiHistoryMessages(msgs []any) []Entry {
 						Kind:       EntryToolCall,
 						ToolName:   strVal(bm, "name", "toolName"),
 						ToolStatus: "completed",
-						ToolDetail: formatPiArgs(args),
+						ToolDetail: truncRunes(formatPiArgs(args), 2000),
 					})
 					if tid != "" {
 						toolIdx[tid] = idx
@@ -575,7 +627,7 @@ func parsePiHistoryMessages(msgs []any) []Entry {
 					out[idx].ToolStatus = "failed"
 				}
 				if out[idx].ToolDetail == "" {
-					out[idx].ToolDetail = extractPiContentText(msg["content"])
+					out[idx].ToolDetail = truncRunes(extractPiContentText(msg["content"]), 2000)
 				}
 			}
 		}

@@ -78,13 +78,38 @@ func TestHistoryStoreAndLocalJSONLDiscovery(t *testing.T) {
 	_ = os.WriteFile(emptyPiFile, []byte(`{"type":"session","id":"pi-empty-999","cwd":`+jsonQuote(projCwd)+`}`+"\n"), 0o644)
 	emptyClFile := filepath.Join(clDir, "cl-empty-999.jsonl")
 	_ = os.WriteFile(emptyClFile, []byte(`{"type":"system","sessionId":"cl-empty-999","cwd":`+jsonQuote(projCwd)+`}`+"\n"), 0o644)
-	filtered := hs.listWithHomeOpts("pi", "local", projCwd, home, "", 10)
+	filtered := hs.listWithHomeOpts("pi", "local", projCwd, home, "", false, 10)
 	if len(filtered) != 1 || filtered[0].SessionID != "pi-sess-202" {
 		t.Fatalf("expected empty pi session filtered out, got %+v", filtered)
 	}
-	excluded := hs.listWithHomeOpts("pi", "local", projCwd, home, "pi-sess-202", 10)
+	excluded := hs.listWithHomeOpts("pi", "local", projCwd, home, "pi-sess-202", false, 10)
 	if len(excluded) != 0 {
 		t.Fatalf("expected excludeSessionID to hide pi-sess-202, got %+v", excluded)
+	}
+
+	// Untrusted empty untitled gotta records & nonexistent Pi session files must never appear.
+	hs.Record(SavedSession{AgentID: "pi", SessionID: "ghost-no-file", TargetID: "local", Cwd: projCwd, Source: "gotta"})
+	hs.Record(SavedSession{AgentID: "pi", SessionID: "ghost-bad-file", SessionFile: filepath.Join(home, "missing.jsonl"), TargetID: "local", Cwd: projCwd, Title: "Missing file", Source: "gotta"})
+	if got := hs.listWithHomeOpts("pi", "local", projCwd, home, "", false, 10); len(got) != 1 {
+		t.Fatalf("expected ghost pi sessions dropped, got %+v", got)
+	}
+
+	// Current-directory scope filtering vs all directories, plus disk Cwd overriding stale recorded Cwd.
+	otherCwd := filepath.Join(home, "proj-beta")
+	piOtherFile := filepath.Join(piDir, "pi-other-303.jsonl")
+	_ = os.WriteFile(piOtherFile, []byte(`{"type":"session","id":"pi-other-303","cwd":`+jsonQuote(otherCwd)+`}
+{"type":"message","message":{"role":"user","content":"Other repo task"}}
+`), 0o644)
+	// Simulate stale gotta record claiming projCwd for pi-sess-202 while JSONL has projCwd,
+	// and verify pi-other-303 is excluded when onlyCwd=true on projCwd.
+	hs.Record(SavedSession{AgentID: "pi", SessionID: "pi-other-303", SessionFile: piOtherFile, TargetID: "local", Cwd: projCwd, Source: "gotta"})
+	curOnly := hs.listWithHomeOpts("pi", "local", projCwd, home, "", true, 10)
+	if len(curOnly) != 1 || curOnly[0].SessionID != "pi-sess-202" {
+		t.Fatalf("expected onlyCwd=true to keep only projCwd session & override stale gotta cwd, got %+v", curOnly)
+	}
+	allDirs := hs.listWithHomeOpts("pi", "local", projCwd, home, "", false, 10)
+	if len(allDirs) != 2 {
+		t.Fatalf("expected onlyCwd=false to return both projCwd & proj-beta sessions, got %+v", allDirs)
 	}
 
 	// Local Claude & Codex JSONL history hydration

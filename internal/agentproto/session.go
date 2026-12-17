@@ -139,14 +139,15 @@ func (s *Session) SendPrompt(ctx context.Context, text string) error {
 	s.mu.Unlock()
 	if sid != "" && isFirstPrompt {
 		DefaultHistory().Record(SavedSession{
-			AgentID:     agID,
-			SessionID:   sid,
-			SessionFile: sfile,
-			TargetID:    tgt,
-			Cwd:         cwd,
-			Title:       extractTextPreview(text, 64),
-			Model:       mdl,
-			Source:      "gotta",
+			AgentID:      agID,
+			SessionID:    sid,
+			SessionFile:  sfile,
+			TargetID:     tgt,
+			Cwd:          cwd,
+			Title:        extractTextPreview(text, 64),
+			Model:        mdl,
+			MessageCount: 1,
+			Source:       "gotta",
 		})
 	}
 	s.notifyChange()
@@ -452,29 +453,31 @@ func (s *Session) applyEvent(ev Event) {
 	switch ev.Kind {
 	case "session_id":
 		s.snap.SessionID = ev.SessionID
-		if s.driver != nil && ev.SessionID != "" {
+		if s.driver != nil && ev.SessionID != "" && len(s.snap.Entries) > 0 {
 			cp := SavedSession{
-				AgentID:     s.snap.AgentID,
-				SessionID:   ev.SessionID,
-				SessionFile: s.snap.SessionFile,
-				TargetID:    s.snap.TargetID,
-				Cwd:         s.snap.Cwd,
-				Model:       s.snap.Usage.Model,
-				Source:      "gotta",
+				AgentID:      s.snap.AgentID,
+				SessionID:    ev.SessionID,
+				SessionFile:  s.snap.SessionFile,
+				TargetID:     s.snap.TargetID,
+				Cwd:          s.snap.Cwd,
+				Model:        s.snap.Usage.Model,
+				MessageCount: len(s.snap.Entries),
+				Source:       "gotta",
 			}
 			recordSess = &cp
 		}
 	case "session_file":
 		s.snap.SessionFile = ev.SessionFile
-		if s.driver != nil && s.snap.SessionID != "" && ev.SessionFile != "" {
+		if s.driver != nil && s.snap.SessionID != "" && ev.SessionFile != "" && len(s.snap.Entries) > 0 {
 			cp := SavedSession{
-				AgentID:     s.snap.AgentID,
-				SessionID:   s.snap.SessionID,
-				SessionFile: ev.SessionFile,
-				TargetID:    s.snap.TargetID,
-				Cwd:         s.snap.Cwd,
-				Model:       s.snap.Usage.Model,
-				Source:      "gotta",
+				AgentID:      s.snap.AgentID,
+				SessionID:    s.snap.SessionID,
+				SessionFile:  ev.SessionFile,
+				TargetID:     s.snap.TargetID,
+				Cwd:          s.snap.Cwd,
+				Model:        s.snap.Usage.Model,
+				MessageCount: len(s.snap.Entries),
+				Source:       "gotta",
 			}
 			recordSess = &cp
 		}

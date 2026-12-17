@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"testing"
 	"time"
 
 	"gotta/internal/config"
@@ -53,6 +54,10 @@ var (
 // <config.Dir()>/agent-sessions.json.
 func DefaultHistory() *HistoryStore {
 	defaultHistOnce.Do(func() {
+		if testing.Testing() {
+			defaultHist = &HistoryStore{}
+			return
+		}
 		defaultHist = NewHistoryStore("")
 	})
 	return defaultHist
@@ -134,6 +139,9 @@ func (h *HistoryStore) Record(rec SavedSession) {
 			if rec.SessionFile == "" {
 				rec.SessionFile = h.sessions[i].SessionFile
 			}
+			if rec.MessageCount == 0 {
+				rec.MessageCount = h.sessions[i].MessageCount
+			}
 			h.sessions[i] = rec
 			found = true
 			break
@@ -160,15 +168,21 @@ func (h *HistoryStore) ListFor(agentID, targetID, cwd string, limit int) []Saved
 // ListResumable returns recent non-empty resumable sessions for agentID,
 // excluding excludeSessionID (typically the currently open session).
 func (h *HistoryStore) ListResumable(agentID, targetID, cwd, excludeSessionID string, limit int) []SavedSession {
+	return h.ListResumableInScope(agentID, targetID, cwd, excludeSessionID, false, limit)
+}
+
+// ListResumableInScope returns recent non-empty resumable sessions for agentID,
+// optionally restricted to cwd when onlyCwd is true.
+func (h *HistoryStore) ListResumableInScope(agentID, targetID, cwd, excludeSessionID string, onlyCwd bool, limit int) []SavedSession {
 	home, _ := os.UserHomeDir()
-	return h.listWithHomeOpts(agentID, targetID, cwd, home, excludeSessionID, limit)
+	return h.listWithHomeOpts(agentID, targetID, cwd, home, excludeSessionID, onlyCwd, limit)
 }
 
 func (h *HistoryStore) listWithHome(agentID, targetID, cwd, home string, limit int) []SavedSession {
-	return h.listWithHomeOpts(agentID, targetID, cwd, home, "", limit)
+	return h.listWithHomeOpts(agentID, targetID, cwd, home, "", false, limit)
 }
 
-func (h *HistoryStore) listWithHomeOpts(agentID, targetID, cwd, home, excludeSessionID string, limit int) []SavedSession {
+func (h *HistoryStore) listWithHomeOpts(agentID, targetID, cwd, home, excludeSessionID string, onlyCwd bool, limit int) []SavedSession {
 	if limit <= 0 {
 		limit = 20
 	}
@@ -183,8 +197,16 @@ func (h *HistoryStore) listWithHomeOpts(agentID, targetID, cwd, home, excludeSes
 		if agentID != "" && !strings.EqualFold(s.AgentID, agentID) {
 			return
 		}
-		if s.MessageCount == 0 && strings.TrimSpace(s.Title) == "" && s.Source != "gotta" {
+		if s.MessageCount == 0 && strings.TrimSpace(s.Title) == "" {
 			return
+		}
+		if strings.EqualFold(s.AgentID, "pi") && (targetID == "" || targetID == "local") {
+			if strings.TrimSpace(s.SessionFile) == "" {
+				return
+			}
+			if _, err := os.Stat(s.SessionFile); err != nil {
+				return
+			}
 		}
 		key := strings.ToLower(s.AgentID) + "|" + s.SessionID
 		if cur, ok := byKey[key]; ok {
@@ -194,8 +216,20 @@ func (h *HistoryStore) listWithHomeOpts(agentID, targetID, cwd, home, excludeSes
 			if cur.Model == "" {
 				cur.Model = s.Model
 			}
-			if cur.SessionFile == "" {
-				cur.SessionFile = s.SessionFile
+			if s.Source != "gotta" {
+				if s.SessionFile != "" {
+					cur.SessionFile = s.SessionFile
+				}
+				if s.Cwd != "" {
+					cur.Cwd = s.Cwd
+				}
+			} else {
+				if cur.SessionFile == "" {
+					cur.SessionFile = s.SessionFile
+				}
+				if cur.Cwd == "" {
+					cur.Cwd = s.Cwd
+				}
 			}
 			if s.MessageCount > cur.MessageCount {
 				cur.MessageCount = s.MessageCount
@@ -224,7 +258,7 @@ func (h *HistoryStore) listWithHomeOpts(agentID, targetID, cwd, home, excludeSes
 			}
 		}
 		if agentID == "" || strings.EqualFold(agentID, "pi") {
-			for _, s := range scanPiSessions(filepath.Join(home, ".pi", "agent", "sessions"), 40) {
+			for _, s := range scanPiSessions(filepath.Join(home, ".pi", "agent", "sessions"), 80) {
 				add(s)
 			}
 		}
@@ -235,11 +269,14 @@ func (h *HistoryStore) listWithHomeOpts(agentID, targetID, cwd, home, excludeSes
 		}
 	}
 
+	normCwd := normSessPath(cwd)
 	out := make([]SavedSession, 0, len(byKey))
 	for _, s := range byKey {
+		if onlyCwd && normCwd != "" && normSessPath(s.Cwd) != normCwd {
+			continue
+		}
 		out = append(out, s)
 	}
-	normCwd := normSessPath(cwd)
 	sort.SliceStable(out, func(i, j int) bool {
 		mi := normCwd != "" && normSessPath(out[i].Cwd) == normCwd
 		mj := normCwd != "" && normSessPath(out[j].Cwd) == normCwd

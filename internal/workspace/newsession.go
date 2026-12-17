@@ -643,23 +643,42 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 								ns.submitLaunchWithOpts(sel, "", true)
 							}
 							m.Separator()
-							saved := agentproto.DefaultHistory().ListResumable(ns.AgentID, ns.TargetID, ns.Cwd, "", 10)
+							saved := agentproto.DefaultHistory().ListResumableInScope(ns.AgentID, ns.TargetID, ns.Cwd, "", true, 12)
 							if len(saved) == 0 {
-								m.Item(i18n.T("gotta.composer.no_sessions")).Disabled(true)
-								return
+								m.Item(i18n.T("gotta.composer.no_sessions_dir")).Disabled(true)
+							} else {
+								for _, ss := range saved {
+									ss := ss
+									lbl := ss.Title
+									if lbl == "" {
+										lbl = ss.SessionID
+									}
+									if ss.Model != "" {
+										lbl += "  ·  " + ss.Model
+									}
+									if m.Item(lbl).Chosen() {
+										ns.submitLaunchWithOpts(sel, ss.ResumeToken(), false)
+									}
+								}
 							}
-							for _, ss := range saved {
-								ss := ss
-								lbl := ss.Title
-								if lbl == "" {
-									lbl = ss.SessionID
-								}
-								if dir := shortHeaderPath(ss.Cwd); dir != "" {
-									lbl += "  ·  " + dir
-								}
-								if m.Item(lbl).Chosen() {
-									ns.submitLaunchWithOpts(sel, ss.ResumeToken(), false)
-								}
+							allSaved := agentproto.DefaultHistory().ListResumableInScope(ns.AgentID, ns.TargetID, ns.Cwd, "", false, 15)
+							if len(allSaved) > len(saved) {
+								m.Separator()
+								m.Submenu(i18n.T("gotta.composer.all_dirs"), func(sm *ui.Menu) {
+									for _, ss := range allSaved {
+										ss := ss
+										lbl := ss.Title
+										if lbl == "" {
+											lbl = ss.SessionID
+										}
+										if dir := shortHeaderPath(ss.Cwd); dir != "" {
+											lbl += "  ·  " + dir
+										}
+										if sm.Item(lbl).Chosen() {
+											ns.submitLaunchWithOpts(sel, ss.ResumeToken(), false)
+										}
+									}
+								})
 							}
 						}).Children(func() {
 							ui.Icon(c, icons.History).Size(12, 12).TextColor(u.TextMuted).Shrink(0)

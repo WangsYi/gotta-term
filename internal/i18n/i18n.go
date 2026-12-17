@@ -698,6 +698,12 @@ var messages = map[string][2]string{
 	"gotta.composer.model_hint":            {"Model switched to {0}", "已切换模型为 {0}"},
 	"gotta.composer.think_hint":            {"Thinking level: {0}", "思考深度已切换为 {0}"},
 	"gotta.composer.cleared":               {"Started a new session", "已开启新会话"},
+	"gotta.composer.current_dir":           {"Current folder", "当前目录"},
+	"gotta.composer.all_dirs":              {"All folders", "所有目录"},
+	"gotta.composer.no_sessions_dir":       {"No saved sessions in this folder", "当前目录暂无历史会话"},
+	"gotta.composer.switch_all_dirs":       {"Show all folders (Tab)", "查看所有目录 (Tab)"},
+	"gotta.composer.picker_keys":           {"↑↓ Navigate · Enter Resume · Tab Scope · Esc Close", "↑↓ 选择 · Enter 恢复 · Tab 切换目录 · Esc 关闭"},
+	"gotta.composer.model_keys":            {"↑↓ Navigate · Enter Switch · Esc Close", "↑↓ 选择 · Enter 切换 · Esc 关闭"},
 
 	// Gotta's own UI strings (authored; everything above the fold is
 	// the app's message table).

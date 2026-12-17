@@ -31,16 +31,18 @@ func (l *lineWriter) writeJSON(v any) error {
 }
 
 func scanJSONLines(r io.Reader, handle func(line []byte)) {
-	sc := bufio.NewScanner(r)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
-	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 || line[0] != '{' {
-			continue
+	br := bufio.NewReaderSize(r, 64*1024)
+	for {
+		line, err := br.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 && trimmed[0] == '{' {
+			cp := make([]byte, len(trimmed))
+			copy(cp, trimmed)
+			handle(cp)
 		}
-		cp := make([]byte, len(line))
-		copy(cp, line)
-		handle(cp)
+		if err != nil {
+			break
+		}
 	}
 }
 

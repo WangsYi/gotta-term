@@ -119,6 +119,8 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 	w.shortcuts(c)
 	if w.paletteOpen {
 		w.paletteKeys(c)
+	} else if ap := w.focusedAgentPane(); ap != nil && ap.hasActivePopup() {
+		ap.popupKeys(c)
 	}
 	sv := settings.Current().Values()
 	// One text scale for every UI surface: the app's own labels, mygo's
@@ -1514,6 +1516,17 @@ func (w *Workspace) shortcutable(b keymap.Binding) string {
 		return ""
 	}
 	return chord
+}
+
+func (w *Workspace) focusedAgentPane() *AgentSessionPane {
+	t := w.ActiveTab()
+	if t == nil || t.Focused == nil {
+		return nil
+	}
+	if ap, ok := t.Focused.Leaf.(*AgentSessionPane); ok {
+		return ap
+	}
+	return nil
 }
 
 func (w *Workspace) shortcuts(c *ui.Context) {

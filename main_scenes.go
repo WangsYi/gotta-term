@@ -194,6 +194,14 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		ws.OpenOverviewPage()
 	case a == "acp-demo":
 		ws.OpenAgentDemo()
+	case a == "acp-resume":
+		ws.OpenAgentDemo()
+		if tb := ws.ActiveTab(); tb != nil && tb.Focused != nil {
+			if ap, ok := tb.Focused.Leaf.(*workspace.AgentSessionPane); ok {
+				ap.Prompt = "/resume"
+				ap.OpenSlashCommandForScene("resume")
+			}
+		}
 	case a == "swarm-demo":
 		ws.OpenSwarmDemo()
 	case a == "mcp-hub":
