@@ -22,12 +22,13 @@ type codexDriver struct {
 	threadID string
 	turnID   string
 
-	mu        sync.Mutex
-	pending   map[int64]chan rpcEnvelope
-	approvals map[string]json.RawMessage
-	closed    bool
-	mode      string
-	fastMode  bool
+	mu            sync.Mutex
+	pending       map[int64]chan rpcEnvelope
+	approvals     map[string]json.RawMessage
+	closed        bool
+	mode          string
+	fastMode      bool
+	pendingCancel bool
 }
 
 var defaultCodexModes = []ModeOption{
@@ -110,9 +111,13 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 		}
 	}
 	if threadID == "" {
-		res, err := d.call(ctx, "thread/start", map[string]any{
+		startParams := map[string]any{
 			"cwd": cwd,
-		})
+		}
+		if mcpCfg := codexMCPServersConfig(opts.MCPServers); len(mcpCfg) > 0 {
+			startParams["config"] = map[string]any{"mcp_servers": mcpCfg}
+		}
+		res, err := d.call(ctx, "thread/start", startParams)
 		if err != nil {
 			return fmt.Errorf("codex thread/start: %w", err)
 		}
@@ -201,6 +206,8 @@ func (d *codexDriver) SendPromptWithImages(ctx context.Context, text string, ima
 	effort := strings.TrimSpace(d.opts.ThinkingLevel)
 	mode := d.mode
 	fast := d.fastMode
+	d.turnID = ""
+	d.pendingCancel = false
 	d.mu.Unlock()
 	d.emit(Event{Kind: "state", State: StateWorking})
 	var inputs []map[string]any
@@ -246,6 +253,9 @@ func (d *codexDriver) SendPromptWithImages(ctx context.Context, text string, ima
 	}
 	res, err := d.call(ctx, "turn/start", params)
 	if err != nil {
+		d.mu.Lock()
+		d.pendingCancel = false
+		d.mu.Unlock()
 		d.emit(Event{Kind: "error", Err: err.Error()})
 		return err
 	}
@@ -257,7 +267,15 @@ func (d *codexDriver) SendPromptWithImages(ctx context.Context, text string, ima
 	if json.Unmarshal(res, &parsed) == nil && parsed.Turn.ID != "" {
 		d.mu.Lock()
 		d.turnID = parsed.Turn.ID
+		cancelNow := d.pendingCancel
+		d.pendingCancel = false
 		d.mu.Unlock()
+		if cancelNow {
+			_, _ = d.call(context.Background(), "turn/interrupt", map[string]any{
+				"threadId": tid,
+				"turnId":   parsed.Turn.ID,
+			})
+		}
 	}
 	return nil
 }
@@ -272,7 +290,16 @@ func (d *codexDriver) RespondApproval(ctx context.Context, approvalID, optionID 
 	}
 	decision := "decline"
 	if allow {
-		decision = "accept"
+		switch strings.TrimSpace(optionID) {
+		case "acceptForSession", "allow_always":
+			decision = "acceptForSession"
+		case "acceptWithExecpolicyAmendment":
+			decision = "acceptWithExecpolicyAmendment"
+		default:
+			decision = "accept"
+		}
+	} else if strings.TrimSpace(optionID) == "cancel" {
+		decision = "cancel"
 	}
 	return d.wr.writeJSON(map[string]any{
 		"id":     rawID,
@@ -283,6 +310,12 @@ func (d *codexDriver) RespondApproval(ctx context.Context, approvalID, optionID 
 func (d *codexDriver) Cancel(ctx context.Context) error {
 	d.mu.Lock()
 	tid, turnID := d.threadID, d.turnID
+	if tid != "" && turnID == "" {
+		d.pendingCancel = true
+		d.mu.Unlock()
+		return nil
+	}
+	d.pendingCancel = false
 	d.mu.Unlock()
 	if tid == "" || turnID == "" {
 		return nil
@@ -469,6 +502,10 @@ func (d *codexDriver) readLoop() {
 				})
 			}
 		case "turn/completed":
+			d.mu.Lock()
+			d.turnID = ""
+			d.pendingCancel = false
+			d.mu.Unlock()
 			d.emit(Event{Kind: "turn_done"})
 		case "thread/tokenUsage/updated":
 			if tu := mapVal(params, "tokenUsage"); tu != nil {
@@ -505,17 +542,102 @@ func (d *codexDriver) readLoop() {
 			d.mu.Lock()
 			d.approvals[appID] = env.ID
 			d.mu.Unlock()
-			title := strVal(params, "command", "reason")
+			toolName := "commandExecution"
+			if env.Method == "item/fileChange/requestApproval" {
+				toolName = "fileChange"
+			}
+			cmdText := strVal(params, "command")
+			grantRoot := strVal(params, "grantRoot")
+			targetPath := grantRoot
+			diffText := strVal(params, "diff")
+			var detailParts []string
+			if cwd := strVal(params, "cwd"); cwd != "" {
+				detailParts = append(detailParts, "cwd: "+cwd)
+			}
+			if reason := strVal(params, "reason"); reason != "" {
+				detailParts = append(detailParts, reason)
+			}
+			if grantRoot != "" {
+				detailParts = append(detailParts, "grantRoot: "+grantRoot)
+			}
+			if netCtx := mapVal(params, "networkApprovalContext"); netCtx != nil {
+				if host := strVal(netCtx, "host"); host != "" {
+					detailParts = append(detailParts, "network: "+host)
+				} else if b, err := json.Marshal(netCtx); err == nil {
+					detailParts = append(detailParts, "network: "+string(b))
+				}
+			}
+			if changes := sliceVal(params, "changes"); len(changes) > 0 {
+				var diffBuf strings.Builder
+				for _, ch := range changes {
+					if cm, ok := ch.(map[string]any); ok {
+						p := strVal(cm, "path", "filePath")
+						if p != "" && targetPath == "" {
+							targetPath = p
+						}
+						if dStr := strVal(cm, "diff", "patch", "unifiedDiff"); dStr != "" {
+							if diffBuf.Len() > 0 {
+								diffBuf.WriteByte('\n')
+							}
+							diffBuf.WriteString(dStr)
+						} else if p != "" {
+							detailParts = append(detailParts, "file: "+p)
+						}
+					}
+				}
+				if diffText == "" && diffBuf.Len() > 0 {
+					diffText = diffBuf.String()
+				}
+			} else if changesMap := mapVal(params, "changes"); len(changesMap) > 0 {
+				var diffBuf strings.Builder
+				for p, raw := range changesMap {
+					if targetPath == "" {
+						targetPath = p
+					}
+					if cm, ok := raw.(map[string]any); ok {
+						if dStr := strVal(cm, "diff", "patch", "unifiedDiff"); dStr != "" {
+							if diffBuf.Len() > 0 {
+								diffBuf.WriteByte('\n')
+							}
+							diffBuf.WriteString(dStr)
+						} else {
+							detailParts = append(detailParts, "file: "+p)
+						}
+					}
+				}
+				if diffText == "" && diffBuf.Len() > 0 {
+					diffText = diffBuf.String()
+				}
+			}
+			if diffText != "" {
+				detailParts = append(detailParts, diffText)
+			}
+			detail := strings.Join(detailParts, "\n")
+			title := cmdText
+			if title == "" {
+				title = strVal(params, "reason")
+			}
+			if title == "" && targetPath != "" {
+				title = "Modify " + targetPath
+			}
 			if title == "" {
 				title = env.Method
 			}
+			risk, destructive := ClassifyApprovalRisk(toolName, title, strings.Join([]string{cmdText, targetPath, detail}, " "))
 			d.emit(Event{
-				Kind:       "approval_request",
-				ApprovalID: appID,
-				Text:       title,
-				ToolDetail: strVal(params, "cwd", "reason"),
+				Kind:        "approval_request",
+				ApprovalID:  appID,
+				ToolName:    toolName,
+				Text:        title,
+				ToolDetail:  detail,
+				Command:     cmdText,
+				TargetPath:  targetPath,
+				DiffText:    diffText,
+				RiskLevel:   risk,
+				Destructive: destructive,
 				Options: []ApprovalOption{
 					{ID: "accept", Label: "Approve", Kind: "allow_once"},
+					{ID: "acceptForSession", Label: "Allow Always", Kind: "allow_always"},
 					{ID: "decline", Label: "Deny", Kind: "reject"},
 				},
 			})
@@ -644,6 +766,69 @@ func (d *codexDriver) ListSessions(ctx context.Context) ([]SavedSession, error) 
 		})
 	}
 	return out, nil
+}
+
+func codexMCPServersConfig(servers []map[string]any) map[string]any {
+	if len(servers) == 0 {
+		return nil
+	}
+	out := map[string]any{}
+	for _, srv := range servers {
+		name := strVal(srv, "name")
+		if name == "" {
+			continue
+		}
+		entry := map[string]any{}
+		if u := strVal(srv, "url"); u != "" {
+			entry["url"] = u
+			if hdrs := sliceVal(srv, "headers"); len(hdrs) > 0 {
+				hMap := map[string]string{}
+				for _, h := range hdrs {
+					if hm, ok := h.(map[string]any); ok {
+						if k := strVal(hm, "name"); k != "" {
+							hMap[k] = strVal(hm, "value")
+						}
+					} else if hm, ok := h.(map[string]string); ok {
+						if k := hm["name"]; k != "" {
+							hMap[k] = hm["value"]
+						}
+					}
+				}
+				if len(hMap) > 0 {
+					entry["http_headers"] = hMap
+				}
+			}
+		} else if cmd := strVal(srv, "command"); cmd != "" {
+			entry["command"] = cmd
+			if args := srv["args"]; args != nil {
+				entry["args"] = args
+			}
+			if envs := sliceVal(srv, "env"); len(envs) > 0 {
+				eMap := map[string]string{}
+				for _, e := range envs {
+					if em, ok := e.(map[string]any); ok {
+						if k := strVal(em, "name"); k != "" {
+							eMap[k] = strVal(em, "value")
+						}
+					} else if em, ok := e.(map[string]string); ok {
+						if k := em["name"]; k != "" {
+							eMap[k] = em["value"]
+						}
+					}
+				}
+				if len(eMap) > 0 {
+					entry["env"] = eMap
+				}
+			}
+		} else {
+			continue
+		}
+		out[name] = entry
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 func parseCodexTurns(turns []any) []Entry {

@@ -62,6 +62,8 @@ type daemonPane struct {
 	running  bool
 	exitCode int
 	exitedAt *time.Time
+	epoch    uint64
+	revision uint64
 	status   ProgramStatus
 	resume   *ResumeInfo
 
@@ -128,6 +130,8 @@ func spawnDaemonPane(srv *Server, p spawnPaneParams) (*daemonPane, error) {
 		cols:      p.cols,
 		rows:      p.rows,
 		running:   true,
+		epoch:     srv.epoch,
+		revision:  srv.nextRevision(),
 		status:    ProgramStatus{Progress: -1},
 		ring:      NewRingBuffer(defaultRingSize),
 		screen:    NewScreenBuffer(),
@@ -141,6 +145,9 @@ func spawnDaemonPane(srv *Server, p spawnPaneParams) (*daemonPane, error) {
 			dp.mu.Lock()
 			changed := dp.title != title
 			dp.title = title
+			if changed {
+				dp.revision = srv.nextRevision()
+			}
 			dp.mu.Unlock()
 			if changed {
 				srv.emit(Event{Type: "pane.updated", Host: srv.host, SessionID: dp.sessionID, PaneID: dp.id, Pane: dp.infoPtr()})
@@ -150,6 +157,9 @@ func spawnDaemonPane(srv *Server, p spawnPaneParams) (*daemonPane, error) {
 			dp.mu.Lock()
 			changed := dp.cwd != cwd
 			dp.cwd = cwd
+			if changed {
+				dp.revision = srv.nextRevision()
+			}
 			dp.mu.Unlock()
 			if changed {
 				srv.emit(Event{Type: "pane.updated", Host: srv.host, SessionID: dp.sessionID, PaneID: dp.id, Pane: dp.infoPtr()})
@@ -165,6 +175,7 @@ func spawnDaemonPane(srv *Server, p spawnPaneParams) (*daemonPane, error) {
 		onStatus: func(st ProgramStatus) {
 			dp.mu.Lock()
 			dp.status = st
+			dp.revision = srv.nextRevision()
 			dp.mu.Unlock()
 			srv.emit(Event{Type: "pane.status", Host: srv.host, SessionID: dp.sessionID, PaneID: dp.id, Pane: dp.infoPtr()})
 		},
@@ -181,6 +192,7 @@ func spawnDaemonPane(srv *Server, p spawnPaneParams) (*daemonPane, error) {
 				dp.resume = &cp
 				spec = &cp
 			}
+			dp.revision = srv.nextRevision()
 			dp.mu.Unlock()
 			if spec == nil {
 				srv.resumes.Delete(dp.id)
@@ -244,6 +256,7 @@ func (p *daemonPane) waitLoop() {
 	if code == 0 && hadResume {
 		p.resume = nil
 	}
+	p.revision = p.srv.nextRevision()
 	p.mu.Unlock()
 
 	if code == 0 && hadResume {
@@ -335,8 +348,11 @@ func (p *daemonPane) Resize(cols, rows, width, height int) error {
 		return nil
 	}
 	p.mu.Lock()
-	p.cols = cols
-	p.rows = rows
+	if p.cols != cols || p.rows != rows {
+		p.cols = cols
+		p.rows = rows
+		p.revision = p.srv.nextRevision()
+	}
 	running := p.running
 	p.mu.Unlock()
 	if !running {
@@ -388,6 +404,8 @@ func (p *daemonPane) info() PaneInfo {
 		CreatedAt:     p.createdAt,
 		ExitedAt:      p.exitedAt,
 		AttachedCount: p.subscriberCount(),
+		Epoch:         p.epoch,
+		Revision:      p.revision,
 		Status:        p.status,
 		Resume:        resCopy,
 	}

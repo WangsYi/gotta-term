@@ -49,6 +49,12 @@ type explorer struct {
 	cd           func(dir string)
 	rename       *filetree.Entry // entry being renamed inline
 	renBuf       string
+	renHandle    ui.Handle
+	renFocused   bool
+	search       string // live filename filter in the header toolbar
+	errMsg       string // visible inline banner for delete/rename/create errors
+	watchAt      time.Time
+	watchBusy    bool
 	selPath      string         // the row the user last clicked
 	reveal       string         // auto-follow target: expand the chain to this path
 	lastReveal   string         // the target reveal last ran for (change detection)
@@ -327,7 +333,18 @@ func (w *Workspace) followFocusedPaneMode(e *explorer, jump bool) {
 		n := t.Focused
 		switch lp := n.Leaf.(type) {
 		case *AgentSessionPane:
-			w.followTargetAndDir(e, lp.TargetID, lp.CWD(), jump)
+			targetID := lp.TargetID
+			if targetID == "" && lp.Sess != nil {
+				targetID = lp.Sess.Snapshot().TargetID
+			}
+			if targetID == "" {
+				targetID = n.TargetID
+			}
+			dir := lp.CWD()
+			if dir == "" {
+				dir = n.DaemonCwd
+			}
+			w.followTargetAndDir(e, targetID, dir, jump)
 			return
 		case *NewSessionPane:
 			if lp.Cwd != "" && !strings.HasPrefix(lp.TargetID, "ssh:") {
@@ -907,27 +924,89 @@ func (w *Workspace) focusedCWD() string {
 	return "."
 }
 
-// watchTick polls loaded directories' mtimes about once a second; a
-// changed directory reloads, picking up file creates/deletes/renames.
+// watchTick polls loaded directories' mtimes about once a second off the UI
+// thread; a changed directory reloads, picking up file creates/deletes/renames.
 // Remote trees skip it: a stat per dir is an ssh call each.
 func (e *explorer) watchTick() {
-	if e.tree == nil || !e.fs().Local() || time.Since(e.mtimes["_tick"]) < time.Second {
+	if e.tree == nil || !e.fs().Local() || e.watchBusy || time.Since(e.watchAt) < time.Second {
 		return
 	}
-	e.mtimes["_tick"] = time.Now()
-	for _, ent := range e.tree.Visible() {
-		if !ent.Dir || !ent.Loaded {
-			continue
+	e.watchAt = time.Now()
+	tree := e.tree
+	var dirs []string
+	for _, ent := range tree.Visible() {
+		if ent.Dir && ent.Loaded {
+			dirs = append(dirs, ent.Path)
 		}
-		fi, err := os.Stat(ent.Path)
-		if err != nil {
-			continue
-		}
-		if last, ok := e.mtimes[ent.Path]; ok && !fi.ModTime().Equal(last) {
-			e.tree.ReloadPath(ent.Path)
-		}
-		e.mtimes[ent.Path] = fi.ModTime()
 	}
+	if len(dirs) == 0 {
+		return
+	}
+	e.watchBusy = true
+	w := e.ws
+	go func() {
+		stats := make(map[string]time.Time, len(dirs))
+		for _, p := range dirs {
+			if fi, err := os.Stat(p); err == nil {
+				stats[p] = fi.ModTime()
+			}
+		}
+		w.post(func() {
+			e.watchBusy = false
+			if e.tree != tree {
+				return
+			}
+			changed := false
+			for p, mt := range stats {
+				if last, ok := e.mtimes[p]; ok && !mt.Equal(last) {
+					e.tree.ReloadPath(p)
+					changed = true
+				}
+				e.mtimes[p] = mt
+			}
+			if changed {
+				w.changed()
+			}
+		})
+	}()
+}
+
+// targetDir returns the directory where header New File / New Folder actions
+// should create entries (selected dir, parent of selected file, or tree root).
+func (e *explorer) targetDir() string {
+	if e.tree == nil {
+		return e.root
+	}
+	if e.selPath != "" {
+		if ent := e.tree.Entry(e.selPath); ent != nil {
+			if ent.Dir {
+				return ent.Path
+			}
+			return e.fs().Dir(ent.Path)
+		}
+	}
+	return e.root
+}
+
+func (e *explorer) ghostToolbarBtn(c *ui.Context, u *ui.Theme, icon *ui.SVG, tip string, disabled bool, fn func()) ui.Element {
+	btn := ui.Row(c).Size(22, 22).Radius(5).Justify(ui.Center).AlignItems(ui.Center).Shrink(0)
+	col := u.TextMuted
+	if disabled {
+		btn = btn.Disabled(true)
+	} else {
+		btn = btn.Cursor(ui.CursorPointer).Tooltip(tip)
+		if btn.Hovered() {
+			btn = btn.Background(theme.PillHover(u))
+			col = u.Text
+		}
+		if fn != nil {
+			btn = btn.OnClick(fn)
+		}
+	}
+	btn.Children(func() {
+		ui.Icon(c, icon).Size(12, 12).TextColor(col)
+	})
+	return btn
 }
 
 // view renders the explorer column: header with the root picker, rows
@@ -950,7 +1029,7 @@ func (w *Workspace) explorerView(c *ui.Context, u *ui.Theme) ui.Element {
 				badgeFg := u.Accent
 				if strings.HasPrefix(e.fsLabel, "ssh:") {
 					badgeCol = theme.BadgeTeal(u)
-					badgeFg = ui.Hex("#13161C")
+					badgeFg = theme.BadgeTealText(u)
 					badgeIcon = icons.Globe
 				} else if strings.HasPrefix(e.fsLabel, "wsl:") {
 					badgeCol = u.Accent.Alpha(0.22)
@@ -1004,6 +1083,58 @@ func (w *Workspace) explorerView(c *ui.Context, u *ui.Theme) ui.Element {
 						return false
 					})
 			})
+			// Compact ghost toolbar: live filename filter + New File / New Folder / Refresh.
+			ui.Row(c).FillWidth().Padding(0, 8, 5, 8).Gap(3).AlignItems(ui.Center).Children(func() {
+				ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(24).Padding(0, 6).Gap(4).Radius(6).
+					AlignItems(ui.Center).Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).Children(func() {
+					ui.Icon(c, icons.Search).Size(11, 11).TextColor(u.TextMuted).Shrink(0)
+					ui.TextInput(c, &e.search).Grow(1).Shrink(1).MinWidth(0).
+						Placeholder(i18n.T("gotta.explorer.search")).FontSize(fonts.Scale(fonts.SizeCaption))
+					if e.search != "" {
+						clr := ui.Row(c).Size(16, 16).Radius(4).Justify(ui.Center).AlignItems(ui.Center).
+							Cursor(ui.CursorPointer).Shrink(0).OnClick(func() {
+							e.search = ""
+							w.changed()
+						})
+						clrCol := u.TextMuted
+						if clr.Hovered() {
+							clr = clr.Background(theme.PillHover(u))
+							clrCol = u.Text
+						}
+						clr.Children(func() {
+							ui.Icon(c, icons.Close).Size(10, 10).TextColor(clrCol)
+						})
+					}
+				})
+				noTree := e.tree == nil
+				e.ghostToolbarBtn(c, u, icons.Plus, i18n.T("gotta.explorer.new_file"), noTree, func() {
+					e.newUnder(e.targetDir(), false, w)
+				})
+				e.ghostToolbarBtn(c, u, icons.FolderOpen, i18n.T("gotta.explorer.new_folder"), noTree, func() {
+					e.newUnder(e.targetDir(), true, w)
+				})
+				e.ghostToolbarBtn(c, u, icons.Refresh, i18n.T("gotta.explorer.refresh"), noTree, func() {
+					if e.tree != nil {
+						e.tree.ReloadPath(e.root)
+						w.changed()
+					}
+				})
+			})
+			if e.errMsg != "" {
+				ui.Row(c).FillWidth().Margin(0, 8, 4, 8).Padding(5, 8).Gap(6).Radius(6).
+					Background(theme.RiskDestructiveBg(u)).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, e.errMsg).FontSize(fonts.Scale(fonts.SizeBadge)).
+						TextColor(theme.RiskDestructiveFg(u)).Grow(1).Shrink(1).MinWidth(0).Wrap()
+					dismiss := ui.Row(c).Size(18, 18).Radius(4).Justify(ui.Center).AlignItems(ui.Center).
+						Cursor(ui.CursorPointer).Shrink(0).OnClick(func() {
+						e.errMsg = ""
+						w.changed()
+					})
+					dismiss.Children(func() {
+						ui.Icon(c, icons.Close).Size(10, 10).TextColor(theme.RiskDestructiveFg(u))
+					})
+				})
+			}
 			scr := ui.Scroll(c).Grow(1).ClipY()
 			if e.remote() {
 				// Files dropped on empty space upload into the root.
@@ -1095,7 +1226,7 @@ func (w *Workspace) xferRow(c *ui.Context, u *ui.Theme, e *explorer, t *xfer) {
 			ui.Text(c, t.label).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted).Grow(1).SingleLine()
 			switch {
 			case err != "":
-				ui.Text(c, err).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(ui.Hex("#e06c75")).SingleLine()
+				ui.Text(c, err).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(theme.StatusError(u)).SingleLine().Ellipsis("…").MinWidth(0)
 			case !fin && total > 0:
 				ui.Text(c, fmt.Sprintf("%s/%s  %d%%", humanSize(done), humanSize(total), done*100/max(total, 1))).
 					FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted).SingleLine()
@@ -1125,7 +1256,7 @@ func (w *Workspace) xferRow(c *ui.Context, u *ui.Theme, e *explorer, t *xfer) {
 		ui.Row(c).FillWidth().Height(3).Margin(4, 0, 0, 0).Children(func() {
 			barBg := u.Accent
 			if err != "" {
-				barBg = ui.Hex("#e06c75")
+				barBg = theme.StatusError(u)
 			}
 			ui.Box(c).Height(3).Grow(frac).Background(barBg)
 			ui.Box(c).Height(3).Grow(1 - frac).Background(u.Border)
@@ -1203,11 +1334,17 @@ func (w *Workspace) explorerRows(c *ui.Context, u *ui.Theme, e *explorer) {
 		}
 	}
 	entries := e.tree.Visible()
+	query := strings.ToLower(strings.TrimSpace(e.search))
+	shown := 0
 	for _, ent := range entries {
 		ent := ent
 		if ent.Path == e.tree.Root && len(entries) > 1 {
 			continue // the root's own row is the header
 		}
+		if query != "" && !strings.Contains(strings.ToLower(ent.Name), query) {
+			continue
+		}
+		shown++
 		depth := e.tree.DepthOf(ent)
 		row := ui.Row(c).Gap(6).Margin(0.5, 6).Padding(2.5, 8).PaddingStart(8 + float32(depth)*14).
 			Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer)
@@ -1254,12 +1391,33 @@ func (w *Workspace) explorerRows(c *ui.Context, u *ui.Theme, e *explorer) {
 			w.explorerMenu(m, ent, e)
 		})
 	}
+	if query != "" && shown == 0 {
+		ui.Row(c).FillWidth().Padding(14, 12).Justify(ui.Center).Children(func() {
+			ui.Text(c, i18n.T("gotta.explorer.search_empty")).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
+		})
+	}
 }
 
 func (e *explorer) rowContent(c *ui.Context, row ui.Element, u *ui.Theme, ent *filetree.Entry) {
 	row.Children(func() {
 		if e.rename == ent {
-			ui.TextInput(c, &e.renBuf).AutoFocus().OnSubmit(func() { e.finishRename() })
+			// Commit on blur only after the input has received focus at least once,
+			// so AutoFocus's initial frame does not immediately dismiss the editor.
+			if e.renHandle.Focused(c) {
+				e.renFocused = true
+			} else if e.renFocused {
+				e.renFocused = false
+				target := ent
+				e.ws.post(func() {
+					if e.rename == target {
+						e.finishRename()
+						e.ws.changed()
+					}
+				})
+			}
+			ui.TextInput(c, &e.renBuf).Bind(&e.renHandle).AutoFocus().Grow(1).MinWidth(0).
+				OnSubmit(func() { e.finishRename() }).
+				OnShortcut(0, ui.KeyEscape, func() { e.cancelRename() })
 			return
 		}
 		svg, colored := icons.ForFile(ent.Path, ent.Dir, ent.Loaded)
@@ -1268,27 +1426,29 @@ func (e *explorer) rowContent(c *ui.Context, row ui.Element, u *ui.Theme, ent *f
 			if ent.Loaded {
 				mark = "▾"
 			}
-			ui.Text(c, mark).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge)).Width(12)
+			ui.Text(c, mark).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge)).Width(12).Shrink(0)
 		} else {
-			ui.Text(c, " ").Width(12)
+			ui.Text(c, " ").Width(12).Shrink(0)
 		}
 		if colored {
-			ui.Image(c, svg).Width(15).Height(15)
+			ui.Image(c, svg).Width(15).Height(15).Shrink(0)
 		} else {
-			ui.Icon(c, svg).Width(15).TextColor(u.TextMuted)
+			ui.Icon(c, svg).Width(15).TextColor(u.TextMuted).Shrink(0)
 		}
 		if ent.Dir {
-			ui.Text(c, ent.Name).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeItem)).SingleLine().Grow(1)
+			ui.Text(c, ent.Name).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeItem)).
+				SingleLine().Ellipsis("…").MinWidth(0).Shrink(1).Grow(1)
 			return
 		}
-		t := ui.Text(c, ent.Name).FontSize(fonts.Scale(fonts.SizeItem)).SingleLine().Grow(1)
+		t := ui.Text(c, ent.Name).FontSize(fonts.Scale(fonts.SizeItem)).
+			SingleLine().Ellipsis("…").MinWidth(0).Shrink(1).Grow(1)
 		if ent.Ignored {
 			t = t.TextColor(u.TextMuted).Italic()
 		} else {
 			t = t.TextColor(u.Text)
 		}
 		if e.tree.ShowSizes {
-			ui.Text(c, humanSize(ent.Size)).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge))
+			ui.Text(c, humanSize(ent.Size)).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge)).Shrink(0)
 		}
 	})
 }
@@ -1344,18 +1504,35 @@ func (w *Workspace) explorerMenu(m *ui.Menu, ent *filetree.Entry, e *explorer) {
 	}
 	m.Separator()
 	if m.Item(i18n.T("file_tree.rename")).Chosen() {
-		e.rename, e.renBuf = ent, ent.Name
+		e.rename, e.renBuf, e.renFocused = ent, ent.Name, false
 		w.changed()
 	}
 	if m.Item(i18n.T("file_tree.delete")).Chosen() {
-		w.askClose("Delete?", fmt.Sprintf(" “%s” can't be undone.", ent.Name), "Delete", 1, func() {
+		w.askClose(i18n.T("file_tree.delete"), i18n.T("gotta.explorer.delete_confirm", ent.Name), i18n.T("file_tree.delete"), 1, func() {
 			fsys := e.fs()
 			go func() {
-				_ = fsys.Remove(ent.Path)
-				e.postReload(fsys.Dir(ent.Path))
+				err := fsys.Remove(ent.Path)
+				w.post(func() {
+					if err != nil {
+						e.errMsg = err.Error()
+					} else {
+						e.errMsg = ""
+					}
+					if e.tree != nil {
+						e.tree.ReloadPath(fsys.Dir(ent.Path))
+					}
+					w.changed()
+				})
 			}()
 		})
 	}
+}
+
+func (e *explorer) cancelRename() {
+	e.rename = nil
+	e.renBuf = ""
+	e.renFocused = false
+	e.ws.changed()
 }
 
 func (e *explorer) finishRename() {
@@ -1364,11 +1541,23 @@ func (e *explorer) finishRename() {
 	}
 	old, name := e.rename, strings.TrimSpace(e.renBuf)
 	e.rename = nil
+	e.renFocused = false
 	if name != "" && name != old.Name {
 		fsys := e.fs()
+		w := e.ws
 		go func() {
-			_ = fsys.Rename(old.Path, fsys.Join(fsys.Dir(old.Path), name))
-			e.postReload(fsys.Dir(old.Path))
+			err := fsys.Rename(old.Path, fsys.Join(fsys.Dir(old.Path), name))
+			w.post(func() {
+				if err != nil {
+					e.errMsg = err.Error()
+				} else {
+					e.errMsg = ""
+				}
+				if e.tree != nil {
+					e.tree.ReloadPath(fsys.Dir(old.Path))
+				}
+				w.changed()
+			})
 		}()
 	}
 }
@@ -1402,7 +1591,13 @@ func (e *explorer) newUnder(dir string, folder bool, w *Workspace) {
 			err = fsys.Write(p, nil)
 		}
 		w.post(func() {
-			if err == nil && e.tree != nil {
+			if err != nil {
+				e.errMsg = err.Error()
+				w.changed()
+				return
+			}
+			e.errMsg = ""
+			if e.tree != nil {
 				e.tree.ReloadPath(dir)
 				w.changed()
 			}

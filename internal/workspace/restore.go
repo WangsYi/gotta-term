@@ -166,6 +166,7 @@ func SaveWindows(closed []TabState, wss []*Workspace) error {
 			out.RightOpen = first.rightOpen
 			out.RightPage = first.rightPage
 			out.RightW = first.rightWidth
+			first.dedupeProjects()
 			out.Projects = append(out.Projects, first.projects...)
 			// The space the strip shows, not just the field it is kept
 			// in: a window that never switched spaces has it empty, and
@@ -399,7 +400,10 @@ func (w *Workspace) rebuild(n *NodeState) (*PaneNode, error) {
 		if err != nil {
 			return nil, err
 		}
-		return &PaneNode{Leaf: pane}, nil
+		if tp, ok := pane.(*termview.Pane); ok && tp.Sess != nil && n.Cwd != "" {
+			tp.Sess.SetInitialCWD(n.Cwd)
+		}
+		return &PaneNode{Leaf: pane, TargetID: n.TargetID}, nil
 	}
 	a, aerr := w.rebuild(n.Ch[0])
 	b, berr := w.rebuild(n.Ch[1])

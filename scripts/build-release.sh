@@ -7,6 +7,9 @@ VERSION=$(python3 -c "import json;print(json.load(open('mygo.json'))['version'])
 GO=${GO:-go}
 export GOCACHE="${GOCACHE:-$LOCALAPPDATA/Go-build-cache}"
 export GOWORK="${GOWORK:-off}"
+export CGO_ENABLED=0
+export GOFLAGS="${GOFLAGS:--buildvcs=false}"
+OUT_DIR="${GOTTA_RELEASE_OUT:-build/release}"
 shim_dir="$PWD/build/.nsis-bin"
 
 setup_makensis_shim() {
@@ -96,7 +99,7 @@ else
 fi
 
 rm -rf build/.staging-* build/.tmp-base resources/daemon
-mkdir -p build/release resources/daemon
+mkdir -p "$OUT_DIR" resources/daemon
 
 # Cross-compile standalone remote daemon assets for Linux SSH targets.
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 "$GO" build -ldflags="-s -w" -o resources/daemon/gotta-daemon-linux-amd64 ./cmd/gotta-daemon
@@ -122,18 +125,46 @@ if [ ! -f "$shim_dir/used" ]; then
 	exit 1
 fi
 
-cp "build/.tmp-base/windows-amd64/gotta.exe" build/release/gotta.exe
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 "$GO" build -ldflags="-s -w" -o build/release/gotta-cli.exe ./cmd/gotta-cli
+cp "build/.tmp-base/windows-amd64/gotta.exe" "$OUT_DIR/gotta.exe"
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 "$GO" build -ldflags="-s -w" -o "$OUT_DIR/gotta-cli.exe" ./cmd/gotta-cli
 cp "build/.tmp-base/windows-amd64/gotta-setup-$VERSION-amd64.exe" \
-	"build/release/gotta-setup-$VERSION-amd64.exe"
+	"$OUT_DIR/gotta-setup-$VERSION-amd64.exe"
 
 cleanup_build
-ls -la build/release/
+ls -la "$OUT_DIR/"
 (
-	cd build/release
+	cd "$OUT_DIR"
 	sha256sum \
 		"gotta-setup-$VERSION-amd64.exe" \
 		"gotta.exe" \
 		"gotta-cli.exe" > SHA256SUMS.txt
 	cat SHA256SUMS.txt
 )
+if command -v python3 >/dev/null 2>&1; then
+	python3 - "$OUT_DIR" "$VERSION" <<'EOF'
+import datetime, hashlib, json, os, sys
+out_dir, ver = sys.argv[1], sys.argv[2]
+prerelease = "-" in ver.split("+", 1)[0]
+names = [f"gotta-setup-{ver}-amd64.exe", "gotta.exe", "gotta-cli.exe"]
+files = []
+for name in names:
+    path = os.path.join(out_dir, name)
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    files.append({"name": name, "size": os.path.getsize(path), "sha256": h.hexdigest()})
+manifest = {
+    "version": ver,
+    "tag": f"v{ver}",
+    "channel": "beta" if prerelease else "stable",
+    "prerelease": prerelease,
+    "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "files": files,
+}
+with open(os.path.join(out_dir, "release-manifest.json"), "w", encoding="utf-8") as f:
+    json.dump(manifest, f, indent=2)
+    f.write("\n")
+EOF
+	cat "$OUT_DIR/release-manifest.json"
+fi

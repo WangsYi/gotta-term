@@ -26,6 +26,8 @@ type piDriver struct {
 	availableModels []ModelOption
 	currentProvider string
 	pendingHint     map[string]string
+	sawAgentEnd     bool
+	lastTurnErr     string
 }
 
 func init() {
@@ -42,6 +44,7 @@ func init() {
 			Clear:               true,
 			Resume:              true,
 			ModelsTrackThinking: true,
+			Steer:               true,
 		},
 		NewDriver: func() Driver { return &piDriver{} },
 	})
@@ -98,11 +101,19 @@ func (d *piDriver) SendPrompt(ctx context.Context, text string) error {
 }
 
 func (d *piDriver) SendPromptWithImages(ctx context.Context, text string, images []ImageBlock) error {
+	return d.sendPromptKind("prompt", text, images)
+}
+
+func (d *piDriver) SendSteer(ctx context.Context, text string, images []ImageBlock) error {
+	return d.sendPromptKind("steer", text, images)
+}
+
+func (d *piDriver) sendPromptKind(kind, text string, images []ImageBlock) error {
 	id := fmt.Sprintf("p-%d", d.nextID.Add(1))
 	d.emit(Event{Kind: "state", State: StateWorking})
 	payload := map[string]any{
 		"id":      id,
-		"type":    "prompt",
+		"type":    kind,
 		"message": text,
 	}
 	if len(images) > 0 {
@@ -285,7 +296,14 @@ func (d *piDriver) handleResponse(m map[string]any) {
 		if cmd == "set_model" || cmd == "set_thinking_level" || cmd == "set_steering_mode" {
 			d.writeAsync(map[string]any{"id": "refresh-state", "type": "get_state"})
 		}
-		d.emit(Event{Kind: "error", State: StateIdle, Err: errMsg})
+		switch cmd {
+		case "prompt":
+			d.emit(Event{Kind: "error", State: StateError, Err: errMsg})
+		case "steer":
+			d.emit(Event{Kind: "system", Text: errMsg})
+		default:
+			d.emit(Event{Kind: "error", State: StateIdle, Err: errMsg})
+		}
 		return
 	}
 
@@ -461,6 +479,8 @@ func (d *piDriver) readLoop() {
 		case "agent_start", "turn_start":
 			d.mu.Lock()
 			d.initOK = true
+			d.sawAgentEnd = false
+			d.lastTurnErr = ""
 			d.mu.Unlock()
 			d.signalReady()
 			d.emit(Event{Kind: "state", State: StateWorking})
@@ -532,11 +552,70 @@ func (d *piDriver) readLoop() {
 						},
 					})
 				}
+				if strings.EqualFold(strVal(msg, "stopReason"), "error") {
+					if em := strVal(msg, "errorMessage"); em != "" {
+						d.mu.Lock()
+						d.lastTurnErr = em
+						d.mu.Unlock()
+					}
+				} else {
+					d.mu.Lock()
+					d.lastTurnErr = ""
+					d.mu.Unlock()
+				}
 			}
 
-		case "agent_end", "agent_settled":
-			d.emit(Event{Kind: "turn_done"})
+		case "agent_end":
+			d.mu.Lock()
+			d.sawAgentEnd = true
+			turnErr := d.lastTurnErr
+			d.lastTurnErr = ""
+			d.mu.Unlock()
+			if turnErr == "" {
+				for _, raw := range sliceVal(m, "messages") {
+					if mm, ok := raw.(map[string]any); ok &&
+						strings.EqualFold(strVal(mm, "role"), "assistant") &&
+						strings.EqualFold(strVal(mm, "stopReason"), "error") {
+						if em := strVal(mm, "errorMessage"); em != "" {
+							turnErr = em
+						}
+					}
+				}
+			}
+			if turnErr != "" {
+				d.emit(Event{Kind: "error", State: StateError, Err: turnErr})
+			} else {
+				d.emit(Event{Kind: "turn_done"})
+			}
 			d.writeAsync(map[string]any{"id": "turn-stats", "type": "get_session_stats"})
+
+		case "agent_settled":
+			d.mu.Lock()
+			alreadyEnded := d.sawAgentEnd
+			d.sawAgentEnd = false
+			d.mu.Unlock()
+			if !alreadyEnded {
+				d.emit(Event{Kind: "turn_done"})
+				d.writeAsync(map[string]any{"id": "turn-stats", "type": "get_session_stats"})
+			}
+
+		case "auto_retry_start":
+			d.mu.Lock()
+			d.sawAgentEnd = false
+			d.lastTurnErr = ""
+			d.mu.Unlock()
+			att, maxAtt := intVal(m, "attempt"), intVal(m, "maxAttempts")
+			d.emit(Event{Kind: "state", State: StateWorking})
+			if maxAtt > 0 {
+				d.emit(Event{Kind: "activity", Text: fmt.Sprintf("Retrying (%d/%d)…", att, maxAtt)})
+			}
+
+		case "auto_retry_end":
+			if ok, has := m["success"].(bool); has && !ok {
+				if fe := strVal(m, "finalError"); fe != "" {
+					d.emit(Event{Kind: "error", State: StateError, Err: fe})
+				}
+			}
 
 		case "extension_ui_request":
 			method := strVal(m, "method")
@@ -750,6 +829,17 @@ func extractPiContentText(v any) string {
 		return strings.TrimSpace(b.String())
 	}
 	return ""
+}
+
+func formatPiMCPEnv(servers []map[string]any) (string, bool) {
+	if len(servers) == 0 {
+		return "", false
+	}
+	b, err := json.Marshal(map[string]any{"mcpServers": servers})
+	if err != nil {
+		return "", false
+	}
+	return "GOTTA_MCP_SERVERS=" + string(b), true
 }
 
 func formatPiArgs(v any) string {

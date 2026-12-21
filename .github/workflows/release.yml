@@ -86,9 +86,13 @@ jobs:
             if [ "${{ inputs.force }}" != "true" ] && gh release view "$tag" >/dev/null 2>&1; then
               skip="true"
             fi
+            prerelease="${{ inputs.prerelease }}"
+            case "$tag" in
+              *-*) prerelease="true" ;;
+            esac
             echo "tag=$tag" >> "$GITHUB_OUTPUT"
             echo "draft=${{ inputs.draft }}" >> "$GITHUB_OUTPUT"
-            echo "prerelease=${{ inputs.prerelease }}" >> "$GITHUB_OUTPUT"
+            echo "prerelease=$prerelease" >> "$GITHUB_OUTPUT"
             echo "skip=$skip" >> "$GITHUB_OUTPUT"
           else
             tag="v$ver"
@@ -122,8 +126,10 @@ jobs:
           ver="${{ steps.meta.outputs.version }}"
           for f in \
             "build/release/gotta.exe" \
+            "build/release/gotta-cli.exe" \
             "build/release/gotta-setup-${ver}-amd64.exe" \
-            "build/release/SHA256SUMS.txt"
+            "build/release/SHA256SUMS.txt" \
+            "build/release/release-manifest.json"
           do
             if [ ! -f "$f" ]; then
               echo "ERROR: expected release artifact missing: $f" >&2
@@ -139,8 +145,10 @@ jobs:
           name: gotta-${{ steps.meta.outputs.version }}-windows-amd64
           path: |
             build/release/gotta.exe
+            build/release/gotta-cli.exe
             build/release/gotta-setup-${{ steps.meta.outputs.version }}-amd64.exe
             build/release/SHA256SUMS.txt
+            build/release/release-manifest.json
           retention-days: 7
 
       - name: Publish GitHub Release
@@ -156,33 +164,55 @@ jobs:
             -f target_commitish="${GITHUB_SHA}" \
             --jq .body 2>/dev/null || true)
 
+          title="gotta-term ${tag}"
+          beta_zh=""
+          beta_en=""
+          if [ "${{ steps.meta.outputs.prerelease }}" = "true" ]; then
+            title="gotta-term ${tag} (Beta)"
+            beta_zh="> **Beta 测试版**：请在设置 → 关于中将更新渠道切换为 **Beta** 以自动接收预览更新，正式版发布后将自动平滑升级。"
+            beta_en="> **Beta prerelease**: Switch Settings → About → Update channel to **Beta** to receive preview builds automatically. You will smoothly upgrade to the next stable release when published."
+          fi
+
           notes="$RUNNER_TEMP/release-notes.md"
           cat > "$notes" <<EOF
           ## Gotta (\`gotta-term\`) v${ver}
+          ${beta_zh}
 
           ### 下载选择
           - **\`gotta-setup-${ver}-amd64.exe\`** — Windows 安装包。
           - **\`gotta.exe\`** — 免安装便携版 Windows 可执行文件。
+          - **\`gotta-cli.exe\`** — 独立命令行工具。
           - **\`SHA256SUMS.txt\`** — 全部 Windows 产物的 SHA-256 校验值。
+          - **\`release-manifest.json\`** — 版本与更新渠道清单。
 
           ### 特性与说明
           - 基于 Go、MyGo 原生 UI 与内置 Windows Terminal ConPTY（\`conpty.dll\` / \`OpenConsole.exe\`）及 \`libghostty-vt\` 构建的 Windows 10/11 原生终端。
+          - **结构化多代理工作台**：统一接入 ACP / Pi RPC / Claude Stream-JSON / Codex RPC，内置 Swarm 多代理集群、DAG 工作流、Artifacts 产物与 MCP 服务中心。
+          - **AG-UI 原生交互卡片与共享状态**：内置按会话 \`gotta-ui\` MCP 桥接（默认开启），支持 8 类原生 MyGo 组件、阻塞式交互表单、可编辑 HITL 命令审批，以及右侧独立 \`状态\`（RFC 6902 Patch 双向同步）抽屉。
+          - **Token 与缓存优化**：普通单聊默认不注入 \`gotta-hub\` 集群 MCP（可按需切换为 \`仅集群\` / \`全部对话\`）；补齐 \`agy\` 原始 CLI 的 \`--resume\` / \`--continue\`；Workflow 同代理串行节点复用 Session。
           - 兼顾结构化命令块与全屏 TUI / 备用屏体验，内置编码 Agent 检测规则及 OSC 7501 状态协议。
-          - **内置自动更新**：自动检查 GitHub Releases，基于 \`SHA256SUMS.txt\` 校验并支持 NSIS 安装包静默升级与便携版 \`gotta.exe\` 自动替换重启。
+          - **内置自动更新**：设置 → 关于页内置 **Stable / Beta** 双渠道切换、ETag 缓存、Atom 降级、断点续传、可选 HTTPS 镜像、下载就绪后手动重启安装，并基于 \`SHA256SUMS.txt\` 强制校验。
           - 窗格顶部中央悬停才显示的无遮挡控制条、可自定义分屏分割线（\`[appearance.panes]\`），以及联动本地 / WSL / 复用 SSH·SSHFS 的文件浏览器（\`Alt+1\`）、代码编辑器与 Git 面板（\`Alt+2\`）。
           - 安装完成页默认**不勾选**创建桌面快捷方式。
 
           ---
 
           ### Downloads (English)
+          ${beta_en}
+
           - **\`gotta-setup-${ver}-amd64.exe\`** — Windows installer.
           - **\`gotta.exe\`** — Portable standalone Windows executable.
+          - **\`gotta-cli.exe\`** — Standalone CLI binary.
           - **\`SHA256SUMS.txt\`** — SHA-256 checksums for all Windows binaries.
+          - **\`release-manifest.json\`** — Version and channel manifest.
 
           ### Highlights (English)
           - Native Windows 10/11 ConPTY terminal built in Go on MyGo (\`libghostty-vt\`, bundled \`conpty.dll\` & \`OpenConsole.exe\`).
+          - **Structured agent workbench**: Unified ACP / Pi RPC / Claude Stream-JSON / Codex RPC sessions, Multi-Agent Swarm, DAG Workflows, Artifacts, and MCP Hub.
+          - **AG-UI native Generative UI & Shared State**: Per-session \`gotta-ui\` MCP bridge (enabled by default) powering 8 native MyGo widget primitives, blocking interactive forms, Editable HITL command approvals, and an independent right-side \`State\` drawer with RFC 6902 patch sync.
+          - **Token & cache efficiency**: Opt-in \`gotta-hub\` Swarm MCP for solo chats (\`Swarm only\` / \`All chats\` toggle), \`agy\` raw-CLI \`--resume\` / \`--continue\` flags, and per-run same-agent session reuse in Workflows.
           - Structured command blocks alongside full-screen TUI & alt-screen compatibility, plus coding-agent rules and OSC 7501 detection.
-          - **Built-in auto-updater**: checks GitHub Releases against \`SHA256SUMS.txt\` with silent NSIS installer upgrades and atomic portable \`gotta.exe\` replacement.
+          - **Built-in auto-updater**: Settings → About inline **Stable / Beta** channels, ETag caching, Atom fallback, resumable Range downloads, optional HTTPS mirror, download-then-restart staging, and mandatory \`SHA256SUMS.txt\` verification.
           - Unobtrusive hover-only pane controls, customizable split dividers (\`[appearance.panes]\`), Explorer (\`Alt+1\`), Code Editor, and Git panel (\`Alt+2\`) over Local, WSL, and multiplexed SSH/SSHFS.
           - Installer keeps desktop shortcut **unchecked by default**.
 
@@ -199,18 +229,20 @@ jobs:
           args=(
             "build/release/gotta-setup-${ver}-amd64.exe"
             "build/release/gotta.exe"
+            "build/release/gotta-cli.exe"
             "build/release/SHA256SUMS.txt"
+            "build/release/release-manifest.json"
           )
 
           if gh release view "$tag" >/dev/null 2>&1; then
             gh release upload "$tag" "${args[@]}" --clobber
-            edit_flags=(--title "gotta-term ${tag}" --notes-file "$notes")
+            edit_flags=(--title "$title" --notes-file "$notes" --prerelease="${{ steps.meta.outputs.prerelease }}")
             if [ "${{ steps.meta.outputs.draft }}" = "false" ]; then
               edit_flags+=(--draft=false)
             fi
             gh release edit "$tag" "${edit_flags[@]}"
           else
-            flags=(--title "gotta-term ${tag}" --target "${GITHUB_SHA}" --notes-file "$notes")
+            flags=(--title "$title" --target "${GITHUB_SHA}" --notes-file "$notes")
             if [ "${{ steps.meta.outputs.draft }}" = "true" ]; then
               flags+=(--draft)
             fi

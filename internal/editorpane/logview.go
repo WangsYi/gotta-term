@@ -480,7 +480,14 @@ func scanLog(fsys vfs.FS, path string, size int64, pat []byte, insens bool, star
 		if i := bytes.LastIndex(fold(b), pat); i >= 0 {
 			return s + int64(i), true, nil
 		}
-		end = s + int64(len(pat))
+		if s == 0 {
+			break
+		}
+		next := s + int64(len(pat)) - 1
+		if next >= end || next < s {
+			next = s
+		}
+		end = next
 	}
 	return 0, false, nil
 }
@@ -514,10 +521,12 @@ func (lv *logView) tick() {
 
 func (lv *logView) grow(size int64) {
 	if size <= lv.size {
-		if size < lv.off { // rotated/truncated: start over
+		if size < lv.off || size < lv.end || size < lv.size { // rotated/truncated: start over
 			lv.size = size
 			lv.lines, lv.loffs = nil, nil
 			lv.off, lv.end = 0, 0
+			lv.line0 = 0
+			lv.cur, lv.curRow = -1, -1
 			lv.request(loadReplace, 0, 0)
 		}
 		return

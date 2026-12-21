@@ -17,6 +17,7 @@ import (
 	"gotta/internal/settings"
 	"gotta/internal/sshconfig"
 	"gotta/internal/termview"
+	"gotta/internal/updater"
 	"gotta/internal/vfs"
 	"gotta/internal/workspace"
 
@@ -48,6 +49,12 @@ func runScenes(ws *workspace.Workspace) {
 		for _, a := range strings.Split(scene, ",") {
 			a = strings.TrimSpace(a)
 			if a == "" {
+				continue
+			}
+			if strings.HasPrefix(a, "wait:") {
+				if ms, err := strconv.Atoi(strings.TrimPrefix(a, "wait:")); err == nil && ms > 0 {
+					time.Sleep(time.Duration(ms) * time.Millisecond)
+				}
 				continue
 			}
 			mygo.RunOnMain(func() {
@@ -192,6 +199,8 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		ws.OpenNewSession(strings.TrimPrefix(a, "newsession:"), "")
 	case a == "overview":
 		ws.OpenOverviewPage()
+	case a == "overview-rich":
+		ws.OpenOverviewRichDemo()
 	case a == "acp-demo":
 		ws.OpenAgentDemo()
 	case a == "acp-resume":
@@ -220,6 +229,52 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 				ap.SetPromptForScene(strings.TrimPrefix(a, "agent-prompt:"))
 			}
 		}
+	case strings.HasPrefix(a, "agent-submit:"):
+		txt := strings.TrimPrefix(a, "agent-submit:")
+		if tb := ws.ActiveTab(); tb != nil {
+			if tb.Focused != nil {
+				if ap, ok := tb.Focused.Leaf.(*workspace.AgentSessionPane); ok {
+					ap.SubmitPromptForScene(txt)
+					break
+				}
+			}
+			for _, n := range tb.Leaves() {
+				if ap, ok := n.Leaf.(*workspace.AgentSessionPane); ok {
+					ap.SubmitPromptForScene(txt)
+					break
+				}
+			}
+		}
+	case a == "open-pi" || strings.HasPrefix(a, "open-pi:"):
+		cwd := ""
+		if strings.HasPrefix(a, "open-pi:") {
+			cwd = strings.TrimSpace(strings.TrimPrefix(a, "open-pi:"))
+		}
+		if cwd == "" {
+			cwd = ws.FocusedCWD()
+		}
+		ws.LaunchStructuredAgent(workspace.LaunchAgentRequest{
+			TargetID:  "local",
+			AgentID:   "pi",
+			Cwd:       cwd,
+			Placement: "tab",
+		})
+	case strings.HasPrefix(a, "open-agent:"):
+		rest := strings.TrimPrefix(a, "open-agent:")
+		agentID, cwd, _ := strings.Cut(rest, ":")
+		agentID = strings.TrimSpace(agentID)
+		cwd = strings.TrimSpace(cwd)
+		if cwd == "" {
+			cwd = ws.FocusedCWD()
+		}
+		if agentID != "" {
+			ws.LaunchStructuredAgent(workspace.LaunchAgentRequest{
+				TargetID:  "local",
+				AgentID:   agentID,
+				Cwd:       cwd,
+				Placement: "tab",
+			})
+		}
 	case a == "agent-expand-cycle":
 		if tb := ws.ActiveTab(); tb != nil && tb.Focused != nil {
 			if ap, ok := tb.Focused.Leaf.(*workspace.AgentSessionPane); ok {
@@ -236,8 +291,20 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		ws.OpenSwarmDemo()
 	case a == "mcp-hub":
 		ws.OpenMCPHubPage()
-	case a == "agentshub":
+	case a == "mcp-demo":
+		ws.OpenMCPDemo()
+	case a == "workflow-demo":
+		ws.OpenWorkflowDemo()
+	case a == "artifacts-demo":
+		ws.OpenArtifactsDemo()
+	case a == "agentshub" || a == "agents-hub":
 		ws.OpenAgentsPage("")
+	case a == "inspector:artifacts":
+		ws.OpenArtifactsDrawer()
+	case a == "inspector:swarm":
+		ws.OpenSwarmDrawer()
+	case a == "inspector:info":
+		ws.OpenInfoDrawer()
 	case a == "right-files" || a == "rightopen":
 		ws.OpenFilesDrawer()
 	case a == "right-git":
@@ -299,8 +366,12 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		if e := ws.Explorer(); e != nil {
 			_ = ws.OpenPathFS(e.Filesystem(), strings.TrimPrefix(a, "xopen:"), 0, 0)
 		}
-	case strings.HasPrefix(a, "openfile:"):
-		parts := strings.Split(strings.TrimPrefix(a, "openfile:"), ":")
+	case strings.HasPrefix(a, "openfile:") || strings.HasPrefix(a, "editor-log:"):
+		raw := strings.TrimPrefix(a, "openfile:")
+		if strings.HasPrefix(a, "editor-log:") {
+			raw = strings.TrimPrefix(a, "editor-log:")
+		}
+		parts := strings.Split(raw, ":")
 		line := 0
 		if len(parts) > 1 && parts[0] != "" {
 			if n, err := strconv.Atoi(parts[len(parts)-1]); err == nil && len(parts) > 1 {
@@ -325,7 +396,11 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 			}
 		}
 	case strings.HasPrefix(a, "setpage:"):
-		ws.OpenSettingsPage(strings.TrimPrefix(a, "setpage:"))
+		page := strings.TrimPrefix(a, "setpage:")
+		if strings.EqualFold(strings.TrimSpace(page), "Keybindings") {
+			page = "Keyboard shortcuts"
+		}
+		ws.OpenSettingsPage(page)
 	case strings.HasPrefix(a, "settings-search:"):
 		if sp := ws.ActiveSettingsPane(); sp != nil {
 			sp.SetQuery(strings.TrimPrefix(a, "settings-search:"))
@@ -342,6 +417,56 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		settings.Current().Set(func(v *settings.Values) { v.Theme = name })
 	case a == "agent-dialog":
 		ws.OpenAgentLaunchDialog()
+	case a == "agui-demo":
+		ws.OpenAGUIDemo()
+	case a == "about-update-beta-demo":
+		updater.Default().SetSnapshotForScene(updater.Snapshot{
+			Status:         updater.StatusAvailable,
+			CurrentVersion: "0.2.0-beta.1",
+			Channel:        updater.ChannelBeta,
+			Mode:           updater.ModeInstallerStandalone,
+			Release: &updater.Release{
+				Tag:        "v0.2.0-beta.2",
+				Version:    "0.2.0-beta.2",
+				Prerelease: true,
+				HTMLURL:    "https://github.com/WangsYi/gotta-term/releases/tag/v0.2.0-beta.2",
+				Notes:      "### Beta Preview\n- Switch Stable / Beta channels right inside Settings → About\n- Inline check, release notes, Download & Restart flow\n- Resumable Range downloads with mandatory SHA-256 verification\n- ETag caching, Atom fallback & optional HTTPS mirror",
+				Asset:      updater.Asset{Name: "gotta-setup-0.2.0-beta.2-amd64.exe", Size: 11800000},
+			},
+		})
+		ws.OpenSettingsPage("About")
+	case a == "update-beta-demo":
+		updater.Default().SetSnapshotForScene(updater.Snapshot{
+			Status:         updater.StatusAvailable,
+			CurrentVersion: "0.2.0-beta.1",
+			Channel:        updater.ChannelBeta,
+			Mode:           updater.ModeInstallerStandalone,
+			Release: &updater.Release{
+				Tag:        "v0.2.0-beta.2",
+				Version:    "0.2.0-beta.2",
+				Prerelease: true,
+				HTMLURL:    "https://github.com/WangsYi/gotta-term/releases/tag/v0.2.0-beta.2",
+				Notes:      "### Beta Preview\n- Added Beta / Stable update channel switcher\n- Resumable Range downloads with SHA-256 verification\n- ETag caching, Atom fallback & optional HTTPS mirror\n- Two-stage Download then Restart & Update flow",
+				Asset:      updater.Asset{Name: "gotta-setup-0.2.0-beta.2-amd64.exe", Size: 11800000},
+			},
+		})
+		ws.OpenUpdateDialog()
+	case a == "update-ready-demo":
+		updater.Default().SetSnapshotForScene(updater.Snapshot{
+			Status:         updater.StatusReady,
+			CurrentVersion: "0.2.0-beta.1",
+			Channel:        updater.ChannelBeta,
+			Mode:           updater.ModeInstallerStandalone,
+			StagedPath:     "cached.exe",
+			Release: &updater.Release{
+				Tag:        "v0.2.0-beta.2",
+				Version:    "0.2.0-beta.2",
+				Prerelease: true,
+				HTMLURL:    "https://github.com/WangsYi/gotta-term/releases/tag/v0.2.0-beta.2",
+				Asset:      updater.Asset{Name: "gotta-setup-0.2.0-beta.2-amd64.exe", Size: 11800000},
+			},
+		})
+		ws.OpenUpdateDialog()
 	case a == "agents-page":
 		ws.OpenAgentsPage("")
 	case a == "daemon-pane":

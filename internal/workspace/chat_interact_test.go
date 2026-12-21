@@ -1,7 +1,10 @@
 package workspace
 
 import (
+	"bufio"
 	"bytes"
+	"context"
+	"encoding/json"
 	"fmt"
 	"image"
 	"image/color"
@@ -9,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +22,7 @@ import (
 	"gotta/internal/agentproto"
 	"gotta/internal/editorpane"
 	"gotta/internal/i18n"
+	"gotta/internal/settings"
 )
 
 func TestUnifiedModelPickerPopoverAndThinkingSlider(t *testing.T) {
@@ -99,7 +104,7 @@ func TestUnifiedModelPickerPopoverAndThinkingSlider(t *testing.T) {
 	}
 
 	// Clicking thinking dot stop "high" updates Snapshot.ThinkingLevel cleanly and still stays open.
-	if err := tt.Click("high"); err != nil {
+	if err := tt.Click(i18n.T("gotta.composer.think_high")); err != nil {
 		t.Fatalf("click thinking dot 'high' failed: %v", err)
 	}
 	tt.Frame()
@@ -709,5 +714,619 @@ func TestAgentPaneRendersFromCapabilitiesOnly(t *testing.T) {
 	tt.Frame()
 	if tt.HasText(i18n.T("gotta.composer.ask_short")) || !tt.HasText("Auto") {
 		t.Fatalf("ACP pane with permission modes should unify Ask/YOLO into Auto pill: %v", tt.Texts())
+	}
+}
+
+func newTestPiRPCSession(t *testing.T, cmds []agentproto.SlashCommand, turnGate chan struct{}) (
+	sess *agentproto.Session,
+	prompts chan string,
+	steers chan string,
+	compacts chan struct{},
+	clears chan struct{},
+) {
+	t.Helper()
+	pp := agentproto.NewPipePair()
+	preset, ok := agentcli.FindPreset("pi")
+	if !ok {
+		t.Fatalf("missing pi preset")
+	}
+	prompts = make(chan string, 16)
+	steers = make(chan string, 16)
+	compacts = make(chan struct{}, 4)
+	clears = make(chan struct{}, 4)
+
+	go func() {
+		sc := bufio.NewScanner(pp.ServerReader)
+		wr := &testJSONLineWriter{w: pp.ServerWriter}
+		for sc.Scan() {
+			var cmd map[string]any
+			if json.Unmarshal(sc.Bytes(), &cmd) != nil {
+				continue
+			}
+			typ, _ := cmd["type"].(string)
+			id, _ := cmd["id"].(string)
+			switch typ {
+			case "get_state":
+				_ = wr.write(map[string]any{
+					"id": id, "type": "response", "command": "get_state", "success": true,
+					"data": map[string]any{
+						"sessionId":     "pi-ui-1",
+						"thinkingLevel": "medium",
+						"steeringMode":  "all",
+						"model": map[string]any{
+							"id": "glm-5.3-flash", "name": "GLM-5.3-Flash", "provider": "litellm",
+							"reasoning": true, "contextWindow": 128000,
+						},
+					},
+				})
+			case "get_available_models":
+				_ = wr.write(map[string]any{
+					"id": id, "type": "response", "command": "get_available_models", "success": true,
+					"data": map[string]any{
+						"models": []map[string]any{
+							{"id": "glm-5.3-flash", "name": "GLM-5.3-Flash", "provider": "litellm", "reasoning": true, "contextWindow": 128000},
+							{"id": "claude-sonnet-4-5", "name": "Claude Sonnet 4.5", "provider": "anthropic", "reasoning": true, "contextWindow": 200000},
+						},
+					},
+				})
+			case "get_commands":
+				var rawCmds []map[string]any
+				for _, c := range cmds {
+					rawCmds = append(rawCmds, map[string]any{"name": c.Name, "description": c.Description})
+				}
+				_ = wr.write(map[string]any{
+					"id": id, "type": "response", "command": "get_commands", "success": true,
+					"data": map[string]any{"commands": rawCmds},
+				})
+			case "get_messages":
+				_ = wr.write(map[string]any{
+					"id": id, "type": "response", "command": "get_messages", "success": true,
+					"data": map[string]any{"messages": []any{}},
+				})
+			case "get_session_stats":
+				_ = wr.write(map[string]any{
+					"id": id, "type": "response", "command": "get_session_stats", "success": true,
+					"data": map[string]any{},
+				})
+			case "prompt":
+				msg, _ := cmd["message"].(string)
+				prompts <- msg
+				_ = wr.write(map[string]any{"id": id, "type": "response", "command": "prompt", "success": true, "data": map[string]any{"disposition": "started"}})
+				_ = wr.write(map[string]any{"type": "agent_start"})
+				if turnGate != nil {
+					<-turnGate
+				}
+				_ = wr.write(map[string]any{
+					"type": "message_update",
+					"assistantMessageEvent": map[string]any{
+						"type":  "text_delta",
+						"delta": "ack:" + msg,
+					},
+				})
+				_ = wr.write(map[string]any{"type": "agent_end"})
+			case "steer":
+				msg, _ := cmd["message"].(string)
+				steers <- msg
+				_ = wr.write(map[string]any{"id": id, "type": "response", "command": "steer", "success": true})
+			case "compact":
+				compacts <- struct{}{}
+				_ = wr.write(map[string]any{"id": id, "type": "response", "command": "compact", "success": true})
+			case "new_session":
+				clears <- struct{}{}
+				_ = wr.write(map[string]any{"id": id, "type": "response", "command": "new_session", "success": true})
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	var err error
+	sess, err = agentproto.NewSessionWithTransport(ctx, pp.Client, agentproto.SessionOpts{
+		Agent:    preset,
+		TargetID: "local",
+		Cwd:      `E:\work\warp-go`,
+	})
+	if err != nil {
+		t.Fatalf("NewSessionWithTransport: %v", err)
+	}
+	t.Cleanup(func() { sess.Close() })
+	return sess, prompts, steers, compacts, clears
+}
+
+type testJSONLineWriter struct {
+	w interface{ Write([]byte) (int, error) }
+}
+
+func (w *testJSONLineWriter) write(v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	_, err = w.w.Write(append(b, '\n'))
+	return err
+}
+
+func TestComposerRealTextAreaInputSendSteerQueueAndButtons(t *testing.T) {
+	testStore(t)
+	origMode := settings.Current().Values().AgentWorkingSendMode
+	t.Cleanup(func() {
+		settings.Current().Set(func(v *settings.Values) { v.AgentWorkingSendMode = origMode })
+	})
+	settings.Current().Set(func(v *settings.Values) { v.AgentWorkingSendMode = "steer" })
+
+	w := newWS(t)
+	defer w.CloseSources()
+
+	gate := make(chan struct{})
+	gateOpen := true
+	// Controlled gate: block only when gateOpen is false.
+	var gateMu sync.Mutex
+	turnGate := make(chan struct{})
+	close(turnGate)
+
+	pp := agentproto.NewPipePair()
+	preset, _ := agentcli.FindPreset("pi")
+	prompts := make(chan string, 16)
+	steers := make(chan string, 16)
+	go func() {
+		sc := bufio.NewScanner(pp.ServerReader)
+		wr := &testJSONLineWriter{w: pp.ServerWriter}
+		for sc.Scan() {
+			var cmd map[string]any
+			if json.Unmarshal(sc.Bytes(), &cmd) != nil {
+				continue
+			}
+			typ, _ := cmd["type"].(string)
+			id, _ := cmd["id"].(string)
+			switch typ {
+			case "get_state":
+				_ = wr.write(map[string]any{"id": id, "type": "response", "command": "get_state", "success": true, "data": map[string]any{"sessionId": "pi-real-1", "steeringMode": "all"}})
+			case "get_available_models", "get_commands", "get_messages", "get_session_stats":
+				_ = wr.write(map[string]any{"id": id, "type": "response", "command": typ, "success": true, "data": map[string]any{}})
+			case "prompt":
+				msg, _ := cmd["message"].(string)
+				prompts <- msg
+				_ = wr.write(map[string]any{"id": id, "type": "response", "command": "prompt", "success": true})
+				_ = wr.write(map[string]any{"type": "agent_start"})
+				gateMu.Lock()
+				g := turnGate
+				open := gateOpen
+				gateMu.Unlock()
+				finishPrompt := func(m string) {
+					_ = wr.write(map[string]any{
+						"type": "message_update",
+						"assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "reply:" + m},
+					})
+					_ = wr.write(map[string]any{"type": "agent_end"})
+				}
+				if open {
+					finishPrompt(msg)
+				} else {
+					go func(m string, ch chan struct{}) {
+						<-ch
+						finishPrompt(m)
+					}(msg, g)
+				}
+			case "steer":
+				msg, _ := cmd["message"].(string)
+				steers <- msg
+				_ = wr.write(map[string]any{"id": id, "type": "response", "command": "steer", "success": true})
+			}
+		}
+	}()
+	_ = gate
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sess, err := agentproto.NewSessionWithTransport(ctx, pp.Client, agentproto.SessionOpts{
+		Agent: preset, TargetID: "local", Cwd: `E:\work\warp-go`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	pane := NewAgentSessionPane(w, sess, LaunchAgentRequest{TargetID: "local", AgentID: "pi", Cwd: `E:\work\warp-go`})
+	w.pushTabIn(pane, "Pi", w.curSpaceKey())
+
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
+	tt.Frame()
+
+	// 1. Plain Enter after real tt.Type() dispatches prompt and clears composer.
+	tt.Type("hello world")
+	tt.Key(0, ui.KeyEnter)
+	select {
+	case got := <-prompts:
+		if got != "hello world" {
+			t.Fatalf("plain Enter prompt = %q, want 'hello world'", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for plain Enter prompt")
+	}
+	if pane.Prompt != "" {
+		t.Fatalf("expected composer cleared after send, got %q", pane.Prompt)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && sess.Snapshot().State != agentproto.StateDone {
+		time.Sleep(10 * time.Millisecond)
+	}
+	tt.Frame()
+	if !tt.HasText("reply:hello world") {
+		t.Fatalf("expected streamed reply in timeline: %v", tt.Texts())
+	}
+
+	// 2. Shift+Enter preserves multiline \n without submitting; Enter submits full multiline text.
+	tt.Type("line1")
+	tt.Key(ui.Shift, ui.KeyEnter)
+	tt.Type("line2")
+	tt.Frame()
+	if pane.Prompt != "line1\nline2" {
+		t.Fatalf("Shift+Enter multiline = %q, want %q", pane.Prompt, "line1\nline2")
+	}
+	select {
+	case extra := <-prompts:
+		t.Fatalf("Shift+Enter unexpectedly submitted %q", extra)
+	default:
+	}
+	tt.Key(0, ui.KeyEnter)
+	select {
+	case got := <-prompts:
+		if got != "line1\nline2" {
+			t.Fatalf("multiline Enter prompt = %q, want %q", got, "line1\nline2")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for multiline Enter")
+	}
+	for time.Now().Before(time.Now().Add(2*time.Second)) && sess.Snapshot().State != agentproto.StateDone {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 3. Clicking Send button immediately after tt.Type(...) sends prompt and clears composer.
+	tt.Type("via button")
+	tt.Frame()
+	if err := tt.Click(i18n.T("gotta.proto.send")); err != nil {
+		t.Fatalf("click Send button failed: %v", err)
+	}
+	select {
+	case got := <-prompts:
+		if got != "via button" {
+			t.Fatalf("Send button prompt = %q, want 'via button'", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for Send button prompt")
+	}
+	tt.Frame()
+	if pane.Prompt != "" {
+		t.Fatalf("expected composer cleared after Send button click, got %q", pane.Prompt)
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && sess.Snapshot().State != agentproto.StateDone {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 4. While StateWorking: Ctrl+Enter steers immediately; Queue mode + Enter queues locally.
+	gateMu.Lock()
+	turnGate = make(chan struct{})
+	gateOpen = false
+	gateMu.Unlock()
+
+	pane.wantFocus = true
+	tt.Frame()
+	tt.Type("busy turn")
+	tt.Key(0, ui.KeyEnter)
+	select {
+	case <-prompts:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for busy turn")
+	}
+	deadline = time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && sess.Snapshot().State != agentproto.StateWorking {
+		time.Sleep(10 * time.Millisecond)
+	}
+	tt.Frame()
+
+	// Ctrl+Enter forces Steer even in queue mode.
+	settings.Current().Set(func(v *settings.Values) { v.AgentWorkingSendMode = "queue" })
+	tt.Type("steer override")
+	tt.Key(ui.Ctrl, ui.KeyEnter)
+	select {
+	case got := <-steers:
+		if got != "steer override" {
+			t.Fatalf("Ctrl+Enter steer = %q, want 'steer override'", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for Ctrl+Enter steer")
+	}
+	if pane.Prompt != "" {
+		t.Fatalf("expected composer cleared after Ctrl+Enter steer, got %q", pane.Prompt)
+	}
+
+	// Plain Enter while working in "queue" mode queues locally.
+	tt.Type("queued one")
+	tt.Key(0, ui.KeyEnter)
+	waitFor(t, tt, func() bool {
+		qp := sess.Snapshot().QueuedPrompts
+		return len(qp) == 1 && qp[0].Text == "queued one"
+	}, "1st queued prompt")
+	if pane.Prompt != "" {
+		t.Fatalf("expected composer cleared after queueing, got %q", pane.Prompt)
+	}
+
+	// Send button while working in "queue" mode also queues.
+	tt.Type("queued two")
+	tt.Frame()
+	if err := tt.Click(i18n.T("gotta.proto.send")); err != nil {
+		t.Fatalf("click Send while working failed: %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		qp := sess.Snapshot().QueuedPrompts
+		return len(qp) == 2 && qp[1].Text == "queued two"
+	}, "2nd queued prompt")
+
+	// Release turnGate so all queued turns finish.
+	gateMu.Lock()
+	gateOpen = true
+	close(turnGate)
+	gateMu.Unlock()
+	deadline = time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) && (sess.Snapshot().State != agentproto.StateDone || len(sess.Snapshot().QueuedPrompts) != 0) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if len(sess.Snapshot().QueuedPrompts) != 0 {
+		t.Fatalf("expected queued prompts flushed after turn completed, got %+v", sess.Snapshot().QueuedPrompts)
+	}
+
+	// 5. Real Up/Down history navigation via OnTextKey.
+	pane.wantFocus = true
+	tt.Frame()
+	tt.Type("draft wip")
+	tt.Key(0, ui.KeyUp)
+	tt.Frame()
+	if pane.Prompt != "queued two" {
+		t.Fatalf("1st Up via OnTextKey = %q, want 'queued two'", pane.Prompt)
+	}
+	tt.Key(0, ui.KeyUp)
+	tt.Frame()
+	if pane.Prompt != "queued one" {
+		t.Fatalf("2nd Up via OnTextKey = %q, want 'queued one'", pane.Prompt)
+	}
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	if pane.Prompt != "queued two" {
+		t.Fatalf("1st Down via OnTextKey = %q, want 'queued two'", pane.Prompt)
+	}
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	if pane.Prompt != "draft wip" {
+		t.Fatalf("2nd Down via OnTextKey = %q, want restored 'draft wip'", pane.Prompt)
+	}
+}
+
+func TestComposerIMEGuardSlashCaretOverlayAndDraftPreservation(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	defer w.CloseSources()
+
+	sess, prompts, _, compacts, clears := newTestPiRPCSession(t, []agentproto.SlashCommand{
+		{Name: "websearch", Description: "Search web"},
+	}, nil)
+	pane := NewAgentSessionPane(w, sess, LaunchAgentRequest{TargetID: "local", AgentID: "pi", Cwd: `E:\work\warp-go`})
+	pane.remoteSessions = []agentproto.SavedSession{
+		{AgentID: "pi", SessionID: "s-cur", TargetID: "local", Cwd: `E:\work\warp-go`, Title: "Cur Pi Session", UpdatedAt: time.Now()},
+		{AgentID: "pi", SessionID: "s-other", TargetID: "local", Cwd: `D:\other`, Title: "Other Pi Session", UpdatedAt: time.Now()},
+	}
+	w.pushTabIn(pane, "Pi", w.curSpaceKey())
+
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
+	tt.Frame()
+
+	// 1. IME preedit guard: Up/Tab/Enter while Composing() must not submit or jump history.
+	pane.recordPromptHistory("earlier prompt")
+	tt.Type("abc")
+	tt.Compose("ni", 2)
+	tt.Frame()
+	if !pane.promptComposing {
+		t.Fatalf("expected promptComposing=true during IME preedit")
+	}
+	tt.Key(0, ui.KeyUp)
+	tt.Frame()
+	if pane.historyIdx != -1 || pane.Prompt != "abc" {
+		t.Fatalf("KeyUp during IME composition jumped history: idx=%d prompt=%q", pane.historyIdx, pane.Prompt)
+	}
+	tt.Type("你")
+	tt.Frame()
+	if pane.promptComposing || pane.Prompt != "abc你" {
+		t.Fatalf("expected promptComposing=false and exact committed text 'abc你', got composing=%v prompt=%q", pane.promptComposing, pane.Prompt)
+	}
+	tt.Key(0, ui.KeyEnter)
+	select {
+	case got := <-prompts:
+		if got != "abc你" {
+			t.Fatalf("expected committed IME prompt 'abc你', got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for IME committed send")
+	}
+	waitFor(t, tt, func() bool { return sess.Snapshot().State == agentproto.StateDone }, "IME turn done")
+
+	// Enter during active preedit must NOT submit to prompts.
+	pane.wantFocus = true
+	tt.Frame()
+	tt.Type("xyz")
+	tt.Compose("ma", 2)
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	select {
+	case got := <-prompts:
+		t.Fatalf("Enter during IME preedit must not submit %q", got)
+	case <-time.After(60 * time.Millisecond):
+	}
+	pane.Prompt = ""
+	tt.Frame()
+
+	// 2. Non-host slash command selection places caret AFTER trailing space.
+	tt.Type("/web")
+	tt.Key(0, ui.KeyTab)
+	tt.Frame()
+	if pane.Prompt != "/websearch " {
+		t.Fatalf("slash Tab completion = %q, want %q", pane.Prompt, "/websearch ")
+	}
+	tt.Type("golang")
+	tt.Frame()
+	if pane.Prompt != "/websearch golang" {
+		t.Fatalf("typing after slash completion = %q, want %q (caret must be after trailing space)", pane.Prompt, "/websearch golang")
+	}
+	pane.Prompt = ""
+	tt.Frame()
+
+	// 3. Host slash commands via typing + Enter (/compact, /clear, /model).
+	tt.Type("/compact")
+	tt.Key(0, ui.KeyEnter)
+	select {
+	case <-compacts:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for /compact")
+	}
+	if pane.Prompt != "" {
+		t.Fatalf("expected /compact to clear prompt, got %q", pane.Prompt)
+	}
+
+	tt.Type("/clear")
+	tt.Key(0, ui.KeyEnter)
+	select {
+	case <-clears:
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for /clear")
+	}
+	if pane.Prompt != "" {
+		t.Fatalf("expected /clear to clear prompt, got %q", pane.Prompt)
+	}
+
+	tt.Type("/model")
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if !pane.showModelPicker || pane.Prompt != "" {
+		t.Fatalf("expected /model to open model picker with empty prompt; show=%v prompt=%q", pane.showModelPicker, pane.Prompt)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if pane.showModelPicker {
+		t.Fatalf("expected Escape to close model picker")
+	}
+
+	// 4. Overlay keyboard trap prevention: /resume while TextArea is focused.
+	pane.BinPath = filepath.Join(t.TempDir(), "missing-pi")
+	pane.wantFocus = true
+	tt.Frame()
+	tt.Type("/resume")
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if !pane.showResumePicker || !pane.promptFocused || pane.Prompt != "" {
+		t.Fatalf("expected /resume picker open with TextArea still focused; show=%v focused=%v prompt=%q",
+			pane.showResumePicker, pane.promptFocused, pane.Prompt)
+	}
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	if pane.resumeIdx != 1 || pane.Prompt != "" {
+		t.Fatalf("KeyDown in resume picker with focused TextArea: idx=%d prompt=%q", pane.resumeIdx, pane.Prompt)
+	}
+	tt.Key(0, ui.KeyTab)
+	tt.Frame()
+	if !pane.resumeAllDirs || pane.Prompt != "" {
+		t.Fatalf("KeyTab in resume picker with focused TextArea: allDirs=%v prompt=%q", pane.resumeAllDirs, pane.Prompt)
+	}
+	// Enter while TextArea is focused confirms/acts on resume picker without inserting '\n'.
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if pane.Prompt != "" {
+		t.Fatalf("KeyEnter in resume picker must not insert newline into Prompt, got %q", pane.Prompt)
+	}
+	if pane.showResumePicker {
+		t.Fatalf("KeyEnter in resume picker should have closed picker")
+	}
+
+	// Lightbox overlay while TextArea is focused must not insert '\n' on Enter/Up/Down and closes on Escape.
+	pane.lightboxImg = &lightboxState{img: agentproto.ImageBlock{Alt: "shot"}}
+	pane.wantFocus = true
+	tt.Frame()
+	tt.Key(0, ui.KeyEnter)
+	tt.Key(0, ui.KeyDown)
+	tt.Frame()
+	if pane.Prompt != "" {
+		t.Fatalf("Enter/Down while lightbox open must not insert newline into Prompt, got %q", pane.Prompt)
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if pane.lightboxImg != nil {
+		t.Fatalf("expected Escape to close lightbox while TextArea focused")
+	}
+
+	// 5. Draft preservation when attachment is uploading.
+	pane.wantFocus = true
+	tt.Frame()
+	pane.attachments = []*composerAttachment{{name: "img.png", uploading: true}}
+	tt.Type("keep draft while uploading")
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if pane.Prompt != "keep draft while uploading" {
+		t.Fatalf("expected draft preserved while uploading, got %q", pane.Prompt)
+	}
+	pane.attachments = nil
+
+	// Long unbroken error/system text wraps inside viewport width without clipping off-screen.
+	long429 := `429: {"message":"No deployments available for selected model. All deployments for selected model are in cooldown."}`
+	errSess := agentproto.NewDemoSession(agentproto.Snapshot{
+		AgentID:  "pi",
+		Protocol: "pi-rpc",
+		TargetID: "local",
+		Cwd:      `E:\work\warp-go`,
+		State:    agentproto.StateError,
+		Err:      long429,
+		Entries: []agentproto.Entry{
+			{ID: "u-1", Kind: agentproto.EntryUser, Text: "hi"},
+			{ID: "sys-1", Kind: agentproto.EntrySystem, Text: long429},
+		},
+	})
+	errPane := NewAgentSessionPane(w, errSess, LaunchAgentRequest{TargetID: "local", AgentID: "pi", Cwd: `E:\work\warp-go`})
+	w.pushTabIn(errPane, "Long429", w.curSpaceKey())
+	tt.Frame()
+	if r, ok := tt.Find(long429); !ok {
+		t.Fatalf("expected long 429 system entry rendered")
+	} else if r.W > 780 || r.X+r.W > 1280 {
+		t.Fatalf("long 429 system entry overflowed viewport width: %+v", r)
+	}
+
+	// 6. Draft preservation on ErrQueueFull + StateStarting circular buttons.
+	var fullQ []agentproto.QueuedPrompt
+	for i := 0; i < agentproto.MaxQueuedPrompts; i++ {
+		fullQ = append(fullQ, agentproto.QueuedPrompt{ID: fmt.Sprintf("q-%d", i), Text: "q"})
+	}
+	startSess := agentproto.NewDemoSession(agentproto.Snapshot{
+		AgentID:       "pi",
+		Protocol:      "pi-rpc",
+		TargetID:      "local",
+		Cwd:           `E:\work\warp-go`,
+		State:         agentproto.StateStarting,
+		QueuedPrompts: fullQ,
+	})
+	startPane := NewAgentSessionPane(w, startSess, LaunchAgentRequest{TargetID: "local", AgentID: "pi", Cwd: `E:\work\warp-go`})
+	w.pushTabIn(startPane, "Starting", w.curSpaceKey())
+	tt.Frame()
+
+	// StateStarting with empty prompt mounts Stop button.
+	if _, ok := tt.Find(i18n.T("gotta.proto.stop")); !ok {
+		t.Fatalf("expected Stop button while StateStarting")
+	}
+	settings.Current().Set(func(v *settings.Values) { v.AgentWorkingSendMode = "queue" })
+	defer settings.Current().Set(func(v *settings.Values) { v.AgentWorkingSendMode = "steer" })
+	tt.Type("overflow draft")
+	tt.Frame()
+	// StateStarting with draft mounts both Send and Stop buttons.
+	if _, ok := tt.Find(i18n.T("gotta.proto.send")); !ok {
+		t.Fatalf("expected Send button alongside Stop while StateStarting with draft")
+	}
+	tt.Key(0, ui.KeyEnter)
+	tt.Frame()
+	if startPane.Prompt != "overflow draft" || startPane.queueErr == "" {
+		t.Fatalf("expected draft preserved and queueErr set on full queue; prompt=%q err=%q", startPane.Prompt, startPane.queueErr)
 	}
 }

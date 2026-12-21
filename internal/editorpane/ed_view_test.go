@@ -184,3 +184,47 @@ func TestFileTabMenu(t *testing.T) {
 		t.Fatalf("clipboard %q, want %q", got, paths[1])
 	}
 }
+
+// Localized strings render in ZH-CN, error/conflict banners use u.Danger, and
+// clicking a tab's close button closes it (confirming with localized copy when dirty).
+func TestEditorLocalizedAndCloseBtn(t *testing.T) {
+	i18n.Set(i18n.LangZH)
+	defer i18n.Set(i18n.LangEN)
+
+	dir := t.TempDir()
+	p1 := filepath.Join(dir, "main.go")
+	os.WriteFile(p1, []byte("package main\n"), 0o644)
+	ep := New(theme.Light)
+	if err := ep.OpenFile(p1, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	ep.Active().Conflict = true
+	ep.Active().Buf.Set("package main // dirty\n")
+	var gotTitle, gotMsg, gotYes string
+	ep.SetConfirm(func(title, msg, yes string, fn func()) {
+		gotTitle, gotMsg, gotYes = title, msg, yes
+		fn()
+	})
+	tt := ui.NewTester(func(c *ui.Context) { ep.View(c) }, 900, 500)
+	tt.Frame()
+	if !tt.HasText(i18n.T("gotta.editor.reload")) {
+		t.Fatalf("missing localized reload: %v", tt.Texts())
+	}
+	if !tt.HasText(i18n.T("gotta.editor.files_count", 1)) {
+		t.Fatalf("missing localized files_count: %v", tt.Texts())
+	}
+	if !tt.HasText(i18n.T("gotta.editor.ln_col", 2, 1)) {
+		t.Fatalf("missing localized ln_col: %v", tt.Texts())
+	}
+	if err := tt.Click("×"); err != nil {
+		t.Fatalf("click close btn: %v", err)
+	}
+	if gotTitle != i18n.T("gotta.editor.unsaved_title") ||
+		gotMsg != i18n.T("gotta.editor.unsaved_body", "main.go") ||
+		gotYes != i18n.T("gotta.editor.close_anyway") {
+		t.Fatalf("unexpected confirm dialog: title=%q msg=%q yes=%q", gotTitle, gotMsg, gotYes)
+	}
+	if len(ep.Paths()) != 0 {
+		t.Fatalf("tab not closed, remaining=%v", ep.Paths())
+	}
+}

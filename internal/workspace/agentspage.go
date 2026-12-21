@@ -3,6 +3,7 @@ package workspace
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
@@ -10,12 +11,14 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/agentcli"
+	"gotta/internal/editorpane"
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
 	"gotta/internal/settings"
 	"gotta/internal/termview"
 	"gotta/internal/theme"
+	"gotta/internal/vfs"
 )
 
 // AgentsPane is the centralized multi-environment Agents & Machines hub
@@ -27,11 +30,15 @@ type AgentsPane struct {
 	TargetID            string // "local", "wsl:<distro>", "ssh:<host>"
 	AgentID             string // "" = plain shell, else preset ID
 	agentPickedManually bool
+	useCLI              bool
+	hostQuery           string
 	Cwd                 string
 	Label               string
+	labelAuto           bool
 	Prompt              string
 	Yolo                bool
 	Placement           string // "tab", "split-right", "split-below"
+	studioHnd           ui.Handle
 	scroll              ui.ScrollState
 }
 
@@ -100,24 +107,156 @@ func (w *Workspace) OpenAgentsPage(targetID string) {
 
 func (w *Workspace) focusedEnvAndCwd() (targetID, cwd string) {
 	targetID = "local"
-	if tp := w.focusedTerm(); tp != nil && tp.Sess != nil {
-		cwd = tp.Sess.CWD()
-		switch {
-		case tp.Sess.SSHHost != "":
-			targetID = "ssh:" + tp.Sess.SSHHost
-		case tp.Sess.InlineSSH() != nil && tp.Sess.InlineSSH().Host != "":
-			targetID = "ssh:" + tp.Sess.InlineSSH().Host
-		case strings.HasPrefix(tp.Sess.ShellID(), "wsl:"):
-			targetID = tp.Sess.ShellID()
+	at := w.ActiveTab()
+	var n *PaneNode
+	if at != nil {
+		n = at.Focused
+	}
+	if n != nil {
+		if n.TargetID != "" {
+			targetID = n.TargetID
+		} else if n.DaemonHost != "" && n.DaemonHost != "local" {
+			targetID = "ssh:" + n.DaemonHost
+		}
+		switch p := n.Leaf.(type) {
+		case *termview.Pane:
+			if p.Sess != nil {
+				cwd = strings.TrimSpace(p.Sess.CWD())
+				switch {
+				case p.Sess.SSHHost != "":
+					targetID = "ssh:" + p.Sess.SSHHost
+				case p.Sess.InlineSSH() != nil && p.Sess.InlineSSH().Host != "":
+					targetID = "ssh:" + p.Sess.InlineSSH().Host
+				case strings.HasPrefix(p.Sess.ShellID(), "wsl:"):
+					targetID = p.Sess.ShellID()
+				}
+			}
+			if cwd == "" && n.DaemonCwd != "" {
+				cwd = strings.TrimSpace(n.DaemonCwd)
+			}
+			if n.DaemonHost != "" && n.DaemonHost != "local" {
+				targetID = "ssh:" + n.DaemonHost
+			}
+		case *AgentSessionPane:
+			cwd = strings.TrimSpace(p.CWD())
+			if p.TargetID != "" {
+				targetID = p.TargetID
+			} else if p.Sess != nil && p.Sess.Snapshot().TargetID != "" {
+				targetID = p.Sess.Snapshot().TargetID
+			}
+			if cwd == "" && n.DaemonCwd != "" {
+				cwd = strings.TrimSpace(n.DaemonCwd)
+			}
+		case *SwarmPane:
+			if w.swarmMgr != nil {
+				if cur := p.currentSwarm(w.swarmMgr.ListSnapshots()); cur != nil {
+					if cur.RepoDir != "" {
+						cwd = strings.TrimSpace(cur.RepoDir)
+					}
+					if cur.TargetID != "" {
+						targetID = cur.TargetID
+					}
+				}
+			}
+		case *editorpane.Pane:
+			if act := p.Active(); act != nil && act.Path != "" {
+				fs := act.FS
+				if sh, ok := fs.(*vfs.SSHFS); ok && sh.Host != "" {
+					targetID = "ssh:" + sh.Host
+					cwd = sh.Dir(act.Path)
+				} else if d, posix, ok := uncToWSL(strings.ReplaceAll(act.Path, `\`, "/")); ok {
+					targetID = "wsl:" + d
+					cwd = vfs.Posix.Dir(posix)
+				} else if fs == nil || fs == vfs.Local {
+					cwd = filepath.Dir(act.Path)
+				}
+			}
+		default:
+			if n.Leaf != nil && !isUtilityLeaf(n.Leaf) {
+				cwd = strings.TrimSpace(n.Leaf.CWD())
+			} else if np, ok := n.Leaf.(*NewSessionPane); ok {
+				if np.TargetID != "" {
+					targetID = np.TargetID
+				}
+				cwd = strings.TrimSpace(np.CWD())
+			}
+			if cwd == "" && n.DaemonCwd != "" {
+				cwd = strings.TrimSpace(n.DaemonCwd)
+			}
+		}
+		if cwd == "" && n.DaemonPaneID != "" && w.daemon != nil {
+			h := n.DaemonHost
+			if h == "" {
+				h = "local"
+			}
+			if snap, ok := w.daemon.snaps[h]; ok {
+				for _, pi := range snap.Panes {
+					if pi.ID == n.DaemonPaneID && strings.TrimSpace(pi.Cwd) != "" {
+						cwd = strings.TrimSpace(pi.Cwd)
+						break
+					}
+				}
+			}
 		}
 	}
-	if at := w.ActiveTab(); at != nil && at.Focused != nil && at.Focused.DaemonHost != "" && at.Focused.DaemonHost != "local" {
-		targetID = "ssh:" + at.Focused.DaemonHost
+	utilityFocused := n == nil || isUtilityLeaf(n.Leaf)
+	if cwd == "" {
+		for _, tb := range w.Tabs {
+			if tb == nil || isUtilityTab(tb) {
+				continue
+			}
+			cand := tb.Leaves()
+			if tb.Focused != nil {
+				cand = append([]*PaneNode{tb.Focused}, cand...)
+			}
+			for _, l := range cand {
+				if l == nil || isUtilityLeaf(l.Leaf) {
+					continue
+				}
+				tID, dir := w.leafTargetAndDir(l)
+				if dir == "" || dir == "." || dir == "~" {
+					continue
+				}
+				if utilityFocused || tID == targetID {
+					targetID = tID
+					cwd = dir
+					break
+				}
+			}
+			if cwd != "" {
+				break
+			}
+		}
+	}
+	if cwd == "" {
+		for _, pr := range w.projects {
+			dir := strings.TrimSpace(pr.Dir)
+			if dir == "" || dir == "." || dir == "~" {
+				continue
+			}
+			tID := pr.TargetID
+			if tID == "" {
+				tID = "local"
+			}
+			if utilityFocused || tID == targetID {
+				targetID = tID
+				cwd = dir
+				break
+			}
+		}
+	}
+	if cwd == "" && targetID == "local" {
+		if d := strings.TrimSpace(w.focusedCWD()); d != "" && d != "." {
+			cwd = d
+		}
 	}
 	return targetID, cwd
 }
 
 func (w *Workspace) suggestedCwdForTarget(targetID string) ([]string, string) {
+	if targetID == "" {
+		targetID = "local"
+	}
 	dm := w.daemonMgrFor()
 	focTarget, focCwd := w.focusedEnvAndCwd()
 
@@ -125,7 +264,7 @@ func (w *Workspace) suggestedCwdForTarget(targetID string) ([]string, string) {
 	seen := map[string]bool{}
 	add := func(d string) {
 		d = strings.TrimSpace(d)
-		if d == "" {
+		if d == "" || d == "." {
 			return
 		}
 		key := strings.TrimRight(strings.ReplaceAll(d, `\`, `/`), `/`)
@@ -139,12 +278,38 @@ func (w *Workspace) suggestedCwdForTarget(targetID string) ([]string, string) {
 		seen[key] = true
 		quick = append(quick, d)
 	}
+	addForTarget := func(d string) {
+		if targetID == "local" {
+			add(resolveLocalAgentCwd(d))
+		} else {
+			add(resolvePOSIXCwd(d))
+		}
+	}
 
 	if targetID == focTarget && focCwd != "" {
-		if targetID == "local" {
-			add(resolveLocalAgentCwd(focCwd))
-		} else {
-			add(resolvePOSIXCwd(focCwd))
+		addForTarget(focCwd)
+	}
+	for _, pr := range w.projects {
+		tID := pr.TargetID
+		if tID == "" {
+			tID = "local"
+		}
+		if tID == targetID && pr.Dir != "" && pr.Dir != "." && pr.Dir != "~" {
+			addForTarget(pr.Dir)
+		}
+	}
+	for _, tb := range w.Tabs {
+		if tb == nil || isUtilityTab(tb) {
+			continue
+		}
+		for _, l := range tb.Leaves() {
+			if l == nil || isUtilityLeaf(l.Leaf) {
+				continue
+			}
+			tID, dir := w.leafTargetAndDir(l)
+			if tID == targetID && dir != "" && dir != "." && dir != "~" {
+				addForTarget(dir)
+			}
 		}
 	}
 	for _, d := range dm.recentDirs[targetID] {
@@ -167,11 +332,7 @@ func (w *Workspace) suggestedCwdForTarget(targetID string) ([]string, string) {
 	return quick, def
 }
 
-// View renders the two-column Environments & Agents studio.
-func (a *AgentsPane) View(c *ui.Context) ui.Element {
-	u := c.Theme()
-	w := a.W
-	targets := w.ListEnvTargets()
+func (a *AgentsPane) resolveEffectiveTargetAndAgent(targets []envTarget) (envTarget, string) {
 	var sel envTarget
 	found := false
 	for _, tgt := range targets {
@@ -183,22 +344,72 @@ func (a *AgentsPane) View(c *ui.Context) ui.Element {
 	}
 	if !found && len(targets) > 0 {
 		sel = targets[0]
-		a.TargetID = sel.ID
 	}
-	if !a.agentPickedManually && sel.Probed && a.AgentID != "" {
-		a.AgentID = pickInstalledAgent(sel.Probe.Agents, a.AgentID)
+	agentID := a.AgentID
+	if !a.agentPickedManually && sel.Probed && agentID != "" {
+		agentID = pickInstalledAgent(sel.Probe.Agents, agentID)
 	}
+	return sel, agentID
+}
+
+// View renders the two-column Environments & Agents studio.
+func (a *AgentsPane) View(c *ui.Context) ui.Element {
+	u := c.Theme()
+	w := a.W
+	targets := w.ListEnvTargets()
+	sel, agentID := a.resolveEffectiveTargetAndAgent(targets)
 
 	return ui.Row(c).Fill().Background(u.Background).Children(func() {
-		a.envRail(c, u, targets)
+		a.envRail(c, u, targets, sel.ID)
 		ui.Box(c).Width(1).FillHeight().Background(theme.ChromeDivider(u))
-		a.envStudio(c, u, sel)
+		a.envStudio(c, u, sel, agentID)
 	})
 }
 
-func (a *AgentsPane) envRail(c *ui.Context, u *ui.Theme, targets []envTarget) {
+func deltaGhostBtn(c *ui.Context, u *ui.Theme, label string, disabled bool, onClick func()) {
+	btn := ui.Row(c).Height(28).Padding(0, 10).Gap(5).Radius(7).
+		Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+		AlignItems(ui.Center).Shrink(0)
+	fg := u.Text
+	if disabled {
+		fg = u.TextMuted
+	} else {
+		btn = btn.Cursor(ui.CursorPointer)
+		if btn.Hovered() {
+			btn = btn.Background(theme.PillHover(u))
+		}
+	}
+	btn.OnClick(func() {
+		if !disabled && onClick != nil {
+			onClick()
+		}
+	}).Children(func() {
+		ui.Text(c, label).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).
+			TextColor(fg).SingleLine()
+	})
+}
+
+func deltaPrimaryBtn(c *ui.Context, u *ui.Theme, label string, onClick func()) {
+	btn := ui.Row(c).Height(30).Padding(0, 14).Gap(6).Radius(8).
+		Background(u.Accent).Justify(ui.Center).AlignItems(ui.Center).
+		Cursor(ui.CursorPointer).Shrink(0)
+	if btn.Hovered() {
+		btn = btn.Background(u.Accent.Alpha(0.88))
+	}
+	btn.OnClick(func() {
+		if onClick != nil {
+			onClick()
+		}
+	}).Children(func() {
+		ui.Text(c, label).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).
+			TextColor(u.AccentText).SingleLine()
+	})
+}
+
+func (a *AgentsPane) envRail(c *ui.Context, u *ui.Theme, targets []envTarget, activeID string) {
 	w := a.W
-	ui.Column(c).Width(236).FillHeight().Background(theme.SidebarBg(u)).Children(func() {
+	hq := strings.ToLower(strings.TrimSpace(a.hostQuery))
+	ui.Column(c).Width(236).Shrink(0).FillHeight().Background(theme.SidebarBg(u)).Children(func() {
 		ui.Row(c).Height(42).FillWidth().Padding(0, 10, 0, 14).Gap(6).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, i18n.T("gotta.env.rail_title")).FontSize(fonts.Scale(fonts.SizeItem)).
 				FontWeight(600).TextColor(u.Text).SingleLine().Grow(1)
@@ -217,8 +428,27 @@ func (a *AgentsPane) envRail(c *ui.Context, u *ui.Theme, targets []envTarget) {
 		})
 		ui.Box(c).Height(1).FillWidth().Background(theme.ChromeDivider(u))
 
+		// SSH / host search filter box (essential for 15+ host lists)
+		ui.Row(c).FillWidth().Padding(8, 8, 4, 8).Children(func() {
+			ui.Row(c).FillWidth().Height(28).Padding(0, 8).Gap(6).Radius(7).
+				Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).AlignItems(ui.Center).Children(func() {
+				ui.Icon(c, icons.Search).Size(12, 12).TextColor(u.TextMuted).Shrink(0)
+				ui.TextInput(c, &a.hostQuery).Grow(1).Height(22).FontSize(fonts.Scale(fonts.SizeBadge)).
+					Placeholder(i18n.T("gotta.agents.filter_hosts")).
+					Background(ui.Transparent).Border(0, ui.Transparent).
+					OnTextKey(func(k ui.TextKey) bool {
+						if k.Key == ui.KeyEscape && k.Mods == 0 {
+							a.hostQuery = ""
+							w.changed()
+							return true
+						}
+						return false
+					})
+			})
+		})
+
 		ui.Scroll(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
-			ui.Column(c).FillWidth().Padding(8, 8).Gap(2).Children(func() {
+			ui.Column(c).FillWidth().Padding(4, 8, 8, 8).Gap(2).Children(func() {
 				groups := []struct {
 					kind string
 					key  string
@@ -230,9 +460,17 @@ func (a *AgentsPane) envRail(c *ui.Context, u *ui.Theme, targets []envTarget) {
 				for _, g := range groups {
 					var list []envTarget
 					for _, t := range targets {
-						if t.Kind == g.kind {
-							list = append(list, t)
+						if t.Kind != g.kind {
+							continue
 						}
+						if hq != "" && g.kind == agentcli.EnvSSH {
+							if !strings.Contains(strings.ToLower(t.Name+" "+t.Detail), hq) {
+								continue
+							}
+						} else if hq != "" && !strings.Contains(strings.ToLower(t.Name+" "+t.Detail+" "+t.Kind), hq) {
+							continue
+						}
+						list = append(list, t)
 					}
 					if len(list) == 0 {
 						continue
@@ -242,7 +480,7 @@ func (a *AgentsPane) envRail(c *ui.Context, u *ui.Theme, targets []envTarget) {
 							FontWeight(600).TextColor(u.TextMuted).SingleLine()
 					})
 					for _, tgt := range list {
-						a.envRailRow(c, u, tgt)
+						a.envRailRow(c, u, tgt, activeID)
 					}
 				}
 			})
@@ -266,8 +504,8 @@ func (a *AgentsPane) envRail(c *ui.Context, u *ui.Theme, targets []envTarget) {
 	})
 }
 
-func (a *AgentsPane) envRailRow(c *ui.Context, u *ui.Theme, tgt envTarget) {
-	active := a.TargetID == tgt.ID
+func (a *AgentsPane) envRailRow(c *ui.Context, u *ui.Theme, tgt envTarget, activeID string) {
+	active := activeID == tgt.ID
 	row := ui.Row(c).FillWidth().Height(32).Padding(0, 8).Gap(8).Radius(7).
 		AlignItems(ui.Center).Cursor(ui.CursorPointer)
 	if active {
@@ -302,12 +540,11 @@ func (a *AgentsPane) envRailRow(c *ui.Context, u *ui.Theme, tgt envTarget) {
 	row.OnClick(func() {
 		a.selectTarget(tgt.ID)
 	}).Children(func() {
-		ui.Icon(c, ic).Size(13, 13).TextColor(func() ui.Color {
-			if active {
-				return u.Accent
-			}
-			return u.TextMuted
-		}())
+		icCol := u.TextMuted
+		if active {
+			icCol = u.Accent
+		}
+		ui.Icon(c, ic).Size(13, 13).TextColor(icCol).Shrink(0)
 		nameCol := u.TextMuted
 		wt := 500
 		if active {
@@ -349,75 +586,92 @@ func pickInstalledAgent(agents []agentcli.DetectedAgent, current string) string 
 	return current
 }
 
-func (a *AgentsPane) envStudio(c *ui.Context, u *ui.Theme, sel envTarget) {
-	ui.Scroll(c).TrackScroll(&a.scroll).Grow(1).Shrink(1).MinWidth(0).FillHeight().Children(func() {
+func (a *AgentsPane) envStudio(c *ui.Context, u *ui.Theme, sel envTarget, agentID string) {
+	sc := ui.Scroll(c).TrackScroll(&a.scroll).Grow(1).Shrink(1).MinWidth(0).FillHeight().Bind(&a.studioHnd)
+	avail := a.studioHnd.Bounds(c).W
+	sc.Children(func() {
 		ui.Row(c).FillWidth().Justify(ui.Center).Children(func() {
-			ui.Column(c).Grow(1).MaxWidth(880).Padding(22, 28, 32, 28).Gap(20).Children(func() {
+			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).MaxWidth(880).Padding(20, 24, 32, 24).Gap(18).Children(func() {
 				a.envSummaryCard(c, u, sel)
-				a.envAgentsSection(c, u, sel)
-				a.envComposerCard(c, u, sel)
+				a.envAgentsSection(c, u, sel, agentID, avail)
+				a.envComposerCard(c, u, sel, agentID)
 			})
 		})
 	})
 }
 
+// envSummaryCard uses a clean 2-line header so full machine name, kind badge,
+// and OS/arch never collide with action buttons or collapse into ellipses.
 func (a *AgentsPane) envSummaryCard(c *ui.Context, u *ui.Theme, sel envTarget) {
 	w := a.W
-	ui.Column(c).FillWidth().Padding(16, 18).Gap(10).Radius(10).
-		Background(u.Surface).Border(1, theme.CardBorder(u)).Children(func() {
-		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Column(c).Grow(1).Gap(4).Children(func() {
-				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, sel.Name).FontSize(fonts.Scale(17)).FontWeight(600).TextColor(u.Text).SingleLine()
-					ui.Row(c).Padding(2, 7).Radius(5).Background(theme.PillActive(u)).Children(func() {
-						ui.Text(c, strings.ToUpper(sel.Kind)).FontSize(fonts.Scale(fonts.SizeBadge)).
-							FontWeight(600).TextColor(u.Accent).SingleLine()
-					})
-					if sel.Probe.OS != "" || sel.Probe.Arch != "" {
-						meta := strings.TrimSpace(sel.Probe.OS + " " + sel.Probe.Arch)
-						ui.Text(c, meta).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted).SingleLine()
-					}
-				})
-				sub := sel.Detail
-				if sel.Probe.HomeDir != "" && sel.Probe.HomeDir != sel.Detail {
-					if sub != "" {
-						sub += " · "
-					}
-					sub += "HOME " + sel.Probe.HomeDir
-				}
-				if sub != "" {
-					ui.Text(c, sub).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted).SingleLine().Ellipsis("…")
-				}
-			})
+	machIcon := icons.Monitor
+	switch sel.Kind {
+	case agentcli.EnvWSL:
+		machIcon = icons.Terminal
+	case agentcli.EnvSSH:
+		machIcon = icons.Globe
+	}
 
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Shrink(0).Children(func() {
+	ui.Column(c).FillWidth().Padding(14, 18).Gap(8).Radius(10).
+		Background(u.Surface).Border(1, theme.CardBorder(u)).Children(func() {
+		// Row 1: Icon + full machine title on left, compact Delta action pills on right
+		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+			ui.Icon(c, machIcon).Size(17, 17).TextColor(u.Accent).Shrink(0)
+			ui.Text(c, sel.Name).FontSize(fonts.Scale(17)).FontWeight(600).
+				TextColor(u.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(80)
+
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
 				if sel.Kind == agentcli.EnvSSH && (sel.Snap == nil || !sel.Snap.Connected) {
-					if ui.Button(c, i18n.T("gotta.env.connect_daemon")).Clicked() {
+					deltaGhostBtn(c, u, i18n.T("gotta.env.connect_daemon"), false, func() {
 						w.ConnectRemoteDaemon(sel.Name)
-					}
+					})
 				}
 				refLabel := i18n.T("gotta.env.refresh")
 				if sel.Probing {
 					refLabel = i18n.T("gotta.env.probing")
 				}
-				if ui.Button(c, refLabel).Disabled(sel.Probing).Clicked() {
+				deltaGhostBtn(c, u, refLabel, sel.Probing, func() {
 					w.ProbeEnvironment(sel.ID)
-				}
-				if ui.Button(c, i18n.T("gotta.env.install_skills")).Clicked() {
+				})
+				deltaGhostBtn(c, u, i18n.T("gotta.env.install_skills"), false, func() {
 					w.InstallEnvSkills(sel.ID, nil)
-				}
+				})
 			})
 		})
 
+		// Row 2: Kind badge + OS/arch + HOME / detail (full readability, Shrink(0) badges)
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Padding(2, 7).Radius(5).Background(theme.HostBadgeBg(u)).Shrink(0).Children(func() {
+				ui.Text(c, strings.ToUpper(sel.Kind)).FontSize(fonts.Scale(fonts.SizeBadge)).
+					FontWeight(600).TextColor(theme.HostBadgeFg(u)).SingleLine()
+			})
+			if sel.Probe.OS != "" || sel.Probe.Arch != "" {
+				meta := strings.TrimSpace(sel.Probe.OS + " " + sel.Probe.Arch)
+				ui.Text(c, meta).FontSize(fonts.Scale(fonts.SizeCaption)).
+					TextColor(u.TextMuted).SingleLine().Shrink(0)
+			}
+			sub := sel.Detail
+			if sel.Probe.HomeDir != "" && sel.Probe.HomeDir != sel.Detail {
+				if sub != "" {
+					sub += " · "
+				}
+				sub += "HOME " + sel.Probe.HomeDir
+			}
+			if sub != "" {
+				ui.Text(c, sub).FontSize(fonts.Scale(fonts.SizeCaption)).
+					TextColor(u.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+			}
+		})
+
 		if sel.Probe.Err != "" {
-			ui.Row(c).FillWidth().Padding(8, 10).Radius(6).Background(theme.StatusError(u).Alpha(0.12)).Children(func() {
-				ui.Text(c, sel.Probe.Err).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(theme.StatusError(u))
+			ui.Row(c).FillWidth().Padding(8, 10).Radius(6).Background(theme.RiskDestructiveBg(u)).Children(func() {
+				ui.Text(c, sel.Probe.Err).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(theme.RiskDestructiveFg(u))
 			})
 		}
 	})
 }
 
-func (a *AgentsPane) envAgentsSection(c *ui.Context, u *ui.Theme, sel envTarget) {
+func (a *AgentsPane) envAgentsSection(c *ui.Context, u *ui.Theme, sel envTarget, agentID string, availW float32) {
 	agents := sel.Probe.Agents
 	if len(agents) == 0 {
 		for _, p := range agentcli.Catalog() {
@@ -440,6 +694,11 @@ func (a *AgentsPane) envAgentsSection(c *ui.Context, u *ui.Theme, sel envTarget)
 		}
 	}
 
+	cols := 2
+	if availW > 0 && availW < 560 {
+		cols = 1
+	}
+
 	ui.Column(c).FillWidth().Gap(10).Children(func() {
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(8).Children(func() {
 			ui.Text(c, i18n.T("gotta.env.agents_section")).FontSize(fonts.Scale(fonts.SizeItem)).
@@ -452,13 +711,13 @@ func (a *AgentsPane) envAgentsSection(c *ui.Context, u *ui.Theme, sel envTarget)
 			}
 		})
 
-		for off := 0; off < len(sorted); off += 2 {
-			end := min(off+2, len(sorted))
+		for off := 0; off < len(sorted); off += cols {
+			end := min(off+cols, len(sorted))
 			ui.Row(c).FillWidth().Gap(10).Children(func() {
 				for _, ag := range sorted[off:end] {
-					a.envAgentCard(c, u, sel, ag)
+					a.envAgentCard(c, u, sel, ag, agentID)
 				}
-				if end-off == 1 {
+				for pad := end - off; pad < cols; pad++ {
 					ui.Box(c).Grow(1).MinWidth(0)
 				}
 			})
@@ -466,8 +725,8 @@ func (a *AgentsPane) envAgentsSection(c *ui.Context, u *ui.Theme, sel envTarget)
 	})
 }
 
-func (a *AgentsPane) envAgentCard(c *ui.Context, u *ui.Theme, sel envTarget, ag agentcli.DetectedAgent) {
-	selected := a.AgentID == ag.Preset.ID
+func (a *AgentsPane) envAgentCard(c *ui.Context, u *ui.Theme, sel envTarget, ag agentcli.DetectedAgent, agentID string) {
+	selected := agentID == ag.Preset.ID
 	bg := u.Surface
 	bdr := theme.CardBorder(u)
 	if selected {
@@ -476,7 +735,7 @@ func (a *AgentsPane) envAgentCard(c *ui.Context, u *ui.Theme, sel envTarget, ag 
 	} else if !ag.Installed {
 		bg = theme.SidebarBg(u)
 	}
-	card := ui.Column(c).Grow(1).MinWidth(0).Padding(12, 14).Gap(6).Radius(8).
+	card := ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Padding(12, 14).Gap(6).Radius(8).
 		Background(bg).Border(1, bdr).Cursor(ui.CursorPointer)
 	if !selected && card.Hovered() {
 		card = card.Background(theme.PillHover(u))
@@ -484,8 +743,9 @@ func (a *AgentsPane) envAgentCard(c *ui.Context, u *ui.Theme, sel envTarget, ag 
 	card.OnClick(func() {
 		a.AgentID = ag.Preset.ID
 		a.agentPickedManually = true
-		if a.Label == "" {
+		if a.Label == "" || a.labelAuto {
 			a.Label = ag.Preset.ID
+			a.labelAuto = true
 		}
 		a.W.changed()
 	}).Children(func() {
@@ -500,7 +760,7 @@ func (a *AgentsPane) envAgentCard(c *ui.Context, u *ui.Theme, sel envTarget, ag 
 				nameCol = u.Text
 			}
 			ui.Text(c, ag.Preset.Name).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
-				TextColor(nameCol).SingleLine().Grow(1).MinWidth(40)
+				TextColor(nameCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(40)
 
 			// Version or missing pill
 			if ag.Installed {
@@ -532,8 +792,9 @@ func (a *AgentsPane) envAgentCard(c *ui.Context, u *ui.Theme, sel envTarget, ag 
 			ui.Text(c, pathText).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).
 				SingleLine().Ellipsis("…").Grow(1).MinWidth(40)
 
-			if ag.Preset.SkillRelPath != "" {
-				skText := i18n.T("gotta.env.skill_none")
+			// Show skill state consistently on all installed or skill-applicable cards
+			if ag.Preset.SkillRelPath != "" || ag.Installed {
+				skText := i18n.T("gotta.agents.skill_missing")
 				skCol := u.TextMuted
 				if ag.SkillCurrent {
 					skText = i18n.T("gotta.env.skill_ok")
@@ -548,40 +809,52 @@ func (a *AgentsPane) envAgentCard(c *ui.Context, u *ui.Theme, sel envTarget, ag 
 	})
 }
 
-func (a *AgentsPane) envComposerCard(c *ui.Context, u *ui.Theme, sel envTarget) {
+func (a *AgentsPane) envComposerCard(c *ui.Context, u *ui.Theme, sel envTarget, agentID string) {
 	w := a.W
 	quickDirs, _ := w.suggestedCwdForTarget(sel.ID)
 
 	selectedPath := ""
 	agentLabel := i18n.T("gotta.env.plain_shell")
-	if a.AgentID != "" {
-		if p, ok := agentcli.FindPreset(a.AgentID); ok {
+	var curPreset agentcli.Preset
+	var hasPreset bool
+	if agentID != "" {
+		if p, ok := agentcli.FindPreset(agentID); ok {
+			curPreset = p
+			hasPreset = true
 			agentLabel = p.Name
 		}
 		for _, ag := range sel.Probe.Agents {
-			if ag.Preset.ID == a.AgentID {
+			if ag.Preset.ID == agentID {
 				selectedPath = ag.Path
 				break
 			}
 		}
 	}
+	supportsStructured := hasPreset && curPreset.SupportsStructured()
 
 	launch := func() {
+		a.TargetID = sel.ID
+		a.AgentID = agentID
 		settings.Current().Set(func(v *settings.Values) {
-			if a.AgentID != "" {
-				v.DefaultAgent = a.AgentID
+			if agentID != "" {
+				v.DefaultAgent = agentID
 			}
 		})
-		w.LaunchAgent(LaunchAgentRequest{
+		req := LaunchAgentRequest{
 			TargetID:   sel.ID,
-			AgentID:    a.AgentID,
+			AgentID:    agentID,
 			BinaryPath: selectedPath,
 			Cwd:        a.Cwd,
 			Label:      a.Label,
 			Prompt:     a.Prompt,
 			Yolo:       a.Yolo,
 			Placement:  a.Placement,
-		})
+		}
+		if !a.useCLI && supportsStructured {
+			w.LaunchStructuredAgent(req)
+			return
+		}
+		w.LaunchAgent(req)
 	}
 
 	ui.Column(c).FillWidth().Padding(16, 18).Gap(12).Radius(10).
@@ -590,10 +863,58 @@ func (a *AgentsPane) envComposerCard(c *ui.Context, u *ui.Theme, sel envTarget) 
 			ui.Text(c, i18n.T("gotta.env.launch_composer")).FontSize(fonts.Scale(fonts.SizeItem)).
 				FontWeight(600).TextColor(u.Text).SingleLine().Grow(1)
 			ui.Text(c, sel.Name+" · "+agentLabel).FontSize(fonts.Scale(fonts.SizeCaption)).
-				TextColor(u.Accent).FontWeight(600).SingleLine()
+				TextColor(u.Accent).FontWeight(600).SingleLine().Shrink(0)
 
-			shellChip := ui.Row(c).Padding(3, 8).Radius(5).Cursor(ui.CursorPointer)
-			if a.AgentID == "" {
+			// Explicit launch mode toggle: structured chat vs CLI
+			if supportsStructured {
+				ui.Row(c).Height(24).Padding(2, 2).Gap(2).Radius(7).Shrink(0).
+					Background(theme.TrayBg(u)).AlignItems(ui.Center).Children(func() {
+					chatActive := !a.useCLI
+					chatBg := ui.Transparent
+					chatFg := u.TextMuted
+					if chatActive {
+						chatBg = theme.PillActive(u)
+						chatFg = u.Accent
+					}
+					chatBtn := ui.Row(c).Height(20).Padding(0, 8).Radius(5).
+						Background(chatBg).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					if !chatActive && chatBtn.Hovered() {
+						chatBtn = chatBtn.Background(theme.PillHover(u))
+					}
+					chatBtn.OnClick(func() {
+						a.useCLI = false
+						w.changed()
+					}).Children(func() {
+						ui.Text(c, i18n.T("gotta.agents.launch_chat")).
+							FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+							TextColor(chatFg).SingleLine()
+					})
+
+					cliActive := a.useCLI
+					cliBg := ui.Transparent
+					cliFg := u.TextMuted
+					if cliActive {
+						cliBg = theme.PillActive(u)
+						cliFg = u.Text
+					}
+					cliBtn := ui.Row(c).Height(20).Padding(0, 8).Radius(5).
+						Background(cliBg).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					if !cliActive && cliBtn.Hovered() {
+						cliBtn = cliBtn.Background(theme.PillHover(u))
+					}
+					cliBtn.OnClick(func() {
+						a.useCLI = true
+						w.changed()
+					}).Children(func() {
+						ui.Text(c, i18n.T("gotta.agents.launch_cli")).
+							FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+							TextColor(cliFg).SingleLine()
+					})
+				})
+			}
+
+			shellChip := ui.Row(c).Padding(3, 8).Radius(5).Cursor(ui.CursorPointer).Shrink(0)
+			if agentID == "" {
 				shellChip = shellChip.Background(theme.PillActive(u)).Border(1, u.Accent)
 			} else {
 				shellChip = shellChip.Background(theme.InputBg(u)).Border(1, theme.CardBorder(u))
@@ -615,7 +936,7 @@ func (a *AgentsPane) envComposerCard(c *ui.Context, u *ui.Theme, sel envTarget) 
 				ui.TextInput(c, &a.Cwd).Grow(1).Placeholder(i18n.T("gotta.env.cwd_hint")).
 					FontSize(fonts.Scale(fonts.SizeItem)).Radius(6).Background(theme.InputBg(u)).Border(1, theme.CardBorder(u))
 				if sel.Kind == agentcli.EnvLocal {
-					if ui.Button(c, i18n.T("gotta.env.browse_dir")).Clicked() {
+					deltaGhostBtn(c, u, i18n.T("gotta.env.browse_dir"), false, func() {
 						def := resolveLocalAgentCwd(a.Cwd)
 						go func() {
 							paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
@@ -630,7 +951,7 @@ func (a *AgentsPane) envComposerCard(c *ui.Context, u *ui.Theme, sel envTarget) 
 								})
 							}
 						}()
-					}
+					})
 				}
 			})
 			if len(quickDirs) > 0 {
@@ -660,7 +981,10 @@ func (a *AgentsPane) envComposerCard(c *ui.Context, u *ui.Theme, sel envTarget) 
 			ui.Column(c).Width(200).Gap(4).Children(func() {
 				ui.Text(c, i18n.T("gotta.env.label_field")).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted)
 				ui.TextInput(c, &a.Label).FillWidth().Placeholder(i18n.T("gotta.daemon.label_hint")).
-					FontSize(fonts.Scale(fonts.SizeItem)).Radius(6).Background(theme.InputBg(u)).Border(1, theme.CardBorder(u))
+					FontSize(fonts.Scale(fonts.SizeItem)).Radius(6).Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+					OnChange(func() {
+						a.labelAuto = false
+					})
 			})
 			ui.Column(c).Grow(1).Gap(4).Children(func() {
 				ui.Text(c, i18n.T("gotta.agent.prompt_label")).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted)
@@ -670,8 +994,8 @@ func (a *AgentsPane) envComposerCard(c *ui.Context, u *ui.Theme, sel envTarget) 
 			})
 		})
 
-		// Placement + YOLO + Launch CTA
-		ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center).Children(func() {
+		// Placement + YOLO pill + Launch CTA
+		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
 			ui.Row(c).Padding(2).Gap(2).Radius(7).Background(theme.TrayBg(u)).Children(func() {
 				places := []struct {
 					id  string
@@ -698,11 +1022,41 @@ func (a *AgentsPane) envComposerCard(c *ui.Context, u *ui.Theme, sel envTarget) 
 					})
 				}
 			})
-			ui.Checkbox(c, &a.Yolo, i18n.T("gotta.agent.yolo"))
-			ui.Spacer(c)
-			if ui.PrimaryButton(c, i18n.T("gotta.agent.launch_btn")).Clicked() {
-				launch()
+
+			// Unified Delta pill toggle for YOLO mode
+			yoloPill := ui.Row(c).Height(26).Padding(0, 9).Gap(5).Radius(6).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+			yoloFg := u.TextMuted
+			if a.Yolo {
+				yoloPill = yoloPill.Background(theme.StatusBlocked(u).Alpha(0.14)).Border(1, theme.StatusBlocked(u).Alpha(0.4))
+				yoloFg = theme.StatusBlocked(u)
+			} else {
+				yoloPill = yoloPill.Background(theme.InputBg(u)).Border(1, theme.CardBorder(u))
+				if yoloPill.Hovered() {
+					yoloPill = yoloPill.Background(theme.PillHover(u))
+					yoloFg = u.Text
+				}
 			}
+			yoloPill.OnClick(func() {
+				a.Yolo = !a.Yolo
+				w.changed()
+			}).Children(func() {
+				ui.Icon(c, icons.Lock).Size(11, 11).TextColor(yoloFg).Shrink(0)
+				ui.Text(c, i18n.T("gotta.agent.yolo")).FontSize(fonts.Scale(fonts.SizeBadge)).
+					FontWeight(500).TextColor(yoloFg).SingleLine()
+			})
+
+			ui.Spacer(c)
+
+			ctaLabel := i18n.T("gotta.agent.launch_btn")
+			if supportsStructured {
+				if a.useCLI {
+					ctaLabel = i18n.T("gotta.agents.launch_cli")
+				} else {
+					ctaLabel = i18n.T("gotta.agents.launch_chat")
+				}
+			}
+			deltaPrimaryBtn(c, u, ctaLabel, launch)
 		})
 	})
 }

@@ -76,11 +76,23 @@ func cleanupLeftoversIn(dir, exeBase, tempDir string) {
 	if entries, err := os.ReadDir(tempDir); err == nil {
 		cutoff := time.Now().Add(-24 * time.Hour)
 		for _, e := range entries {
-			if !e.IsDir() || !strings.HasPrefix(e.Name(), "gotta-update-") {
+			if !e.IsDir() || !strings.HasPrefix(e.Name(), "gotta-update-") || e.Name() == "gotta-update-cache" {
 				continue
 			}
 			if info, err := e.Info(); err == nil && info.ModTime().Before(cutoff) {
 				_ = os.RemoveAll(filepath.Join(tempDir, e.Name()))
+			}
+		}
+	}
+	cacheRoot := filepath.Join(tempDir, "gotta-update-cache")
+	if entries, err := os.ReadDir(cacheRoot); err == nil {
+		cacheCutoff := time.Now().Add(-7 * 24 * time.Hour)
+		for _, e := range entries {
+			if !e.IsDir() {
+				continue
+			}
+			if info, err := e.Info(); err == nil && info.ModTime().Before(cacheCutoff) {
+				_ = os.RemoveAll(filepath.Join(cacheRoot, e.Name()))
 			}
 		}
 	}

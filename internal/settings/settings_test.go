@@ -203,7 +203,7 @@ func TestDaemonAndAgentSettingsRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	initV := s.Values()
-	if !initV.DaemonEnabled || initV.DaemonAutoResume || !initV.RemoteDaemonAutoDeploy || initV.DefaultAgent != "" {
+	if !initV.DaemonEnabled || initV.DaemonAutoResume || !initV.RemoteDaemonAutoDeploy || initV.DefaultAgent != "" || initV.AgentExposeSwarmMCP || !initV.AgentExposeUIMCP {
 		t.Fatalf("unexpected fresh daemon/agent defaults: %+v", initV)
 	}
 	s.Set(func(v *Values) {
@@ -211,13 +211,51 @@ func TestDaemonAndAgentSettingsRoundTrip(t *testing.T) {
 		v.DaemonAutoResume = true
 		v.RemoteDaemonAutoDeploy = false
 		v.DefaultAgent = "codex"
+		v.AgentExposeSwarmMCP = true
+		v.AgentExposeUIMCP = false
 	})
 	s2 := &Store{subs: map[int]func(Values){}}
 	if err := s2.Init(dir); err != nil {
 		t.Fatal(err)
 	}
 	got := s2.Values()
-	if got.DaemonEnabled || !got.DaemonAutoResume || got.RemoteDaemonAutoDeploy || got.DefaultAgent != "codex" {
+	if got.DaemonEnabled || !got.DaemonAutoResume || got.RemoteDaemonAutoDeploy || got.DefaultAgent != "codex" || !got.AgentExposeSwarmMCP || got.AgentExposeUIMCP {
 		t.Fatalf("roundtrip mismatch: %+v", got)
+	}
+}
+
+func TestNotificationsSettingsRoundTrip(t *testing.T) {
+	d := Default().Notifications
+	if !d.Enabled || !d.OnApproval || !d.OnTurnDone || !d.OnError || d.Sound {
+		t.Fatalf("unexpected default notifications: %+v", d)
+	}
+	dir := t.TempDir()
+	s := &Store{subs: map[int]func(Values){}}
+	if err := s.Init(dir); err != nil {
+		t.Fatal(err)
+	}
+	s.Set(func(v *Values) {
+		v.Notifications = Notifications{
+			Enabled:    false,
+			OnApproval: true,
+			OnTurnDone: false,
+			OnError:    true,
+			Sound:      true,
+		}
+	})
+	s2 := &Store{subs: map[int]func(Values){}}
+	if err := s2.Init(dir); err != nil {
+		t.Fatal(err)
+	}
+	got := s2.Values().Notifications
+	want := Notifications{
+		Enabled:    false,
+		OnApproval: true,
+		OnTurnDone: false,
+		OnError:    true,
+		Sound:      true,
+	}
+	if got != want {
+		t.Fatalf("notifications roundtrip = %+v, want %+v", got, want)
 	}
 }

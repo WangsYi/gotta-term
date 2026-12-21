@@ -1,10 +1,12 @@
 package workspace
 
 import (
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 
+	"gotta/internal/agentproto"
 	"gotta/internal/daemon"
 	"gotta/internal/editorpane"
 	"gotta/internal/termview"
@@ -27,6 +29,7 @@ type sidebarSession struct {
 	state      string // "", "blocked", "working", "done", "error", "idle"
 	leafCount  int
 	pinned     bool
+	unread     bool
 	daemonHost string
 	daemonPane *daemon.PaneInfo
 	projectKey string
@@ -49,7 +52,10 @@ func projectKey(targetID, dir string) string {
 		t = "local"
 	}
 	d := normalizeProjectDir(t, dir)
-	return strings.ToLower(t) + "\x00" + strings.ToLower(d)
+	if t == "local" {
+		return strings.ToLower(t) + "\x00" + strings.ToLower(d)
+	}
+	return strings.ToLower(t) + "\x00" + d
 }
 
 func normalizeProjectDir(targetID, dir string) string {
@@ -111,19 +117,163 @@ func shortProjectEnvLabel(targetID string) string {
 	}
 }
 
+func (w *Workspace) knownHomeForTarget(targetID string) string {
+	t := strings.TrimSpace(targetID)
+	if t == "" {
+		t = "local"
+	}
+	if w != nil && w.daemon != nil {
+		if p, ok := w.daemon.envProbes[t]; ok && strings.TrimSpace(p.HomeDir) != "" {
+			return strings.TrimSpace(p.HomeDir)
+		}
+	}
+	if t == "local" {
+		if h, err := os.UserHomeDir(); err == nil {
+			return strings.TrimSpace(h)
+		}
+	}
+	return ""
+}
+
+func (w *Workspace) canonicalProjectDir(targetID, dir string) string {
+	t := strings.TrimSpace(targetID)
+	if t == "" {
+		t = "local"
+	}
+	norm := normalizeProjectDir(t, dir)
+	if t != "local" && (norm == "~" || strings.HasPrefix(norm, "~/")) {
+		if home := w.knownHomeForTarget(t); home != "" {
+			norm = normalizeProjectDir(t, agentproto.ExpandPosixTilde(norm, home))
+		}
+	}
+	return norm
+}
+
+func (w *Workspace) projectKeyFor(targetID, dir string) string {
+	t := strings.TrimSpace(targetID)
+	if t == "" {
+		t = "local"
+	}
+	return projectKey(t, w.canonicalProjectDir(t, dir))
+}
+
+// samePosixTildeAlias reports whether a and b refer to the same remote POSIX
+// directory when one is "~" / "~/sub" and the other matches the probed HomeDir
+// for that target. POSIX paths are compared case-sensitively and never match
+// arbitrary /home/<other>/ paths.
+func samePosixTildeAlias(a, b, home string) bool {
+	if a == b {
+		return true
+	}
+	home = strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(home), `\`, `/`), "/")
+	if home == "" || !strings.HasPrefix(home, "/") {
+		return false
+	}
+	tilde, abs := a, b
+	if !(tilde == "~" || strings.HasPrefix(tilde, "~/")) {
+		tilde, abs = b, a
+	}
+	if !(tilde == "~" || strings.HasPrefix(tilde, "~/")) {
+		return false
+	}
+	if !strings.HasPrefix(abs, "/") {
+		return false
+	}
+	rest := ""
+	if strings.HasPrefix(tilde, "~/") {
+		rest = strings.TrimLeft(tilde[2:], "/")
+	}
+	want := home
+	if rest != "" {
+		want = home + "/" + rest
+	}
+	return abs == want
+}
+
+func (w *Workspace) sameProject(t1, d1, t2, d2 string) bool {
+	t1 = strings.TrimSpace(t1)
+	if t1 == "" {
+		t1 = "local"
+	}
+	t2 = strings.TrimSpace(t2)
+	if t2 == "" {
+		t2 = "local"
+	}
+	if !strings.EqualFold(t1, t2) {
+		return false
+	}
+	c1 := w.canonicalProjectDir(t1, d1)
+	c2 := w.canonicalProjectDir(t2, d2)
+	if t1 == "local" {
+		return strings.EqualFold(c1, c2)
+	}
+	if c1 == c2 {
+		return true
+	}
+	return samePosixTildeAlias(c1, c2, w.knownHomeForTarget(t1))
+}
+
+// dedupeProjects canonicalizes and deduplicates w.projects in-place,
+// collapsing tilde-relative and expanded absolute paths on the same target.
+func (w *Workspace) dedupeProjects() {
+	if len(w.projects) == 0 {
+		return
+	}
+	var out []ProjectRef
+	for _, pr := range w.projects {
+		t := strings.TrimSpace(pr.TargetID)
+		if t == "" {
+			t = "local"
+		}
+		norm := w.canonicalProjectDir(t, pr.Dir)
+		if norm == "" || norm == "." {
+			continue
+		}
+		merged := false
+		for i := range out {
+			if w.sameProject(out[i].TargetID, out[i].Dir, t, norm) {
+				// Prefer expanded absolute path over "~" / "~/..."
+				if (out[i].Dir == "~" || strings.HasPrefix(out[i].Dir, "~/")) && strings.HasPrefix(norm, "/") {
+					out[i].Dir = norm
+				}
+				if out[i].Name == "" {
+					out[i].Name = projectDisplayName(t, out[i].Dir)
+				}
+				merged = true
+				break
+			}
+		}
+		if !merged {
+			name := pr.Name
+			if name == "" {
+				name = projectDisplayName(t, norm)
+			}
+			out = append(out, ProjectRef{
+				TargetID: t,
+				Dir:      norm,
+				Name:     name,
+			})
+		}
+	}
+	w.projects = out
+}
+
 // AddProject registers (targetID, dir) in the sidebar's Projects list if not
 // already present.
 func (w *Workspace) AddProject(targetID, dir string) {
 	if targetID == "" {
 		targetID = "local"
 	}
-	norm := normalizeProjectDir(targetID, dir)
+	norm := w.canonicalProjectDir(targetID, dir)
 	if norm == "" || norm == "." {
 		return
 	}
-	k := projectKey(targetID, norm)
-	for _, p := range w.projects {
-		if projectKey(p.TargetID, p.Dir) == k {
+	for i := range w.projects {
+		if w.sameProject(w.projects[i].TargetID, w.projects[i].Dir, targetID, norm) {
+			if (w.projects[i].Dir == "~" || strings.HasPrefix(w.projects[i].Dir, "~/")) && strings.HasPrefix(norm, "/") {
+				w.projects[i].Dir = norm
+				w.changed()
+			}
 			return
 		}
 	}
@@ -137,10 +287,9 @@ func (w *Workspace) AddProject(targetID, dir string) {
 
 // RemoveProject removes an explicitly pinned project from the sidebar list.
 func (w *Workspace) RemoveProject(targetID, dir string) {
-	k := projectKey(targetID, dir)
 	out := w.projects[:0]
 	for _, p := range w.projects {
-		if projectKey(p.TargetID, p.Dir) != k {
+		if !w.sameProject(p.TargetID, p.Dir, targetID, dir) {
 			out = append(out, p)
 		}
 	}
@@ -158,7 +307,7 @@ func isUtilityLeaf(p PaneContent) bool {
 		return true
 	}
 	switch p.(type) {
-	case *NewSessionPane, *OverviewPane, *AgentsPane, *SettingsPane, *SwarmPane, *MCPHubPane:
+	case *NewSessionPane, *OverviewPane, *AgentsPane, *SettingsPane, *SwarmPane, *MCPHubPane, *WorkflowPane, *ArtifactsPane:
 		return true
 	}
 	return false
@@ -279,6 +428,7 @@ func (w *Workspace) sessionSummaryForTab(tabIdx int, t *Tab) (sess sidebarSessio
 		state:     state,
 		leafCount: t.LeafCount(),
 		pinned:    t.Pinned,
+		unread:    t.Unread,
 	}
 	return sess, targetID, dir
 }
@@ -327,13 +477,27 @@ func (w *Workspace) sidebarProjects(query string) (pinned []sidebarSession, proj
 		if targetID == "" {
 			targetID = "local"
 		}
-		norm := normalizeProjectDir(targetID, dir)
+		norm := w.canonicalProjectDir(targetID, dir)
 		k := projectKey(targetID, norm)
 		if p, ok := byKey[k]; ok {
 			if explicit {
 				p.explicit = true
 			}
 			return p
+		}
+		if targetID != "local" {
+			for _, ek := range order {
+				p := byKey[ek]
+				if w.sameProject(p.targetID, p.dir, targetID, norm) {
+					if explicit {
+						p.explicit = true
+					}
+					if (p.dir == "~" || strings.HasPrefix(p.dir, "~/")) && strings.HasPrefix(norm, "/") {
+						p.dir = norm
+					}
+					return p
+				}
+			}
 		}
 		p := &sidebarProject{
 			key:      k,
@@ -399,6 +563,8 @@ func (w *Workspace) sidebarProjects(query string) (pinned []sidebarSession, proj
 					targetID = "ssh:" + host
 				} else if strings.HasPrefix(pi.Shell, "wsl:") {
 					targetID = pi.Shell
+				} else if wslID := wslDistroFromDaemonCommand(pi.Command); wslID != "" {
+					targetID = wslID
 				}
 				proj := ensureProj(targetID, pi.Cwd, false)
 				title := strings.TrimSpace(pi.Label)
@@ -419,6 +585,7 @@ func (w *Workspace) sidebarProjects(query string) (pinned []sidebarSession, proj
 					tabIdx:     -1,
 					title:      title,
 					agentID:    agID,
+					state:      strings.ToLower(strings.TrimSpace(pi.Status.State)),
 					daemonHost: host,
 					daemonPane: &pi,
 					projectKey: proj.key,
@@ -450,6 +617,35 @@ func (w *Workspace) sidebarProjects(query string) (pinned []sidebarSession, proj
 		projects = append(projects, *p)
 	}
 	return pinned, projects
+}
+
+func wslDistroFromDaemonCommand(cmd []string) string {
+	if len(cmd) == 0 {
+		return ""
+	}
+	exe := strings.ToLower(filepath.Base(strings.TrimSpace(cmd[0])))
+	if exe != "wsl.exe" && exe != "wsl" {
+		return ""
+	}
+	for i := 1; i < len(cmd); i++ {
+		arg := strings.TrimSpace(cmd[i])
+		if (arg == "-d" || arg == "--distribution") && i+1 < len(cmd) {
+			if d := strings.TrimSpace(cmd[i+1]); d != "" {
+				return "wsl:" + d
+			}
+		}
+		if d, ok := strings.CutPrefix(arg, "--distribution="); ok {
+			if d = strings.TrimSpace(d); d != "" {
+				return "wsl:" + d
+			}
+		}
+		if d, ok := strings.CutPrefix(arg, "-d="); ok {
+			if d = strings.TrimSpace(d); d != "" {
+				return "wsl:" + d
+			}
+		}
+	}
+	return ""
 }
 
 // recordNavVisit appends tab activation history for Kettu's [<] [>] back/forward

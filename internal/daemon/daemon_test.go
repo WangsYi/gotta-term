@@ -432,3 +432,47 @@ func TestStartDirFallbackOnInvalidPath(t *testing.T) {
 		}
 	}
 }
+
+func TestPaneRevisionAndEpochFencing(t *testing.T) {
+	srv, err := NewServer(Options{StateDir: t.TempDir(), Host: "test"})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	defer srv.Close()
+
+	if srv.Epoch() == 0 {
+		t.Fatalf("expected non-zero server epoch")
+	}
+	info1 := srv.serverInfo()
+	if info1.Epoch != srv.Epoch() {
+		t.Fatalf("ServerInfo epoch = %d, want %d", info1.Epoch, srv.Epoch())
+	}
+
+	p, err := srv.createPane(CreatePaneRequest{
+		Label:   "fence-1",
+		Command: stayOpenCmd("fence"),
+	})
+	if err != nil {
+		t.Fatalf("createPane: %v", err)
+	}
+	if p.Epoch != srv.Epoch() || p.Revision == 0 {
+		t.Fatalf("created pane missing fencing fields: epoch=%d rev=%d", p.Epoch, p.Revision)
+	}
+
+	p2, err := srv.renamePane(RenameRequest{Target: p.ID, Label: "fence-2"})
+	if err != nil {
+		t.Fatalf("renamePane: %v", err)
+	}
+	if !p2.IsNewerThan(*p) {
+		t.Fatalf("expected renamed pane (%d/%d) newer than created (%d/%d)", p2.Epoch, p2.Revision, p.Epoch, p.Revision)
+	}
+	if p.IsNewerThan(*p2) {
+		t.Fatalf("stale pane must not be newer than updated pane")
+	}
+
+	// Higher epoch always wins even with smaller revision.
+	future := PaneInfo{Epoch: p2.Epoch + 1, Revision: 1}
+	if !future.IsNewerThan(*p2) {
+		t.Fatalf("higher epoch must beat lower epoch")
+	}
+}

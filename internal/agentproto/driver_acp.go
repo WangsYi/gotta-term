@@ -33,9 +33,10 @@ type acpDriver struct {
 	canListSessions bool
 	authMethods     []string
 
-	mu              sync.Mutex
-	pending         map[int64]chan rpcEnvelope
-	approvals       map[string]json.RawMessage
+	mu                  sync.Mutex
+	pending             map[int64]chan rpcEnvelope
+	approvals           map[string]json.RawMessage
+	approvalOpts        map[string][]ApprovalOption
 	closed              bool
 	supportsImagePrompt bool
 	modelConfigID       string
@@ -72,6 +73,7 @@ func (d *acpDriver) Start(ctx context.Context, tr Transport, opts SessionOpts, e
 	d.emit = emit
 	d.pending = map[int64]chan rpcEnvelope{}
 	d.approvals = map[string]json.RawMessage{}
+	d.approvalOpts = map[string][]ApprovalOption{}
 	d.supportsImagePrompt = true
 
 	go d.readLoop()
@@ -246,12 +248,17 @@ func (d *acpDriver) SendPromptWithImages(ctx context.Context, text string, image
 func (d *acpDriver) RespondApproval(ctx context.Context, approvalID, optionID string, allow bool) error {
 	d.mu.Lock()
 	rawID, ok := d.approvals[approvalID]
+	opts := d.approvalOpts[approvalID]
 	delete(d.approvals, approvalID)
+	delete(d.approvalOpts, approvalID)
 	d.mu.Unlock()
 	if !ok {
 		return fmt.Errorf("unknown approval id %q", approvalID)
 	}
 	outcome := map[string]any{"outcome": "cancelled"}
+	if optionID == "" && allow {
+		optionID = pickAllowOptionID(opts)
+	}
 	if optionID != "" {
 		outcome = map[string]any{
 			"outcome":  "selected",
@@ -554,13 +561,17 @@ func (d *acpDriver) handleUpdate(raw json.RawMessage) {
 		if st == "" {
 			st = "running"
 		}
+		detail, cmd, targetPath, diffText := extractACPToolMeta(upd)
 		d.emit(Event{
 			Kind:       "tool_start",
 			ToolID:     tid,
 			ToolName:   title,
 			ToolKind:   tk,
 			ToolStatus: st,
-			ToolDetail: extractACPToolDetail(upd),
+			ToolDetail: detail,
+			Command:    cmd,
+			TargetPath: targetPath,
+			DiffText:   diffText,
 		})
 	case "tool_call_update":
 		tid := strVal(upd, "toolCallId", "id")
@@ -569,12 +580,16 @@ func (d *acpDriver) handleUpdate(raw json.RawMessage) {
 		if st == "completed" || st == "failed" {
 			evKind = "tool_end"
 		}
+		detail, cmd, targetPath, diffText := extractACPToolMeta(upd)
 		d.emit(Event{
 			Kind:       evKind,
 			ToolID:     tid,
 			ToolName:   strVal(upd, "title", "name"),
 			ToolStatus: st,
-			ToolDetail: extractACPToolDetail(upd),
+			ToolDetail: detail,
+			Command:    cmd,
+			TargetPath: targetPath,
+			DiffText:   diffText,
 		})
 	case "plan":
 		entries := sliceVal(upd, "entries", "steps")
@@ -637,10 +652,15 @@ func (d *acpDriver) handlePermission(rawID json.RawMessage, rawParams json.RawMe
 	if title == "" {
 		title = strVal(params, "title")
 	}
-	detail := extractACPToolDetail(tc)
+	toolName := strVal(tc, "kind", "name", "title")
+	if toolName == "" {
+		toolName = title
+	}
+	detail, cmd, targetPath, diffText := extractACPToolMeta(tc)
 	if detail == "" {
 		detail = strVal(tc, "details")
 	}
+	risk, destructive := ClassifyApprovalRisk(toolName, title, strings.Join([]string{cmd, targetPath, detail}, " "))
 
 	var opts []ApprovalOption
 	var autoAllowID string
@@ -675,46 +695,136 @@ func (d *acpDriver) handlePermission(rawID json.RawMessage, rawParams json.RawMe
 	appID := fmt.Sprintf("acp-perm-%d", d.nextID.Add(1))
 	d.mu.Lock()
 	d.approvals[appID] = rawID
+	d.approvalOpts[appID] = append([]ApprovalOption(nil), opts...)
 	d.mu.Unlock()
 	d.emit(Event{
-		Kind:       "approval_request",
-		ApprovalID: appID,
-		Text:       title,
-		ToolDetail: detail,
-		Options:    opts,
+		Kind:        "approval_request",
+		ApprovalID:  appID,
+		ToolName:    toolName,
+		Text:        title,
+		ToolDetail:  detail,
+		Command:     cmd,
+		TargetPath:  targetPath,
+		DiffText:    diffText,
+		RiskLevel:   risk,
+		Destructive: destructive,
+		Options:     opts,
 	})
 }
 
 func extractACPToolDetail(m map[string]any) string {
+	detail, _, _, _ := extractACPToolMeta(m)
+	return detail
+}
+
+func extractACPToolMeta(m map[string]any) (detail, command, targetPath, diffText string) {
 	if m == nil {
-		return ""
+		return "", "", "", ""
+	}
+	if ri := m["rawInput"]; ri != nil {
+		switch v := ri.(type) {
+		case string:
+			detail = v
+		case map[string]any:
+			command = strVal(v, "command", "cmd")
+			targetPath = strVal(v, "path", "filePath", "file_path")
+			diffText = strVal(v, "diff", "patch", "unifiedDiff")
+			if diffText == "" {
+				oldText := strVal(v, "oldText", "old_text", "old_string")
+				newText := strVal(v, "newText", "new_text", "new_string")
+				if oldText != "" || newText != "" {
+					diffText = formatInlineDiff(targetPath, oldText, newText)
+				}
+			}
+			switch {
+			case command != "":
+				detail = command
+			case diffText != "":
+				detail = diffText
+			case targetPath != "":
+				detail = targetPath
+			default:
+				if b, err := json.MarshalIndent(v, "", "  "); err == nil {
+					if s := strings.TrimSpace(string(b)); s != "{}" && s != "null" {
+						detail = s
+					}
+				}
+			}
+		}
 	}
 	if raw := m["rawOutput"]; raw != nil {
 		switch v := raw.(type) {
 		case string:
-			return v
+			if v != "" {
+				detail = v
+			}
 		default:
 			if b, err := json.MarshalIndent(v, "", "  "); err == nil {
-				return string(b)
+				detail = string(b)
 			}
 		}
 	}
 	for _, item := range sliceVal(m, "content") {
 		if cm, ok := item.(map[string]any); ok {
+			if strVal(cm, "type") == "diff" {
+				p := strVal(cm, "path")
+				if p != "" && targetPath == "" {
+					targetPath = p
+				}
+				oldText := strVal(cm, "oldText", "old_text")
+				newText := strVal(cm, "newText", "new_text")
+				if diffText == "" && (oldText != "" || newText != "") {
+					diffText = formatInlineDiff(p, oldText, newText)
+				}
+				if detail == "" && diffText != "" {
+					detail = diffText
+				}
+				continue
+			}
 			if inner := mapVal(cm, "content"); inner != nil {
-				if t := strVal(inner, "text"); t != "" {
-					return t
+				if t := strVal(inner, "text"); t != "" && detail == "" {
+					detail = t
 				}
 			}
-			if t := strVal(cm, "text"); t != "" {
-				return t
+			if t := strVal(cm, "text"); t != "" && detail == "" {
+				detail = t
 			}
 			if p := strVal(cm, "path"); p != "" {
-				return p
+				if targetPath == "" {
+					targetPath = p
+				}
+				if detail == "" {
+					detail = p
+				}
 			}
 		}
 	}
-	return ""
+	if targetPath == "" {
+		if locs := sliceVal(m, "locations"); len(locs) > 0 {
+			if lm, ok := locs[0].(map[string]any); ok {
+				targetPath = strVal(lm, "path")
+			}
+		}
+	}
+	return detail, command, targetPath, diffText
+}
+
+func formatInlineDiff(path, oldText, newText string) string {
+	var b strings.Builder
+	if path != "" {
+		fmt.Fprintf(&b, "--- %s\n+++ %s\n", path, path)
+	}
+	if oldText != "" {
+		for _, ln := range strings.Split(strings.ReplaceAll(oldText, "\r\n", "\n"), "\n") {
+			b.WriteString("- " + ln + "\n")
+		}
+	}
+	if newText != "" {
+		for _, ln := range strings.Split(strings.ReplaceAll(newText, "\r\n", "\n"), "\n") {
+			b.WriteString("+ " + ln + "\n")
+		}
+	}
+	return strings.TrimRight(b.String(), "\n")
 }
 
 func (d *acpDriver) parseInitResult(raw json.RawMessage) {

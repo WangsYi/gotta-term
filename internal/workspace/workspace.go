@@ -5,6 +5,8 @@
 package workspace
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,18 +19,23 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"gotta/internal/agentcli"
 	"gotta/internal/agentproto"
 	"gotta/internal/agentrules"
+	"gotta/internal/artifacts"
+	"gotta/internal/config"
 	"gotta/internal/editorpane"
 	"gotta/internal/gitcmd"
 	"gotta/internal/i18n"
 	"gotta/internal/mcphub"
 	"gotta/internal/session"
+	"gotta/internal/settings"
 	"gotta/internal/sshconfig"
 	"gotta/internal/sshconn"
 	"gotta/internal/swarm"
 	"gotta/internal/termview"
 	"gotta/internal/vfs"
+	"gotta/internal/workflow"
 )
 
 // PaneContent is what a leaf of the split tree holds.
@@ -80,6 +87,7 @@ type Tab struct {
 	Space     string
 	Color     string // "", or one of TabColors' IDs
 	Pinned    bool   // pinned tabs shrink to an icon and stay leftmost
+	Unread    bool   // unread activity indicator, cleared on Activate
 	Root      *PaneNode
 	Focused   *PaneNode // always a leaf
 	Maxed     bool      // the focused pane fills the tab
@@ -156,8 +164,9 @@ type Workspace struct {
 	syncInputs bool
 	// paneDrag tracks a live pane drag for the drop preview; tabDrag a
 	// drag on a tab row — released off-window it tears the tab out.
-	paneDrag *paneDrag
-	tabDrag  *tabDrag
+	paneDrag   *paneDrag
+	tabDrag    *tabDrag
+	tabDragSrc string // "topTabPill", "tabItem", or "navRow"
 	// tabScroll is the strip's first visible tab when the space holds
 	// more than the bar fits; the wheel and the end arrows move it.
 	// tabScrollFor is the active tab the window was last synced to.
@@ -247,9 +256,20 @@ type Workspace struct {
 	navSuppress bool
 
 	// Built-in Loopback MCP Hub & Multi-Agent Swarm orchestrator.
-	mcpStore *mcphub.Store
-	mcpHub   *mcphub.Server
-	swarmMgr *swarm.Manager
+	mcpMu         sync.Mutex
+	mcpStore      *mcphub.Store
+	mcpHub        *mcphub.Server
+	swarmMgr      *swarm.Manager
+	artifacts     *artifacts.Store
+	artifactsOnce sync.Once
+	workflows     *workflow.Manager
+	workflowsOnce sync.Once
+	workflowPool  *workflowSessionPool
+
+	// AG-UI Shared State right inspector tab view state.
+	stateViewMode string
+	stateEditKey  string
+	stateEditBuf  string
 
 	// Cached live ModelOption slices per (targetID + "|" + agentID) so the
 	// 2-column agent/model switcher can show previously visited agents' real
@@ -852,6 +872,7 @@ func (w *Workspace) Activate(i int) {
 		w.tabScroll = 0
 	}
 	w.Active = i
+	w.Tabs[i].Unread = false
 	w.rememberSpaceTab(w.Tabs[i])
 	w.recordNavVisit(w.Tabs[i])
 	w.changed()
@@ -891,20 +912,36 @@ func (w *Workspace) ActivateLast() {
 	}
 }
 
-// CloseSources closes pooled SSH clients, Loopback MCP hub, and Swarm workers when the window closes.
+// CloseSources closes pooled SSH clients, Loopback MCP hub, Swarm workers, and Workflow scheduler/runs when the window closes.
 func (w *Workspace) CloseSources() {
 	if w.sshPool != nil {
 		w.sshPool.CloseAll()
 	}
-	if w.swarmMgr != nil {
-		w.swarmMgr.Close()
+	if w.workflows != nil {
+		w.workflows.Close()
 	}
-	if w.mcpHub != nil {
-		_ = w.mcpHub.Close()
+	if w.workflowPool != nil {
+		w.workflowPool.CloseAll()
+	}
+	w.mcpMu.Lock()
+	sw := w.swarmMgr
+	hub := w.mcpHub
+	w.mcpMu.Unlock()
+	if sw != nil {
+		sw.Close()
+	}
+	if hub != nil {
+		_ = hub.Close()
 	}
 }
 
 func (w *Workspace) ensureMCPStore() *mcphub.Store {
+	w.mcpMu.Lock()
+	defer w.mcpMu.Unlock()
+	return w.ensureMCPStoreLocked()
+}
+
+func (w *Workspace) ensureMCPStoreLocked() *mcphub.Store {
 	if w.mcpStore == nil {
 		w.mcpStore = mcphub.NewStore("")
 	}
@@ -912,8 +949,14 @@ func (w *Workspace) ensureMCPStore() *mcphub.Store {
 }
 
 func (w *Workspace) ensureMCPHub() *mcphub.Server {
+	w.mcpMu.Lock()
+	defer w.mcpMu.Unlock()
+	return w.ensureMCPHubLocked()
+}
+
+func (w *Workspace) ensureMCPHubLocked() *mcphub.Server {
 	if w.mcpHub == nil {
-		srv := mcphub.NewServer(w.ensureMCPStore())
+		srv := mcphub.NewServer(w.ensureMCPStoreLocked())
 		_ = srv.Start()
 		w.mcpHub = srv
 		if w.swarmMgr != nil {
@@ -924,14 +967,75 @@ func (w *Workspace) ensureMCPHub() *mcphub.Server {
 }
 
 func (w *Workspace) ensureSwarmMgr() *swarm.Manager {
-	if w.swarmMgr == nil {
-		hub := w.ensureMCPHub()
-		mgr := swarm.NewManager(hub)
-		mgr.RegisterMCPTools(hub)
-		mgr.OnChange(func() { w.post(func() { w.changed() }) })
-		w.swarmMgr = mgr
+	w.mcpMu.Lock()
+	if w.swarmMgr != nil {
+		mgr := w.swarmMgr
+		w.mcpMu.Unlock()
+		return mgr
 	}
-	return w.swarmMgr
+	hub := w.ensureMCPHubLocked()
+	mgr := swarm.NewManager(hub)
+	mgr.SetStorePath(swarm.DefaultStorePath())
+	_ = mgr.Load()
+	mgr.RegisterMCPTools(hub)
+	mgr.OnChange(func() { w.post(func() { w.changed() }) })
+	w.swarmMgr = mgr
+	w.mcpMu.Unlock()
+	go func() {
+		seen := map[string]bool{}
+		for _, sn := range mgr.ListSnapshots() {
+			if sn.RepoDir != "" && !seen[sn.RepoDir] {
+				seen[sn.RepoDir] = true
+				_ = mgr.CleanupStaleWorktrees(sn.RepoDir)
+			}
+		}
+	}()
+	return mgr
+}
+
+// sessionMCPConfig resolves MCP servers, Claude config file path, and env vars
+// for one structured agent session. When includeHub is false (the default for
+// regular chats and workflow nodes), gotta-hub is NOT injected and the loopback
+// HTTP listener / Swarm manager are NOT eagerly started.
+func (w *Workspace) sessionMCPConfig(agentID, targetID, cwd string, includeHub bool) (mcpServers []map[string]any, claudeCfg string, extraEnv []string) {
+	if targetID == "local" && includeHub {
+		hub := w.ensureMCPHub()
+		w.ensureSwarmMgr()
+		if hub != nil {
+			mcpServers = hub.ACPMCPServersForWithHub(agentID, cwd, true)
+			if cfg, err := hub.WriteClaudeMCPConfigForWithHub(agentID, cwd, true); err == nil {
+				claudeCfg = cfg
+			}
+			extraEnv = hub.EnvVars()
+		}
+		return mcpServers, claudeCfg, extraEnv
+	}
+
+	w.mcpMu.Lock()
+	srv := w.mcpHub
+	if srv == nil {
+		srv = mcphub.NewServer(w.ensureMCPStoreLocked())
+	}
+	w.mcpMu.Unlock()
+
+	raw := srv.ACPMCPServersForWithHub(agentID, cwd, false)
+	if targetID == "local" {
+		mcpServers = raw
+		if cfg, err := srv.WriteClaudeMCPConfigForWithHub(agentID, cwd, false); err == nil {
+			claudeCfg = cfg
+		}
+		return mcpServers, claudeCfg, nil
+	}
+	// Remote SSH/WSL agents cannot reach Windows 127.0.0.1 MCP servers directly;
+	// forward only non-local enabled HTTP MCP servers.
+	for _, entry := range raw {
+		uStr, _ := entry["url"].(string)
+		if strings.Contains(uStr, "127.0.0.1") || strings.Contains(uStr, "localhost") {
+			continue
+		}
+		mcpServers = append(mcpServers, entry)
+	}
+	return mcpServers, "", nil
 }
 
 // CloseTab closes tab i's panes and removes it.
@@ -944,15 +1048,26 @@ func (w *Workspace) CloseTab(i int) {
 	if ownSp, ok := w.findOwnSpace(w.tabSpace(t)); ok {
 		st.SpaceName, st.SpaceColor = ownSp.Name, ownSp.Color
 	}
-	if st.Root != nil {
+	leaves := t.Leaves()
+	allDetachOnly := len(leaves) > 0
+	for _, l := range leaves {
+		if !l.detachOnly {
+			allDetachOnly = false
+			break
+		}
+	}
+	if st.Root != nil && !allDetachOnly {
 		w.closed = append(w.closed, st)
 		if len(w.closed) > 10 {
 			w.closed = w.closed[1:]
 		}
 	}
 	w.forgetSpaceTab(t)
-	for _, l := range t.Leaves() {
-		w.killDaemonLeaf(l)
+	for _, l := range leaves {
+		if !l.detachOnly {
+			w.killDaemonLeaf(l)
+		}
+		l.detachOnly = false
 		l.Leaf.Close()
 	}
 	defer w.pruneSSHClients()
@@ -1061,6 +1176,244 @@ func (w *Workspace) UnpinTab(i int) {
 	}
 	w.Tabs[i].Pinned = false
 	w.changed()
+}
+
+// TogglePinTab pins or unpins tab i.
+func (w *Workspace) TogglePinTab(i int) {
+	if i < 0 || i >= len(w.Tabs) {
+		return
+	}
+	if w.Tabs[i].Pinned {
+		w.UnpinTab(i)
+		return
+	}
+	w.PinTab(i)
+}
+
+// MarkTabUnread sets the unread indicator on tab i unless it is currently active.
+func (w *Workspace) MarkTabUnread(i int) {
+	if i < 0 || i >= len(w.Tabs) || w.Tabs[i] == nil {
+		return
+	}
+	w.Tabs[i].Unread = true
+	w.changed()
+}
+
+// Artifacts returns the lazily initialized persistent artifacts store.
+func (w *Workspace) Artifacts() *artifacts.Store {
+	w.artifactsOnce.Do(func() {
+		path := ""
+		if dir, err := config.Dir(); err == nil && dir != "" {
+			path = filepath.Join(dir, "artifacts.json")
+		}
+		st := artifacts.NewStore(path)
+		if path != "" {
+			_ = st.Load()
+		}
+		w.artifacts = st
+	})
+	return w.artifacts
+}
+
+// Workflows returns the lazily initialized persistent workflow manager.
+func (w *Workspace) Workflows() *workflow.Manager {
+	w.workflowsOnce.Do(func() {
+		path := ""
+		if dir, err := config.Dir(); err == nil && dir != "" {
+			path = filepath.Join(dir, "workflows.json")
+		}
+		mgr := workflow.NewManager(path)
+		if path != "" {
+			_ = mgr.Load()
+		}
+		pool := newWorkflowSessionPool(func(ctx context.Context, agentID, projectDir string) (*agentproto.Session, string, error) {
+			id := strings.ToLower(strings.TrimSpace(agentID))
+			if id == "" {
+				id = "claude"
+			}
+			preset, ok := agentcli.FindPreset(id)
+			if !ok || !preset.SupportsStructured() {
+				return nil, "", fmt.Errorf("agent %q does not support structured workflow execution", id)
+			}
+			det, _ := agentcli.ResolvePreset(preset.ID)
+			if !det.Installed {
+				return nil, "", fmt.Errorf("%s not installed", preset.Name)
+			}
+			cwd := strings.TrimSpace(projectDir)
+			if cwd == "" {
+				cwd = "."
+			}
+			exposeHub := settings.Current().Values().AgentExposeSwarmMCP
+			mcpServers, claudeCfg, extraEnv := w.sessionMCPConfig(preset.ID, "local", cwd, exposeHub)
+
+			sess, err := agentproto.NewSession(ctx, agentproto.SessionOpts{
+				Agent:           preset,
+				BinaryPath:      det.Path,
+				TargetID:        "local",
+				Cwd:             cwd,
+				Yolo:            true,
+				MCPServers:      mcpServers,
+				ClaudeMCPConfig: claudeCfg,
+				ExtraEnv:        extraEnv,
+			})
+			if err != nil {
+				mcphub.CleanupClaudeMCPConfig(claudeCfg)
+				return nil, "", err
+			}
+			return sess, claudeCfg, nil
+		})
+		mgr.OnRunEnd(pool.CloseRun)
+		mgr.SetAgentRunner(func(ctx context.Context, projectDir, agentID, prompt string) (string, error) {
+			return pool.RunNode(ctx, workflow.RunIDFromContext(ctx), agentID, projectDir, prompt)
+		})
+		mgr.OnChange(func() { w.post(func() { w.changed() }) })
+		mgr.StartScheduler(15 * time.Second)
+		w.workflowPool = pool
+		w.workflows = mgr
+	})
+	return w.workflows
+}
+
+// OpenWorkflowsPage opens or focuses the singleton Workflows page tab.
+func (w *Workspace) OpenWorkflowsPage() {
+	w.Workflows()
+	for i, t := range w.Tabs {
+		if t == nil {
+			continue
+		}
+		for _, n := range t.Leaves() {
+			if _, ok := n.Leaf.(*WorkflowPane); ok {
+				t.Focused = n
+				w.Activate(i)
+				return
+			}
+		}
+	}
+	wp := newWorkflowPane(w)
+	t := NewTabWith(wp)
+	t.Space = w.spaceForTab(w.curSpaceKey(), t)
+	w.Tabs = append(w.Tabs, t)
+	w.Activate(len(w.Tabs) - 1)
+}
+
+// OpenArtifactsPage opens or focuses the singleton Artifacts page tab.
+func (w *Workspace) OpenArtifactsPage() {
+	w.Artifacts()
+	for i, t := range w.Tabs {
+		if t == nil {
+			continue
+		}
+		for _, n := range t.Leaves() {
+			if _, ok := n.Leaf.(*ArtifactsPane); ok {
+				t.Focused = n
+				w.Activate(i)
+				return
+			}
+		}
+	}
+	ap := newArtifactsPane(w)
+	t := NewTabWith(ap)
+	t.Space = w.spaceForTab(w.curSpaceKey(), t)
+	w.Tabs = append(w.Tabs, t)
+	w.Activate(len(w.Tabs) - 1)
+}
+
+// ForkAgentSession builds fork context from src up to upToEntryID and launches
+// a new structured agent session tab with ParentSessionID and seeded context.
+func (w *Workspace) ForkAgentSession(src *AgentSessionPane, upToEntryID string) {
+	if src == nil || src.Sess == nil {
+		return
+	}
+	snap := src.Sess.Snapshot()
+	forkCtx := src.Sess.BuildForkContext(upToEntryID)
+	label := strings.TrimSpace(src.CustomLabel)
+	if label == "" {
+		label = src.AgentID
+	}
+	if label != "" {
+		label += " (fork)"
+	}
+	w.LaunchStructuredAgent(LaunchAgentRequest{
+		TargetID:        src.TargetID,
+		AgentID:         src.AgentID,
+		BinaryPath:      src.BinPath,
+		Cwd:             src.CwdDir,
+		Label:           label,
+		Model:           snap.Usage.Model,
+		ThinkingLevel:   snap.ThinkingLevel,
+		ParentSessionID: snap.SessionID,
+		HandoffContext:  forkCtx,
+		HandoffNotice:   i18n.T("gotta.agent.fork"),
+		DraftPrompt:     "",
+		Placement:       "tab",
+	})
+}
+
+// SendArtifactFeedback sends feedback text to the most recent active
+// AgentSessionPane (preferring the active tab), or opens NewSession prefilled
+// with it when no structured agent session is open.
+func (w *Workspace) SendArtifactFeedback(text string) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return
+	}
+	var target *AgentSessionPane
+	var targetIdx = -1
+	if at := w.ActiveTab(); at != nil {
+		for _, n := range at.Leaves() {
+			if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap != nil && ap.Sess != nil {
+				target = ap
+				targetIdx = w.Active
+				break
+			}
+		}
+	}
+	if target == nil {
+		for i := len(w.Tabs) - 1; i >= 0; i-- {
+			t := w.Tabs[i]
+			if t == nil {
+				continue
+			}
+			for _, n := range t.Leaves() {
+				if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap != nil && ap.Sess != nil {
+					target = ap
+					targetIdx = i
+					break
+				}
+			}
+			if target != nil {
+				break
+			}
+		}
+	}
+	if target != nil {
+		if targetIdx >= 0 {
+			w.Activate(targetIdx)
+		}
+		sess := target.Sess
+		go func() {
+			if err := sess.SendPrompt(context.Background(), text); err != nil {
+				w.post(func() { w.say(err.Error()) })
+			}
+		}()
+		return
+	}
+	w.OpenNewSession("", "")
+	if at := w.ActiveTab(); at != nil && at.Focused != nil {
+		if ns, ok := at.Focused.Leaf.(*NewSessionPane); ok {
+			ns.Prompt = text
+			w.changed()
+		}
+	}
+}
+
+// stripInlineBackticks removes markdown inline backtick delimiters from
+// single-line summaries, status messages, and previews.
+func stripInlineBackticks(s string) string {
+	if !strings.ContainsRune(s, '`') {
+		return s
+	}
+	return strings.ReplaceAll(s, "`", "")
 }
 
 // ReopenClosedSession rebuilds the most recently closed tab (Warp's
@@ -1452,15 +1805,15 @@ func (t *Tab) ClosePane(w *Workspace, n *PaneNode) {
 	if n == nil || n.Leaf == nil {
 		return
 	}
+	if n == t.Root {
+		w.CloseTab(indexOf(w.Tabs, t))
+		return
+	}
 	if !n.detachOnly {
 		w.killDaemonLeaf(n)
 	}
 	n.detachOnly = false
 	n.Leaf.Close()
-	if n == t.Root {
-		w.CloseTab(indexOf(w.Tabs, t))
-		return
-	}
 	parent, which := t.parentOf(n)
 	if parent != nil {
 		sib := parent.Ch[1-which]

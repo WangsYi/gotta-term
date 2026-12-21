@@ -18,16 +18,17 @@ import (
 
 // SavedSession describes one resumable local or recorded coding-agent session.
 type SavedSession struct {
-	AgentID      string    `json:"agent_id"`
-	SessionID    string    `json:"session_id"`
-	SessionFile  string    `json:"session_file,omitempty"`
-	TargetID     string    `json:"target_id"`
-	Cwd          string    `json:"cwd"`
-	Title        string    `json:"title,omitempty"`
-	Model        string    `json:"model,omitempty"`
-	MessageCount int       `json:"message_count,omitempty"`
-	UpdatedAt    time.Time `json:"updated_at"`
-	Source       string    `json:"source,omitempty"` // "gotta" | "claude" | "pi" | "codex"
+	AgentID         string    `json:"agent_id"`
+	SessionID       string    `json:"session_id"`
+	ParentSessionID string    `json:"parent_session_id,omitempty"`
+	SessionFile     string    `json:"session_file,omitempty"`
+	TargetID        string    `json:"target_id"`
+	Cwd             string    `json:"cwd"`
+	Title           string    `json:"title,omitempty"`
+	Model           string    `json:"model,omitempty"`
+	MessageCount    int       `json:"message_count,omitempty"`
+	UpdatedAt       time.Time `json:"updated_at"`
+	Source          string    `json:"source,omitempty"` // "gotta" | "claude" | "pi" | "codex"
 }
 
 // ResumeToken returns the identifier/path that should be passed as ResumeSessionID.

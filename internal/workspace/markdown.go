@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -37,6 +38,8 @@ type mdCallbacks struct {
 
 type cachedImageEntry struct {
 	src     ui.ImageSource
+	raw     []byte
+	isSVG   bool
 	loading bool
 	err     string
 }
@@ -61,11 +64,97 @@ func imageBlockKey(ib agentproto.ImageBlock, cwd string) string {
 	return "url:" + cwd + "|" + ib.URL
 }
 
-func (mc *mdImageCache) resolve(ib agentproto.ImageBlock, cwd string, notify func()) *cachedImageEntry {
+func looksLikeSVG(raw []byte, mime, ref string) bool {
+	if strings.Contains(strings.ToLower(mime), "svg") {
+		return true
+	}
+	if strings.HasSuffix(strings.ToLower(strings.TrimSpace(ref)), ".svg") {
+		return true
+	}
+	head := bytes.TrimSpace(raw)
+	if len(head) > 512 {
+		head = head[:512]
+	}
+	lh := bytes.ToLower(head)
+	return bytes.Contains(lh, []byte("<svg"))
+}
+
+// rethemeSVGForTheme adapts known dark/neutral diagram SVG colors to the
+// active ui.Theme using theme.Diagram* palette helpers so Light mode never
+// shows a pitch-dark hardcoded diagram card.
+func rethemeSVGForTheme(raw []byte, u *ui.Theme) []byte {
+	if u == nil {
+		return raw
+	}
+	s := string(raw)
+	replacements := [][2]string{
+		// Canvas / outer container backgrounds
+		{"#182030", theme.HexOf(theme.DiagramBg(u))},
+		{"#14171e", theme.HexOf(theme.DiagramBg(u))},
+		{"#0f172a", theme.HexOf(theme.DiagramBg(u))},
+		{"#111827", theme.HexOf(theme.DiagramBg(u))},
+		// Inner node cards
+		{"#1e293b", theme.HexOf(theme.DiagramNodeBg(u))},
+		{"#222631", theme.HexOf(theme.DiagramNodeBg(u))},
+		{"#1f2937", theme.HexOf(theme.DiagramNodeBg(u))},
+		// Borders
+		{"#334155", theme.HexOf(theme.DiagramBorder(u))},
+		{"#2e3442", theme.HexOf(theme.DiagramBorder(u))},
+		{"#475569", theme.HexOf(theme.DiagramNodeBorder(u))},
+		// Primary & secondary text
+		{"#e2e8f0", theme.HexOf(theme.DiagramText(u))},
+		{"#f8fafc", theme.HexOf(theme.DiagramText(u))},
+		{"#f1f5f9", theme.HexOf(theme.DiagramText(u))},
+		{"#94a3b8", theme.HexOf(theme.DiagramSubtext(u))},
+		{"#cbd5e1", theme.HexOf(theme.DiagramSubtext(u))},
+	}
+	// Replace both lowercase and uppercase hex spellings carefully.
+	if !u.Dark {
+		// On Light theme, darken bright cyan/green/blue diagram accents for readable contrast.
+		replacements = append(replacements,
+			[2]string{"#38bdf8", theme.HexOf(theme.BadgeTeal(u))},
+			[2]string{"#34d399", theme.HexOf(theme.StatusDone(u))},
+			[2]string{"#4d9bf5", theme.HexOf(theme.SyntaxFunc(u))},
+			[2]string{"#60a5fa", theme.HexOf(theme.SyntaxFunc(u))},
+		)
+	}
+	// Case-insensitive exact hex replacement.
+	lower := strings.ToLower(s)
+	var out strings.Builder
+	out.Grow(len(s))
+	i := 0
+	for i < len(s) {
+		if s[i] == '#' && i+7 <= len(s) {
+			tok := lower[i : i+7]
+			replaced := false
+			for _, pair := range replacements {
+				if tok == pair[0] {
+					out.WriteString(pair[1])
+					i += 7
+					replaced = true
+					break
+				}
+			}
+			if replaced {
+				continue
+			}
+		}
+		out.WriteByte(s[i])
+		i++
+	}
+	return []byte(out.String())
+}
+
+func (mc *mdImageCache) resolve(ib agentproto.ImageBlock, cwd string, u *ui.Theme, notify func()) *cachedImageEntry {
 	if mc == nil {
 		return nil
 	}
-	key := imageBlockKey(ib, cwd)
+	baseKey := imageBlockKey(ib, cwd)
+	themeKey := "dark"
+	if u != nil && !u.Dark {
+		themeKey = "light"
+	}
+	key := baseKey + "|" + themeKey
 	mc.mu.Lock()
 	if ent, ok := mc.entries[key]; ok {
 		cp := *ent
@@ -75,9 +164,13 @@ func (mc *mdImageCache) resolve(ib agentproto.ImageBlock, cwd string, notify fun
 
 	// Inline data URL in URL field? Convert to DataBase64 cleanly.
 	b64 := strings.TrimSpace(ib.DataBase64)
+	mime := strings.TrimSpace(ib.MIMEType)
 	if b64 == "" && strings.HasPrefix(strings.ToLower(strings.TrimSpace(ib.URL)), "data:") {
-		if _, after, ok := strings.Cut(ib.URL, ";base64,"); ok {
+		if hdr, after, ok := strings.Cut(ib.URL, ";base64,"); ok {
 			b64 = strings.TrimSpace(after)
+			if mime == "" {
+				mime = strings.TrimPrefix(strings.ToLower(hdr), "data:")
+			}
 		}
 	}
 	if b64 != "" {
@@ -86,12 +179,39 @@ func (mc *mdImageCache) resolve(ib agentproto.ImageBlock, cwd string, notify fun
 		if err != nil {
 			ent.err = err.Error()
 		} else {
-			src, derr := ui.DecodeImage(raw)
+			isSVG := looksLikeSVG(raw, mime, ib.Path)
+			decoded := raw
+			if isSVG {
+				decoded = rethemeSVGForTheme(raw, u)
+			}
+			src, derr := ui.DecodeImage(decoded)
 			if derr != nil {
 				ent.err = derr.Error()
 			} else {
 				ent.src = src
+				ent.raw = raw
+				ent.isSVG = isSVG
 			}
+		}
+		mc.entries[key] = ent
+		cp := *ent
+		mc.mu.Unlock()
+		return &cp
+	}
+
+	// Reuse already-loaded SVG raw bytes across theme switches instantaneously.
+	otherKey := baseKey + "|dark"
+	if themeKey == "dark" {
+		otherKey = baseKey + "|light"
+	}
+	if other, ok := mc.entries[otherKey]; ok && other.isSVG && len(other.raw) > 0 {
+		decoded := rethemeSVGForTheme(other.raw, u)
+		src, derr := ui.DecodeImage(decoded)
+		ent := &cachedImageEntry{raw: other.raw, isSVG: true}
+		if derr != nil {
+			ent.err = derr.Error()
+		} else {
+			ent.src = src
 		}
 		mc.entries[key] = ent
 		cp := *ent
@@ -110,14 +230,20 @@ func (mc *mdImageCache) resolve(ib agentproto.ImageBlock, cwd string, notify fun
 	go func() {
 		raw, err := loadImageBytes(ref, cwd)
 		var src ui.ImageSource
+		var isSVG bool
 		if err == nil {
-			src, err = ui.DecodeImage(raw)
+			isSVG = looksLikeSVG(raw, mime, ref)
+			decoded := raw
+			if isSVG {
+				decoded = rethemeSVGForTheme(raw, u)
+			}
+			src, err = ui.DecodeImage(decoded)
 		}
 		mc.mu.Lock()
 		if err != nil {
 			mc.entries[key] = &cachedImageEntry{err: err.Error()}
 		} else {
-			mc.entries[key] = &cachedImageEntry{src: src}
+			mc.entries[key] = &cachedImageEntry{src: src, raw: raw, isSVG: isSVG}
 		}
 		mc.mu.Unlock()
 		if notify != nil {
@@ -177,7 +303,7 @@ func renderImageBlock(c *ui.Context, u *ui.Theme, cache *mdImageCache, cb mdCall
 	if cb.w != nil {
 		notify = func() { cb.w.post(func() { cb.w.changed() }) }
 	}
-	ent := cache.resolve(ib, cb.cwd, notify)
+	ent := cache.resolve(ib, cb.cwd, u, notify)
 	if ent == nil {
 		return
 	}
@@ -187,7 +313,7 @@ func renderImageBlock(c *ui.Context, u *ui.Theme, cache *mdImageCache, cb mdCall
 			ui.Spinner(c).Size(13, 13).TextColor(u.TextMuted)
 			lbl := strings.TrimSpace(ib.Alt)
 			if lbl == "" {
-				lbl = "Loading image…"
+				lbl = "…"
 			}
 			ui.Text(c, lbl).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
 		})
@@ -226,8 +352,14 @@ func renderImageBlock(c *ui.Context, u *ui.Theme, cache *mdImageCache, cb mdCall
 		dh = 24
 	}
 	ui.Column(c).Gap(4).Children(func() {
-		imgBox := ui.Box(c).Padding(4, 4).Radius(8).Background(theme.InputBg(u)).
-			Border(1, theme.CardBorder(u)).Clip().
+		boxBg := theme.InputBg(u)
+		boxBd := theme.CardBorder(u)
+		if ent.isSVG {
+			boxBg = theme.DiagramBg(u)
+			boxBd = theme.DiagramBorder(u)
+		}
+		imgBox := ui.Box(c).Padding(4, 4).Radius(8).Background(boxBg).
+			Border(1, boxBd).Clip().
 			Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.chat.click_zoom"))
 		if imgBox.Hovered() {
 			imgBox = imgBox.Border(1, u.Accent.Alpha(0.60))
@@ -306,12 +438,21 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 					sz = 17
 				case 3:
 					sz = 15
-				default:
+				case 4:
 					sz = 14
+				case 5:
+					sz = 13
+				default:
+					sz = 12
 				}
 				renderInlineMarkdown(c, u, blk.text, fonts.Scale(sz), 700, u.Text, cb)
 
 			case mdCode:
+				if isDiagramLang(blk.lang) {
+					if renderDiagramBlock(c, u, blk.text) {
+						break
+					}
+				}
 				ui.Column(c).FillWidth().Radius(8).Background(theme.InputBg(u)).
 					Border(1, theme.CardBorder(u)).Children(func() {
 					ui.Row(c).FillWidth().Height(26).Padding(0, 10).
@@ -350,8 +491,7 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 						m.Separator()
 						m.EditItems()
 					}).Children(func() {
-						ui.Text(c, blk.text).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeCaption)).
-							TextColor(u.Text).Wrap()
+						renderHighlightedCode(c, u, blk.text, blk.lang)
 					})
 				})
 
@@ -397,30 +537,46 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 				})
 
 			case mdTable:
-				ui.Column(c).FillWidth().Radius(7).Background(theme.InputBg(u).Alpha(0.55)).
+				maxCols := 0
+				for _, row := range blk.rows {
+					if len(row) > maxCols {
+						maxCols = len(row)
+					}
+				}
+				minColW := float32(80)
+				if maxCols >= 4 {
+					minColW = 120
+				} else if maxCols == 3 {
+					minColW = 100
+				}
+				ui.Box(c).FillWidth().Radius(7).Background(theme.InputBg(u).Alpha(0.55)).
 					Border(1, theme.CardBorder(u)).Clip().Children(func() {
-					for rIdx, row := range blk.rows {
-						rowBg := ui.Transparent
-						weight := 400
-						fg := u.Text
-						if rIdx == 0 {
-							rowBg = u.Text.Alpha(0.05)
-							weight = 600
-						} else if rIdx%2 == 0 {
-							rowBg = u.Text.Alpha(0.02)
-						}
-						ui.Row(c).FillWidth().Background(rowBg).Padding(6, 10).Gap(8).AlignItems(ui.Start).Children(func() {
-							for _, cell := range row {
-								cell := cell
-								ui.Column(c).Grow(1).MinWidth(40).Children(func() {
-									renderInlineMarkdown(c, u, cell, fonts.Scale(fonts.SizeCaption), weight, fg, cb)
+					ui.ScrollHorizontal(c).FillWidth().Children(func() {
+						ui.Column(c).MinWidth(float32(maxCols)*minColW + float32(max(0, maxCols-1))*8 + 20).FillWidth().Children(func() {
+							for rIdx, row := range blk.rows {
+								rowBg := ui.Transparent
+								weight := 400
+								fg := u.Text
+								if rIdx == 0 {
+									rowBg = u.Text.Alpha(0.05)
+									weight = 600
+								} else if rIdx%2 == 0 {
+									rowBg = u.Text.Alpha(0.02)
+								}
+								ui.Row(c).FillWidth().Background(rowBg).Padding(6, 10).Gap(8).AlignItems(ui.Start).Children(func() {
+									for _, cell := range row {
+										cell := cell
+										ui.Column(c).Grow(1).MinWidth(minColW).Children(func() {
+											renderInlineMarkdown(c, u, cell, fonts.Scale(fonts.SizeCaption), weight, fg, cb)
+										})
+									}
 								})
+								if rIdx < len(blk.rows)-1 {
+									ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
+								}
 							}
 						})
-						if rIdx < len(blk.rows)-1 {
-							ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
-						}
-					}
+					})
 				})
 
 			default:
@@ -562,7 +718,7 @@ func parseHeadingLine(tr string) (int, string, bool) {
 	for lvl < len(tr) && tr[lvl] == '#' {
 		lvl++
 	}
-	if lvl >= 1 && lvl <= 4 && len(tr) > lvl && tr[lvl] == ' ' {
+	if lvl >= 1 && lvl <= 6 && len(tr) > lvl && tr[lvl] == ' ' {
 		return lvl, strings.TrimSpace(tr[lvl+1:]), true
 	}
 	return 0, "", false
@@ -1057,4 +1213,303 @@ func renderInlineMarkdown(c *ui.Context, u *ui.Theme, text string, size float32,
 			}
 		}
 	})
+}
+
+type codeTokKind uint8
+
+const (
+	tokPlain codeTokKind = iota
+	tokKeyword
+	tokString
+	tokComment
+	tokNumber
+	tokType
+	tokFunc
+)
+
+type codeTok struct {
+	kind codeTokKind
+	text string
+}
+
+func isDiagramLang(lang string) bool {
+	switch strings.ToLower(strings.TrimSpace(lang)) {
+	case "mermaid", "diagram", "flowchart":
+		return true
+	}
+	return false
+}
+
+// renderDiagramBlock renders simple arrow/flowchart diagram blocks natively
+// with theme.Diagram* palette helpers so Light and Dark themes both stay crisp.
+func renderDiagramBlock(c *ui.Context, u *ui.Theme, src string) bool {
+	type diagNode struct {
+		title string
+		sub   string
+	}
+	lines := strings.Split(strings.ReplaceAll(src, "\r\n", "\n"), "\n")
+	var chain []diagNode
+	for _, raw := range lines {
+		ln := strings.TrimSpace(raw)
+		if ln == "" || strings.HasPrefix(strings.ToLower(ln), "flowchart") || strings.HasPrefix(strings.ToLower(ln), "graph ") {
+			continue
+		}
+		sep := ""
+		switch {
+		case strings.Contains(ln, "-->"):
+			sep = "-->"
+		case strings.Contains(ln, "->"):
+			sep = "->"
+		case strings.Contains(ln, "→"):
+			sep = "→"
+		}
+		if sep == "" {
+			continue
+		}
+		parts := strings.Split(ln, sep)
+		if len(parts) < 2 {
+			continue
+		}
+		for _, p := range parts {
+			lbl := strings.TrimSpace(p)
+			// Strip bracket wrappers like A["Label (Sub)"] or [Label]
+			if i := strings.IndexByte(lbl, '['); i >= 0 && strings.HasSuffix(lbl, "]") {
+				lbl = strings.TrimSpace(lbl[i+1 : len(lbl)-1])
+			}
+			lbl = strings.Trim(lbl, `"`)
+			if lbl == "" {
+				continue
+			}
+			title, sub := lbl, ""
+			if t, s, ok := strings.Cut(lbl, "|"); ok {
+				title = strings.TrimSpace(t)
+				sub = strings.TrimSpace(s)
+			}
+			if len(chain) == 0 || chain[len(chain)-1].title != title {
+				chain = append(chain, diagNode{title: title, sub: sub})
+			}
+		}
+	}
+	if len(chain) < 2 {
+		return false
+	}
+	ui.Box(c).FillWidth().Padding(14, 16).Radius(10).
+		Background(theme.DiagramBg(u)).Border(1, theme.DiagramBorder(u)).Children(func() {
+		ui.ScrollHorizontal(c).FillWidth().Children(func() {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				for i, nd := range chain {
+					nd := nd
+					if i > 0 {
+						ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
+							ui.Box(c).Width(20).Height(2).Background(theme.DiagramLine(u))
+							ui.Text(c, "▸").FontSize(fonts.Scale(fonts.SizeBadge)).
+								TextColor(theme.DiagramLine(u)).SingleLine()
+						})
+					}
+					ui.Column(c).MinWidth(104).Padding(10, 14).Gap(2).Radius(8).
+						Background(theme.DiagramNodeBg(u)).Border(1, theme.DiagramNodeBorder(u)).
+						AlignItems(ui.Center).Shrink(0).Children(func() {
+						ui.Text(c, nd.title).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).
+							TextColor(theme.DiagramText(u)).SingleLine()
+						if nd.sub != "" {
+							ui.Text(c, nd.sub).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+								TextColor(theme.DiagramSubtext(u)).SingleLine()
+						}
+					})
+				}
+			})
+		})
+	})
+	return true
+}
+
+func renderHighlightedCode(c *ui.Context, u *ui.Theme, code, lang string) {
+	normLang := normalizeCodeLang(lang)
+	sz := fonts.Scale(fonts.SizeCaption)
+	lines := strings.Split(code, "\n")
+	if len(lines) == 0 {
+		return
+	}
+	ui.Column(c).FillWidth().Gap(1).Children(func() {
+		for _, ln := range lines {
+			if ln == "" {
+				ui.Text(c, " ").Font(fonts.Family).FontSize(sz).SingleLine()
+				continue
+			}
+			toks := tokenizeCodeLine(ln, normLang)
+			if len(toks) == 0 {
+				ui.Text(c, ln).Font(fonts.Family).FontSize(sz).TextColor(u.Text).Wrap()
+				continue
+			}
+			spans := make([]ui.Span, len(toks))
+			for i, tk := range toks {
+				col := u.Text
+				switch tk.kind {
+				case tokKeyword:
+					col = theme.SyntaxKeyword(u)
+				case tokString:
+					col = theme.SyntaxString(u)
+				case tokComment:
+					col = theme.SyntaxComment(u)
+				case tokNumber:
+					col = theme.SyntaxNumber(u)
+				case tokType:
+					col = theme.SyntaxType(u)
+				case tokFunc:
+					col = theme.SyntaxFunc(u)
+				}
+				spans[i] = ui.Span{
+					Text:  tk.text,
+					Font:  fonts.Family,
+					Size:  sz,
+					Color: col,
+				}
+			}
+			ui.RichText(c, spans...).Font(fonts.Family).FontSize(sz).TextColor(u.Text).Wrap()
+		}
+	})
+}
+
+func normalizeCodeLang(lang string) string {
+	l := strings.ToLower(strings.TrimSpace(lang))
+	switch l {
+	case "golang":
+		return "go"
+	case "js", "jsx", "mjs", "cjs", "ts", "tsx":
+		return "js"
+	case "py":
+		return "python"
+	case "rs":
+		return "rust"
+	case "bash", "zsh", "shell", "ps1", "powershell", "pwsh":
+		return "sh"
+	case "yml":
+		return "yaml"
+	default:
+		return l
+	}
+}
+
+var codeKeywords = map[string]bool{
+	"break": true, "case": true, "chan": true, "const": true, "continue": true,
+	"default": true, "defer": true, "else": true, "fallthrough": true, "for": true,
+	"func": true, "go": true, "goto": true, "if": true, "import": true,
+	"interface": true, "map": true, "package": true, "range": true, "return": true,
+	"select": true, "struct": true, "switch": true, "type": true, "var": true,
+	"fn": true, "let": true, "mut": true, "pub": true, "impl": true, "match": true,
+	"async": true, "await": true, "function": true, "class": true, "export": true,
+	"from": true, "def": true, "elif": true, "except": true, "finally": true,
+	"try": true, "with": true, "yield": true, "lambda": true, "pass": true,
+	"true": true, "false": true, "nil": true, "null": true, "none": true,
+	"undefined": true, "new": true, "this": true, "self": true, "in": true,
+	"and": true, "or": true, "not": true, "as": true, "is": true,
+	"SELECT": true, "FROM": true, "WHERE": true, "INSERT": true, "UPDATE": true,
+	"DELETE": true, "CREATE": true, "TABLE": true, "JOIN": true, "ORDER": true,
+	"GROUP": true, "BY": true, "LIMIT": true, "AND": true, "OR": true, "NOT": true,
+}
+
+var codeTypes = map[string]bool{
+	"string": true, "bool": true, "byte": true, "rune": true, "error": true,
+	"int": true, "int8": true, "int16": true, "int32": true, "int64": true,
+	"uint": true, "uint8": true, "uint16": true, "uint32": true, "uint64": true,
+	"float32": true, "float64": true, "any": true, "void": true, "number": true,
+	"boolean": true, "object": true, "str": true, "dict": true, "list": true,
+	"usize": true, "isize": true, "i32": true, "i64": true, "u32": true, "u64": true,
+	"f32": true, "f64": true, "Result": true, "Option": true, "Vec": true, "String": true,
+}
+
+func isIdentStart(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func isIdentPart(b byte) bool {
+	return isIdentStart(b) || (b >= '0' && b <= '9')
+}
+
+func tokenizeCodeLine(line, lang string) []codeTok {
+	var out []codeTok
+	n := len(line)
+	i := 0
+	hashComment := lang == "python" || lang == "sh" || lang == "yaml" || lang == "toml"
+	dashComment := lang == "sql"
+	for i < n {
+		b := line[i]
+		// Line comments
+		if b == '/' && i+1 < n && (line[i+1] == '/' || line[i+1] == '*') {
+			out = append(out, codeTok{kind: tokComment, text: line[i:]})
+			break
+		}
+		if hashComment && b == '#' {
+			out = append(out, codeTok{kind: tokComment, text: line[i:]})
+			break
+		}
+		if dashComment && b == '-' && i+1 < n && line[i+1] == '-' {
+			out = append(out, codeTok{kind: tokComment, text: line[i:]})
+			break
+		}
+		// Strings
+		if b == '"' || b == '\'' || b == '`' {
+			q := b
+			j := i + 1
+			for j < n {
+				if line[j] == '\\' && q != '`' && j+1 < n {
+					j += 2
+					continue
+				}
+				if line[j] == q {
+					j++
+					break
+				}
+				j++
+			}
+			out = append(out, codeTok{kind: tokString, text: line[i:j]})
+			i = j
+			continue
+		}
+		// Numbers
+		if b >= '0' && b <= '9' {
+			j := i + 1
+			for j < n && ((line[j] >= '0' && line[j] <= '9') || line[j] == '.' || line[j] == '_' ||
+				line[j] == 'x' || line[j] == 'X' || (line[j] >= 'a' && line[j] <= 'f') || (line[j] >= 'A' && line[j] <= 'F')) {
+				j++
+			}
+			out = append(out, codeTok{kind: tokNumber, text: line[i:j]})
+			i = j
+			continue
+		}
+		// Identifiers, keywords, types, function calls
+		if isIdentStart(b) {
+			j := i + 1
+			for j < n && isIdentPart(line[j]) {
+				j++
+			}
+			word := line[i:j]
+			kind := tokPlain
+			switch {
+			case codeKeywords[word]:
+				kind = tokKeyword
+			case codeTypes[word]:
+				kind = tokType
+			case j < n && line[j] == '(':
+				kind = tokFunc
+			case len(word) > 1 && word[0] >= 'A' && word[0] <= 'Z' && lang != "sh":
+				kind = tokType
+			}
+			out = append(out, codeTok{kind: kind, text: word})
+			i = j
+			continue
+		}
+		// Punctuation / whitespace run
+		j := i + 1
+		for j < n {
+			c := line[j]
+			if c == '/' || c == '#' || c == '-' || c == '"' || c == '\'' || c == '`' || (c >= '0' && c <= '9') || isIdentStart(c) {
+				break
+			}
+			j++
+		}
+		out = append(out, codeTok{kind: tokPlain, text: line[i:j]})
+		i = j
+	}
+	return out
 }

@@ -153,8 +153,11 @@ func quitApp(stopDaemon bool) {
 		}
 	}
 	for _, w := range append([]*workspace.Workspace(nil), wins...) {
-		if w != nil && w.Win != nil && !w.Win.IsDestroyed() {
-			w.Win.Close()
+		if w != nil {
+			w.CloseSources()
+			if w.Win != nil && !w.Win.IsDestroyed() {
+				w.Win.Close()
+			}
 		}
 	}
 	mygo.App.Quit()

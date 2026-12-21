@@ -37,13 +37,32 @@ const (
 	EntryPlan      EntryKind = "plan"
 	EntryApproval  EntryKind = "approval"
 	EntrySystem    EntryKind = "system"
+	EntryWidget    EntryKind = "widget"
+	EntryActivity  EntryKind = "activity"
 )
+
+// MaxQueuedPrompts caps how many user prompts may wait in a session's local queue.
+const MaxQueuedPrompts = 10
 
 // ApprovalOption is one choice offered on a permission / confirmation prompt.
 type ApprovalOption struct {
 	ID    string `json:"id"`
 	Label string `json:"label"`
 	Kind  string `json:"kind"` // "allow_once", "allow_always", "reject"
+}
+
+// ApprovalRequest describes the structured metadata of a pending permission prompt.
+type ApprovalRequest struct {
+	ApprovalID  string           `json:"approval_id"`
+	ToolName    string           `json:"tool_name,omitempty"`
+	Text        string           `json:"text,omitempty"`
+	ToolDetail  string           `json:"tool_detail,omitempty"`
+	RiskLevel   string           `json:"risk_level,omitempty"` // "low"|"medium"|"high"|"destructive"
+	Destructive bool             `json:"destructive,omitempty"`
+	DiffText    string           `json:"diff_text,omitempty"`
+	Command     string           `json:"command,omitempty"`
+	TargetPath  string           `json:"target_path,omitempty"`
+	Options     []ApprovalOption `json:"options,omitempty"`
 }
 
 // PlanStep is one structured step inside an agent's live execution plan.
@@ -114,9 +133,33 @@ type Entry struct {
 	ToolDetail  string           `json:"tool_detail,omitempty"`
 	PlanSteps   []PlanStep       `json:"plan_steps,omitempty"`
 	ApprovalID  string           `json:"approval_id,omitempty"`
+	RiskLevel   string           `json:"risk_level,omitempty"` // "low"|"medium"|"high"|"destructive"
+	Destructive bool             `json:"destructive,omitempty"`
+	DiffText    string           `json:"diff_text,omitempty"`
+	Command     string           `json:"command,omitempty"`
+	TargetPath  string           `json:"target_path,omitempty"`
 	Options     []ApprovalOption `json:"options,omitempty"`
-	Resolved    bool             `json:"resolved,omitempty"`
-	ChosenLabel string           `json:"chosen_label,omitempty"`
+	Resolved      bool             `json:"resolved,omitempty"`
+	ChosenLabel   string           `json:"chosen_label,omitempty"`
+	Widget        *WidgetSpec      `json:"widget,omitempty"`
+	Activity      *ActivityCard    `json:"activity,omitempty"`
+	SubagentRunID string           `json:"subagent_run_id,omitempty"`
+}
+
+// ApprovalRequest projects an EntryApproval entry into an ApprovalRequest struct.
+func (e Entry) ApprovalRequest() ApprovalRequest {
+	return ApprovalRequest{
+		ApprovalID:  e.ApprovalID,
+		ToolName:    e.ToolName,
+		Text:        e.Text,
+		ToolDetail:  e.ToolDetail,
+		RiskLevel:   e.RiskLevel,
+		Destructive: e.Destructive,
+		DiffText:    e.DiffText,
+		Command:     e.Command,
+		TargetPath:  e.TargetPath,
+		Options:     append([]ApprovalOption(nil), e.Options...),
+	}
 }
 
 // Usage captures model and token metrics reported by the protocol.
@@ -146,6 +189,7 @@ type Snapshot struct {
 	TargetID          string         `json:"target_id"`
 	Cwd               string         `json:"cwd"`
 	SessionID         string         `json:"session_id,omitempty"`
+	ParentSessionID   string         `json:"parent_session_id,omitempty"`
 	SessionFile       string         `json:"session_file,omitempty"`
 	State             State          `json:"state"`
 	Activity          string         `json:"activity,omitempty"`
@@ -165,6 +209,10 @@ type Snapshot struct {
 	Entries           []Entry        `json:"entries"`
 	QueuedPrompts     []QueuedPrompt `json:"queued_prompts,omitempty"`
 	PendingApproval   *Entry         `json:"pending_approval,omitempty"`
+	SharedState       map[string]any `json:"shared_state,omitempty"`
+	StateVersion      int            `json:"state_version,omitempty"`
+	StateChanges      []StateChange  `json:"state_changes,omitempty"`
+	ClientStatePatch  []JSONPatchOp  `json:"client_state_patch,omitempty"`
 	Err               string         `json:"err,omitempty"`
 	StartedAt         time.Time      `json:"started_at"`
 	TurnStartedAt     time.Time      `json:"turn_started_at,omitempty"`
@@ -278,6 +326,7 @@ type SessionOpts struct {
 	Yolo            bool
 	InitialPrompt   string
 	ResumeSessionID string
+	ParentSessionID string
 	ContinueLatest  bool
 	Model           string
 	ThinkingLevel   string
@@ -317,6 +366,11 @@ type Event struct {
 	ToolDetail       string
 	PlanSteps        []PlanStep
 	ApprovalID       string
+	RiskLevel        string
+	Destructive      bool
+	DiffText         string
+	Command          string
+	TargetPath       string
 	Options          []ApprovalOption
 	Usage            *Usage
 	Commands         []SlashCommand

@@ -274,6 +274,7 @@ func TestPiRPCDriverStreamingAndTools(t *testing.T) {
 	go func() {
 		sc := bufio.NewScanner(pp.ServerReader)
 		wr := &lineWriter{w: pp.ServerWriter}
+		steeringMode := "all"
 		for sc.Scan() {
 			var cmd map[string]any
 			if err := json.Unmarshal(sc.Bytes(), &cmd); err != nil {
@@ -290,7 +291,7 @@ func TestPiRPCDriverStreamingAndTools(t *testing.T) {
 						"sessionId":     "pi-1",
 						"sessionFile":   `/tmp/pi-1.jsonl`,
 						"thinkingLevel": "high",
-						"steeringMode":  "all",
+						"steeringMode":  steeringMode,
 						"model": map[string]any{
 							"id":            "gemini-4",
 							"name":          "Gemini 4",
@@ -375,6 +376,9 @@ func TestPiRPCDriverStreamingAndTools(t *testing.T) {
 					"error":   "Reasoning disabled for Kimi K3",
 				})
 			case "set_steering_mode":
+				if mode := strVal(cmd, "mode"); mode != "" {
+					steeringMode = mode
+				}
 				_ = wr.writeJSON(map[string]any{
 					"id":      strVal(cmd, "id"),
 					"type":    "response",
@@ -1024,7 +1028,14 @@ func TestPosixCdExprExpandTildeAndAgentExecScript(t *testing.T) {
 	}
 
 	script := buildPosixAgentExecScript([]string{"opencode", "acp"}, "~/llm")
-	if strings.Contains(script, " -lic ") || strings.Contains(script, `exec "$s" -lic`) {
+	// Interactive login-shell PATH is required for agents whose node runtime is
+	// configured from .bashrc/.zshrc; sentinels + redirected stdio keep it quiet.
+	for _, want := range []string{`"$SHELL" -lic`, `__GOTTA_P0__`, `</dev/null 2>/dev/null`, `"$HOME"/.local/share/pi-node`} {
+		if !strings.Contains(script, want) {
+			t.Fatalf("exec script missing safe interactive PATH probe %q: %s", want, script)
+		}
+	}
+	if strings.Contains(script, `exec "$s" -lic`) {
 		t.Fatalf("exec script must not run agent under interactive -lic shell: %s", script)
 	}
 	if !strings.Contains(script, `cd "$HOME/"'llm' && exec opencode acp`) {
@@ -1164,7 +1175,14 @@ func TestLiveSSHOpencodeACPWhenRequested(t *testing.T) {
 		t.Fatalf("ssh Home(%s) failed: %v", host, err)
 	}
 	cwd := ExpandPosixTilde("~/llm", home)
-	preset, _ := agentcli.FindPreset("opencode")
+	agentID := strings.TrimSpace(os.Getenv("GOTTA_REAL_SSH_AGENT"))
+	if agentID == "" {
+		agentID = "opencode"
+	}
+	preset, ok := agentcli.FindPreset(agentID)
+	if !ok {
+		t.Fatalf("unknown GOTTA_REAL_SSH_AGENT %q", agentID)
+	}
 	sess, err := NewSession(ctx, SessionOpts{
 		Agent:      preset,
 		TargetID:   "ssh:" + host,
@@ -1179,8 +1197,8 @@ func TestLiveSSHOpencodeACPWhenRequested(t *testing.T) {
 	snap := waitSnap(t, sess, func(s Snapshot) bool {
 		return s.SessionID != "" && s.State == StateIdle
 	}, "live SSH opencode session/new")
-	t.Logf("LIVE SSH OPENCODE ACP: host=%s cwd=%s sid=%s model=%s models=%d cmds=%d",
-		host, cwd, snap.SessionID, snap.Usage.Model, len(snap.AvailableModels), len(snap.AvailableCommands))
+	t.Logf("LIVE SSH %s: host=%s cwd=%s sid=%s model=%s models=%d cmds=%d",
+		agentID, host, cwd, snap.SessionID, snap.Usage.Model, len(snap.AvailableModels), len(snap.AvailableCommands))
 }
 
 func TestThinkingClearsStaleToolActivity(t *testing.T) {
@@ -1726,4 +1744,545 @@ func TestLiveLocalOpencodeACPWhenRequested(t *testing.T) {
 		return s.Usage.Model == "opencode/big-pickle" && len(s.AvailableThinking) == 0
 	}, "live opencode big-pickle clear thinking")
 	t.Logf("LIVE OPENCODE ACP VERIFIED: sid=%s finalModel=%s entries=%d", snap.SessionID, snap.Usage.Model, len(snap.Entries))
+}
+
+func TestACPBusySendQueuesAndFlushesSequentially(t *testing.T) {
+	pp := NewPipePair()
+	preset, _ := agentcli.FindPreset("opencode")
+
+	releaseFirst := make(chan struct{})
+	var mu sync.Mutex
+	var inFlight int
+	var overlapErr bool
+	var prompts []string
+
+	go func() {
+		sc := bufio.NewScanner(pp.ServerReader)
+		wr := &lineWriter{w: pp.ServerWriter}
+		for sc.Scan() {
+			var env rpcEnvelope
+			if json.Unmarshal(sc.Bytes(), &env) != nil {
+				continue
+			}
+			switch env.Method {
+			case "initialize":
+				_ = wr.writeJSON(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": map[string]any{"protocolVersion": 1}})
+			case "session/new":
+				_ = wr.writeJSON(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": map[string]any{"sessionId": "acp-q-1"}})
+			case "session/prompt":
+				var p struct {
+					Prompt []struct {
+						Text string `json:"text"`
+					} `json:"prompt"`
+				}
+				_ = json.Unmarshal(env.Params, &p)
+				txt := ""
+				if len(p.Prompt) > 0 {
+					txt = p.Prompt[0].Text
+				}
+				mu.Lock()
+				if inFlight > 0 {
+					overlapErr = true
+				}
+				inFlight++
+				prompts = append(prompts, txt)
+				n := len(prompts)
+				mu.Unlock()
+
+				if n == 1 {
+					<-releaseFirst
+				}
+				_ = wr.writeJSON(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": "reply:" + txt},
+						},
+					},
+				})
+				mu.Lock()
+				inFlight--
+				mu.Unlock()
+				_ = wr.writeJSON(map[string]any{"jsonrpc": "2.0", "id": env.ID, "result": map[string]any{"stopReason": "end_turn"}})
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	sess, err := NewSessionWithTransport(ctx, pp.Client, SessionOpts{Agent: preset, Cwd: `D:\repo`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	waitSnap(t, sess, func(s Snapshot) bool { return s.SessionID == "acp-q-1" }, "acp ready")
+
+	if err := sess.SendPromptWithOptions(ctx, "first", nil, true); err != nil {
+		t.Fatal(err)
+	}
+	// Even with steer=true, ACP does not support steer so the 2nd prompt must queue locally.
+	if err := sess.SendPromptWithOptions(ctx, "second", nil, true); err != nil {
+		t.Fatal(err)
+	}
+	snap := sess.Snapshot()
+	if len(snap.QueuedPrompts) != 1 || snap.QueuedPrompts[0].Text != "second" {
+		t.Fatalf("expected 'second' queued while first is running, got %+v", snap.QueuedPrompts)
+	}
+
+	close(releaseFirst)
+	snap = waitSnap(t, sess, func(s Snapshot) bool {
+		return s.State == StateDone && len(s.QueuedPrompts) == 0 && strings.Contains(s.Entries[len(s.Entries)-1].Text, "reply:second")
+	}, "second queued prompt auto-flushed and completed")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if overlapErr {
+		t.Fatalf("ACP server received overlapping session/prompt calls")
+	}
+	if strings.Join(prompts, ",") != "first,second" {
+		t.Fatalf("ACP prompts = %v, want [first second]", prompts)
+	}
+}
+
+func TestPiBusySendSteerVsQueue(t *testing.T) {
+	pp := NewPipePair()
+	preset, _ := agentcli.FindPreset("pi")
+
+	releaseFirst := make(chan struct{})
+	gotSteer := make(chan string, 1)
+	go func() {
+		sc := bufio.NewScanner(pp.ServerReader)
+		wr := &lineWriter{w: pp.ServerWriter}
+		for sc.Scan() {
+			var cmd map[string]any
+			if json.Unmarshal(sc.Bytes(), &cmd) != nil {
+				continue
+			}
+			switch strVal(cmd, "type") {
+			case "get_state":
+				_ = wr.writeJSON(map[string]any{"id": cmd["id"], "type": "response", "command": "get_state", "success": true, "data": map[string]any{"sessionId": "pi-st-1"}})
+			case "get_available_models", "get_commands", "get_messages", "get_session_stats":
+				_ = wr.writeJSON(map[string]any{"id": cmd["id"], "type": "response", "command": strVal(cmd, "type"), "success": true, "data": map[string]any{}})
+			case "prompt":
+				_ = wr.writeJSON(map[string]any{"type": "agent_start"})
+				go func() {
+					<-releaseFirst
+					_ = wr.writeJSON(map[string]any{"type": "agent_settled"})
+				}()
+			case "steer":
+				gotSteer <- strVal(cmd, "message")
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	sess, err := NewSessionWithTransport(ctx, pp.Client, SessionOpts{Agent: preset, Cwd: `D:\repo`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	waitSnap(t, sess, func(s Snapshot) bool { return s.SessionID == "pi-st-1" }, "pi ready")
+
+	if err := sess.SendPromptWithOptions(ctx, "initial", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	// Steer=true on Pi sends "steer" immediately without queueing.
+	if err := sess.SendPromptWithOptions(ctx, "change direction", nil, true); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case msg := <-gotSteer:
+		if msg != "change direction" {
+			t.Fatalf("steer message = %q, want 'change direction'", msg)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("timed out waiting for pi steer command")
+	}
+	if len(sess.Snapshot().QueuedPrompts) != 0 {
+		t.Fatalf("steer should not leave local queued prompts: %+v", sess.Snapshot().QueuedPrompts)
+	}
+	close(releaseFirst)
+}
+
+type startingMockDriver struct {
+	mu   sync.Mutex
+	sent []string
+	emit func(Event)
+}
+
+func (d *startingMockDriver) Name() string { return "mock-starting" }
+func (d *startingMockDriver) Start(_ context.Context, _ Transport, _ SessionOpts, emit func(Event)) error {
+	d.mu.Lock()
+	d.emit = emit
+	d.mu.Unlock()
+	return nil
+}
+func (d *startingMockDriver) SendPrompt(_ context.Context, text string) error {
+	d.mu.Lock()
+	d.sent = append(d.sent, text)
+	d.mu.Unlock()
+	return nil
+}
+func (d *startingMockDriver) RespondApproval(context.Context, string, string, bool) error { return nil }
+func (d *startingMockDriver) Cancel(context.Context) error                                { return nil }
+func (d *startingMockDriver) Close() error                                                { return nil }
+
+func TestSessionStateStartingQueuesAndFlushesOnIdle(t *testing.T) {
+	drv := &startingMockDriver{}
+	s := &Session{
+		driver:  drv,
+		toolIdx: map[string]int{},
+		snap: Snapshot{
+			AgentID: "mock",
+			State:   StateStarting,
+		},
+	}
+	if err := s.SendPromptWithOptions(context.Background(), "queued during start", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if qp := s.Snapshot().QueuedPrompts; len(qp) != 1 || qp[0].Text != "queued during start" {
+		t.Fatalf("expected prompt queued while StateStarting, got %+v", qp)
+	}
+	s.applyEvent(Event{Kind: "state", State: StateIdle})
+	waitSnap(t, s, func(sn Snapshot) bool {
+		drv.mu.Lock()
+		n := len(drv.sent)
+		drv.mu.Unlock()
+		return len(sn.QueuedPrompts) == 0 && sn.State == StateWorking && n == 1
+	}, "queued prompt flushed when StateStarting->StateIdle")
+	drv.mu.Lock()
+	defer drv.mu.Unlock()
+	if len(drv.sent) != 1 || drv.sent[0] != "queued during start" {
+		t.Fatalf("sent = %v, want [queued during start]", drv.sent)
+	}
+}
+
+func TestPiPromptErrorResetsActiveTurn(t *testing.T) {
+	pp := NewPipePair()
+	preset, _ := agentcli.FindPreset("pi")
+
+	prompts := make(chan string, 4)
+	call := 0
+	go func() {
+		sc := bufio.NewScanner(pp.ServerReader)
+		wr := &lineWriter{w: pp.ServerWriter}
+		for sc.Scan() {
+			var cmd map[string]any
+			if json.Unmarshal(sc.Bytes(), &cmd) != nil {
+				continue
+			}
+			typ := strVal(cmd, "type")
+			id := strVal(cmd, "id")
+			switch typ {
+			case "get_state":
+				_ = wr.writeJSON(map[string]any{"id": id, "type": "response", "command": "get_state", "success": true, "data": map[string]any{"sessionId": "pi-err-1"}})
+			case "get_available_models", "get_commands", "get_messages", "get_session_stats":
+				_ = wr.writeJSON(map[string]any{"id": id, "type": "response", "command": typ, "success": true, "data": map[string]any{}})
+			case "prompt":
+				call++
+				prompts <- strVal(cmd, "message")
+				if call == 1 {
+					_ = wr.writeJSON(map[string]any{"id": id, "type": "response", "command": "prompt", "success": false, "error": "rate limited"})
+				} else {
+					_ = wr.writeJSON(map[string]any{"id": id, "type": "response", "command": "prompt", "success": true})
+					_ = wr.writeJSON(map[string]any{"type": "agent_start"})
+					_ = wr.writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "recovered"}})
+					_ = wr.writeJSON(map[string]any{"type": "agent_end"})
+				}
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	sess, err := NewSessionWithTransport(ctx, pp.Client, SessionOpts{Agent: preset, Cwd: `D:\repo`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	if err := sess.SendPrompt(ctx, "first fail"); err != nil {
+		t.Fatal(err)
+	}
+	<-prompts
+	waitSnap(t, sess, func(s Snapshot) bool { return s.State == StateError }, "pi prompt error")
+
+	// Next prompt must dispatch directly instead of getting stuck in queue.
+	if err := sess.SendPrompt(ctx, "second ok"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-prompts:
+		if got != "second ok" {
+			t.Fatalf("2nd prompt = %q, want 'second ok'", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("2nd prompt stayed stuck in queue after prompt error")
+	}
+	waitSnap(t, sess, func(s Snapshot) bool { return s.State == StateDone }, "pi recovered")
+}
+
+func TestLivePiRPCIntegration(t *testing.T) {
+	det, _ := agentcli.ResolvePreset("pi")
+	if !det.Installed || det.Path == "" {
+		t.Skip("pi binary not found in PATH")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	defer cancel()
+
+	cwd, err := os.Getwd()
+	if err != nil {
+		cwd = t.TempDir()
+	}
+	sess, err := NewSession(ctx, SessionOpts{
+		Agent:      det.Preset,
+		BinaryPath: det.Path,
+		TargetID:   "local",
+		Cwd:        cwd,
+	})
+	if err != nil {
+		t.Fatalf("NewSession(pi --mode rpc): %v", err)
+	}
+	defer sess.Close()
+
+	snap := sess.Snapshot()
+	if snap.State != StateIdle && snap.State != StateWorking {
+		t.Fatalf("unexpected initial state after pi Start: %s (err=%q)", snap.State, snap.Err)
+	}
+	// Wait briefly for init-models and prefer fast glm-5.3-flash with minimal thinking if available.
+	for i := 0; i < 20 && len(sess.Snapshot().AvailableModels) == 0; i++ {
+		time.Sleep(50 * time.Millisecond)
+	}
+	for _, mo := range sess.Snapshot().AvailableModels {
+		if strings.EqualFold(mo.ID, "litellm/glm-5.3-flash") {
+			_ = sess.SetModel(ctx, "litellm/glm-5.3-flash")
+			_ = sess.SetThinking(ctx, "minimal")
+			waitSnap(t, sess, func(s Snapshot) bool {
+				return strings.EqualFold(s.Usage.Model, "litellm/glm-5.3-flash")
+			}, "pi set model glm-5.3-flash")
+			break
+		}
+	}
+	if err := sess.SendPromptWithOptions(ctx, "Reply with only the word OK.", nil, false); err != nil {
+		t.Fatalf("SendPromptWithOptions: %v", err)
+	}
+
+	deadline := time.Now().Add(35 * time.Second)
+	for time.Now().Before(deadline) {
+		snap = sess.Snapshot()
+		if snap.State == StateDone || snap.State == StateIdle {
+			if len(snap.Entries) >= 2 {
+				break
+			}
+		}
+		if snap.State == StateError || snap.State == StateExited {
+			errLow := strings.ToLower(snap.Err)
+			if os.Getenv("GOTTA_LIVE_LLM") != "1" && (strings.Contains(errLow, "429") ||
+				strings.Contains(errLow, "500") ||
+				strings.Contains(errLow, "502") ||
+				strings.Contains(errLow, "503") ||
+				strings.Contains(errLow, "cooldown") ||
+				strings.Contains(errLow, "internalservererror") ||
+				strings.Contains(errLow, "connection error") ||
+				strings.Contains(errLow, "rate limit")) {
+				t.Skipf("skipping live LLM assertion on transient upstream provider error (set GOTTA_LIVE_LLM=1 to enforce): %s", snap.Err)
+			}
+			t.Fatalf("pi session entered %s: err=%q entries=%+v", snap.State, snap.Err, snap.Entries)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	snap = sess.Snapshot()
+	if snap.State != StateDone && snap.State != StateIdle {
+		t.Fatalf("timed out waiting for pi turn completion; state=%s entries=%+v", snap.State, snap.Entries)
+	}
+	var gotAssistant bool
+	for _, ent := range snap.Entries {
+		if ent.Kind == EntryAssistant && strings.TrimSpace(ent.Text) != "" {
+			gotAssistant = true
+			t.Logf("live pi reply: %q", strings.TrimSpace(ent.Text))
+		}
+	}
+	if !gotAssistant {
+		t.Fatalf("expected non-empty assistant entry from live pi RPC, entries=%+v", snap.Entries)
+	}
+}
+
+func TestPiQueuedTurnIgnoresDuplicateAgentSettledAndSurfacesTurnError(t *testing.T) {
+	pp := NewPipePair()
+	preset, _ := agentcli.FindPreset("pi")
+
+	prompts := make(chan string, 4)
+	releaseSecond := make(chan struct{})
+	go func() {
+		sc := bufio.NewScanner(pp.ServerReader)
+		wr := &lineWriter{w: pp.ServerWriter}
+		call := 0
+		for sc.Scan() {
+			var cmd map[string]any
+			if json.Unmarshal(sc.Bytes(), &cmd) != nil {
+				continue
+			}
+			typ := strVal(cmd, "type")
+			id := strVal(cmd, "id")
+			switch typ {
+			case "get_state":
+				_ = wr.writeJSON(map[string]any{"id": id, "type": "response", "command": "get_state", "success": true, "data": map[string]any{"sessionId": "pi-dup-1"}})
+			case "get_available_models", "get_commands", "get_messages", "get_session_stats":
+				_ = wr.writeJSON(map[string]any{"id": id, "type": "response", "command": typ, "success": true, "data": map[string]any{}})
+			case "prompt":
+				call++
+				msg := strVal(cmd, "message")
+				prompts <- msg
+				_ = wr.writeJSON(map[string]any{"id": id, "type": "response", "command": "prompt", "success": true})
+				_ = wr.writeJSON(map[string]any{"type": "agent_start"})
+				if call == 1 {
+					go func() {
+						// Wait briefly so 2nd prompt gets queued before turn 1 ends.
+						time.Sleep(40 * time.Millisecond)
+						_ = wr.writeJSON(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "first-ok"}})
+						_ = wr.writeJSON(map[string]any{"type": "agent_end"})
+						// Real pi emits agent_settled right after agent_end.
+						_ = wr.writeJSON(map[string]any{"type": "agent_settled", "aborted": false})
+					}()
+				} else {
+					go func() {
+						<-releaseSecond
+						_ = wr.writeJSON(map[string]any{
+							"type": "turn_end",
+							"message": map[string]any{
+								"role":         "assistant",
+								"stopReason":   "error",
+								"errorMessage": "500 upstream error",
+							},
+						})
+						_ = wr.writeJSON(map[string]any{"type": "agent_end"})
+						_ = wr.writeJSON(map[string]any{"type": "agent_settled", "aborted": false})
+					}()
+				}
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	sess, err := NewSessionWithTransport(ctx, pp.Client, SessionOpts{Agent: preset, Cwd: `D:\repo`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	if err := sess.SendPrompt(ctx, "first"); err != nil {
+		t.Fatal(err)
+	}
+	if err := sess.SendPromptWithOptions(ctx, "second", nil, false); err != nil {
+		t.Fatal(err)
+	}
+	if got := <-prompts; got != "first" {
+		t.Fatalf("1st prompt = %q", got)
+	}
+	if got := <-prompts; got != "second" {
+		t.Fatalf("2nd prompt = %q", got)
+	}
+	// Give duplicate agent_settled a chance to arrive; 2nd turn must STILL be StateWorking.
+	time.Sleep(60 * time.Millisecond)
+	if st := sess.Snapshot().State; st != StateWorking {
+		t.Fatalf("expected 2nd turn to stay StateWorking despite Turn 1 agent_settled, got %s", st)
+	}
+
+	close(releaseSecond)
+	snap := waitSnap(t, sess, func(s Snapshot) bool { return s.State == StateError }, "2nd turn error surfaced")
+	if !strings.Contains(snap.Err, "500 upstream error") {
+		t.Fatalf("expected surfaced error message, got %q", snap.Err)
+	}
+}
+
+func TestSessionNonFatalErrorPreservesWorkingAndSteerRequiresActiveWorking(t *testing.T) {
+	pp := NewPipePair()
+	preset, _ := agentcli.FindPreset("pi")
+
+	var steerCalls int
+	var mu sync.Mutex
+	releaseTurn := make(chan struct{})
+	go func() {
+		br := bufio.NewReaderSize(pp.ServerReader, 64*1024)
+		wr := &lineWriter{w: pp.ServerWriter}
+		for {
+			line, err := br.ReadBytes('\n')
+			if len(line) > 0 {
+				var cmd map[string]any
+				if json.Unmarshal(line, &cmd) == nil {
+					typ := strVal(cmd, "type")
+					id := strVal(cmd, "id")
+					switch typ {
+					case "get_state":
+						_ = wr.writeJSON(map[string]any{"id": id, "type": "response", "command": "get_state", "success": true, "data": map[string]any{"sessionId": "pi-act-1"}})
+					case "get_available_models", "get_commands", "get_messages", "get_session_stats":
+						_ = wr.writeJSON(map[string]any{"id": id, "type": "response", "command": typ, "success": true, "data": map[string]any{}})
+					case "prompt":
+						_ = wr.writeJSON(map[string]any{"id": id, "type": "response", "command": "prompt", "success": true})
+						_ = wr.writeJSON(map[string]any{"type": "agent_start"})
+						go func() {
+							<-releaseTurn
+							_ = wr.writeJSON(map[string]any{"type": "agent_end"})
+						}()
+					case "steer":
+						mu.Lock()
+						steerCalls++
+						mu.Unlock()
+					case "set_thinking_level":
+						_ = wr.writeJSON(map[string]any{"id": id, "type": "response", "command": "set_thinking_level", "success": false, "error": "cannot change mid-turn"})
+					}
+				}
+			}
+			if err != nil {
+				break
+			}
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	sess, err := NewSessionWithTransport(ctx, pp.Client, SessionOpts{Agent: preset, Cwd: `D:\repo`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+
+	// 1. Steer while StateBlocked (approval pending) must queue instead of calling SendSteer.
+	sess.applyEvent(Event{Kind: "approval_request", ApprovalID: "ap-1", ToolName: "bash", Text: "run?"})
+	if err := sess.SendPromptWithOptions(ctx, "blocked followup", nil, true); err != nil {
+		t.Fatal(err)
+	}
+	if qp := sess.Snapshot().QueuedPrompts; len(qp) != 1 || qp[0].Text != "blocked followup" {
+		t.Fatalf("expected prompt queued while StateBlocked even with steer=true, got %+v", qp)
+	}
+	mu.Lock()
+	if steerCalls != 0 {
+		t.Fatalf("expected 0 steer calls while StateBlocked, got %d", steerCalls)
+	}
+	mu.Unlock()
+
+	// Reset to idle and start a working turn; non-fatal error (StateIdle) during activeTurn must preserve StateWorking.
+	sess.ClearQueue()
+	sess.applyEvent(Event{Kind: "state", State: StateIdle})
+	if err := sess.SendPrompt(ctx, "active turn"); err != nil {
+		t.Fatal(err)
+	}
+	waitSnap(t, sess, func(s Snapshot) bool { return s.State == StateWorking }, "working")
+	_ = sess.SetThinking(ctx, "high")
+	waitSnap(t, sess, func(s Snapshot) bool {
+		for _, e := range s.Entries {
+			if e.Kind == EntrySystem && strings.Contains(e.Text, "cannot change mid-turn") {
+				return true
+			}
+		}
+		return false
+	}, "mid-turn error note")
+	if got := sess.Snapshot().State; got != StateWorking {
+		t.Fatalf("expected StateWorking preserved after non-fatal error mid-turn, got %s", got)
+	}
+	close(releaseTurn)
 }

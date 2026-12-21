@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -24,6 +26,52 @@ import (
 
 	"gotta/internal/config"
 )
+
+// Channel selects which GitHub Releases stream the updater tracks.
+type Channel string
+
+const (
+	ChannelStable Channel = "stable"
+	ChannelBeta   Channel = "beta"
+)
+
+// IsPrerelease reports whether a semver string carries a prerelease suffix
+// (e.g. "0.2.0-beta.1", "v1.0.0-rc.1"). Build metadata ("+...") is ignored.
+func IsPrerelease(ver string) bool {
+	ver = strings.TrimSpace(strings.TrimPrefix(ver, "v"))
+	ver, _, _ = strings.Cut(ver, "+")
+	return strings.Contains(ver, "-")
+}
+
+// NormalizeChannel parses a configured channel string, returning "" when unset
+// or unrecognized so callers fall back to DefaultChannelForVersion.
+func NormalizeChannel(s string) Channel {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "beta", "prerelease", "pre":
+		return ChannelBeta
+	case "stable", "release":
+		return ChannelStable
+	default:
+		return ""
+	}
+}
+
+// DefaultChannelForVersion picks Beta for prerelease builds and Stable otherwise.
+func DefaultChannelForVersion(ver string) Channel {
+	if IsPrerelease(ver) {
+		return ChannelBeta
+	}
+	return ChannelStable
+}
+
+// EffectiveChannel resolves the active update channel from user preference and
+// the currently running version.
+func EffectiveChannel(configured, currentVersion string) Channel {
+	if ch := NormalizeChannel(configured); ch != "" {
+		return ch
+	}
+	return DefaultChannelForVersion(currentVersion)
+}
 
 // InstallMode identifies how this Gotta copy was distributed on disk so
 // auto-updates select the matching release asset and apply strategy.
@@ -56,6 +104,7 @@ const (
 	StatusAvailable   Status = "available"
 	StatusDownloading Status = "downloading"
 	StatusVerifying   Status = "verifying"
+	StatusReady       Status = "ready"
 	StatusApplying    Status = "applying"
 	StatusError       Status = "error"
 )
@@ -81,15 +130,18 @@ type Release struct {
 
 // Snapshot is an immutable view of the updater state for the UI.
 type Snapshot struct {
-	Status         Status
-	CurrentVersion string
-	Mode           InstallMode
-	Release        *Release
-	Downloaded     int64
-	Total          int64
-	LastCheck      time.Time
-	Err            string
-	Manual         bool
+	Status           Status
+	CurrentVersion   string
+	Channel          Channel
+	Mode             InstallMode
+	Release          *Release
+	Downloaded       int64
+	Total            int64
+	SpeedBytesPerSec int64
+	StagedPath       string
+	LastCheck        time.Time
+	Err              string
+	Manual           bool
 }
 
 const (
@@ -273,8 +325,42 @@ func SelectAsset(assets []Asset, mode InstallMode) (Asset, error) {
 	return Asset{}, fmt.Errorf("updater: no matching asset found for mode %s", mode)
 }
 
+// ApplyMirrorURL rewrites rawURL through an optional HTTPS mirror prefix.
+// If mirror contains "{url}", it is replaced with rawURL; otherwise rawURL is
+// appended after a single slash.
+func ApplyMirrorURL(rawURL, mirror string, allowTestHTTP bool) (string, error) {
+	mirror = strings.TrimSpace(mirror)
+	if mirror == "" {
+		return rawURL, nil
+	}
+	mu, err := url.Parse(mirror)
+	if err != nil {
+		return "", fmt.Errorf("invalid mirror url: %w", err)
+	}
+	if strings.TrimSpace(mu.Hostname()) == "" {
+		return "", errors.New("mirror url missing host")
+	}
+	if allowTestHTTP {
+		if mu.Scheme != "http" && mu.Scheme != "https" {
+			return "", fmt.Errorf("unsupported mirror url scheme %q", mu.Scheme)
+		}
+	} else if !strings.EqualFold(mu.Scheme, "https") {
+		return "", fmt.Errorf("mirror url must use https: %q", mu.Scheme)
+	}
+	if strings.Contains(mirror, "{url}") {
+		return strings.ReplaceAll(mirror, "{url}", rawURL), nil
+	}
+	return strings.TrimRight(mirror, "/") + "/" + rawURL, nil
+}
+
 // ValidateDownloadURL rejects non-HTTPS URLs and untrusted hosts outside tests.
 func ValidateDownloadURL(rawURL string, allowTestHTTP bool) error {
+	return ValidateDownloadURLWithMirror(rawURL, "", allowTestHTTP)
+}
+
+// ValidateDownloadURLWithMirror validates rawURL against trusted GitHub hosts
+// plus the exact hostname of an optional configured HTTPS mirror.
+func ValidateDownloadURLWithMirror(rawURL, mirror string, allowTestHTTP bool) error {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err != nil {
 		return fmt.Errorf("invalid url: %w", err)
@@ -295,7 +381,17 @@ func ValidateDownloadURL(rawURL string, allowTestHTTP bool) error {
 	if trustedDownloadHosts[host] || strings.HasSuffix(host, ".githubusercontent.com") {
 		return nil
 	}
+	if m := strings.TrimSpace(mirror); m != "" {
+		if mu, err := url.Parse(m); err == nil && strings.EqualFold(mu.Scheme, "https") && strings.EqualFold(mu.Hostname(), host) {
+			return nil
+		}
+	}
 	return fmt.Errorf("untrusted download host %q", host)
+}
+
+type cachedResponse struct {
+	etag string
+	body []byte
 }
 
 // Client talks to GitHub Releases to check and download verified updates.
@@ -303,8 +399,81 @@ type Client struct {
 	Repo                  string
 	APIBase               string
 	WebBase               string
+	Mirror                string
 	HTTP                  *http.Client
 	AllowInsecureTestURLs bool
+
+	mu        sync.Mutex
+	etagCache map[string]cachedResponse
+}
+
+func (c *Client) mirror() string {
+	if c != nil {
+		if m := strings.TrimSpace(c.Mirror); m != "" {
+			return m
+		}
+	}
+	return strings.TrimSpace(os.Getenv("GOTTA_UPDATE_MIRROR"))
+}
+
+func (c *Client) getCached(endpoint string) (etag string, body []byte, ok bool) {
+	if c == nil {
+		return "", nil, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent, ok := c.etagCache[endpoint]
+	if !ok {
+		return "", nil, false
+	}
+	return ent.etag, ent.body, true
+}
+
+func (c *Client) putCached(endpoint, etag string, body []byte) {
+	if c == nil || etag == "" || len(body) == 0 {
+		return
+	}
+	c.mu.Lock()
+	if c.etagCache == nil {
+		c.etagCache = map[string]cachedResponse{}
+	}
+	cp := make([]byte, len(body))
+	copy(cp, body)
+	c.etagCache[endpoint] = cachedResponse{etag: etag, body: cp}
+	c.mu.Unlock()
+}
+
+func (c *Client) getJSONWithETag(ctx context.Context, endpoint, userAgent string, maxBytes int64) (status int, body []byte, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return 0, nil, err
+	}
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", userAgent)
+	if etag, _, ok := c.getCached(endpoint); ok && etag != "" {
+		req.Header.Set("If-None-Match", etag)
+	}
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return 0, nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotModified {
+		if _, cached, ok := c.getCached(endpoint); ok {
+			return http.StatusOK, cached, nil
+		}
+		return resp.StatusCode, nil, errors.New("unexpected 304 without cached body")
+	}
+	data, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+	if err != nil {
+		return resp.StatusCode, nil, err
+	}
+	if resp.StatusCode == http.StatusOK {
+		if etag := strings.TrimSpace(resp.Header.Get("ETag")); etag != "" {
+			c.putCached(endpoint, etag, data)
+		}
+	}
+	return resp.StatusCode, data, nil
 }
 
 func (c *Client) repo() string {
@@ -357,76 +526,190 @@ type ghAsset struct {
 // CheckLatest checks GitHub Releases for a release newer than currentVersion.
 // Returns (nil, nil) when the running build is already up to date.
 func (c *Client) CheckLatest(ctx context.Context, currentVersion string, mode InstallMode, includePrereleases bool) (*Release, error) {
+	ch := ChannelStable
 	if includePrereleases {
+		ch = ChannelBeta
+	}
+	return c.CheckChannel(ctx, currentVersion, mode, ch)
+}
+
+// CheckChannel checks GitHub Releases according to ch:
+//   - ChannelStable queries /releases/latest (web redirect fallback on 403/429).
+//   - ChannelBeta queries /releases?per_page=30, skipping incomplete newer
+//     releases missing SHA256SUMS.txt or a matching asset, with releases.atom
+//     fallback on 403/429.
+//
+// Both endpoints send If-None-Match ETags to avoid consuming API quota.
+func (c *Client) CheckChannel(ctx context.Context, currentVersion string, mode InstallMode, ch Channel) (*Release, error) {
+	if ch == ChannelBeta {
 		return c.checkPrereleases(ctx, currentVersion, mode)
 	}
 	endpoint := fmt.Sprintf("%s/repos/%s/releases/latest", c.apiBase(), c.repo())
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	status, data, err := c.getJSONWithETag(ctx, endpoint, "gotta-term/"+currentVersion, 4<<20)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "gotta-term/"+currentVersion)
-
-	resp, err := c.httpClient().Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusForbidden || resp.StatusCode == http.StatusTooManyRequests {
+	if status == http.StatusForbidden || status == http.StatusTooManyRequests {
 		return c.checkViaWebRedirect(ctx, currentVersion, mode)
 	}
-	if resp.StatusCode == http.StatusNotFound {
+	if status == http.StatusNotFound {
 		return nil, nil
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("github releases check failed: HTTP %d", resp.StatusCode)
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("github releases check failed: HTTP %d", status)
 	}
-
 	var gr ghRelease
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&gr); err != nil {
+	if err := json.Unmarshal(data, &gr); err != nil {
 		return nil, fmt.Errorf("decode release metadata: %w", err)
+	}
+	if gr.Prerelease || IsPrerelease(gr.TagName) {
+		return nil, nil
 	}
 	return c.releaseFromGH(gr, currentVersion, mode)
 }
 
 func (c *Client) checkPrereleases(ctx context.Context, currentVersion string, mode InstallMode) (*Release, error) {
-	endpoint := fmt.Sprintf("%s/repos/%s/releases?per_page=10", c.apiBase(), c.repo())
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	endpoint := fmt.Sprintf("%s/repos/%s/releases?per_page=30", c.apiBase(), c.repo())
+	status, data, err := c.getJSONWithETag(ctx, endpoint, "gotta-term/"+currentVersion, 8<<20)
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Accept", "application/vnd.github+json")
-	req.Header.Set("User-Agent", "gotta-term/"+currentVersion)
+	if status == http.StatusForbidden || status == http.StatusTooManyRequests {
+		return c.checkBetaViaAtomFeed(ctx, currentVersion, mode)
+	}
+	if status == http.StatusNotFound {
+		return nil, nil
+	}
+	if status != http.StatusOK {
+		return nil, fmt.Errorf("github releases check failed: HTTP %d", status)
+	}
 
+	var list []ghRelease
+	if err := json.Unmarshal(data, &list); err != nil {
+		return nil, fmt.Errorf("decode releases list: %w", err)
+	}
+	var candidates []ghRelease
+	for _, gr := range list {
+		if gr.Draft || gr.TagName == "" {
+			continue
+		}
+		if CompareVersions(strings.TrimPrefix(gr.TagName, "v"), currentVersion) > 0 {
+			candidates = append(candidates, gr)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, nil
+	}
+	sort.Slice(candidates, func(i, j int) bool {
+		return CompareVersions(candidates[i].TagName, candidates[j].TagName) > 0
+	})
+	var lastErr error
+	for _, gr := range candidates {
+		rel, err := c.releaseFromGH(gr, currentVersion, mode)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		if rel != nil {
+			return rel, nil
+		}
+	}
+	return nil, lastErr
+}
+
+type atomFeed struct {
+	Entries []atomEntry `xml:"entry"`
+}
+
+type atomEntry struct {
+	Title   string     `xml:"title"`
+	Updated string     `xml:"updated"`
+	Links   []atomLink `xml:"link"`
+	ID      string     `xml:"id"`
+}
+
+type atomLink struct {
+	Href string `xml:"href,attr"`
+}
+
+// checkBetaViaAtomFeed falls back to https://github.com/<repo>/releases.atom
+// when the GitHub API is rate-limited on the Beta channel.
+func (c *Client) checkBetaViaAtomFeed(ctx context.Context, currentVersion string, mode InstallMode) (*Release, error) {
+	feedURL := fmt.Sprintf("%s/%s/releases.atom", c.webBase(), c.repo())
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, feedURL, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("User-Agent", "gotta-term/"+currentVersion)
 	resp, err := c.httpClient().Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("github releases check failed: HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("release atom fallback failed: HTTP %d", resp.StatusCode)
 	}
-
-	var list []ghRelease
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 8<<20)).Decode(&list); err != nil {
-		return nil, fmt.Errorf("decode releases list: %w", err)
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
 	}
-	var best *ghRelease
-	for i := range list {
-		gr := &list[i]
-		if gr.Draft {
+	var feed atomFeed
+	if err := xml.Unmarshal(raw, &feed); err != nil {
+		return nil, fmt.Errorf("parse releases atom feed: %w", err)
+	}
+	var bestTag, bestURL string
+	var bestTime time.Time
+	for _, e := range feed.Entries {
+		tag := ""
+		htmlURL := ""
+		for _, ln := range e.Links {
+			if idx := strings.LastIndex(ln.Href, "/releases/tag/"); idx >= 0 {
+				cand := strings.Trim(ln.Href[idx+len("/releases/tag/"):], "/")
+				if cand != "" && !strings.Contains(cand, "/") {
+					tag = cand
+					htmlURL = ln.Href
+					break
+				}
+			}
+		}
+		if tag == "" {
+			if idx := strings.LastIndex(e.ID, "/"); idx >= 0 && idx+1 < len(e.ID) {
+				tag = strings.TrimSpace(e.ID[idx+1:])
+			}
+		}
+		if tag == "" {
 			continue
 		}
-		if best == nil || CompareVersions(gr.TagName, best.TagName) > 0 {
-			best = gr
+		ver := strings.TrimPrefix(tag, "v")
+		if CompareVersions(ver, currentVersion) <= 0 {
+			continue
+		}
+		if bestTag == "" || CompareVersions(ver, strings.TrimPrefix(bestTag, "v")) > 0 {
+			bestTag = tag
+			bestURL = htmlURL
+			if ts, terr := time.Parse(time.RFC3339, strings.TrimSpace(e.Updated)); terr == nil {
+				bestTime = ts
+			}
 		}
 	}
-	if best == nil {
+	if bestTag == "" {
 		return nil, nil
 	}
-	return c.releaseFromGH(*best, currentVersion, mode)
+	ver := strings.TrimPrefix(bestTag, "v")
+	name := defaultAssetName(ver, mode)
+	dlBase := fmt.Sprintf("%s/%s/releases/download/%s", c.webBase(), c.repo(), bestTag)
+	if bestURL == "" {
+		bestURL = fmt.Sprintf("%s/%s/releases/tag/%s", c.webBase(), c.repo(), bestTag)
+	}
+	return &Release{
+		Tag:          bestTag,
+		Version:      ver,
+		HTMLURL:      bestURL,
+		PublishedAt:  bestTime,
+		Prerelease:   IsPrerelease(ver),
+		Asset:        Asset{Name: name, URL: dlBase + "/" + name},
+		ChecksumsURL: dlBase + "/SHA256SUMS.txt",
+	}, nil
 }
 
 func (c *Client) releaseFromGH(gr ghRelease, currentVersion string, mode InstallMode) (*Release, error) {
@@ -525,35 +808,37 @@ func defaultAssetName(ver string, mode InstallMode) string {
 }
 
 // DownloadAndVerify downloads SHA256SUMS.txt and the target release asset into
-// destDir, verifying the exact SHA-256 checksum before returning the file path.
+// destDir, resuming partial downloads via HTTP Range requests, retrying
+// transient failures, reusing already-verified cached files, and verifying the
+// exact SHA-256 checksum before returning the file path.
 func (c *Client) DownloadAndVerify(ctx context.Context, rel Release, destDir string, onProgress func(downloaded, total int64)) (string, error) {
 	if rel.ChecksumsURL == "" {
 		return "", errors.New("release missing checksums URL")
 	}
 	allowHTTP := c != nil && c.AllowInsecureTestURLs
-	if err := ValidateDownloadURL(rel.ChecksumsURL, allowHTTP); err != nil {
+	mirror := c.mirror()
+	sumsURL, err := ApplyMirrorURL(rel.ChecksumsURL, mirror, allowHTTP)
+	if err != nil {
+		return "", fmt.Errorf("checksums mirror rejected: %w", err)
+	}
+	assetURL, err := ApplyMirrorURL(rel.Asset.URL, mirror, allowHTTP)
+	if err != nil {
+		return "", fmt.Errorf("asset mirror rejected: %w", err)
+	}
+	if err := ValidateDownloadURLWithMirror(sumsURL, mirror, allowHTTP); err != nil {
 		return "", fmt.Errorf("checksums URL rejected: %w", err)
 	}
-	if err := ValidateDownloadURL(rel.Asset.URL, allowHTTP); err != nil {
+	if err := ValidateDownloadURLWithMirror(assetURL, mirror, allowHTTP); err != nil {
 		return "", fmt.Errorf("asset URL rejected: %w", err)
 	}
 
-	sumsReq, err := http.NewRequestWithContext(ctx, http.MethodGet, rel.ChecksumsURL, nil)
-	if err != nil {
+	if err := os.MkdirAll(destDir, 0o755); err != nil {
 		return "", err
 	}
-	sumsReq.Header.Set("User-Agent", "gotta-term/"+config.CurrentVersion())
-	sumsResp, err := c.httpClient().Do(sumsReq)
+
+	sumsBody, err := c.fetchSmallWithRetry(ctx, sumsURL, maxChecksumsSize, "SHA256SUMS.txt", mirror, allowHTTP)
 	if err != nil {
-		return "", fmt.Errorf("download SHA256SUMS.txt: %w", err)
-	}
-	sumsBody, err := io.ReadAll(io.LimitReader(sumsResp.Body, maxChecksumsSize))
-	sumsResp.Body.Close()
-	if err != nil {
-		return "", fmt.Errorf("read SHA256SUMS.txt: %w", err)
-	}
-	if sumsResp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("download SHA256SUMS.txt: HTTP %d", sumsResp.StatusCode)
+		return "", err
 	}
 	sums := ParseSHA256Sums(string(sumsBody))
 	wantSum, ok := sums[filepath.Base(rel.Asset.Name)]
@@ -561,62 +846,203 @@ func (c *Client) DownloadAndVerify(ctx context.Context, rel Release, destDir str
 		return "", fmt.Errorf("checksum missing for %s", rel.Asset.Name)
 	}
 
-	assetReq, err := http.NewRequestWithContext(ctx, http.MethodGet, rel.Asset.URL, nil)
-	if err != nil {
-		return "", err
-	}
-	assetReq.Header.Set("User-Agent", "gotta-term/"+config.CurrentVersion())
-	assetResp, err := c.httpClient().Do(assetReq)
-	if err != nil {
-		return "", fmt.Errorf("download %s: %w", rel.Asset.Name, err)
-	}
-	defer assetResp.Body.Close()
-	if assetResp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("download %s: HTTP %d", rel.Asset.Name, assetResp.StatusCode)
-	}
-	if ValidateDownloadURL(assetResp.Request.URL.String(), allowHTTP) != nil {
-		return "", fmt.Errorf("redirect target rejected: %s", assetResp.Request.URL.Redacted())
+	dstPath := filepath.Join(destDir, filepath.Base(rel.Asset.Name))
+	if st, serr := os.Stat(dstPath); serr == nil && !st.IsDir() {
+		if sum, herr := sha256File(dstPath); herr == nil && strings.EqualFold(sum, wantSum) {
+			if onProgress != nil {
+				onProgress(st.Size(), st.Size())
+			}
+			return dstPath, nil
+		}
+		_ = os.Remove(dstPath)
 	}
 
-	total := rel.Asset.Size
-	if assetResp.ContentLength > 0 {
-		total = assetResp.ContentLength
+	partPath := dstPath + ".part"
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			wait := time.Duration(attempt) * time.Second
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return "", ctx.Err()
+			case <-t.C:
+			}
+		}
+		retry, derr := c.downloadPartAttempt(ctx, assetURL, partPath, rel.Asset.Name, rel.Asset.Size, mirror, allowHTTP, onProgress)
+		if derr == nil {
+			lastErr = nil
+			break
+		}
+		lastErr = derr
+		if !retry || ctx.Err() != nil {
+			return "", derr
+		}
+	}
+	if lastErr != nil {
+		return "", lastErr
+	}
+
+	gotSum, err := sha256File(partPath)
+	if err != nil {
+		_ = os.Remove(partPath)
+		return "", err
+	}
+	if !strings.EqualFold(gotSum, wantSum) {
+		_ = os.Remove(partPath)
+		return "", fmt.Errorf("sha256 mismatch for %s: got %s, want %s", rel.Asset.Name, gotSum, wantSum)
+	}
+	if err := os.Rename(partPath, dstPath); err != nil {
+		_ = os.Remove(dstPath)
+		if rerr := os.Rename(partPath, dstPath); rerr != nil {
+			return "", rerr
+		}
+	}
+	return dstPath, nil
+}
+
+func (c *Client) fetchSmallWithRetry(ctx context.Context, targetURL string, maxBytes int64, label, mirror string, allowHTTP bool) ([]byte, error) {
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			wait := time.Duration(attempt) * time.Second
+			t := time.NewTimer(wait)
+			select {
+			case <-ctx.Done():
+				t.Stop()
+				return nil, ctx.Err()
+			case <-t.C:
+			}
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("User-Agent", "gotta-term/"+config.CurrentVersion())
+		resp, err := c.httpClient().Do(req)
+		if err != nil {
+			lastErr = fmt.Errorf("download %s: %w", label, err)
+			continue
+		}
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxBytes))
+		resp.Body.Close()
+		if resp.Request != nil && resp.Request.URL != nil {
+			if ValidateDownloadURLWithMirror(resp.Request.URL.String(), mirror, allowHTTP) != nil {
+				return nil, fmt.Errorf("redirect target rejected: %s", resp.Request.URL.Redacted())
+			}
+		}
+		if rerr != nil {
+			lastErr = fmt.Errorf("read %s: %w", label, rerr)
+			continue
+		}
+		if resp.StatusCode == http.StatusOK {
+			return body, nil
+		}
+		lastErr = fmt.Errorf("download %s: HTTP %d", label, resp.StatusCode)
+		if resp.StatusCode < 500 && resp.StatusCode != http.StatusTooManyRequests {
+			return nil, lastErr
+		}
+	}
+	return nil, lastErr
+}
+
+func (c *Client) downloadPartAttempt(
+	ctx context.Context,
+	assetURL, partPath, assetName string,
+	knownSize int64,
+	mirror string,
+	allowHTTP bool,
+	onProgress func(downloaded, total int64),
+) (retry bool, err error) {
+	var offset int64
+	if st, serr := os.Stat(partPath); serr == nil && !st.IsDir() {
+		if st.Size() > 0 && st.Size() < maxAssetSize {
+			offset = st.Size()
+		} else if st.Size() >= maxAssetSize {
+			_ = os.Remove(partPath)
+		}
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, assetURL, nil)
+	if err != nil {
+		return false, err
+	}
+	req.Header.Set("User-Agent", "gotta-term/"+config.CurrentVersion())
+	if offset > 0 {
+		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", offset))
+	}
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return true, fmt.Errorf("download %s: %w", assetName, err)
+	}
+	defer resp.Body.Close()
+
+	if resp.Request != nil && resp.Request.URL != nil {
+		if ValidateDownloadURLWithMirror(resp.Request.URL.String(), mirror, allowHTTP) != nil {
+			return false, fmt.Errorf("redirect target rejected: %s", resp.Request.URL.Redacted())
+		}
+	}
+	if resp.StatusCode == http.StatusRequestedRangeNotSatisfiable {
+		_ = os.Remove(partPath)
+		return true, fmt.Errorf("download %s: range reset (HTTP 416)", assetName)
+	}
+	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusPartialContent {
+		retriable := resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests
+		return retriable, fmt.Errorf("download %s: HTTP %d", assetName, resp.StatusCode)
+	}
+
+	appendMode := resp.StatusCode == http.StatusPartialContent && offset > 0
+	var f *os.File
+	var downloaded int64
+	if appendMode {
+		f, err = os.OpenFile(partPath, os.O_WRONLY|os.O_APPEND, 0o644)
+		downloaded = offset
+	} else {
+		f, err = os.OpenFile(partPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o644)
+		downloaded = 0
+	}
+	if err != nil {
+		return false, err
+	}
+
+	total := knownSize
+	if appendMode && resp.ContentLength > 0 {
+		total = offset + resp.ContentLength
+	} else if !appendMode && resp.ContentLength > 0 {
+		total = resp.ContentLength
 	}
 	if total > maxAssetSize {
-		return "", fmt.Errorf("asset exceeds maximum allowed size (%d bytes)", total)
+		_ = f.Close()
+		_ = os.Remove(partPath)
+		return false, fmt.Errorf("asset exceeds maximum allowed size (%d bytes)", total)
 	}
 
-	dstPath := filepath.Join(destDir, filepath.Base(rel.Asset.Name))
-	f, err := os.Create(dstPath)
-	if err != nil {
-		return "", err
-	}
-
-	hasher := sha256.New()
-	var downloaded int64
-	var lastReported int64
+	lastReported := downloaded
 	lastTick := time.Now()
 	if onProgress != nil {
-		onProgress(0, total)
+		onProgress(downloaded, total)
 	}
 
 	buf := make([]byte, 64*1024)
-	limited := io.LimitReader(assetResp.Body, maxAssetSize+1)
+	remaining := maxAssetSize + 1 - downloaded
+	if remaining < 0 {
+		remaining = 0
+	}
+	limited := io.LimitReader(resp.Body, remaining)
 	for {
 		n, rerr := limited.Read(buf)
 		if n > 0 {
 			downloaded += int64(n)
 			if downloaded > maxAssetSize {
 				_ = f.Close()
-				_ = os.Remove(dstPath)
-				return "", fmt.Errorf("asset exceeds maximum allowed size")
+				_ = os.Remove(partPath)
+				return false, fmt.Errorf("asset exceeds maximum allowed size")
 			}
 			if _, werr := f.Write(buf[:n]); werr != nil {
 				_ = f.Close()
-				_ = os.Remove(dstPath)
-				return "", werr
+				return false, werr
 			}
-			_, _ = hasher.Write(buf[:n])
 			if onProgress != nil && (downloaded-lastReported >= 256*1024 || time.Since(lastTick) >= 100*time.Millisecond) {
 				onProgress(downloaded, total)
 				lastReported = downloaded
@@ -628,24 +1054,75 @@ func (c *Client) DownloadAndVerify(ctx context.Context, rel Release, destDir str
 		}
 		if rerr != nil {
 			_ = f.Close()
-			_ = os.Remove(dstPath)
-			return "", fmt.Errorf("download %s: %w", rel.Asset.Name, rerr)
+			return true, fmt.Errorf("download %s: %w", assetName, rerr)
 		}
 	}
 	if err := f.Close(); err != nil {
-		_ = os.Remove(dstPath)
-		return "", err
+		return false, err
 	}
 	if onProgress != nil {
 		onProgress(downloaded, total)
 	}
+	return false, nil
+}
 
-	gotSum := hex.EncodeToString(hasher.Sum(nil))
-	if !strings.EqualFold(gotSum, wantSum) {
-		_ = os.Remove(dstPath)
-		return "", fmt.Errorf("sha256 mismatch for %s: got %s, want %s", rel.Asset.Name, gotSum, wantSum)
+func sha256File(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
 	}
-	return dstPath, nil
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+func sanitizeTag(tag string) string {
+	tag = strings.TrimSpace(tag)
+	if tag == "" {
+		return "unknown"
+	}
+	return strings.Map(func(r rune) rune {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '-', r == '_':
+			return r
+		default:
+			return '_'
+		}
+	}, tag)
+}
+
+func stageDirForRelease(tag string) (string, error) {
+	dir := filepath.Join(os.TempDir(), "gotta-update-cache", sanitizeTag(tag))
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return "", err
+	}
+	return dir, nil
+}
+
+func copyFileSimple(srcPath, dstPath string) error {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return err
+	}
+	defer src.Close()
+	dst, err := os.OpenFile(dstPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		_ = os.Remove(dstPath)
+		return err
+	}
+	if err := dst.Sync(); err != nil {
+		_ = dst.Close()
+		_ = os.Remove(dstPath)
+		return err
+	}
+	return dst.Close()
 }
 
 // ManagerConfig wires side effects into a Manager for app use or tests.
@@ -659,15 +1136,18 @@ type ManagerConfig struct {
 
 // Manager coordinates background checks, downloads, verification, and UI updates.
 type Manager struct {
-	mu                sync.Mutex
-	client            *Client
-	currentVersion    func() string
-	exePath           func() (string, error)
-	detectMode        func(string) InstallMode
-	applyFn           func(InstallMode, string, string, string, string) (bool, error)
-	onBeforeRestart   func(portableRelaunch bool)
-	skippedVersion    func() string
-	setSkippedVersion func(string)
+	mu                 sync.Mutex
+	client             *Client
+	currentVersion     func() string
+	exePath            func() (string, error)
+	detectMode         func(string) InstallMode
+	applyFn            func(InstallMode, string, string, string, string) (bool, error)
+	onBeforeRestart    func(portableRelaunch bool)
+	skippedVersion     func() string
+	setSkippedVersion  func(string)
+	channelHook        func() Channel
+	mirrorHook         func() string
+	applyAfterDownload bool
 
 	snap   Snapshot
 	cancel context.CancelFunc
@@ -706,6 +1186,7 @@ func NewManager(cfg ManagerConfig) *Manager {
 		snap: Snapshot{
 			Status:         StatusIdle,
 			CurrentVersion: cfg.CurrentVersion(),
+			Channel:        DefaultChannelForVersion(cfg.CurrentVersion()),
 			Mode:           mode,
 		},
 		subs: map[int]func(Snapshot){},
@@ -805,6 +1286,115 @@ func (m *Manager) SetSkippedHooks(get func() string, set func(string)) {
 	m.mu.Unlock()
 }
 
+// SetChannelHook binds the active update channel resolver.
+func (m *Manager) SetChannelHook(get func() Channel) {
+	m.mu.Lock()
+	m.channelHook = get
+	if get != nil {
+		m.snap.Channel = get()
+	}
+	m.mu.Unlock()
+}
+
+// SetMirrorHook binds the optional HTTPS download mirror prefix resolver.
+func (m *Manager) SetMirrorHook(get func() string) {
+	m.mu.Lock()
+	m.mirrorHook = get
+	m.mu.Unlock()
+}
+
+// Channel returns the effective update channel for this Manager.
+func (m *Manager) Channel() Channel {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.channelLocked()
+}
+
+func (m *Manager) channelLocked() Channel {
+	if m.channelHook != nil {
+		if ch := m.channelHook(); ch == ChannelStable || ch == ChannelBeta {
+			return ch
+		}
+	}
+	return DefaultChannelForVersion(m.currentVersion())
+}
+
+func (m *Manager) clientWithMirrorLocked() *Client {
+	base := m.client
+	if base == nil {
+		base = &Client{}
+	}
+	if m.mirrorHook == nil {
+		return base
+	}
+	mirror := strings.TrimSpace(m.mirrorHook())
+	if mirror == strings.TrimSpace(base.Mirror) {
+		return base
+	}
+	return &Client{
+		Repo:                  base.Repo,
+		APIBase:               base.APIBase,
+		WebBase:               base.WebBase,
+		Mirror:                mirror,
+		HTTP:                  base.HTTP,
+		AllowInsecureTestURLs: base.AllowInsecureTestURLs,
+	}
+}
+
+// NotifyConfigChanged refreshes channel/mirror state after settings change.
+// Switching channels while not actively downloading/applying clears any cached
+// release from the previous channel so the next check fetches fresh.
+func (m *Manager) NotifyConfigChanged() {
+	m.mu.Lock()
+	ch := m.channelLocked()
+	prevCh := m.snap.Channel
+	m.snap.Channel = ch
+	switch m.snap.Status {
+	case StatusDownloading, StatusVerifying, StatusApplying:
+		m.emitLocked()
+		m.mu.Unlock()
+		return
+	case StatusChecking:
+		if ch != prevCh && m.cancel != nil {
+			m.cancel()
+			m.cancel = nil
+			m.snap.Status = StatusIdle
+			m.snap.Release = nil
+			m.snap.StagedPath = ""
+			m.snap.Err = ""
+		}
+	default:
+		if ch != prevCh {
+			m.snap.Status = StatusIdle
+			m.snap.Release = nil
+			m.snap.StagedPath = ""
+			m.snap.Downloaded = 0
+			m.snap.Total = 0
+			m.snap.SpeedBytesPerSec = 0
+			m.snap.Err = ""
+		}
+	}
+	m.emitLocked()
+	m.mu.Unlock()
+}
+
+// SetSnapshotForScene injects a preview snapshot (used by -tags scenes only).
+func (m *Manager) SetSnapshotForScene(s Snapshot) {
+	m.mu.Lock()
+	if s.CurrentVersion == "" {
+		s.CurrentVersion = m.currentVersion()
+	}
+	if s.Channel == "" {
+		s.Channel = m.channelLocked()
+	}
+	if s.Mode == 0 {
+		s.Mode = m.snap.Mode
+	}
+	m.snap = s
+	m.emitLocked()
+	m.mu.Unlock()
+}
+
 // StartBackground enables periodic update checks (an initial check after
 // initialDelay, then every interval). Calling it again replaces prior timers.
 func (m *Manager) StartBackground(initialDelay, interval time.Duration) {
@@ -867,6 +1457,7 @@ func (m *Manager) Check(manual bool) {
 		return
 	}
 	ver := m.currentVersion()
+	ch := m.channelLocked()
 	mode := m.snap.Mode
 	if exe, err := m.exePath(); err == nil && exe != "" {
 		mode = m.detectMode(exe)
@@ -875,18 +1466,20 @@ func (m *Manager) Check(manual bool) {
 	ctx, cancel := context.WithCancel(context.Background())
 	m.cancel = cancel
 	m.snap.CurrentVersion = ver
+	m.snap.Channel = ch
 	m.snap.Status = StatusChecking
 	m.snap.Err = ""
 	m.snap.Downloaded = 0
 	m.snap.Total = 0
+	m.snap.SpeedBytesPerSec = 0
 	m.snap.Manual = manual
 	m.emitLocked()
-	client := m.client
+	client := m.clientWithMirrorLocked()
 	skipFn := m.skippedVersion
 	m.mu.Unlock()
 
 	go func() {
-		rel, err := client.CheckLatest(ctx, ver, mode, false)
+		rel, err := client.CheckChannel(ctx, ver, mode, ch)
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		if ctx.Err() != nil {
@@ -908,6 +1501,7 @@ func (m *Manager) Check(manual bool) {
 		m.snap.Err = ""
 		if rel == nil {
 			m.snap.Release = nil
+			m.snap.StagedPath = ""
 			m.snap.Status = StatusUpToDate
 			m.emitLocked()
 			return
@@ -915,10 +1509,14 @@ func (m *Manager) Check(manual bool) {
 		if !manual && skipFn != nil {
 			if sk := strings.TrimSpace(skipFn()); sk != "" && CompareVersions(rel.Version, sk) == 0 {
 				m.snap.Release = nil
+				m.snap.StagedPath = ""
 				m.snap.Status = StatusUpToDate
 				m.emitLocked()
 				return
 			}
+		}
+		if m.snap.Release == nil || m.snap.Release.Tag != rel.Tag {
+			m.snap.StagedPath = ""
 		}
 		m.snap.Release = rel
 		m.snap.Status = StatusAvailable
@@ -927,9 +1525,37 @@ func (m *Manager) Check(manual bool) {
 	}()
 }
 
+// Download fetches and verifies the available release in the background and
+// stops at StatusReady without restarting the running app.
+func (m *Manager) Download() {
+	m.startDownload(false)
+}
+
+// DownloadInBackground switches an in-flight download-and-apply into
+// download-only mode so completion lands cleanly in StatusReady.
+func (m *Manager) DownloadInBackground() {
+	m.mu.Lock()
+	if m.snap.Status == StatusDownloading || m.snap.Status == StatusVerifying {
+		m.applyAfterDownload = false
+	}
+	m.mu.Unlock()
+}
+
 // DownloadAndApply downloads the available release, verifies SHA-256, applies
-// the update, and invokes OnBeforeRestart.
+// the update, and invokes OnBeforeRestart. If the release is already staged in
+// StatusReady, it applies immediately.
 func (m *Manager) DownloadAndApply() {
+	m.mu.Lock()
+	if m.snap.Status == StatusReady && m.snap.StagedPath != "" && m.snap.Release != nil {
+		m.mu.Unlock()
+		m.ApplyReady()
+		return
+	}
+	m.mu.Unlock()
+	m.startDownload(true)
+}
+
+func (m *Manager) startDownload(applyWhenDone bool) {
 	m.mu.Lock()
 	if m.snap.Release == nil {
 		m.mu.Unlock()
@@ -937,20 +1563,139 @@ func (m *Manager) DownloadAndApply() {
 	}
 	switch m.snap.Status {
 	case StatusDownloading, StatusVerifying, StatusApplying, StatusChecking:
+		if applyWhenDone {
+			m.applyAfterDownload = true
+		}
 		m.mu.Unlock()
 		return
 	}
 	rel := *m.snap.Release
 	mode := m.snap.Mode
-	exe := ""
-	var exeErr error
-	if exe, exeErr = m.exePath(); exeErr == nil && exe != "" {
+	if exe, exeErr := m.exePath(); exeErr == nil && exe != "" {
+		mode = m.detectMode(exe)
+		m.snap.Mode = mode
+	}
+
+	stageDir, derr := stageDirForRelease(rel.Tag)
+	if derr != nil {
+		m.snap.Status = StatusError
+		m.snap.Err = derr.Error()
+		m.emitLocked()
+		m.mu.Unlock()
+		return
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	m.cancel = cancel
+	m.applyAfterDownload = applyWhenDone
+	m.snap.Status = StatusDownloading
+	m.snap.Downloaded = 0
+	m.snap.Total = rel.Asset.Size
+	m.snap.SpeedBytesPerSec = 0
+	m.snap.Err = ""
+	m.emitLocked()
+
+	client := m.clientWithMirrorLocked()
+	m.mu.Unlock()
+
+	go func() {
+		startTime := time.Now()
+		var lastBytes int64
+		lastSample := startTime
+		var smoothedSpeed float64
+
+		downloadedPath, err := client.DownloadAndVerify(ctx, rel, stageDir, func(done, total int64) {
+			now := time.Now()
+			dt := now.Sub(lastSample).Seconds()
+			if dt >= 0.2 && done >= lastBytes {
+				inst := float64(done-lastBytes) / dt
+				if smoothedSpeed <= 0 {
+					smoothedSpeed = inst
+				} else {
+					smoothedSpeed = smoothedSpeed*0.7 + inst*0.3
+				}
+				lastBytes = done
+				lastSample = now
+			}
+			m.mu.Lock()
+			if m.snap.Status == StatusDownloading || m.snap.Status == StatusVerifying {
+				m.snap.Downloaded = done
+				if total > 0 {
+					m.snap.Total = total
+				}
+				m.snap.SpeedBytesPerSec = int64(smoothedSpeed)
+				if total > 0 && done >= total {
+					m.snap.Status = StatusVerifying
+				}
+				m.emitLocked()
+			}
+			m.mu.Unlock()
+		})
+		if err != nil {
+			m.mu.Lock()
+			if ctx.Err() == nil {
+				m.cancel = nil
+				m.applyAfterDownload = false
+				m.snap.Status = StatusError
+				m.snap.SpeedBytesPerSec = 0
+				m.snap.Err = err.Error()
+				m.emitLocked()
+			}
+			m.mu.Unlock()
+			return
+		}
+
+		m.mu.Lock()
+		if ctx.Err() != nil {
+			m.mu.Unlock()
+			return
+		}
+		m.cancel = nil
+		shouldApply := m.applyAfterDownload
+		m.applyAfterDownload = false
+		m.snap.StagedPath = downloadedPath
+		m.snap.SpeedBytesPerSec = 0
+		m.snap.Status = StatusReady
+		m.emitLocked()
+		m.mu.Unlock()
+
+		if shouldApply {
+			m.ApplyReady()
+		}
+	}()
+}
+
+// ApplyReady installs a previously downloaded and SHA-256-verified release in
+// StatusReady and invokes OnBeforeRestart.
+func (m *Manager) ApplyReady() {
+	m.mu.Lock()
+	if m.snap.Release == nil || m.snap.StagedPath == "" {
+		m.mu.Unlock()
+		return
+	}
+	if m.snap.Status != StatusReady && m.snap.Status != StatusError {
+		m.mu.Unlock()
+		return
+	}
+	rel := *m.snap.Release
+	stagedPath := m.snap.StagedPath
+	mode := m.snap.Mode
+	exe, exeErr := m.exePath()
+	if exeErr == nil && exe != "" {
 		mode = m.detectMode(exe)
 		m.snap.Mode = mode
 	}
 	if exeErr != nil || exe == "" {
 		m.snap.Status = StatusError
 		m.snap.Err = fmt.Sprintf("locate executable: %v", exeErr)
+		m.emitLocked()
+		m.mu.Unlock()
+		return
+	}
+	if _, err := os.Stat(stagedPath); err != nil {
+		m.snap.StagedPath = ""
+		m.snap.Status = StatusAvailable
+		m.snap.Err = fmt.Sprintf("staged update missing: %v", err)
 		m.emitLocked()
 		m.mu.Unlock()
 		return
@@ -965,15 +1710,10 @@ func (m *Manager) DownloadAndApply() {
 		return
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
-	m.cancel = cancel
-	m.snap.Status = StatusDownloading
-	m.snap.Downloaded = 0
-	m.snap.Total = rel.Asset.Size
+	m.snap.Status = StatusApplying
 	m.snap.Err = ""
 	m.emitLocked()
 
-	client := m.client
 	applyFn := m.applyFn
 	setSkip := m.setSkippedVersion
 	onRestart := m.onBeforeRestart
@@ -987,43 +1727,17 @@ func (m *Manager) DownloadAndApply() {
 			}
 		}()
 
-		downloadedPath, err := client.DownloadAndVerify(ctx, rel, workDir, func(done, total int64) {
-			m.mu.Lock()
-			if m.snap.Status == StatusDownloading {
-				m.snap.Downloaded = done
-				if total > 0 {
-					m.snap.Total = total
-				}
-				if total > 0 && done >= total {
-					m.snap.Status = StatusVerifying
-				}
-				m.emitLocked()
+		applyPath := stagedPath
+		if mode != ModePortable {
+			// Copy installer into the disposable workDir so the helper cleans
+			// up its own script/log/installer without touching the cache dir.
+			instCopy := filepath.Join(workDir, filepath.Base(stagedPath))
+			if err := copyFileSimple(stagedPath, instCopy); err == nil {
+				applyPath = instCopy
 			}
-			m.mu.Unlock()
-		})
-		if err != nil {
-			m.mu.Lock()
-			if ctx.Err() == nil {
-				m.cancel = nil
-				m.snap.Status = StatusError
-				m.snap.Err = err.Error()
-				m.emitLocked()
-			}
-			m.mu.Unlock()
-			return
 		}
 
-		m.mu.Lock()
-		if ctx.Err() != nil {
-			m.mu.Unlock()
-			return
-		}
-		m.snap.Status = StatusApplying
-		m.cancel = nil
-		m.emitLocked()
-		m.mu.Unlock()
-
-		relaunchSelf, err := applyFn(mode, exe, downloadedPath, workDir, rel.Version)
+		relaunchSelf, err := applyFn(mode, exe, applyPath, workDir, rel.Version)
 		if err != nil {
 			m.mu.Lock()
 			m.snap.Status = StatusError
@@ -1033,7 +1747,6 @@ func (m *Manager) DownloadAndApply() {
 			return
 		}
 
-		// Installer helpers clean workDir after the exited PID finishes updating.
 		if !relaunchSelf && mode != ModePortable {
 			keepWorkDir = true
 		}
@@ -1055,8 +1768,19 @@ func (m *Manager) Cancel() {
 	}
 	m.snap.Err = ""
 	m.snap.Downloaded = 0
+	m.snap.SpeedBytesPerSec = 0
+	m.applyAfterDownload = false
 	if m.snap.Release != nil {
-		m.snap.Status = StatusAvailable
+		if m.snap.StagedPath != "" {
+			if _, err := os.Stat(m.snap.StagedPath); err == nil {
+				m.snap.Status = StatusReady
+			} else {
+				m.snap.StagedPath = ""
+				m.snap.Status = StatusAvailable
+			}
+		} else {
+			m.snap.Status = StatusAvailable
+		}
 		m.snap.Total = m.snap.Release.Asset.Size
 	} else {
 		m.snap.Status = StatusIdle
@@ -1075,10 +1799,12 @@ func (m *Manager) SkipAvailable() {
 	}
 	setSkip := m.setSkippedVersion
 	m.snap.Release = nil
+	m.snap.StagedPath = ""
 	m.snap.Status = StatusIdle
 	m.snap.Err = ""
 	m.snap.Downloaded = 0
 	m.snap.Total = 0
+	m.snap.SpeedBytesPerSec = 0
 	m.emitLocked()
 	m.mu.Unlock()
 	if ver != "" && setSkip != nil {
@@ -1092,8 +1818,13 @@ func (m *Manager) ResetError() {
 	if m.snap.Status == StatusError {
 		m.snap.Err = ""
 		m.snap.Downloaded = 0
+		m.snap.SpeedBytesPerSec = 0
 		if m.snap.Release != nil {
-			m.snap.Status = StatusAvailable
+			if m.snap.StagedPath != "" {
+				m.snap.Status = StatusReady
+			} else {
+				m.snap.Status = StatusAvailable
+			}
 			m.snap.Total = m.snap.Release.Asset.Size
 		} else {
 			m.snap.Status = StatusIdle

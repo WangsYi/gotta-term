@@ -11,7 +11,6 @@ import (
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
-	"gotta/internal/termview"
 	"gotta/internal/theme"
 )
 
@@ -37,11 +36,11 @@ func (w *Workspace) statusBar(c *ui.Context, u *ui.Theme) {
 			}
 			envBtn.Tooltip(i18n.T("gotta.conn.new")).PopoverMenuButton(w.newSessionMenu).Children(func() {
 				ui.Box(c).Size(6, 6).Radius(3).Background(envCol)
-				ui.Text(c, envLabel).FontSize(fonts.SizeCaption).FontWeight(500).TextColor(envTextCol).SingleLine()
+				ui.Text(c, envLabel).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(500).TextColor(envTextCol).SingleLine()
 			})
 
 			if envPath != "" {
-				ui.Text(c, "›").FontSize(fonts.SizeCaption).TextColor(u.TextMuted.Alpha(0.5)).SingleLine()
+				ui.Text(c, "›").FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted.Alpha(0.5)).SingleLine()
 				pRow := ui.Row(c).Height(20).Padding(0, 5).Radius(5).AlignItems(ui.Center).
 					Shrink(1).MinWidth(0).Cursor(ui.CursorPointer)
 				pCol := u.TextMuted
@@ -52,7 +51,7 @@ func (w *Workspace) statusBar(c *ui.Context, u *ui.Theme) {
 				pRow.Tooltip(envPath).OnClick(func() {
 					w.openExplorerAtFocused()
 				}).Children(func() {
-					ui.Text(c, shortenStatusPath(envPath)).FontSize(fonts.SizeCaption).
+					ui.Text(c, shortenStatusPath(envPath)).FontSize(fonts.Scale(fonts.SizeCaption)).
 						TextColor(pCol).SingleLine().Ellipsis("…")
 				})
 			}
@@ -77,7 +76,7 @@ func (w *Workspace) statusBar(c *ui.Context, u *ui.Theme) {
 					w.toggleSidePage(sideGit)
 				}).Children(func() {
 					ui.Icon(c, icons.GitBranch).Size(12, 12).TextColor(gbCol)
-					ui.Text(c, br).FontSize(fonts.SizeCaption).TextColor(gbCol).SingleLine()
+					ui.Text(c, br).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(gbCol).SingleLine()
 				})
 			}
 		})
@@ -107,7 +106,15 @@ func (w *Workspace) statusEnv(u *ui.Theme) (label string, col ui.Color, path str
 		if d, ok := strings.CutPrefix(tp.Sess.ShellID(), "wsl:"); ok {
 			return "WSL: " + d, u.Accent, tp.Sess.CWD()
 		}
-		return i18n.T("gotta.status.local"), ui.Hex("#6CC696"), tp.Sess.CWD()
+		if t := w.ActiveTab(); t != nil && t.Focused != nil {
+			if d, ok := strings.CutPrefix(t.Focused.TargetID, "wsl:"); ok && d != "" {
+				return "WSL: " + d, u.Accent, tp.Sess.CWD()
+			}
+			if h, ok := strings.CutPrefix(t.Focused.TargetID, "ssh:"); ok && h != "" {
+				return "SSH: " + h, theme.BadgeTeal(u), tp.Sess.CWD()
+			}
+		}
+		return i18n.T("gotta.status.local"), theme.StatusDone(u), tp.Sess.CWD()
 	}
 	if ep := w.focusedEditor(); ep != nil {
 		if f := ep.Active(); f != nil {
@@ -118,10 +125,40 @@ func (w *Workspace) statusEnv(u *ui.Theme) (label string, col ui.Color, path str
 				}
 				return lbl, theme.BadgeTeal(u), f.Path
 			}
-			return i18n.T("gotta.status.local"), ui.Hex("#6CC696"), f.Path
+			return i18n.T("gotta.status.local"), theme.StatusDone(u), f.Path
 		}
 	}
-	return i18n.T("gotta.status.local"), ui.Hex("#6CC696"), w.focusedCWD()
+	if t := w.ActiveTab(); t != nil && t.Focused != nil {
+		switch p := t.Focused.Leaf.(type) {
+		case *AgentSessionPane:
+			targetID := strings.TrimSpace(p.TargetID)
+			if targetID == "" && p.Sess != nil {
+				targetID = strings.TrimSpace(p.Sess.Snapshot().TargetID)
+			}
+			return statusEnvForTarget(u, targetID, p.CWD())
+		case *SwarmPane:
+			if w.swarmMgr != nil {
+				if cur := p.currentSwarm(w.swarmMgr.ListSnapshots()); cur != nil {
+					return statusEnvForTarget(u, cur.TargetID, cur.RepoDir)
+				}
+			}
+		case *NewSessionPane:
+			return statusEnvForTarget(u, p.TargetID, p.Cwd)
+		case *AgentsPane:
+			return statusEnvForTarget(u, p.TargetID, p.Cwd)
+		}
+	}
+	return i18n.T("gotta.status.local"), theme.StatusDone(u), w.focusedCWD()
+}
+
+func statusEnvForTarget(u *ui.Theme, targetID, cwd string) (string, ui.Color, string) {
+	if h, ok := strings.CutPrefix(targetID, "ssh:"); ok && h != "" {
+		return "SSH: " + h, theme.BadgeTeal(u), cwd
+	}
+	if d, ok := strings.CutPrefix(targetID, "wsl:"); ok && d != "" {
+		return "WSL: " + d, u.Accent, cwd
+	}
+	return i18n.T("gotta.status.local"), theme.StatusDone(u), cwd
 }
 
 func (w *Workspace) statusGitBranch() string {
@@ -137,15 +174,14 @@ func (w *Workspace) statusGitBranch() string {
 }
 
 func (w *Workspace) statusAgentChip(c *ui.Context, u *ui.Theme) {
-	// Summarize live agents across open panes without allocating heavy lists.
+	// Summarize live agents across open panes (both terminal and structured chat).
 	var blocked, working, done int
-	var firstNode *PaneNode
-	var firstTab *Tab
+	var tip string
 	for _, t := range w.Tabs {
+		if t == nil {
+			continue
+		}
 		for _, n := range t.Leaves() {
-			if _, ok := n.Leaf.(*termview.Pane); !ok {
-				continue
-			}
 			ag := w.navAgentFor(t, n)
 			if ag == nil {
 				continue
@@ -153,18 +189,18 @@ func (w *Workspace) statusAgentChip(c *ui.Context, u *ui.Theme) {
 			switch ag.state {
 			case "blocked":
 				blocked++
-				if firstNode == nil {
-					firstNode, firstTab = n, t
+				if tip == "" && ag.msg != "" {
+					tip = stripInlineBackticks(ag.msg)
 				}
 			case "working":
 				working++
-				if firstNode == nil {
-					firstNode, firstTab = n, t
+				if tip == "" && ag.msg != "" {
+					tip = stripInlineBackticks(ag.msg)
 				}
 			case "done":
 				done++
-				if firstNode == nil {
-					firstNode, firstTab = n, t
+				if tip == "" && ag.msg != "" {
+					tip = stripInlineBackticks(ag.msg)
 				}
 			}
 		}
@@ -176,33 +212,28 @@ func (w *Workspace) statusAgentChip(c *ui.Context, u *ui.Theme) {
 	var text string
 	switch {
 	case blocked > 0:
-		col = ui.Hex("#E5B567")
-		text = fmt.Sprintf("%d blocked", blocked)
+		col = theme.StatusBlocked(u)
+		text = i18n.T("gotta.status.agents_blocked", blocked)
 	case working > 0:
-		col = u.Accent
-		text = fmt.Sprintf("%d working", working)
+		col = theme.StatusWorking(u)
+		text = i18n.T("gotta.status.agents_working", working)
 	default:
-		col = ui.Hex("#6CC696")
-		text = fmt.Sprintf("%d done", done)
+		col = theme.StatusDone(u)
+		text = i18n.T("gotta.status.agents_done", done)
 	}
 	chip := ui.Row(c).Height(20).Padding(0, 8).Gap(5).Radius(5).AlignItems(ui.Center).
 		Background(col.Alpha(0.15)).Border(1, col.Alpha(0.32)).Cursor(ui.CursorPointer)
+	if tip != "" {
+		chip = chip.Tooltip(tip)
+	}
 	if chip.Hovered() {
 		chip = chip.Background(col.Alpha(0.24))
 	}
 	chip.OnClick(func() {
-		if firstTab != nil && firstNode != nil {
-			if idx := indexOfTab(w.Tabs, firstTab); idx >= 0 {
-				w.Activate(idx)
-			}
-			firstTab.Focused = firstNode
-			w.changed()
-			return
-		}
-		w.OutlineOpen()
+		w.OpenOverviewPage()
 	}).Children(func() {
 		ui.Box(c).Size(6, 6).Radius(3).Background(col)
-		ui.Text(c, text).FontSize(fonts.SizeCaption).FontWeight(500).TextColor(col).SingleLine()
+		ui.Text(c, stripInlineBackticks(text)).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(500).TextColor(col).SingleLine()
 	})
 }
 
@@ -211,7 +242,9 @@ func (w *Workspace) statusDaemonChip(c *ui.Context, u *ui.Theme) {
 	if !localUp && bgCount == 0 && remoteHosts == 0 {
 		return
 	}
-	col := navTrayTint()
+	bg := theme.BadgeTeal(u).Alpha(0.16)
+	bd := theme.BadgeTeal(u).Alpha(0.32)
+	fg := theme.BadgeTeal(u)
 	label := i18n.T("gotta.daemon.chip_running")
 	if bgCount > 0 {
 		label = i18n.T("gotta.daemon.chip_bg", bgCount)
@@ -220,15 +253,15 @@ func (w *Workspace) statusDaemonChip(c *ui.Context, u *ui.Theme) {
 		label += fmt.Sprintf(" · %d SSH", remoteHosts)
 	}
 	chip := ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(5).AlignItems(ui.Center).
-		Background(col.Alpha(0.14)).Border(1, col.Alpha(0.28)).Cursor(ui.CursorPointer)
+		Background(bg).Border(1, bd).Cursor(ui.CursorPointer)
 	if chip.Hovered() {
-		chip = chip.Background(col.Alpha(0.22))
+		chip = chip.Background(theme.BadgeTeal(u).Alpha(0.24))
 	}
 	chip.Tooltip(i18n.T("gotta.daemon.chip_tip")).OnClick(func() {
-		w.OutlineOpen()
+		w.OpenOverviewPage()
 	}).Children(func() {
-		ui.Box(c).Size(6, 6).Radius(3).Background(col)
-		ui.Text(c, label).FontSize(fonts.SizeCaption).FontWeight(500).TextColor(col).SingleLine()
+		ui.Box(c).Size(6, 6).Radius(3).Background(fg)
+		ui.Text(c, label).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(500).TextColor(fg).SingleLine()
 	})
 }
 

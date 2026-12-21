@@ -134,6 +134,8 @@ func (w *Workspace) outlineQuickActions(c *ui.Context, u *ui.Theme) {
 	isOverview := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*OverviewPane); return ok }()
 	isSwarm := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*SwarmPane); return ok }()
 	isMCP := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*MCPHubPane); return ok }()
+	isWorkflows := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*WorkflowPane); return ok }()
+	isArtifacts := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*ArtifactsPane); return ok }()
 	isAgents := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*AgentsPane); return ok }()
 
 	navItem := func(ic *ui.SVG, label string, active bool, badge int, badgeAlert bool, trail string, onClick func()) {
@@ -190,6 +192,16 @@ func (w *Workspace) outlineQuickActions(c *ui.Context, u *ui.Theme) {
 	if mcpCnt > 0 {
 		mcpTrail = fmt.Sprintf("%d", mcpCnt)
 	}
+	wfCnt := len(w.Workflows().ListWorkflows())
+	wfTrail := ""
+	if wfCnt > 0 {
+		wfTrail = fmt.Sprintf("%d", wfCnt)
+	}
+	artCnt := len(w.Artifacts().List(""))
+	artTrail := ""
+	if artCnt > 0 {
+		artTrail = fmt.Sprintf("%d", artCnt)
+	}
 
 	ui.Column(c).FillWidth().Shrink(0).Padding(8, 8, 4, 8).Gap(1).Children(func() {
 		navItem(icons.Plus, i18n.T("gotta.newsession.title"), isNewSess, 0, false, "Ctrl+N", func() {
@@ -203,6 +215,12 @@ func (w *Workspace) outlineQuickActions(c *ui.Context, u *ui.Theme) {
 		})
 		navItem(icons.Globe, i18n.T("gotta.mcp.title"), isMCP, 0, false, mcpTrail, func() {
 			w.OpenMCPHubPage()
+		})
+		navItem(icons.Refresh, i18n.T("gotta.sidebar.workflows"), isWorkflows, 0, false, wfTrail, func() {
+			w.OpenWorkflowsPage()
+		})
+		navItem(icons.File, i18n.T("gotta.sidebar.artifacts"), isArtifacts, 0, false, artTrail, func() {
+			w.OpenArtifactsPage()
 		})
 		navItem(icons.Monitor, i18n.T("gotta.env.sidebar_hub"), isAgents, 0, false, hubTrail, func() {
 			w.OpenAgentsPage("")
@@ -353,7 +371,7 @@ func (w *Workspace) outlineFooter(c *ui.Context, u *ui.Theme) {
 		line = w.notice
 		c.After(500 * time.Millisecond)
 	case w.muxStatus != "":
-		line, col = w.muxStatus, ui.Hex("#e5c07b")
+		line, col = w.muxStatus, theme.StatusBlocked(u)
 	}
 	if line == "" {
 		return
@@ -438,10 +456,18 @@ func (w *Workspace) outlineTabMenu(m *ui.Menu, i int, t *Tab) {
 		w.resetTabName(t)
 	}
 	if m.Item(i18n.T("gotta.outline.pin")).Checked(t.Pinned).Chosen() {
-		if t.Pinned {
-			w.UnpinTab(i)
-		} else {
-			w.PinTab(i)
+		w.TogglePinTab(i)
+	}
+	if i != w.Active && m.Item(i18n.T("gotta.sidebar.mark_unread")).Chosen() {
+		w.MarkTabUnread(i)
+	}
+	if t.Focused != nil {
+		if ag := w.navAgentFor(t, t.Focused); ag != nil && ag.state == "error" {
+			if ap, ok := t.Focused.Leaf.(*AgentSessionPane); ok && ap != nil && ap.Sess != nil {
+				if m.Item(i18n.T("gotta.sidebar.retry")).Chosen() {
+					ap.retryLastTurn(ap.Sess.Snapshot())
+				}
+			}
 		}
 	}
 	m.Separator()

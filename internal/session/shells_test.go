@@ -1,6 +1,7 @@
 package session
 
 import (
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -32,6 +33,12 @@ func TestGitBashIntegration(t *testing.T) {
 }
 
 func TestWSLIntegration(t *testing.T) {
+	t.Setenv("DISABLE_AUTO_UPDATE", "true")
+	if cur := os.Getenv("WSLENV"); cur != "" {
+		t.Setenv("WSLENV", cur+":DISABLE_AUTO_UPDATE")
+	} else {
+		t.Setenv("WSLENV", "DISABLE_AUTO_UPDATE")
+	}
 	s, err := NewAt(120, 30, "wsl:archlinux", "")
 	if err != nil {
 		t.Skip("no wsl:", err)

@@ -69,17 +69,133 @@ func CreateWorktree(repoDir, swarmID, workerName string) (wtPath, branch string,
 	return wtPath, branch, nil
 }
 
-// RemoveWorktree removes an isolated worker worktree cleanly.
+// RemoveWorktree removes an isolated worker worktree cleanly and prunes stale entries.
 func RemoveWorktree(repoDir, wtPath string) error {
 	if strings.TrimSpace(wtPath) == "" {
 		return nil
 	}
+	var removeErr error
 	if strings.TrimSpace(repoDir) != "" {
-		if _, err := runGit(repoDir, "worktree", "remove", "--force", wtPath); err == nil {
+		if _, err := runGit(repoDir, "worktree", "remove", "--force", wtPath); err != nil {
+			removeErr = err
+		} else {
+			_, _ = runGit(repoDir, "worktree", "prune")
 			return nil
 		}
 	}
-	return os.RemoveAll(wtPath)
+	if err := os.RemoveAll(wtPath); err != nil {
+		return err
+	}
+	if strings.TrimSpace(repoDir) != "" {
+		_, _ = runGit(repoDir, "worktree", "prune")
+	}
+	if removeErr != nil {
+		// Directory is already gone; prune succeeded or best-effort.
+		return nil
+	}
+	return nil
+}
+
+// WorktreeDiff returns a combined diff (committed branch delta when available,
+// uncommitted patch, and short status summary) for a worker's worktree.
+func WorktreeDiff(repoDir, wtPath, branch string) (string, error) {
+	dir := strings.TrimSpace(wtPath)
+	if dir == "" {
+		dir = strings.TrimSpace(repoDir)
+	}
+	if dir == "" {
+		return "", fmt.Errorf("swarm: empty worktree path")
+	}
+	var parts []string
+	if strings.TrimSpace(branch) != "" && strings.TrimSpace(repoDir) != "" && IsGitRepo(repoDir) {
+		if out, err := runGit(repoDir, "diff", "HEAD..."+branch); err == nil && out != "" {
+			parts = append(parts, out)
+		}
+	}
+	if out, err := runGit(dir, "diff"); err == nil && out != "" {
+		parts = append(parts, out)
+	} else if err != nil && len(parts) == 0 {
+		return "", err
+	}
+	if st, err := runGit(dir, "status", "--short"); err == nil && st != "" {
+		parts = append(parts, "Status:\n"+st)
+	}
+	return strings.Join(parts, "\n\n"), nil
+}
+
+// MergeWorktreeBranch merges branch into the current HEAD of repoDir.
+func MergeWorktreeBranch(repoDir, branch string) (string, error) {
+	repoDir = strings.TrimSpace(repoDir)
+	branch = strings.TrimSpace(branch)
+	if !IsGitRepo(repoDir) {
+		return "", fmt.Errorf("swarm: %q is not a git repo", repoDir)
+	}
+	if branch == "" {
+		return "", fmt.Errorf("swarm: empty branch name")
+	}
+	out, err := runGit(repoDir, "merge", "--no-ff", "--no-edit", branch)
+	if err != nil {
+		_, _ = runGit(repoDir, "merge", "--abort")
+		return out, fmt.Errorf("git merge %s: %w (%s)", branch, err, out)
+	}
+	return out, nil
+}
+
+// PruneStaleWorktrees prunes git worktree metadata and removes any directories
+// under <repoDir>/.gotta-worktrees that are not present in activePaths.
+func PruneStaleWorktrees(repoDir string, activePaths map[string]bool) error {
+	repoDir = strings.TrimSpace(repoDir)
+	if repoDir == "" {
+		return nil
+	}
+	if IsGitRepo(repoDir) {
+		_, _ = runGit(repoDir, "worktree", "prune")
+	}
+	root := filepath.Join(repoDir, ".gotta-worktrees")
+	swarmDirs, err := os.ReadDir(root)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	for _, sd := range swarmDirs {
+		if !sd.IsDir() {
+			continue
+		}
+		sPath := filepath.Join(root, sd.Name())
+		workerDirs, err := os.ReadDir(sPath)
+		if err != nil {
+			continue
+		}
+		for _, wd := range workerDirs {
+			if !wd.IsDir() {
+				continue
+			}
+			wPath := filepath.Join(sPath, wd.Name())
+			key := normWorktreeKey(wPath)
+			if activePaths[key] {
+				continue
+			}
+			_ = RemoveWorktree(repoDir, wPath)
+		}
+		// Remove empty swarm folder.
+		if rem, err := os.ReadDir(sPath); err == nil && len(rem) == 0 {
+			_ = os.Remove(sPath)
+		}
+	}
+	if rem, err := os.ReadDir(root); err == nil && len(rem) == 0 {
+		_ = os.Remove(root)
+	}
+	return nil
+}
+
+func normWorktreeKey(p string) string {
+	abs, err := filepath.Abs(p)
+	if err == nil {
+		p = abs
+	}
+	return strings.ToLower(filepath.Clean(p))
 }
 
 // DiffSummary returns a compact `git status --short` summary for a worktree or repo.

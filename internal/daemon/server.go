@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gotta/internal/config"
@@ -36,6 +37,8 @@ type Server struct {
 	token      string
 	startedAt  time.Time
 	pid        int
+	epoch      uint64
+	rev        atomic.Uint64
 
 	ln      net.Listener
 	resumes *ResumeStore
@@ -84,6 +87,7 @@ func NewServer(opts Options) (*Server, error) {
 		token:      opts.Token,
 		startedAt:  time.Now().UTC(),
 		pid:        os.Getpid(),
+		epoch:      uint64(time.Now().UTC().UnixNano()),
 		ln:         ln,
 		resumes:    loadResumeStore(opts.StateDir),
 		sessions:   map[string]*daemonSession{},
@@ -120,6 +124,14 @@ func (s *Server) Host() string { return s.host }
 
 // StateDir returns the directory holding daemon.json and resume.json.
 func (s *Server) StateDir() string { return s.stateDir }
+
+// Epoch returns the daemon instance's monotonic fencing epoch.
+func (s *Server) Epoch() uint64 { return s.epoch }
+
+// Revision returns the latest monotonic snapshot revision issued by the server.
+func (s *Server) Revision() uint64 { return s.rev.Load() }
+
+func (s *Server) nextRevision() uint64 { return s.rev.Add(1) }
 
 // ShutdownWait blocks until the server is shut down via Shutdown() or RPC.
 func (s *Server) ShutdownWait() <-chan struct{} { return s.shutdownCh }
@@ -565,6 +577,8 @@ func (s *Server) serverInfo() ServerInfo {
 		Addr:       s.Addr(),
 		PID:        s.pid,
 		AutoResume: s.autoResume,
+		Epoch:      s.epoch,
+		Revision:   s.rev.Load(),
 		StartedAt:  s.startedAt,
 		Sessions:   sessN,
 		Panes:      paneN,
@@ -773,6 +787,7 @@ func (s *Server) renamePane(req RenameRequest) (*PaneInfo, error) {
 	}
 	dp.mu.Lock()
 	dp.label = strings.TrimSpace(req.Label)
+	dp.revision = s.nextRevision()
 	dp.mu.Unlock()
 	info := dp.info()
 	s.emit(Event{Type: "pane.updated", Host: s.host, SessionID: dp.sessionID, PaneID: dp.id, Pane: &info})

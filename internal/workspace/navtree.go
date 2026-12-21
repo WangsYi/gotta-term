@@ -10,6 +10,7 @@ import (
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
 	"gotta/internal/termview"
+	"gotta/internal/theme"
 )
 
 // Weights and step geometry for the Workspace-First 1–2 level navigator tree
@@ -35,8 +36,8 @@ const (
 	navRowHMux   = 24.0
 )
 
-func navDefaultTint() ui.Color { return ui.Hex("#8a94a2") }
-func navTrayTint() ui.Color    { return ui.Hex("#9b7ee0") }
+func navDefaultTint() ui.Color { return theme.StatusIdle(nil) }
+func navTrayTint() ui.Color    { return theme.BadgeTeal(nil) }
 
 // navBadge is the compact environment capsule rendered on the right of a
 // tab or pane row.
@@ -163,13 +164,12 @@ func (w *Workspace) navBlocks(c *ui.Context, u *ui.Theme) {
 						ui.Text(c, i18n.T("gotta.nav.workspaces")).FontSize(fonts.Scale(fonts.SizeCaption)).
 							FontWeight(700).LetterSpacing(.4).TextColor(tint).SingleLine().Width(136)
 						ui.Spacer(c)
-						if st.hover {
-							navAction(c, u, "+", i18n.T("gotta.space.new_space"), func() {
-								w.promptNewSpace("")
-							})
-						} else if chipCount > 0 {
+						if chipCount > 0 && !st.hover {
 							navCountChip(c, u, tint, chipCount, false, "")
 						}
+						navActionSlot(c, u, st.hover, "+", i18n.T("gotta.space.new_space"), func() {
+							w.promptNewSpace("")
+						})
 					},
 				})
 			})
@@ -291,11 +291,9 @@ func (w *Workspace) navSpace(c *ui.Context, u *ui.Theme, tint ui.Color, sp WSpac
 				name = name.TextColor(u.Text.Alpha(0.92))
 			}
 			w.outlineSpaceCount(c, u, tint, len(tabs), cur)
-			if hover {
-				navAction(c, u, "+", i18n.T("gotta.space.new_tab"), func() { w.newTabInSpace(sp) })
-				if sp.ID != localSpaceID {
-					navAction(c, u, "×", i18n.T("gotta.space.close"), func() { w.confirmCloseSpace(sp) })
-				}
+			navActionSlot(c, u, hover, "+", i18n.T("gotta.space.new_tab"), func() { w.newTabInSpace(sp) })
+			if sp.ID != localSpaceID {
+				navActionSlot(c, u, hover, "×", i18n.T("gotta.space.close"), func() { w.confirmCloseSpace(sp) })
 			}
 		},
 	})
@@ -365,18 +363,18 @@ func (w *Workspace) paneEnvBadge(u *ui.Theme, n *PaneNode, showLocal bool) navBa
 		return navBadge{}
 	}
 	if _, ok := n.Leaf.(*editorpane.Pane); ok {
-		return navBadge{label: i18n.T("gotta.nav.badge_editor"), col: ui.Hex("#d19a66")}
+		return navBadge{label: i18n.T("gotta.nav.badge_editor"), col: theme.StatusBlocked(u)}
 	}
 	if tp, ok := n.Leaf.(*termview.Pane); ok && tp.Sess != nil {
 		if tp.Sess.SSHHost != "" {
-			return navBadge{label: "ssh:" + tp.Sess.SSHHost, col: ui.Hex("#43aba0")}
+			return navBadge{label: "ssh:" + tp.Sess.SSHHost, col: theme.BadgeTeal(u)}
 		}
 		if sh := tp.Sess.ShellID(); strings.HasPrefix(sh, "wsl:") {
 			distro := strings.TrimPrefix(sh, "wsl:")
 			if distro == "" {
-				return navBadge{label: "WSL", col: ui.Hex("#5b93e6")}
+				return navBadge{label: "WSL", col: theme.StatusWorking(u)}
 			}
-			return navBadge{label: "WSL:" + distro, col: ui.Hex("#5b93e6")}
+			return navBadge{label: "WSL:" + distro, col: theme.StatusWorking(u)}
 		}
 	}
 	if showLocal {
@@ -444,7 +442,7 @@ func (w *Workspace) navTab(c *ui.Context, u *ui.Theme, tint ui.Color, i int, q s
 			accent:    u.Text.Alpha(0.85),
 			bg: func(s navRowState) ui.Color {
 				if a != nil {
-					col := navAgentColor(a.state)
+					col := navAgentColorFor(u, a.state)
 					switch {
 					case active && s.hover:
 						return col.Alpha(navWAgent + navActiveWash + navWHover*0.4)
@@ -469,7 +467,7 @@ func (w *Workspace) navTab(c *ui.Context, u *ui.Theme, tint ui.Color, i int, q s
 					col = u.Text
 				}
 				if a != nil {
-					agCol := navAgentColor(a.state)
+					agCol := navAgentColorFor(u, a.state)
 					if !active {
 						agCol = agCol.Alpha(0.75)
 					}
@@ -487,21 +485,23 @@ func (w *Workspace) navTab(c *ui.Context, u *ui.Theme, tint ui.Color, i int, q s
 						SingleLine().Ellipsis("…").Grow(1).Shrink(0.2).MinWidth(64)
 				}
 				if a != nil && a.state != "" {
-					ui.Text(c, a.state).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(navAgentColor(a.state)).
+					stLbl := agentStateLabel(a.state)
+					if stLbl == "" {
+						stLbl = a.state
+					}
+					ui.Text(c, stLbl).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(navAgentColorFor(u, a.state)).
 						SingleLine().Shrink(3)
 				}
 				navEnvBadge(c, badge)
 				navDaemonLabelPill(c, sole.DaemonLabel)
-				if st.hover {
-					navAction(c, u, "+", i18n.T("gotta.outline.new_terminal"), func() {
-						w.Activate(i)
-						t.Focused = sole
-						_ = t.Split(w, DirH, true)
-					})
-					navAction(c, u, "×", i18n.T("gotta.outline.close_tab"), func() {
-						w.RequestCloseTab(i)
-					})
-				}
+				navActionSlot(c, u, st.hover, "+", i18n.T("gotta.outline.new_terminal"), func() {
+					w.Activate(i)
+					t.Focused = sole
+					_ = t.Split(w, DirH, true)
+				})
+				navActionSlot(c, u, st.hover, "×", i18n.T("gotta.outline.close_tab"), func() {
+					w.RequestCloseTab(i)
+				})
 			},
 		})
 		return
@@ -546,18 +546,20 @@ func (w *Workspace) navTab(c *ui.Context, u *ui.Theme, tint ui.Color, i int, q s
 				navCountChip(c, u, tint, n, active, i18n.T("gotta.outline.tab_panes", n))
 			}
 			if word := w.navTabState(t); word != "" {
-				ui.Text(c, word).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(navAgentColor(word)).SingleLine().
+				stLbl := agentStateLabel(word)
+				if stLbl == "" {
+					stLbl = word
+				}
+				ui.Text(c, stLbl).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(navAgentColorFor(u, word)).SingleLine().
 					Shrink(3)
 			}
-			if hover {
-				navAction(c, u, "+", i18n.T("gotta.outline.new_terminal"), func() {
-					w.Activate(i)
-					_ = t.Split(w, DirH, true)
-				})
-				navAction(c, u, "×", i18n.T("gotta.outline.close_tab"), func() {
-					w.RequestCloseTab(i)
-				})
-			}
+			navActionSlot(c, u, hover, "+", i18n.T("gotta.outline.new_terminal"), func() {
+				w.Activate(i)
+				_ = t.Split(w, DirH, true)
+			})
+			navActionSlot(c, u, hover, "×", i18n.T("gotta.outline.close_tab"), func() {
+				w.RequestCloseTab(i)
+			})
 		},
 	})
 	if !open {
@@ -637,7 +639,7 @@ func (w *Workspace) navPane(c *ui.Context, u *ui.Theme, tint ui.Color, ti int, t
 		accent:    u.Text.Alpha(0.85),
 		bg: func(s navRowState) ui.Color {
 			if a != nil && !dim {
-				col := navAgentColor(a.state)
+				col := navAgentColorFor(u, a.state)
 				switch {
 				case focused:
 					return col.Alpha(navWAgent + navActiveWash)
@@ -673,7 +675,7 @@ func (w *Workspace) navPane(c *ui.Context, u *ui.Theme, tint ui.Color, ti int, t
 				titleCol = u.Text.Alpha(0.9)
 			}
 			if a != nil {
-				col := navAgentColor(a.state)
+				col := navAgentColorFor(u, a.state)
 				if dim {
 					col = col.Alpha(0.62)
 				}
@@ -682,28 +684,28 @@ func (w *Workspace) navPane(c *ui.Context, u *ui.Theme, tint ui.Color, ti int, t
 				ui.Text(c, title).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(500).
 					TextColor(col).SingleLine().Ellipsis("…").Grow(1).
 					Shrink(0.2).MinWidth(48)
-				if a != nil && a.state != "" {
-					ui.Text(c, a.state).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(navAgentColor(a.state)).
+				if a.state != "" {
+					stLbl := agentStateLabel(a.state)
+					if stLbl == "" {
+						stLbl = a.state
+					}
+					ui.Text(c, stLbl).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(navAgentColorFor(u, a.state)).
 						SingleLine().Shrink(3)
 				}
 				navEnvBadge(c, badge)
 				navDaemonLabelPill(c, n.DaemonLabel)
-				if hover {
-					navAction(c, u, "×", i18n.T("gotta.outline.close_pane"), func() {
-						w.requestClosePane(t, n)
-					})
-				}
+				navActionSlot(c, u, hover, "×", i18n.T("gotta.outline.close_pane"), func() {
+					w.requestClosePane(t, n)
+				})
 				return
 			}
 			ui.Text(c, n.paneLabel()).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(titleCol).SingleLine().
 				Ellipsis("…").Grow(1).Shrink(0.2).MinWidth(64)
 			navEnvBadge(c, badge)
 			navDaemonLabelPill(c, n.DaemonLabel)
-			if hover {
-				navAction(c, u, "×", i18n.T("gotta.outline.close_pane"), func() {
-					w.requestClosePane(t, n)
-				})
-			}
+			navActionSlot(c, u, hover, "×", i18n.T("gotta.outline.close_pane"), func() {
+				w.requestClosePane(t, n)
+			})
 		},
 	})
 	if !hasMux || w.muxCollapsed[n] {
@@ -790,7 +792,7 @@ func (w *Workspace) navMuxChild(c *ui.Context, u *ui.Theme, tint ui.Color, ti in
 			col := u.TextMuted
 			switch {
 			case ch.State != "":
-				col = navAgentColor(ch.State)
+				col = navAgentColorFor(u, ch.State)
 			case ch.Focused, st.hover:
 				col = u.Text
 			}
@@ -840,10 +842,52 @@ func navAction(c *ui.Context, u *ui.Theme, glyph, tip string, on func()) {
 	b := ui.Row(c).Size(20, 20).Justify(ui.Center).AlignItems(ui.Center).Radius(3).
 		Cursor(ui.CursorPointer).Tooltip(tip).Label(tip)
 	if b.Hovered() {
-		b = b.Background(u.Background.Alpha(0.5))
+		b = b.Background(theme.PillHover(u))
 	}
 	b.OnClick(on).Children(func() {
 		ui.Text(c, glyph).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted).TextAlign(ui.Center)
+	})
+}
+
+// navActionSlot mounts a hover row action unconditionally so sibling positional
+// element IDs never shift when the pointer enters or leaves a row.
+func navActionSlot(c *ui.Context, u *ui.Theme, visible bool, glyph, tip string, on func()) {
+	alpha := float32(0)
+	if visible {
+		alpha = 1
+	}
+	b := ui.Row(c).Size(20, 20).Justify(ui.Center).AlignItems(ui.Center).Radius(3).
+		Shrink(0).Opacity(alpha)
+	if visible {
+		b = b.Cursor(ui.CursorPointer).Tooltip(tip).Label(tip)
+		if b.Hovered() {
+			b = b.Background(theme.PillHover(u))
+		}
+		b.OnClick(on)
+	}
+	b.Children(func() {
+		ui.Text(c, glyph).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted).TextAlign(ui.Center)
+	})
+}
+
+// navActionIconSlot mounts an SVG icon hover action unconditionally to keep
+// sibling positional element IDs stable across hover transitions.
+func navActionIconSlot(c *ui.Context, u *ui.Theme, visible bool, ic *ui.SVG, fg ui.Color, tip string, on func()) {
+	alpha := float32(0)
+	if visible {
+		alpha = 1
+	}
+	b := ui.Row(c).Size(20, 20).Justify(ui.Center).AlignItems(ui.Center).Radius(4).
+		Shrink(0).Opacity(alpha)
+	if visible {
+		b = b.Cursor(ui.CursorPointer).Tooltip(tip).Label(tip)
+		if b.Hovered() {
+			b = b.Background(theme.PillHover(u))
+		}
+		b.OnClick(on)
+	}
+	b.Children(func() {
+		ui.Icon(c, ic).Size(11, 11).TextColor(fg)
 	})
 }
 
@@ -860,22 +904,26 @@ type navAgent struct {
 	told bool
 }
 
-// navAgentColor is an agent's state as a colour — the palette the herdr
-// rows use, so a working row reads the same in every block.
-func navAgentColor(state string) ui.Color {
+// navAgentColorFor returns an agent's semantic state color derived from u.
+func navAgentColorFor(u *ui.Theme, state string) ui.Color {
 	switch state {
 	case "working":
-		return ui.Hex("#4D9BF5")
+		return theme.StatusWorking(u)
 	case "blocked":
-		return ui.Hex("#F07C2E")
+		return theme.StatusBlocked(u)
 	case "done":
-		return ui.Hex("#3CC47C")
+		return theme.StatusDone(u)
 	case "error":
-		return ui.Hex("#F87171")
+		return theme.StatusError(u)
 	case "idle":
-		return ui.Hex("#7d8590")
+		return theme.StatusIdle(u)
 	}
-	return ui.Hex("#7d8590").Alpha(0.75)
+	return theme.StatusIdle(u).Alpha(0.75)
+}
+
+// navAgentColor is kept for callers without a theme handle (defaults to dark).
+func navAgentColor(state string) ui.Color {
+	return navAgentColorFor(nil, state)
 }
 
 // navAgentFor reports the agent a pane is running, nil when the pane is

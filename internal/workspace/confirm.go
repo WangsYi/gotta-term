@@ -3,7 +3,6 @@ package workspace
 import (
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/egoist/mygo/ui"
 
@@ -24,6 +23,7 @@ type confirmAsk struct {
 	message string
 	confirm string
 	danger  bool
+	isQuit  bool
 	onYes   func()
 }
 
@@ -64,7 +64,13 @@ func dialogButton(c *ui.Context, label string, danger bool, onClick func()) {
 	case b.Hovered():
 		b = b.Background(bg.Alpha(0.9))
 	}
-	b.OnClick(onClick).Children(func() {
+	b.OnClick(onClick).HandleInput(func(ev ui.InputEvent) bool {
+		if ev.Kind == ui.InputKeyDown && (ev.Key == ui.KeyEnter || ev.Key == ui.KeySpace) {
+			onClick()
+			return true
+		}
+		return false
+	}).Children(func() {
 		ui.Text(c, label).FontSize(fonts.Scale(dialogTextSize)).TextColor(t.AccentText)
 	})
 }
@@ -113,9 +119,13 @@ func (w *Workspace) confirmDialog(c *ui.Context) {
 // askClose prompts when the setting is on and count commands run; the
 // default runs the close directly.
 func (w *Workspace) askClose(title, scope, confirm string, count int, yes func()) {
+	w.askCloseKind(title, scope, confirm, count, false, yes)
+}
+
+func (w *Workspace) askCloseKind(title, scope, confirm string, count int, isQuit bool, yes func()) {
 	v := settings.Current().Values()
 	gated := v.ConfirmCloseSession
-	if strings.Contains(title, "Quit") {
+	if isQuit {
 		gated = v.ConfirmQuit
 	}
 	if !gated || count == 0 {
@@ -127,6 +137,7 @@ func (w *Workspace) askClose(title, scope, confirm string, count int, yes func()
 		title:   title,
 		message: i18n.T("gotta.dialog.running", count, plural(count, i18n.T("gotta.dialog.process"), i18n.T("gotta.dialog.processes")), scope),
 		confirm: confirm,
+		isQuit:  isQuit,
 		onYes:   yes,
 	}
 	if w.invalidate != nil {
@@ -179,7 +190,7 @@ func (w *Workspace) AskQuit() bool {
 
 // RequestCloseWindow confirms quitting with running commands.
 func (w *Workspace) RequestCloseWindow() {
-	w.askClose(i18n.T("workspace.dialog.quit.title"), ".", i18n.T("workspace.dialog.yes_quit"), w.runningCommands(), func() {
+	w.askCloseKind(i18n.T("workspace.dialog.quit.title"), ".", i18n.T("workspace.dialog.yes_quit"), w.runningCommands(), true, func() {
 		if w.Win != nil {
 			w.closeConfirmed = true
 			w.Win.Close()

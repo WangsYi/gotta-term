@@ -267,14 +267,15 @@ func (w *Workspace) navAgentsHead(c *ui.Context, u *ui.Theme, rows []navAgentEnt
 				ui.Text(c, i18n.T("gotta.outline.agents")).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
 					TextColor(u.Text.Alpha(0.85)).Grow(1).Shrink(0.2).MinWidth(64)
 				if blocked > 0 {
+					errCol := theme.StatusError(u)
 					ui.Row(c).Height(18).Padding(0, 6).Radius(4).Justify(ui.Center).AlignItems(ui.Center).
-						Background(ui.Hex("#e05561").Alpha(0.16)).Border(1, ui.Hex("#e05561").Alpha(0.32)).
+						Background(errCol.Alpha(0.16)).Border(1, errCol.Alpha(0.32)).
 						Shrink(3).Children(func() {
 						ui.Text(c, fmt.Sprintf("%d %s", blocked, i18n.T("gotta.outline.blocked"))).
-							FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).TextColor(ui.Hex("#e05561")).SingleLine()
+							FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).TextColor(errCol).SingleLine()
 					})
 				} else if len(rows) > 0 {
-					navCountChip(c, u, ui.Hex("#7d8794"), len(rows), false, "")
+					navCountChip(c, u, theme.StatusIdle(u), len(rows), false, "")
 				}
 				ab := ui.Row(c).Size(20, 20).Radius(4).Justify(ui.Center).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.agent.launch_title")).
@@ -306,28 +307,34 @@ func (w *Workspace) navAgentsBody(c *ui.Context, u *ui.Theme, rows []navAgentEnt
 
 // navAgentTitle returns the single-line headline for an agent row: the
 // agent's live message/task when present, else a pane/tab fallback, else
-// the agent type name.
+// the agent type name. Literal markdown backticks are stripped for clean UI.
 func navAgentTitle(msg, fallback, agentName string) string {
-	if s := strings.TrimSpace(msg); s != "" {
+	if s := strings.TrimSpace(stripInlineBackticks(msg)); s != "" {
 		return s
 	}
-	if s := strings.TrimSpace(fallback); s != "" {
+	if s := strings.TrimSpace(stripInlineBackticks(fallback)); s != "" {
 		return s
 	}
-	return strings.TrimSpace(agentName)
+	return strings.TrimSpace(stripInlineBackticks(agentName))
 }
 
 // navAgentTooltip formats a concise hover tip carrying the agent type,
 // state, machine and full message.
 func navAgentTooltip(name, state, where, msg string) string {
 	var parts []string
-	for _, s := range []string{name, state, where} {
-		if t := strings.TrimSpace(s); t != "" {
-			parts = append(parts, t)
-		}
+	if t := strings.TrimSpace(name); t != "" {
+		parts = append(parts, t)
+	}
+	if s := agentStateLabel(state); s != "" {
+		parts = append(parts, s)
+	} else if t := strings.TrimSpace(state); t != "" {
+		parts = append(parts, t)
+	}
+	if t := strings.TrimSpace(where); t != "" {
+		parts = append(parts, t)
 	}
 	head := strings.Join(parts, " · ")
-	m := strings.TrimSpace(msg)
+	m := strings.TrimSpace(stripInlineBackticks(msg))
 	if m == "" || strings.EqualFold(m, strings.TrimSpace(name)) {
 		return head
 	}
@@ -364,8 +371,12 @@ func (w *Workspace) navAgentRow(c *ui.Context, u *ui.Theme, r navAgentEntry) {
 			w.changed()
 		}
 	}
-	title := navAgentTitle(r.msg, "", r.name)
-	stateCol := navAgentColor(r.state)
+	fallback := ""
+	if r.tab != nil {
+		fallback = strings.TrimSpace(r.tab.Title())
+	}
+	title := navAgentTitle(r.msg, fallback, r.name)
+	stateCol := navAgentColorFor(u, r.state)
 	brandCol := agentBrandColor(u, r.name)
 	stateLbl := ""
 	if r.msg == "" {
@@ -416,16 +427,25 @@ func (w *Workspace) agentsAddMenu(m *ui.Menu) {
 		if !a.Installed {
 			continue
 		}
-		id := a.Preset.ID
-		if m.Item(a.Preset.Name).Chosen() {
-			w.LaunchCLIAgent(id, "local", "", "", false, false)
+		preset := a.Preset
+		if m.Item(preset.Name).Chosen() {
+			if preset.SupportsStructured() {
+				w.LaunchStructuredAgent(LaunchAgentRequest{
+					TargetID:  "local",
+					AgentID:   preset.ID,
+					Cwd:       w.focusedCWD(),
+					Placement: "tab",
+				})
+			} else {
+				w.LaunchCLIAgent(preset.ID, "local", "", "", false, false)
+			}
 		}
 	}
 	if len(dm.agents) > 0 {
 		m.Separator()
 	}
-	if m.Item(i18n.T("gotta.agent.launch_title")).Chosen() {
-		w.OpenAgentLaunchDialog()
+	if m.Item(i18n.T("gotta.newsession.title")).Chosen() {
+		w.OpenNewSession("", "")
 	}
 	if m.Item(i18n.T("gotta.skill.setup_btn")).Chosen() {
 		w.RunSkillSetup(nil)

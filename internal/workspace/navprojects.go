@@ -91,7 +91,7 @@ func agentBrandColor(u *ui.Theme, agentID string) ui.Color {
 	if u != nil {
 		return u.Accent
 	}
-	return ui.Hex("#4D9BF5")
+	return theme.StatusWorking(nil)
 }
 
 func agentStateLabel(state string) string {
@@ -130,31 +130,24 @@ func renderEnvBadge(c *ui.Context, u *ui.Theme, envLabel string) {
 	if envLabel == "" {
 		return
 	}
-	bg := u.Text.Alpha(0.055)
-	bd := u.Text.Alpha(0.11)
-	fg := u.TextMuted
-	if !u.Dark {
-		bg = ui.Hex("#000000").Alpha(0.045)
-		bd = ui.Hex("#000000").Alpha(0.10)
-	}
-	ui.Row(c).Padding(1, 6).Radius(5).Background(bg).Border(1, bd).Shrink(2).Children(func() {
+	bg := theme.HostBadgeBg(u)
+	fg := theme.HostBadgeFg(u)
+	bd := fg.Alpha(0.22)
+	ui.Row(c).Padding(1, 6).Radius(5).Background(bg).Border(1, bd).Shrink(0).MaxWidth(96).Children(func() {
 		ui.Text(c, envLabel).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).
-			TextColor(fg).SingleLine()
+			TextColor(fg).SingleLine().Ellipsis("…")
 	})
 }
 
 func pillRowActiveBg(u *ui.Theme) ui.Color {
-	if u.Dark {
-		return u.Text.Alpha(0.085)
-	}
-	return ui.Hex("#000000").Alpha(0.065)
+	return theme.PillActive(u)
 }
 
 // navProjectsTree renders Kettu's Pinned + Project-First sidebar hierarchy
 // inside navAgentsSplit's top pane.
 func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 	pinned, projects := w.sidebarProjects(w.outlineQ())
-	tint := navDefaultTint()
+	tint := u.TextMuted
 
 	// Pinned sessions section
 	if len(pinned) > 0 {
@@ -268,7 +261,7 @@ func (w *Workspace) navProjectGroup(c *ui.Context, u *ui.Theme, p sidebarProject
 	activeProject := false
 	if at := w.ActiveTab(); at != nil && !isUtilityTab(at) && at.Focused != nil {
 		ft, fd := w.leafTargetAndDir(at.Focused)
-		if projectKey(ft, fd) == p.key {
+		if w.sameProject(ft, fd, p.targetID, p.dir) {
 			activeProject = true
 		}
 	}
@@ -315,15 +308,9 @@ func (w *Workspace) navProjectGroup(c *ui.Context, u *ui.Theme, p sidebarProject
 					chev = icons.ChevDown
 				}
 				ui.Icon(c, chev).Size(9, 9).TextColor(u.TextMuted.Alpha(0.55)).Shrink(0)
-				folderCol := ui.Hex("#60A5FA").Alpha(0.82)
-				if !u.Dark {
-					folderCol = ui.Hex("#3B82F6").Alpha(0.85)
-				}
+				folderCol := theme.StatusWorking(u).Alpha(0.82)
 				if activeProject {
-					folderCol = ui.Hex("#3B82F6")
-					if !u.Dark {
-						folderCol = ui.Hex("#2563EB")
-					}
+					folderCol = theme.StatusWorking(u)
 				}
 				ui.Icon(c, icons.ProjectFolder).Size(14, 14).TextColor(folderCol).Shrink(0)
 				nameCol := u.Text.Alpha(0.88)
@@ -331,7 +318,7 @@ func (w *Workspace) navProjectGroup(c *ui.Context, u *ui.Theme, p sidebarProject
 					nameCol = u.Text
 				}
 				ui.Text(c, p.name).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
-					TextColor(nameCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(64)
+					TextColor(nameCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(40)
 				renderEnvBadge(c, u, p.envLabel)
 
 				plusCol := u.TextMuted.Alpha(0.45)
@@ -413,13 +400,14 @@ func (w *Workspace) navProjectSessionRow(c *ui.Context, u *ui.Theme, s sidebarSe
 					st.drop = true
 				}
 				row.Drag(s.tabIdx)
-				if d := w.tabDrag; d != nil && d.tab == s.tab && !d.pending && !row.Dragging() {
+				if d := w.tabDrag; d != nil && d.tab == s.tab && !d.pending && w.tabDragSrc == "navRow" && !row.Dragging() {
 					d.ended = true
 				}
 				row.HandleInput(func(ev ui.InputEvent) bool {
 					if ev.Kind == ui.InputPointerDown && ev.Button == 0 && b.W > 0 {
 						px, py := b.X+ev.X, b.Y+ev.Y
 						w.tabDrag = &tabDrag{tab: s.tab, x: px, y: py, pressX: px, pressY: py, t0: time.Now(), pending: true, over: true}
+						w.tabDragSrc = "navRow"
 						w.watchRelease(120*time.Millisecond, func() {
 							if w.tabDrag != nil {
 								w.finishTabDrag()
@@ -458,10 +446,18 @@ func (w *Workspace) navProjectSessionRow(c *ui.Context, u *ui.Theme, s sidebarSe
 			},
 			menu: func(m *ui.Menu) {
 				if s.tabIdx >= 0 && s.tabIdx < len(w.Tabs) {
+					if s.state == "error" && s.node != nil {
+						if ap, ok := s.node.Leaf.(*AgentSessionPane); ok && ap != nil && ap.Sess != nil {
+							if m.Item(i18n.T("gotta.sidebar.retry")).Chosen() {
+								ap.retryLastTurn(ap.Sess.Snapshot())
+							}
+							m.Separator()
+						}
+					}
 					w.tabMenu(m, s.tabIdx)
 				}
 			},
-			build: func(navRowState) {
+			build: func(st navRowState) {
 				if s.agentID != "" {
 					ui.Icon(c, icons.ForAgent(s.agentID)).Size(14, 14).
 						TextColor(agentBrandColor(u, s.agentID)).Shrink(0)
@@ -474,16 +470,20 @@ func (w *Workspace) navProjectSessionRow(c *ui.Context, u *ui.Theme, s sidebarSe
 				}
 				fg := u.TextMuted
 				weight := 400
-				if active || s.state == "blocked" || s.state == "working" {
+				if active || s.state == "blocked" || s.state == "working" || s.unread {
 					fg = u.Text.Alpha(0.92)
 				}
-				if active {
+				if active || s.unread {
 					fg = u.Text
 					weight = 500
 				}
-				ui.Text(c, s.title).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(weight).
-					TextColor(fg).SingleLine().Ellipsis("…").Grow(1).MinWidth(64)
+				ui.Text(c, stripInlineBackticks(s.title)).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(weight).
+					TextColor(fg).SingleLine().Ellipsis("…").Grow(1).MinWidth(48)
 
+				if s.unread && !active {
+					ui.Box(c).Size(6, 6).Radius(3).Background(u.Accent).Shrink(0).
+						Tooltip(i18n.T("gotta.sidebar.unread"))
+				}
 				if s.leafCount > 1 {
 					ui.Row(c).Padding(1, 5).Radius(5).Background(u.Text.Alpha(0.07)).Shrink(2).Children(func() {
 						ui.Text(c, fmt.Sprintf("%d", s.leafCount)).FontSize(fonts.Scale(fonts.SizeBadge)).
@@ -491,6 +491,20 @@ func (w *Workspace) navProjectSessionRow(c *ui.Context, u *ui.Theme, s sidebarSe
 					})
 				}
 				renderStatusDot(c, u, s.state)
+				pinIcon := icons.Bookmark
+				pinCol := u.TextMuted
+				pinTip := i18n.T("workspace.tab.pin_tab")
+				if s.pinned {
+					pinIcon = icons.BookmarkFill
+					pinCol = u.Accent
+					pinTip = i18n.T("workspace.tab.unpin_tab")
+				}
+				navActionIconSlot(c, u, st.hover, pinIcon, pinCol, pinTip, func() {
+					w.TogglePinTab(s.tabIdx)
+				})
+				navActionSlot(c, u, st.hover, "×", i18n.T("gotta.outline.close_tab"), func() {
+					w.RequestCloseTab(s.tabIdx)
+				})
 			},
 		})
 	})
@@ -536,7 +550,7 @@ func (w *Workspace) navProjectBackgroundRow(c *ui.Context, u *ui.Theme, bg sideb
 				} else {
 					ui.Icon(c, icons.Terminal).Size(12, 12).TextColor(u.TextMuted.Alpha(0.65)).Shrink(0)
 				}
-				ui.Text(c, bg.title).FontSize(fonts.Scale(fonts.SizeCaption)).
+				ui.Text(c, stripInlineBackticks(bg.title)).FontSize(fonts.Scale(fonts.SizeCaption)).
 					TextColor(u.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(64)
 				ui.Row(c).Padding(1, 5).Radius(5).Background(u.Text.Alpha(0.06)).Shrink(2).Children(func() {
 					ui.Text(c, i18n.T("gotta.sidebar.bg_badge")).FontSize(fonts.Scale(fonts.SizeBadge)).

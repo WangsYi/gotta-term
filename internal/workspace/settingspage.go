@@ -18,7 +18,7 @@ import (
 
 // settingPages is the left-nav order (Warp's logged-out Settings nav;
 // Account/AI/Drive/Privacy need Warp's servers and are omitted).
-var settingPages = []string{"Appearance", "Features", "Keyboard shortcuts", "Editor", "About"}
+var settingPages = []string{"Appearance", "Features", "Notifications", "Keyboard shortcuts", "Editor", "About"}
 
 // settingToggle is a boolean setting that also appears in the palette as
 // "Enable/Disable <name>" (Warp's AGENTS.md convention).
@@ -39,6 +39,11 @@ var settingToggles = []settingToggle{
 	{"Automatically check for updates", "features general about auto check updates 自动检查更新", func(v *settings.Values) bool { return v.AutoCheckUpdates }, func(v *settings.Values, b bool) { v.AutoCheckUpdates = b }},
 	{"Copy on select", "terminal copy on select", func(v *settings.Values) bool { return v.CopyOnSelect }, func(v *settings.Values, b bool) { v.CopyOnSelect = b }},
 	{"Audible bell", "terminal use audible bell", func(v *settings.Values) bool { return v.AudibleBell }, func(v *settings.Values, b bool) { v.AudibleBell = b }},
+	{"Enable desktop notifications", "notifications desktop alert 桌面通知", func(v *settings.Values) bool { return v.Notifications.Enabled }, func(v *settings.Values, b bool) { v.Notifications.Enabled = b }},
+	{"Notify on approval requests", "notifications approval permission 审批通知", func(v *settings.Values) bool { return v.Notifications.OnApproval }, func(v *settings.Values, b bool) { v.Notifications.OnApproval = b }},
+	{"Notify when an agent finishes", "notifications turn done finished 完成通知", func(v *settings.Values) bool { return v.Notifications.OnTurnDone }, func(v *settings.Values, b bool) { v.Notifications.OnTurnDone = b }},
+	{"Notify on errors", "notifications error failed 出错通知", func(v *settings.Values) bool { return v.Notifications.OnError }, func(v *settings.Values, b bool) { v.Notifications.OnError = b }},
+	{"Play notification sound", "notifications sound audio 提示音", func(v *settings.Values) bool { return v.Notifications.Sound }, func(v *settings.Values, b bool) { v.Notifications.Sound = b }},
 	{"Explorer hidden files", "editor project explorer hidden files", func(v *settings.Values) bool { return v.EditorShowHiddenFiles }, func(v *settings.Values, b bool) { v.EditorShowHiddenFiles = b }},
 	{"Explorer file sizes", "editor project explorer file sizes", func(v *settings.Values) bool { return v.EditorShowFileSizes }, func(v *settings.Values, b bool) { v.EditorShowFileSizes = b }},
 	{"Editor soft wrap", "editor code soft wrap", func(v *settings.Values) bool { return v.EditorSoftWrap }, func(v *settings.Values, b bool) { v.EditorSoftWrap = b }},
@@ -53,31 +58,52 @@ type SettingsPane struct {
 	W         *Workspace
 	Page      string
 	query     string
+	keysQuery string
+	keysGen   uint64
 	fontBuf   float64
 	lineBuf   float64
 	edFontBuf float64
 	edLineBuf float64
 	uiBuf     float64
 	zoomBuf   float64
+	// themesHnd measures the themes grid container for responsive columns.
+	themesHnd ui.Handle
 	// divColor and divOpen are the divider color picker: the color the
 	// split draws (the theme's default when the setting is empty) and
 	// whether its popover is open. divWidBuf edits the thickness.
 	divColor  ui.Color
 	divOpen   bool
 	divWidBuf float64
-	// capturing is the action whose chord the next press binds, and
-	// conflict the warning a clashing chord leaves on the page.
-	capturing string
-	conflict  string
+	// capturing is the action whose chord the next press binds,
+	// wantCaptureFocus requests one-shot focus on the capture overlay, and
+	// conflict is the warning a clashing chord leaves on the page.
+	capturing        string
+	wantCaptureFocus bool
+	conflict         string
+	mirrorBuf        string
 }
 
 // NewSettingsPane returns the leaf.
 func NewSettingsPane(w *Workspace, page string) *SettingsPane {
 	v := settings.Current().Values()
-	return &SettingsPane{W: w, Page: page, fontBuf: float64(v.FontSize),
+	return &SettingsPane{W: w, Page: canonicalSettingPage(page), keysGen: sceneKeysQueryGen, fontBuf: float64(v.FontSize),
 		lineBuf: float64(v.LineHeight), edFontBuf: float64(v.EditorFontSize),
 		edLineBuf: float64(v.EditorLineHeight), uiBuf: float64(v.UITextScale),
-		zoomBuf: float64(v.UIZoom), divWidBuf: float64(v.PaneDividerWidth)}
+		zoomBuf: float64(v.UIZoom), divWidBuf: float64(v.PaneDividerWidth),
+		mirrorBuf: v.UpdateMirror}
+}
+
+func canonicalSettingPage(page string) string {
+	trimmed := strings.TrimSpace(page)
+	if trimmed == "" {
+		return settingPages[0]
+	}
+	for _, pg := range settingPages {
+		if strings.EqualFold(pg, trimmed) {
+			return pg
+		}
+	}
+	return trimmed
 }
 
 // SetQuery sets the settings search text (tests and the scene hook).
@@ -86,7 +112,13 @@ func (s *SettingsPane) SetQuery(q string) { s.query = q }
 // Query returns the current filter text.
 func (s *SettingsPane) Query() string { return s.query }
 
-func (s *SettingsPane) Title() string { return "Settings" }
+// SetKeysQuery sets this pane's keyboard shortcuts filter text.
+func (s *SettingsPane) SetKeysQuery(q string) { s.keysQuery = q }
+
+// KeysQuery returns this pane's keyboard shortcuts filter text.
+func (s *SettingsPane) KeysQuery() string { return s.keysQuery }
+
+func (s *SettingsPane) Title() string { return i18n.T("gotta.settings.tab_title") }
 func (s *SettingsPane) CWD() string   { return "" }
 func (s *SettingsPane) Close()        {}
 func (s *SettingsPane) Exited() bool  { return false }
@@ -95,11 +127,12 @@ func (s *SettingsPane) OnExit(func()) {}
 // OpenSettingsPage opens Settings at page, or focuses and updates the single
 // existing Settings pane when one is already open.
 func (w *Workspace) OpenSettingsPage(page string) {
+	canon := canonicalSettingPage(page)
 	for i, t := range w.Tabs {
 		for _, n := range t.Leaves() {
 			if sp, ok := n.Leaf.(*SettingsPane); ok {
 				if page != "" {
-					sp.Page = page
+					sp.Page = canon
 				}
 				t.Focused = n
 				w.Activate(i)
@@ -107,7 +140,7 @@ func (w *Workspace) OpenSettingsPage(page string) {
 			}
 		}
 	}
-	t := NewTabWith(NewSettingsPane(w, page))
+	t := NewTabWith(NewSettingsPane(w, canon))
 	t.Space = w.spaceForTab(w.curSpaceKey(), t)
 	w.Tabs = append(w.Tabs, t)
 	w.Activate(len(w.Tabs) - 1)
@@ -137,10 +170,14 @@ func (s *SettingsPane) View(c *ui.Context) ui.Element {
 	t := c.Theme()
 	v := settings.Current().Values()
 	page := s.Page
-	return ui.Row(c).FillHeight().FillWidth().Children(func() {
+	if s.keysGen != sceneKeysQueryGen {
+		s.keysGen = sceneKeysQueryGen
+		s.keysQuery = sceneKeysQueryVal
+	}
+	el := ui.Row(c).FillHeight().FillWidth().Children(func() {
 		// Nav rail: search box + pages; a non-matching page drops out of
 		// the nav (Warp's filtered_pages behavior).
-		ui.Column(c).Width(220).FillHeight().Background(theme.SidebarBg(t)).
+		ui.Column(c).Width(220).Shrink(0).FillHeight().Background(theme.SidebarBg(t)).
 			BorderEndWidth(1).BorderColor(theme.ChromeDivider(t)).
 			Padding(14, 10).Gap(2).ClipY().Children(func() {
 			ui.Box(c).Height(34).Children(func() {
@@ -176,12 +213,18 @@ func (s *SettingsPane) View(c *ui.Context) ui.Element {
 				})
 			}
 		})
-		ui.Scroll(c).Grow(1).FillHeight().Children(func() {
+		ui.Scroll(c).Grow(1).Shrink(1).MinWidth(0).FillHeight().Children(func() {
 			ui.Column(c).FillWidth().Padding(20, 28).Children(func() {
 				s.renderPage(c, t, v)
 			})
 		})
 	})
+
+	// Render key capture inside a window-level Overlay (never at bottom of scroll).
+	if s.capturing != "" && s.Page == "Keyboard shortcuts" {
+		s.captureKeysOverlay(c, t)
+	}
+	return el
 }
 
 // pageLabel is the nav/title label of a settings page.
@@ -191,6 +234,8 @@ func pageLabel(pg string) string {
 		return i18n.T("gotta.nav.appearance")
 	case "Features":
 		return i18n.T("gotta.nav.features")
+	case "Notifications":
+		return i18n.T("gotta.settings.page_notifications")
 	case "Keyboard shortcuts":
 		return i18n.T("gotta.nav.keyboard")
 	case "Editor":
@@ -209,6 +254,22 @@ func (s *SettingsPane) pageMatches(pg string, v settings.Values) bool {
 		}
 	}
 	return false
+}
+
+// notificationsWidgets configures OS desktop notifications for agent events.
+func (s *SettingsPane) notificationsWidgets(v settings.Values) []widget {
+	n := v.Notifications
+	return []widget{{
+		terms:  "notifications desktop alert approval done error sound 通知 审批 完成 出错 提示音",
+		header: i18n.T("gotta.settings.page_notifications"),
+		render: func(c *ui.Context) {
+			s.toggleRow(c, i18n.T("gotta.settings.notify_enable"), &v, func(vv *settings.Values, b bool) { vv.Notifications.Enabled = b }, n.Enabled)
+			s.toggleRow(c, i18n.T("gotta.settings.notify_approval"), &v, func(vv *settings.Values, b bool) { vv.Notifications.OnApproval = b }, n.OnApproval)
+			s.toggleRow(c, i18n.T("gotta.settings.notify_done"), &v, func(vv *settings.Values, b bool) { vv.Notifications.OnTurnDone = b }, n.OnTurnDone)
+			s.toggleRow(c, i18n.T("gotta.settings.notify_error"), &v, func(vv *settings.Values, b bool) { vv.Notifications.OnError = b }, n.OnError)
+			s.toggleRow(c, i18n.T("gotta.settings.notify_sound"), &v, func(vv *settings.Values, b bool) { vv.Notifications.Sound = b }, n.Sound)
+		},
+	}}
 }
 
 // editorWidgets is the Editor page (Warp's code.editor.* settings that
@@ -235,14 +296,13 @@ func (s *SettingsPane) editorWidgets(v settings.Values) []widget {
 					fam = followLabel
 				}
 				opts := append([]string{followLabel}, fonts.Choices()...)
-				ui.Combobox(c, &fam, opts).Width(300)
-				next := fam
-				if next == followLabel {
-					next = ""
-				}
-				if next != v.EditorFontName {
+				ui.Combobox(c, &fam, opts).Width(300).OnChange(func() {
+					next := fam
+					if next == followLabel {
+						next = ""
+					}
 					settings.Current().Set(func(vv *settings.Values) { vv.EditorFontName = next })
-				}
+				})
 			})
 			ui.Row(c).Gap(10).Padding(4, 0).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, i18n.T("gotta.editor.font_size")).FontSize(fonts.Scale(fonts.SizeBody)).TextColor(t.TextMuted)
@@ -285,6 +345,8 @@ func (s *SettingsPane) widgets(pg string, v settings.Values) []widget {
 		return s.appearanceWidgets(v)
 	case "Features":
 		return s.featuresWidgets(v)
+	case "Notifications":
+		return s.notificationsWidgets(v)
 	case "Keyboard shortcuts":
 		return []widget{s.keysWidget(v)}
 	case "Editor":
@@ -297,7 +359,7 @@ func (s *SettingsPane) widgets(pg string, v settings.Values) []widget {
 
 func (s *SettingsPane) renderPage(c *ui.Context, t *ui.Theme, v settings.Values) {
 	if s.Page != "Keyboard shortcuts" {
-		s.capturing, s.conflict = "", "" // leaving the page drops a capture
+		s.capturing, s.conflict, s.wantCaptureFocus = "", "", false // leaving the page drops a capture
 	}
 	ui.Text(c, pageLabel(s.Page)).FontSize(fonts.Scale(fonts.SizeTitle)).Bold().Padding(0, 0, 14, 0)
 	any := false
@@ -355,74 +417,90 @@ func (s *SettingsPane) appearanceWidgets(v settings.Values) []widget {
 	}
 }
 
-// themesSection renders the current-theme card, the picker grid and the
-// OS-sync pickers.
+// themesSection renders all built-in themes in a responsive equal-width grid
+// (no Spacer crushing trailing cards into slivers) and the OS-sync pickers.
 func (s *SettingsPane) themesSection(c *ui.Context) {
 	t := c.Theme()
 	v := settings.Current().Values()
 	wt := theme.Find(s.W.CurrentTheme().Name)
-	all := theme.All()
-	// Picker grid: preview cards with bg (solid or gradient), accent swatch
-	// and sample text, as Warp's theme cards.
-	const cols = 4
-	for row := 0; row*cols < len(all); row++ {
-		ui.Row(c).Gap(10).Padding(4, 0).Children(func() {
-			for i := 0; i < cols; i++ {
-				idx := row*cols + i
-				if idx >= len(all) {
-					ui.Spacer(c).Width(136)
-					continue
-				}
-				w := all[idx]
-				w2 := w
-				card := ui.Column(c).Width(136).Height(92).Radius(6).Clip().Border(1, t.Border)
-				if w.Name == func() string {
-					if wt != nil {
-						return wt.Name
-					}
-					return ""
-				}() {
-					card = card.BorderColor(t.Accent).BorderWidth(2)
-				}
-				card.Children(func() {
-					// preview: bg fill, accent swatch, sample "Aa"
-					pv := ui.Box(c).Height(60).FillWidth()
-					if w.Background.IsGradient {
-						pv = pv.LinearGradient(w.Background.Gradient())
-					} else {
-						pv = pv.Background(w.Background.From)
-					}
-					pv.Children(func() {
-						// Thumbnails, not the full backdrops: decoding
-						// fifteen 1080p JPEGs here cost the first frame
-						// half a second. A nil preview means "still
-						// building" — repaint until it lands.
-						if img, settled := theme.Preview(w.Image); img != nil {
-							ui.Image(c, img).Fill().Fit(ui.Cover).Opacity(float32(w.ImageOpacity) / 100)
-						} else if !settled {
-							c.After(80 * time.Millisecond)
-						}
-						ui.Box(c).Absolute().Right(6).Top(6).Size(12, 12).Radius(3).Background(w.Accent.From)
-						ui.Text(c, "Aa").Absolute().Left(8).Top(28).TextColor(w.Foreground).FontSize(fonts.Scale(fonts.SizeSubtitle))
-					})
-					ui.Box(c).Grow(1).FillWidth().AlignItems(ui.Center).Justify(ui.Center).Children(func() {
-						ui.Text(c, w.Name).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine().MaxWidth(124)
-					})
-				})
-				card.Cursor(ui.CursorPointer).HandleInput(func(ev ui.InputEvent) bool {
-					if ev.Kind == ui.InputPointerDown {
-						settings.Current().Set(func(v *settings.Values) {
-							v.Theme = w2.Name
-							v.SyncWithOS = false
-						})
-						return true
-					}
-					return false
-				})
-			}
-		})
+	activeName := ""
+	if wt != nil {
+		activeName = wt.Name
 	}
-	ui.Row(c).Gap(8).Padding(10, 0, 2, 0).AlignItems(ui.Center).Children(func() {
+	all := theme.All()
+
+	const gap = float32(10)
+	const cardMinW = float32(126)
+	grid := ui.Column(c).FillWidth().Gap(gap).Bind(&s.themesHnd)
+	avail := s.themesHnd.Bounds(c).W
+	cols := 4
+	if avail > 0 {
+		cols = int((avail + gap) / (cardMinW + gap))
+		if cols < 2 {
+			cols = 2
+		}
+		if cols > 5 {
+			cols = 5
+		}
+	}
+
+	grid.Children(func() {
+		for row := 0; row*cols < len(all); row++ {
+			ui.Row(c).FillWidth().Gap(gap).Children(func() {
+				for i := 0; i < cols; i++ {
+					idx := row*cols + i
+					if idx >= len(all) {
+						// Plain Grow(1) Box (NOT ui.Spacer) keeps columns equal width without crushing real cards.
+						ui.Box(c).Grow(1).Shrink(1).MinWidth(0).Height(92)
+						continue
+					}
+					w := all[idx]
+					w2 := w
+					card := ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Height(92).Radius(6).Clip().Border(1, t.Border)
+					if w.Name == activeName {
+						card = card.BorderColor(t.Accent).BorderWidth(2)
+					}
+					card.Children(func() {
+						// preview: bg fill, accent swatch, sample "Aa"
+						pv := ui.Box(c).Height(60).FillWidth()
+						if w.Background.IsGradient {
+							pv = pv.LinearGradient(w.Background.Gradient())
+						} else {
+							pv = pv.Background(w.Background.From)
+						}
+						pv.Children(func() {
+							// Thumbnails, not the full backdrops: decoding
+							// fifteen 1080p JPEGs here cost the first frame
+							// half a second. A nil preview means "still
+							// building" — repaint until it lands.
+							if img, settled := theme.Preview(w.Image); img != nil {
+								ui.Image(c, img).Fill().Fit(ui.Cover).Opacity(float32(w.ImageOpacity) / 100)
+							} else if !settled {
+								c.After(80 * time.Millisecond)
+							}
+							ui.Box(c).Absolute().Right(6).Top(6).Size(12, 12).Radius(3).Background(w.Accent.From)
+							ui.Text(c, "Aa").Absolute().Left(8).Top(28).TextColor(w.Foreground).FontSize(fonts.Scale(fonts.SizeSubtitle))
+						})
+						ui.Box(c).Grow(1).FillWidth().AlignItems(ui.Center).Justify(ui.Center).Padding(0, 4).Children(func() {
+							ui.Text(c, w.Name).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine().Ellipsis("…")
+						})
+					})
+					card.Cursor(ui.CursorPointer).HandleInput(func(ev ui.InputEvent) bool {
+						if ev.Kind == ui.InputPointerDown {
+							settings.Current().Set(func(v *settings.Values) {
+								v.Theme = w2.Name
+								v.SyncWithOS = false
+							})
+							return true
+						}
+						return false
+					})
+				}
+			})
+		}
+	})
+
+	ui.Row(c).Gap(8).Padding(12, 0, 2, 0).AlignItems(ui.Center).Children(func() {
 		b := v.SyncWithOS
 		ui.Checkbox(c, &b, i18n.T("settings.appearance.theme.sync_with_os")).OnChange(func() {
 			settings.Current().Set(func(vv *settings.Values) { vv.SyncWithOS = b })
@@ -431,16 +509,14 @@ func (s *SettingsPane) themesSection(c *ui.Context) {
 	ui.Row(c).Gap(8).Padding(2, 0).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, i18n.T("gotta.theme.light")+":").FontSize(fonts.Scale(fonts.SizeItem)).TextColor(t.TextMuted)
 		sel := v.SelectedLightTheme
-		ui.Select(c, &sel, themeNames(true))
-		if sel != v.SelectedLightTheme {
+		ui.Select(c, &sel, themeNames(true)).OnChange(func() {
 			settings.Current().Set(func(v *settings.Values) { v.SelectedLightTheme = sel })
-		}
+		})
 		ui.Text(c, i18n.T("gotta.theme.dark")+":").FontSize(fonts.Scale(fonts.SizeItem)).TextColor(t.TextMuted)
 		sel2 := v.SelectedDarkTheme
-		ui.Select(c, &sel2, themeNames(false))
-		if sel2 != v.SelectedDarkTheme {
+		ui.Select(c, &sel2, themeNames(false)).OnChange(func() {
 			settings.Current().Set(func(v *settings.Values) { v.SelectedDarkTheme = sel2 })
-		}
+		})
 	})
 }
 
@@ -455,39 +531,40 @@ func themeNames(light bool) []string {
 }
 
 // panesSection draws the pane look: dimming, and the split divider's
-// color and width. The color is a hex string — empty follows the theme's
-// border — and a half-typed one stays in the field without being stored.
+// color and width.
 func (s *SettingsPane) panesSection(c *ui.Context) {
 	t := c.Theme()
 	v := settings.Current().Values()
 	s.toggleRow(c, i18n.T("settings.appearance.panes.dim_inactive"), &v,
 		func(vv *settings.Values, b bool) { vv.DimInactivePanes = b }, v.DimInactivePanes)
-	// The swatch shows the line the split draws: the theme's default when
-	// the setting is empty. While the picker is open it belongs to the
-	// picker; closing it resyncs to what the setting now says.
+	displayColor := s.divColor
 	if !s.divOpen {
 		if s.W != nil {
-			s.divColor = s.W.CurrentTheme().DividerColor
+			displayColor = s.W.CurrentTheme().DividerColor
 		} else {
-			s.divColor = t.Border
+			displayColor = t.Border
 		}
 	}
 	ui.Row(c).Gap(10).Padding(4, 0).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, i18n.T("settings.appearance.panes.divider_color")).FontSize(fonts.Scale(fonts.SizeBody))
 		sw := ui.Box(c).Width(22).Height(22).Radius(5).Border(1, t.Border).
-			Background(s.divColor).Cursor(ui.CursorPointer).
+			Background(displayColor).Cursor(ui.CursorPointer).
 			Tooltip(i18n.T("settings.appearance.panes.divider_color_hint"))
-		sw.OnClick(func() { s.divOpen = !s.divOpen })
-		ui.Popover(c, sw, &s.divOpen, func() {
-			before := s.divColor
-			ui.ColorPicker(c, &s.divColor)
-			if s.divColor != before {
-				settings.Current().Set(func(vv *settings.Values) {
-					vv.PaneDividerColor = theme.HexOf(s.divColor)
-				})
+		sw.OnClick(func() {
+			if !s.divOpen {
+				s.divColor = displayColor
 			}
+			s.divOpen = !s.divOpen
 		})
-		ui.Text(c, theme.HexOf(s.divColor)).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(t.TextMuted)
+		ui.Popover(c, sw, &s.divOpen, func() {
+			ui.ColorPicker(c, &s.divColor).OnChange(func() {
+				chosen := s.divColor
+				settings.Current().Set(func(vv *settings.Values) {
+					vv.PaneDividerColor = theme.HexOf(chosen)
+				})
+			})
+		})
+		ui.Text(c, theme.HexOf(displayColor)).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(t.TextMuted)
 		if v.PaneDividerColor != "" {
 			if ui.Button(c, i18n.T("settings.appearance.panes.divider_follow_theme")).Clicked() {
 				settings.Current().Set(func(vv *settings.Values) { vv.PaneDividerColor = "" })
@@ -508,7 +585,7 @@ func (s *SettingsPane) ensureFontsListed() {
 		// it lands so the picker fills without a restart.
 		go func() {
 			<-fonts.Listed()
-			if s.W.invalidate != nil {
+			if s.W != nil && s.W.invalidate != nil {
 				s.W.invalidate()
 			}
 		}()
@@ -524,10 +601,10 @@ func (s *SettingsPane) textSection(c *ui.Context) {
 	ui.Row(c).Gap(10).Padding(4, 0).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, i18n.T("settings.appearance.text.terminal_font")).FontSize(fonts.Scale(fonts.SizeBody))
 		fam := fontChoice(v.FontName)
-		ui.Combobox(c, &fam, fonts.Choices()).Width(300)
-		if fam != fonts.MonoFamily(v.FontName) {
-			settings.Current().Set(func(v *settings.Values) { v.FontName = fam })
-		}
+		ui.Combobox(c, &fam, fonts.Choices()).Width(300).OnChange(func() {
+			next := fam
+			settings.Current().Set(func(v *settings.Values) { v.FontName = next })
+		})
 	})
 	ui.Row(c).Gap(10).Padding(4, 0).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, i18n.T("settings.appearance.text.font_size")).FontSize(fonts.Scale(fonts.SizeBody)).TextColor(t.TextMuted)
@@ -548,14 +625,13 @@ func (s *SettingsPane) textSection(c *ui.Context) {
 		if uiFam == "" {
 			uiFam = sysLabel
 		}
-		ui.Combobox(c, &uiFam, fonts.UIChoices(sysLabel)).Width(300)
-		next := uiFam
-		if next == sysLabel {
-			next = ""
-		}
-		if next != v.UIFontName {
+		ui.Combobox(c, &uiFam, fonts.UIChoices(sysLabel)).Width(300).OnChange(func() {
+			next := uiFam
+			if next == sysLabel {
+				next = ""
+			}
 			settings.Current().Set(func(vv *settings.Values) { vv.UIFontName = next })
-		}
+		})
 	})
 	// The UI's own text has one scale, separate from the terminal font:
 	// bigger labels, menus and dialogs without bigger shell glyphs.
@@ -619,10 +695,17 @@ func (s *SettingsPane) windowSection(c *ui.Context) {
 
 func (s *SettingsPane) featuresWidgets(v settings.Values) []widget {
 	return []widget{
-		{terms: "features general session startup restore warn quit update 自动检查更新", header: i18n.T("settings.features.category.general"), render: func(c *ui.Context) {
+		{terms: "features general session startup restore warn quit update channel beta stable 自动检查更新 测试版 渠道", header: i18n.T("settings.features.category.general"), render: func(c *ui.Context) {
 			s.toggleRow(c, i18n.T("settings.features.session.restore"), &v, func(vv *settings.Values, b bool) { vv.RestoreSession = b }, v.RestoreSession)
 			s.toggleRow(c, i18n.T("settings.features.quit_warning"), &v, func(vv *settings.Values, b bool) { vv.ConfirmQuit = b }, v.ConfirmQuit)
 			s.toggleRow(c, i18n.T("gotta.update.auto_check"), &v, func(vv *settings.Values, b bool) { vv.AutoCheckUpdates = b }, v.AutoCheckUpdates)
+			activeCh := updater.EffectiveChannel(v.UpdateChannel, config.CurrentVersion())
+			ui.Row(c).Gap(10).Padding(4, 0).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, i18n.T("gotta.update.channel")).FontSize(fonts.Scale(fonts.SizeBody))
+				updateChannelSegment(c, "feat-upd-ch", activeCh, func(ch updater.Channel) {
+					setUpdateChannel(ch, false)
+				})
+			})
 		}},
 		{terms: "features session confirm close running command", header: i18n.T("settings.features.category.session"), render: func(c *ui.Context) {
 			s.toggleRow(c, i18n.T("gotta.features.confirm_close_running"), &v, func(vv *settings.Values, b bool) { vv.ConfirmCloseSession = b }, v.ConfirmCloseSession)
@@ -641,13 +724,32 @@ func (s *SettingsPane) featuresWidgets(v settings.Values) []widget {
 
 func (s *SettingsPane) daemonAndSkillsWidget(v settings.Values) widget {
 	return widget{
-		terms:  "daemon persistent background osc 7577 resume remote ssh cli agent skill setup claude codex gemini opencode pi 持久化 守护 技能",
+		terms:  "daemon persistent background osc 7577 resume remote ssh cli agent skill setup claude codex gemini opencode pi mcp swarm gotta-hub gotta-ui agui widget card state ui_ask_form token cache 持久化 守护 技能 集群 交互卡片 共享状态",
 		header: i18n.T("gotta.features.category.daemon"),
 		render: func(c *ui.Context) {
 			t := c.Theme()
 			s.toggleRow(c, i18n.T("gotta.features.daemon_enabled"), &v, func(vv *settings.Values, b bool) { vv.DaemonEnabled = b }, v.DaemonEnabled)
 			s.toggleRow(c, i18n.T("gotta.features.daemon_auto_resume"), &v, func(vv *settings.Values, b bool) { vv.DaemonAutoResume = b }, v.DaemonAutoResume)
 			s.toggleRow(c, i18n.T("gotta.features.daemon_remote_deploy"), &v, func(vv *settings.Values, b bool) { vv.RemoteDaemonAutoDeploy = b }, v.RemoteDaemonAutoDeploy)
+
+			ui.Row(c).Gap(10).Padding(4, 0).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, i18n.T("gotta.features.agent_working_send")).FontSize(fonts.Scale(fonts.SizeBody))
+				qLbl := i18n.T("gotta.features.agent_working_queue")
+				sLbl := i18n.T("gotta.features.agent_working_steer")
+				cur := qLbl
+				if strings.EqualFold(v.AgentWorkingSendMode, "steer") {
+					cur = sLbl
+				}
+				ui.Select(c, &cur, []string{qLbl, sLbl}).OnChange(func() {
+					mode := "queue"
+					if cur == sLbl {
+						mode = "steer"
+					}
+					settings.Current().Set(func(vv *settings.Values) { vv.AgentWorkingSendMode = mode })
+				})
+			})
+			s.toggleRow(c, i18n.T("gotta.features.agent_expose_swarm_mcp"), &v, func(vv *settings.Values, b bool) { vv.AgentExposeSwarmMCP = b }, v.AgentExposeSwarmMCP)
+			s.toggleRow(c, i18n.T("gotta.features.agent_expose_ui_mcp"), &v, func(vv *settings.Values, b bool) { vv.AgentExposeUIMCP = b }, v.AgentExposeUIMCP)
 
 			localUp, bgCount, remoteHosts, resumeCount := s.W.daemonStats()
 			statLine := i18n.T("gotta.daemon.status_offline")
@@ -693,13 +795,18 @@ func (s *SettingsPane) toggleRow(c *ui.Context, label string, _ *settings.Values
 
 // --- Keyboard shortcuts page -------------------------------------------------
 
-// keysQuery filters the rows of the keyboard page (the settings search
-// filters which widgets show; this box filters binding rows inside the
-// page, as Warp's keyboard-shortcuts page does).
-var keysQuery string
+// Scene-hook handoff only (for main_scenes.go's keys-search action); each
+// SettingsPane holds its own independent keysQuery field.
+var (
+	sceneKeysQueryVal string
+	sceneKeysQueryGen uint64
+)
 
-// SetKeysQuery sets the keys-page row filter (scene hook).
-func SetKeysQuery(q string) { keysQuery = q }
+// SetKeysQuery sets the keys-page row filter from the scene hook.
+func SetKeysQuery(q string) {
+	sceneKeysQueryVal = q
+	sceneKeysQueryGen++
+}
 
 func (s *SettingsPane) keysWidget(v settings.Values) widget {
 	return widget{
@@ -709,9 +816,10 @@ func (s *SettingsPane) keysWidget(v settings.Values) widget {
 			t := c.Theme()
 			ui.Row(c).Gap(8).Padding(0, 0, 6, 0).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, i18n.T("settings.keybindings.search_placeholder")).FontSize(fonts.Scale(fonts.SizeBody))
-				ui.TextInput(c, &keysQuery)
+				ui.TextInput(c, &s.keysQuery).Grow(1).MaxWidth(320).
+					Radius(6).Background(theme.InputBg(t)).Border(1, theme.CardBorder(t))
 			})
-			q := strings.ToLower(keysQuery)
+			q := strings.ToLower(s.keysQuery)
 			vv := settings.Current().Values()
 			// The list sections by surface — an editor key, a terminal
 			// key and a tab key read differently, and the section header
@@ -740,10 +848,6 @@ func (s *SettingsPane) keysWidget(v settings.Values) widget {
 			if s.conflict != "" {
 				ui.Text(c, s.conflict).TextColor(t.Danger).FontSize(fonts.Scale(fonts.SizeItem)).Padding(6, 0)
 			}
-			// capture the next keypress for the editing action
-			if s.capturing != "" {
-				s.captureKeys(c)
-			}
 		},
 	}
 }
@@ -764,7 +868,9 @@ func (s *SettingsPane) keysRow(c *ui.Context, t *ui.Theme, vv settings.Values, b
 		})
 		row.Cursor(ui.CursorPointer).HandleInput(func(ev ui.InputEvent) bool {
 			if ev.Kind == ui.InputPointerDown {
-				s.capturing, s.conflict = b.Action, ""
+				s.capturing = b.Action
+				s.wantCaptureFocus = true
+				s.conflict = ""
 				return true
 			}
 			return false
@@ -775,7 +881,11 @@ func (s *SettingsPane) keysRow(c *ui.Context, t *ui.Theme, vv settings.Values, b
 			})
 			r2.Cursor(ui.CursorPointer).HandleInput(func(ev ui.InputEvent) bool {
 				if ev.Kind == ui.InputPointerDown {
-					settings.Current().Set(func(v *settings.Values) { delete(v.KeyOverrides, b.Action) })
+					settings.Current().Set(func(v *settings.Values) {
+						if v.KeyOverrides != nil {
+							delete(v.KeyOverrides, b.Action)
+						}
+					})
 					return true
 				}
 				return false
@@ -784,38 +894,67 @@ func (s *SettingsPane) keysRow(c *ui.Context, t *ui.Theme, vv settings.Values, b
 	})
 }
 
-// captureKeys binds the next chord pressed to the action being edited:
-// a layer over the page holds the keyboard while it shows. Key events
-// only reach the focused element, so the layer takes the focus — an
-// element that never did received nothing.
-func (s *SettingsPane) captureKeys(c *ui.Context) {
-	ui.Box(c).Fill().Focusable().Focus().HandleInput(func(ev ui.InputEvent) bool {
-		if ev.Kind != ui.InputKeyDown {
-			return false
+// captureKeysOverlay binds the next chord pressed to the action being edited
+// inside a centered window-level Overlay (taking one-shot focus).
+func (s *SettingsPane) captureKeysOverlay(c *ui.Context, t *ui.Theme) {
+	actionLabel := s.capturing
+	for _, b := range keymap.Defaults {
+		if b.Action == s.capturing {
+			actionLabel = b.Label()
+			break
 		}
-		if ev.Key == ui.KeyEscape && ev.Mods == 0 {
-			s.capturing, s.conflict = "", ""
-			return true
+	}
+	ui.Overlay(c, func() {
+		layer := ui.Box(c).Fill().Background(ui.RGBA(0, 0, 0, 0.45)).
+			Justify(ui.Center).AlignItems(ui.Center).Focusable().
+			OnClick(func() {
+				s.capturing, s.conflict, s.wantCaptureFocus = "", "", false
+			}).
+			HandleInput(func(ev ui.InputEvent) bool {
+				if ev.Kind != ui.InputKeyDown {
+					return false
+				}
+				if ev.Key == ui.KeyEscape && ev.Mods == 0 {
+					s.capturing, s.conflict, s.wantCaptureFocus = "", "", false
+					return true
+				}
+				chord := chordOf(ev)
+				if chord == "" {
+					return true
+				}
+				action := s.capturing
+				s.capturing = ""
+				s.wantCaptureFocus = false
+				s.conflict = ""
+				for _, b := range keymap.Defaults {
+					if b.Action != action && strings.EqualFold(chord, effectiveChord(b.Action)) {
+						s.conflict = i18n.T("gotta.keybindings.conflict", chord, b.Label())
+						break
+					}
+				}
+				settings.Current().Set(func(v *settings.Values) {
+					if v.KeyOverrides == nil {
+						v.KeyOverrides = make(map[string]string)
+					}
+					v.KeyOverrides[action] = chord
+				})
+				return true
+			})
+		if s.wantCaptureFocus {
+			layer.Focus()
+			s.wantCaptureFocus = false
 		}
-		chord := chordOf(ev)
-		if chord == "" {
-			return true
-		}
-		action := s.capturing
-		s.capturing = ""
-		s.conflict = ""
-		// Conflict warning, as Warp's editor shows: the chord already
-		// bound elsewhere still saves but warns.
-		for _, b := range keymap.Defaults {
-			if b.Action != action && strings.EqualFold(chord, effectiveChord(b.Action)) {
-				s.conflict = i18n.T("gotta.keybindings.conflict", chord, b.Label())
-				break
-			}
-		}
-		settings.Current().Set(func(v *settings.Values) {
-			v.KeyOverrides[action] = chord
+		layer.Children(func() {
+			card := ui.Column(c).MinWidth(320).MaxWidth(440).Padding(22, 26).Gap(10).Radius(12).
+				Background(theme.ComposerBg(t)).Border(1, t.Accent).AlignItems(ui.Center)
+			card.OnClick(func() {}).Children(func() {
+				ui.Text(c, actionLabel).FontSize(fonts.Scale(fonts.SizeSubtitle)).
+					FontWeight(600).TextColor(t.Text).SingleLine()
+				ui.Text(c, i18n.T("settings.features.keys.press_shortcut")).
+					FontSize(fonts.Scale(fonts.SizeItem)).TextColor(t.Accent).SingleLine()
+				ui.Text(c, "Esc").FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(t.TextMuted).SingleLine()
+			})
 		})
-		return true
 	})
 }
 
@@ -879,31 +1018,56 @@ func keyName(k ui.Key) string {
 
 func (s *SettingsPane) aboutWidget(v settings.Values) widget {
 	return widget{
-		terms:  "about version credits licenses gotta updates 检查更新 自动更新",
+		terms:  "about version credits licenses gotta updates channel beta stable mirror 检查更新 自动更新 测试版 渠道 镜像",
 		header: "",
 		render: func(c *ui.Context) {
 			t := c.Theme()
+			curVer := config.CurrentVersion()
 			ui.Text(c, "Gotta").FontSize(fonts.Scale(fonts.SizeDisplay)).Bold().Padding(0, 0, 4, 0)
-			ui.Text(c, "Version "+config.CurrentVersion()).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(t.TextMuted).Padding(0, 0, 12, 0)
+			ui.Row(c).AlignItems(ui.Center).Gap(8).Padding(0, 0, 12, 0).Children(func() {
+				ui.Text(c, "Version "+curVer).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(t.TextMuted)
+				if updater.IsPrerelease(curVer) {
+					updateBetaPill(c, "about-ver-beta")
+				}
+			})
 
 			ui.Text(c, i18n.T("gotta.update.section")).FontSize(fonts.Scale(fonts.SizeSubtitle)).Bold().Padding(2, 0, 4, 0)
 			s.toggleRow(c, i18n.T("gotta.update.auto_check"), &v, func(vv *settings.Values, b bool) { vv.AutoCheckUpdates = b }, v.AutoCheckUpdates)
+
+			activeCh := updater.EffectiveChannel(v.UpdateChannel, curVer)
+			ui.Row(c).Gap(10).Padding(4, 0, 2, 0).AlignItems(ui.Center).Children(func() {
+				ui.Text(c, i18n.T("gotta.update.channel")).FontSize(fonts.Scale(fonts.SizeBody))
+				updateChannelSegment(c, "about-upd-ch", activeCh, func(ch updater.Channel) {
+					setUpdateChannel(ch, true)
+				})
+			})
+			hintKey := "gotta.update.channel_stable_hint"
+			if activeCh == updater.ChannelBeta {
+				hintKey = "gotta.update.channel_beta_hint"
+			}
+			ui.Text(c, i18n.T(hintKey)).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(t.TextMuted).Padding(0, 0, 6, 0).Wrap()
+
+			ui.Column(c).Gap(3).Padding(2, 0, 8, 0).FillWidth().MaxWidth(480).Children(func() {
+				ui.Text(c, i18n.T("gotta.update.mirror_label")).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(t.TextMuted)
+				ti := ui.TextInput(c.Key("about-upd-mirror"), &s.mirrorBuf).
+					Placeholder(i18n.T("gotta.update.mirror_placeholder")).
+					FillWidth()
+				ti.OnChange(func() {
+					val := strings.TrimSpace(s.mirrorBuf)
+					settings.Current().Set(func(vv *settings.Values) { vv.UpdateMirror = val })
+					updater.Default().NotifyConfigChanged()
+				})
+				ui.Text(c, i18n.T("gotta.update.mirror_hint")).FontSize(fonts.Scale(fonts.SizeCaption)-1).TextColor(t.TextMuted).Wrap()
+			})
+
 			snap := updater.Default().Snapshot()
-			inProgressOrAvail := s.W != nil && s.W.updateBadgeShown(snap)
-			ui.Row(c).Gap(10).Padding(4, 0, 12, 0).AlignItems(ui.Center).Children(func() {
-				btnLabel := i18n.T("gotta.update.check")
-				if inProgressOrAvail {
-					btnLabel = i18n.T("gotta.update.view_update")
-				}
-				if ui.Button(c, btnLabel).Clicked() && s.W != nil {
-					if inProgressOrAvail {
-						s.W.OpenUpdateDialog()
-					} else {
-						s.W.CheckForUpdates()
-					}
-				}
-				if msg := aboutUpdateStatus(snap); msg != "" {
-					ui.Text(c, msg).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(t.TextMuted)
+			ui.Column(c.Key("about-upd-card")).FillWidth().MaxWidth(560).
+				Background(t.Background).Border(1, t.Border).Radius(8).Padding(12, 14).Margin(2, 0, 12, 0).Children(func() {
+				if s.W != nil {
+					s.W.renderUpdateStatusAndActions(c, snap, curVer, activeCh, false)
+				} else {
+					var tmp Workspace
+					tmp.renderUpdateStatusAndActions(c, snap, curVer, activeCh, false)
 				}
 			})
 
@@ -939,6 +1103,10 @@ func aboutUpdateStatus(snap updater.Snapshot) string {
 		}
 	case updater.StatusVerifying:
 		return i18n.T("gotta.update.verifying")
+	case updater.StatusReady:
+		if snap.Release != nil {
+			return i18n.T("gotta.update.ready_title", snap.Release.Version)
+		}
 	case updater.StatusApplying:
 		return i18n.T("gotta.update.applying")
 	case updater.StatusUpToDate:

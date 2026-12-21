@@ -33,6 +33,11 @@ type Capabilities struct {
 	ListSessions        bool            `json:"list_sessions,omitempty"`
 	Resume              bool            `json:"resume,omitempty"`
 	ModelsTrackThinking bool            `json:"models_track_thinking,omitempty"`
+	Steer               bool            `json:"steer,omitempty"`
+	SharedState         bool            `json:"shared_state,omitempty"`
+	GenerativeUI        bool            `json:"generative_ui,omitempty"`
+	FrontendTools       bool            `json:"frontend_tools,omitempty"`
+	Subagents           bool            `json:"subagents,omitempty"`
 }
 
 func (c Capabilities) isZero() bool {

@@ -3,7 +3,10 @@ package workspace
 import (
 	"testing"
 
+	"github.com/egoist/mygo/ui"
+
 	"gotta/internal/gitcmd"
+	"gotta/internal/theme"
 )
 
 func cm(sha string, parents ...string) gitcmd.Commit {
@@ -94,4 +97,15 @@ func TestGraphLaneShift(t *testing.T) {
 	if rows[4].node != 0 || !rows[4].nodeAbove {
 		t.Fatalf("P's row %+v", rows[4])
 	}
+}
+
+func TestGraphStripClampsOutOfRangeNode(t *testing.T) {
+	tt := ui.NewTester(func(c *ui.Context) {
+		ui.Row(c).Height(laneH).Children(func() {
+			graphStrip(c, theme.Dark.UI(), graphRow{n: 2, node: 5, nodeAbove: true, to: []int{0}})
+			graphStrip(c, theme.Light.UI(), graphRow{n: 1, node: -1, to: []int{0}})
+			graphStrip(c, theme.Light.UI(), graphRow{n: 2, node: 2, nodeAbove: true})
+		})
+	}, 200, 80)
+	tt.Frame()
 }

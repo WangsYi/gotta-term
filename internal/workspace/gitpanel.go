@@ -66,21 +66,24 @@ type gitPanel struct {
 	svc      ui.Services
 
 	// View state.
-	tab       int // 0 changes, 1 history
-	msg       string
-	busy      int // mutation ops in flight
+	tab         int // 0 changes, 1 history
+	msg         string
+	msgHandle   ui.Handle
+	busy        int // mutation ops in flight
 	out       string
 	outErr    bool
 	sel       string // selected change row's path
 	expanded  map[string][]gitcmd.CommitFile // sha → files (nil = loading)
 	checked   map[string]bool              // marked files for commit-checked
-	pinned    bool // manual tracking: stay on the bound repo
+	pinned      bool // manual tracking: stay on the bound repo
+	manualPick  bool // true when the user explicitly chose a folder via pickChoose
 	todo      []gitcmd.TodoItem
 	todoErr   string
 	todoOpen  bool // the interactive-rebase editor is showing
 	todoN     int  // how many commits the todo covers
-	collapsed map[string]bool               // change-group collapse
-	pending   map[string]bool               // per-op spinners
+	collapsed   map[string]bool // change-group collapse
+	pending     map[string]bool // per-op spinners
+	changedOnly bool            // hide untracked group to focus on tracked diffs
 }
 
 // gitClient builds the runner for a resolved target; gitClientFor is
@@ -184,28 +187,49 @@ func (t *gitTarget) fsOf(root string) (vfs.FS, string) {
 // means "keep the current binding" — settings and other non-file
 // leaves don't yank the panel back to local, like the explorer's rule.
 func (w *Workspace) gitTarget() *gitTarget {
+	t := w.ActiveTab()
+	var n *PaneNode
+	if t != nil {
+		n = t.Focused
+	}
 	if tp := w.focusedTerm(); tp != nil {
-		s := tp.Sess
-		if ih := s.InlineSSH(); ih != nil {
-			var cur *vfs.SSHFS
-			if s.SSHFS != nil && s.SSHFS.Host == ih.Host {
-				cur = s.SSHFS
+		if s := tp.Sess; s != nil {
+			if ih := s.InlineSSH(); ih != nil {
+				var cur *vfs.SSHFS
+				if s.SSHFS != nil && s.SSHFS.Host == ih.Host {
+					cur = s.SSHFS
+				}
+				return &gitTarget{kind: "ssh", host: ih.Host, args: ih.Args, sh: w.sshFSFor(ih.Host, ih.Args, cur), dir: sshCWD(s)}
 			}
-			return &gitTarget{kind: "ssh", host: ih.Host, args: ih.Args, sh: w.sshFSFor(ih.Host, ih.Args, cur), dir: sshCWD(s)}
-		}
-		if s.SSHHost != "" {
-			return &gitTarget{kind: "ssh", host: s.SSHHost, args: s.SSHArgs, sh: w.sshFSFor(s.SSHHost, s.SSHArgs, s.SSHFS), dir: sshCWD(s)}
-		}
-		if d, ok := strings.CutPrefix(s.ShellID(), "wsl:"); ok {
-			if drv, rest, ok := mntDrive(s.CWD()); ok {
-				return &gitTarget{kind: "local", dir: drv + `:\` + rest}
+			if s.SSHHost != "" {
+				return &gitTarget{kind: "ssh", host: s.SSHHost, args: s.SSHArgs, sh: w.sshFSFor(s.SSHHost, s.SSHArgs, s.SSHFS), dir: sshCWD(s)}
 			}
-			return &gitTarget{kind: "wsl", distro: d, dir: s.CWD()}
+			if d, ok := strings.CutPrefix(s.ShellID(), "wsl:"); ok {
+				cwd := s.CWD()
+				if cwd == "" && n != nil {
+					cwd = n.DaemonCwd
+				}
+				if drv, rest, ok := mntDrive(cwd); ok {
+					return &gitTarget{kind: "local", dir: drv + `:\` + rest}
+				}
+				return &gitTarget{kind: "wsl", distro: d, dir: cwd}
+			}
+		}
+		// Daemon-backed terminals keep the launch environment on the node
+		// when the session itself doesn't expose it.
+		if n != nil {
+			targetID := n.TargetID
+			if targetID == "" && n.DaemonHost != "" && n.DaemonHost != "local" {
+				targetID = "ssh:" + n.DaemonHost
+			}
+			if targetID != "" && targetID != "local" {
+				return w.gitTargetForEnv(targetID, w.focusedCWD())
+			}
 		}
 		return &gitTarget{kind: "local", dir: w.focusedCWD()}
 	}
 	if ep := w.focusedEditor(); ep != nil {
-		if f := ep.Active(); f != nil {
+		if f := ep.Active(); f != nil && f.Path != "" {
 			fs := f.FS
 			if fs == nil {
 				fs = vfs.Local
@@ -222,11 +246,64 @@ func (w *Workspace) gitTarget() *gitTarget {
 		}
 		return nil
 	}
-	t := w.ActiveTab()
-	if t == nil || t.Focused == nil || t.Focused.Leaf == nil {
+	if t == nil || n == nil || n.Leaf == nil {
 		return &gitTarget{kind: "local", dir: w.focusedCWD()}
 	}
+	switch p := n.Leaf.(type) {
+	case *AgentSessionPane:
+		targetID := p.TargetID
+		if targetID == "" && p.Sess != nil {
+			targetID = p.Sess.Snapshot().TargetID
+		}
+		if targetID == "" {
+			targetID = n.TargetID
+		}
+		dir := p.CWD()
+		if dir == "" {
+			dir = n.DaemonCwd
+		}
+		return w.gitTargetForEnv(targetID, dir)
+	case *NewSessionPane:
+		targetID := p.TargetID
+		if targetID == "" {
+			targetID = n.TargetID
+		}
+		return w.gitTargetForEnv(targetID, p.CWD())
+	case *SwarmPane:
+		if mgr := w.swarmMgr; mgr != nil {
+			if cur := p.currentSwarm(mgr.ListSnapshots()); cur != nil && cur.RepoDir != "" {
+				return w.gitTargetForEnv(cur.TargetID, cur.RepoDir)
+			}
+		}
+	}
 	return nil
+}
+
+// gitTargetForEnv builds a git target from a Kettu environment id
+// ("local", "wsl:<distro>", "ssh:<host>") and its working directory.
+func (w *Workspace) gitTargetForEnv(targetID, dir string) *gitTarget {
+	switch {
+	case strings.HasPrefix(targetID, "ssh:"):
+		host := strings.TrimPrefix(targetID, "ssh:")
+		if host == "" {
+			return &gitTarget{kind: "local", dir: filepath.FromSlash(dir)}
+		}
+		if !strings.HasPrefix(dir, "/") {
+			dir = ""
+		}
+		return &gitTarget{kind: "ssh", host: host, sh: w.sshFSFor(host, nil, nil), dir: dir}
+	case strings.HasPrefix(targetID, "wsl:"):
+		distro := strings.TrimPrefix(targetID, "wsl:")
+		if drv, rest, ok := mntDrive(dir); ok {
+			return &gitTarget{kind: "local", dir: drv + `:\` + rest}
+		}
+		return &gitTarget{kind: "wsl", distro: distro, dir: dir}
+	default:
+		if dir == "" {
+			dir = w.focusedCWD()
+		}
+		return &gitTarget{kind: "local", dir: filepath.FromSlash(dir)}
+	}
 }
 
 // dirFS renders t.dir in the fs path space (UNC for WSL, remote abs
@@ -282,8 +359,18 @@ func uncToWSL(p string) (distro, posix string, ok bool) {
 // sync rebinds the panel to the focused context and keeps the poll
 // alive; gitView calls it every build.
 func (g *gitPanel) sync() {
-	if t := g.ws.gitTarget(); !g.pinned && t != nil && t.key() != g.key {
-		if g.st != nil && g.fsys != nil && g.fsRoot != "" && t.inside(g.fsys, g.fsRoot) {
+	t := g.ws.gitTarget()
+	if t == nil && g.tgt == nil {
+		// A utility leaf never yanks the panel, but an unbound panel must
+		// still mount somewhere instead of staying blank.
+		t = &gitTarget{kind: "local", dir: g.ws.focusedCWD()}
+	}
+	// If the panel auto-bound to a non-repo (e.g. startup NewSessionPane in
+	// UserHomeDir) even with pinned=true, recover onto the newly focused dir
+	// unless the user explicitly picked that folder via pickChoose.
+	autoRecoverNotRepo := g.notRepo && !g.manualPick && g.tgt != nil && t != nil && t.key() != g.tgt.key()
+	if t != nil && (g.tgt == nil || autoRecoverNotRepo || (!g.pinned && t.key() != g.key)) {
+		if !autoRecoverNotRepo && g.tgt != nil && g.st != nil && g.fsys != nil && g.fsRoot != "" && t.inside(g.fsys, g.fsRoot) {
 			g.key = t.key() // same repo, different leaf dir: adopt, no rebind
 		} else {
 			g.bind(t)
@@ -296,9 +383,12 @@ func (g *gitPanel) sync() {
 // sync click; right-click toggles pinned instead (explorer's pair).
 func (g *gitPanel) followNow() {
 	g.key = "" // force a bind regardless of the inside shortcut
-	if t := g.ws.gitTarget(); t != nil {
-		g.bind(t)
+	g.manualPick = false
+	t := g.ws.gitTarget()
+	if t == nil {
+		t = &gitTarget{kind: "local", dir: g.ws.focusedCWD()}
 	}
+	g.bind(t)
 	g.ws.changed()
 }
 
@@ -329,7 +419,7 @@ func (t *gitTarget) pickFS() (vfs.FS, string) {
 // closing it costs no listing.
 func (g *gitPanel) openPicker() {
 	if g.tgt == nil {
-		return
+		g.tgt = &gitTarget{kind: "local", dir: g.ws.focusedCWD()}
 	}
 	if g.pick == nil {
 		fsys, root := g.tgt.pickFS()
@@ -361,16 +451,15 @@ func (g *gitPanel) pickUp() {
 }
 
 // pickChoose binds the panel to a folder picked from the tree. A manual
-// pick pins it: following the focused pane would take it straight back
-// to a folder the person did not choose.
+// pick pins it in-memory for the session without altering global settings.
 func (g *gitPanel) pickChoose(dir string) {
 	if g.pickFS == nil {
 		return
 	}
 	g.pinned = true
-	settings.Current().Set(func(v *settings.Values) { v.GitFollowPinned = true })
 	g.pickOpen = false
 	g.bind(gitTargetFor(g.tgt, dir))
+	g.manualPick = true
 	g.ws.changed()
 }
 
@@ -394,6 +483,7 @@ func (g *gitPanel) folderLabel() string {
 // toplevel off-thread, then load everything fresh.
 func (g *gitPanel) bind(t *gitTarget) {
 	g.key = t.key()
+	g.manualPick = false
 	g.gen++
 	g.cli, g.root, g.fsRoot, g.fsys, g.tgt = nil, "", "", nil, t
 	g.pick, g.pickFS, g.pickRoot, g.pickOpen = nil, nil, "", false
@@ -519,9 +609,10 @@ func (g *gitPanel) refreshLog() {
 	}
 	g.logBusy = true
 	gen := g.gen
+	scope := g.logScope
 	w := g.ws
 	go func() {
-		commits, err := cli.LogRef(context.Background(), g.logScope, 400)
+		commits, err := cli.LogRef(context.Background(), scope, 400)
 		w.post(func() {
 			g.logBusy = false
 			if g.gen != gen {
@@ -631,7 +722,7 @@ func (g *gitPanel) discard(ch gitcmd.Change) {
 	w.ask = &confirmAsk{
 		open:    true,
 		title:   i18n.T("gotta.git.discard_title"),
-		message: fmt.Sprintf(i18n.T("gotta.git.discard_msg"), ch.Path),
+		message: i18n.T("gotta.git.discard_msg", ch.Path),
 		confirm: i18n.T("gotta.git.discard"),
 		danger:  true,
 		onYes: func() {
@@ -650,7 +741,7 @@ func (g *gitPanel) clean(ch gitcmd.Change) {
 	w.ask = &confirmAsk{
 		open:    true,
 		title:   i18n.T("gotta.git.delete_title"),
-		message: fmt.Sprintf(i18n.T("gotta.git.delete_msg"), ch.Path),
+		message: i18n.T("gotta.git.delete_msg", ch.Path),
 		confirm: i18n.T("gotta.git.delete"),
 		danger:  true,
 		onYes: func() {
@@ -689,6 +780,7 @@ func (g *gitPanel) commit(amend, push bool) {
 		return
 	}
 	w := g.ws
+	setUpstream := g.st == nil || g.st.Upstream == ""
 	g.op(func(ctx context.Context, cli *gitcmd.Client) (string, error) {
 		out, err := cli.Commit(ctx, msg, amend)
 		if err != nil {
@@ -698,7 +790,7 @@ func (g *gitPanel) commit(amend, push bool) {
 		if !push {
 			return out, nil
 		}
-		po, perr := cli.Push(ctx, g.st == nil || g.st.Upstream == "")
+		po, perr := cli.Push(ctx, setUpstream)
 		if perr != nil {
 			return "", fmt.Errorf("%s\n%s", out, perr.Error())
 		}
@@ -732,7 +824,7 @@ func (g *gitPanel) ignore(ch gitcmd.Change) {
 			if err != nil {
 				g.out, g.outErr = err.Error(), true
 			} else {
-				g.out, g.outErr = fmt.Sprintf(i18n.T("gotta.git.ignored"), line), false
+				g.out, g.outErr = i18n.T("gotta.git.ignored", line), false
 			}
 			g.refreshStatus()
 			w.changed()
@@ -767,6 +859,7 @@ func (g *gitPanel) openDiff(ch gitcmd.Change, staged bool) {
 		return
 	}
 	gen := g.gen
+	absPath := g.abs(ch.Path)
 	w := g.ws
 	go func() {
 		ctx := context.Background()
@@ -777,13 +870,13 @@ func (g *gitPanel) openDiff(ch gitcmd.Change, staged bool) {
 			oldPath = ch.Orig
 		}
 		if ch.Untracked() {
-			newText, err = readCap(fsys, g.abs(ch.Path))
+			newText, err = readCap(fsys, absPath)
 		} else if staged {
 			oldText, _ = cli.ShowBlob(ctx, "HEAD:"+oldPath)
 			newText, err = cli.ShowBlob(ctx, ":"+ch.Path)
 		} else {
 			oldText, _ = cli.ShowBlob(ctx, "HEAD:"+oldPath)
-			newText, err = readCap(fsys, g.abs(ch.Path))
+			newText, err = readCap(fsys, absPath)
 		}
 		w.post(func() {
 			if g.gen != gen {
@@ -802,7 +895,7 @@ func (g *gitPanel) openDiff(ch gitcmd.Change, staged bool) {
 			if staged {
 				title += " (staged)"
 			}
-			w.openDiffFS(g.fsys, g.abs(ch.Path), title, string(oldText), string(newText))
+			w.openDiffFS(fsys, absPath, title, string(oldText), string(newText))
 		})
 	}()
 }
@@ -1007,11 +1100,12 @@ func (g *gitPanel) applyRebase() {
 		return
 	}
 	n := g.todoN
+	todo := g.todoText()
 	g.todoOpen = false
 	gen := g.gen
 	w := g.ws
 	go func() {
-		path, err := cli.WriteFile(context.Background(), "gotta-todo.txt", g.todoText())
+		path, err := cli.WriteFile(context.Background(), "gotta-todo.txt", todo)
 		w.post(func() {
 			if g.gen != gen {
 				return

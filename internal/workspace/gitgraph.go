@@ -4,6 +4,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/gitcmd"
+	"gotta/internal/theme"
 )
 
 // Commit lanes for the log's graph strip, à la `git log --graph`: each
@@ -110,12 +111,20 @@ func layoutGraph(commits []gitcmd.Commit) []graphRow {
 	return rows
 }
 
-var graphCols = []ui.Color{
-	ui.Hex("#61afef"), ui.Hex("#98c379"), ui.Hex("#e5c07b"),
-	ui.Hex("#c678dd"), ui.Hex("#56b6c2"), ui.Hex("#d19a66"),
+func laneCol(u *ui.Theme, j int) ui.Color {
+	cols := [6]ui.Color{
+		theme.GitRenamed(u),
+		theme.GitAdded(u),
+		theme.GitModified(u),
+		theme.GitUntracked(u),
+		theme.BadgeTeal(u),
+		theme.StatusDone(u),
+	}
+	if j < 0 {
+		j = 0
+	}
+	return cols[j%len(cols)]
 }
-
-func laneCol(j int) ui.Color { return graphCols[j%len(graphCols)] }
 
 const (
 	laneW = float32(9)
@@ -128,7 +137,7 @@ const (
 // collapsed row's middle, edges to parent lanes as diagonals. The box
 // fills the row as laid out, so expanded rows carry the lanes through
 // their whole height.
-func graphStrip(c *ui.Context, gr graphRow) ui.Element {
+func graphStrip(c *ui.Context, u *ui.Theme, gr graphRow) ui.Element {
 	w := laneW * float32(gr.n)
 	if w < laneW {
 		w = laneW
@@ -138,7 +147,7 @@ func graphStrip(c *ui.Context, gr graphRow) ui.Element {
 		bottom := r.Y + r.H
 		x := func(j int) float32 { return r.X + float32(j)*laneW + laneW/2 }
 		for _, t := range gr.through {
-			col := laneCol(t[1])
+			col := laneCol(u, t[1])
 			if t[0] == t[1] {
 				p.Line(x(t[0]), r.Y, x(t[0]), bottom, 1.2, col)
 			} else {
@@ -148,14 +157,17 @@ func graphStrip(c *ui.Context, gr graphRow) ui.Element {
 			}
 		}
 		if gr.nodeAbove {
-			p.Line(x(gr.node), r.Y, x(gr.node), mid, 1.4, laneCol(gr.node))
+			p.Line(x(gr.node), r.Y, x(gr.node), mid, 1.4, laneCol(u, gr.node))
 		}
 		for _, t := range gr.to {
-			p.Line(x(gr.node), mid, x(t), bottom, 1.4, laneCol(t))
+			p.Line(x(gr.node), mid, x(t), bottom, 1.4, laneCol(u, t))
 		}
-		if gr.node > gr.n {
-			gr.node = gr.n
+		if gr.n > 0 && gr.node >= gr.n {
+			gr.node = gr.n - 1
 		}
-		p.Fill(ui.Rect{X: x(gr.node) - 3.5, Y: mid - 3.5, W: 7, H: 7}, laneCol(gr.node), 3.5)
+		if gr.node < 0 {
+			gr.node = 0
+		}
+		p.Fill(ui.Rect{X: x(gr.node) - 3.5, Y: mid - 3.5, W: 7, H: 7}, laneCol(u, gr.node), 3.5)
 	})
 }

@@ -225,3 +225,162 @@ func TestExtractPiToolActivityFromWorkingScreen(t *testing.T) {
 		t.Fatalf("extractAgentTask(pi) = %q, want %q", got, "bash ×2")
 	}
 }
+
+func TestProjectDeduplicationTildeAndAbsolutePath(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+
+	// 1. Without a probed HomeDir, ~/llm and /home/wangs/llm must NOT collapse
+	// (strict samePosixTildeAlias refuses to guess another user's home).
+	w.AddProject("ssh:dgx-head", "~/llm")
+	w.AddProject("ssh:dgx-head", "/home/wangs/llm")
+	if len(w.projects) != 2 {
+		t.Fatalf("without probed home: w.projects = %+v, want 2 distinct entries", w.projects)
+	}
+
+	// 2. Once envProbes reports HomeDir="/home/wangs", ~/llm and /home/wangs/llm
+	// collapse into a single project row (preferring the expanded absolute path),
+	// while a different user's /home/other/llm stays distinct.
+	dm := w.daemonMgrFor()
+	dm.envProbes["ssh:dgx-head"] = agentcli.EnvProbeResult{
+		TargetID: "ssh:dgx-head",
+		Kind:     agentcli.EnvSSH,
+		HomeDir:  "/home/wangs",
+	}
+	w.dedupeProjects()
+	if len(w.projects) != 1 {
+		t.Fatalf("with probed home: w.projects = %+v, want 1 deduplicated entry", w.projects)
+	}
+	if w.projects[0].Dir != "/home/wangs/llm" {
+		t.Fatalf("deduplicated Dir = %q, want /home/wangs/llm", w.projects[0].Dir)
+	}
+	w.AddProject("ssh:dgx-head", "/home/other/llm")
+	if len(w.projects) != 2 {
+		t.Fatalf("different home wrongly collapsed: w.projects = %+v", w.projects)
+	}
+
+	// 3. Restore from a legacy workspace.json containing both entries must also
+	// deduplicate once the target's HomeDir is known.
+	w2 := newWS(t)
+	w2.daemonMgrFor().envProbes["ssh:dgx-head"] = agentcli.EnvProbeResult{
+		TargetID: "ssh:dgx-head",
+		Kind:     agentcli.EnvSSH,
+		HomeDir:  "/home/wangs",
+	}
+	w2.Apply(&WinState{
+		Projects: []ProjectRef{
+			{TargetID: "ssh:dgx-head", Dir: "~/llm", Name: "llm"},
+			{TargetID: "ssh:dgx-head", Dir: "/home/wangs/llm", Name: "llm"},
+		},
+	})
+	_, projects := w2.sidebarProjects("")
+	llmCount := 0
+	for _, p := range projects {
+		if p.targetID == "ssh:dgx-head" && p.name == "llm" {
+			llmCount++
+		}
+	}
+	if llmCount != 1 {
+		t.Fatalf("sidebarProjects ssh:dgx-head llm count = %d, want 1: %+v", llmCount, projects)
+	}
+}
+
+func TestNewSessionModelThinkingWorktreeAndNoViewMutation(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	dm := w.daemonMgrFor()
+	claudePre, _ := agentcli.FindPreset("claude")
+	dm.envProbes["local"] = agentcli.EnvProbeResult{
+		TargetID: "local",
+		Kind:     agentcli.EnvLocal,
+		HomeDir:  `C:\Users\dev`,
+		Agents: []agentcli.DetectedAgent{
+			{Preset: claudePre, Installed: true, Path: `C:\bin\claude.exe`, Version: "1.0.0"},
+		},
+	}
+
+	w.OpenNewSession("local", `C:\repo`)
+	ns := w.ActiveTab().Focused.Leaf.(*NewSessionPane)
+	ns.TargetID = "ssh:missing"
+	ns.AgentID = "nonexistent-agent"
+	ns.agentPickedManually = false
+
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 800)
+	tt.Frame()
+
+	// View must NOT mutate ns.TargetID or ns.AgentID.
+	if ns.TargetID != "ssh:missing" || ns.AgentID != "nonexistent-agent" {
+		t.Fatalf("View mutated NewSessionPane state: target=%q agent=%q", ns.TargetID, ns.AgentID)
+	}
+
+	for _, want := range []string{
+		i18n.T("gotta.newsession.model"),
+		i18n.T("gotta.newsession.thinking"),
+		i18n.T("gotta.newsession.worktree"),
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("NewSessionPane missing %q: %v", want, tt.Texts())
+		}
+	}
+
+	// Toggle worktree on and verify Esc closes NewSessionPane back to prior tab.
+	if err := tt.Click(i18n.T("gotta.newsession.worktree")); err != nil {
+		t.Fatalf("click worktree: %v", err)
+	}
+	tt.Frame()
+	if !ns.Worktree {
+		t.Fatal("expected ns.Worktree = true after click")
+	}
+	tabCount := len(w.Tabs)
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if len(w.Tabs) != tabCount-1 {
+		t.Fatalf("Escape did not close NewSessionPane: tabs=%d, want %d", len(w.Tabs), tabCount-1)
+	}
+}
+
+func TestOverviewFiltersSearchAndEmptyCTA(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	t1 := w.pushTabIn(&fakePane{title: "deploy job", cwd: `d:\alpha`}, "deploy job", w.curSpaceKey())
+	t2 := w.pushTabIn(&fakePane{title: "lint check", cwd: `d:\beta`}, "lint check", w.curSpaceKey())
+	w.paneTold = map[*PaneNode]session.ProgramStatus{
+		t1.Leaves()[0]: {State: "done", App: "claude", Msg: "Finished deploy"},
+		t2.Leaves()[0]: {State: "error", App: "codex", Msg: "Exit status 1"},
+	}
+
+	w.OpenOverviewPage()
+	op := w.ActiveTab().Focused.Leaf.(*OverviewPane)
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 800)
+	tt.Frame()
+
+	for _, want := range []string{
+		i18n.T("gotta.overview.filter_all"),
+		i18n.T("gotta.overview.filter_done"),
+		i18n.T("gotta.overview.filter_errors"),
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("OverviewPane missing %q: %v", want, tt.Texts())
+		}
+	}
+
+	// Filter to attention -> no active blocked sessions -> empty CTA appears.
+	if err := tt.Click(i18n.T("gotta.overview.blocked")); err != nil {
+		t.Fatalf("click blocked KPI filter: %v", err)
+	}
+	tt.Frame()
+	if op.filter != ovFilterAttention {
+		t.Fatalf("op.filter=%q, want %q", op.filter, ovFilterAttention)
+	}
+	if !tt.HasText(i18n.T("gotta.overview.empty_cta")) {
+		t.Fatalf("expected empty CTA when filtered list empty: %v", tt.Texts())
+	}
+
+	// Search query narrows visible list.
+	op.filter = ovFilterAll
+	op.query = "deploy"
+	tt.Frame()
+	if !tt.HasText("deploy job") {
+		t.Fatalf("search missing matching session: %v", tt.Texts())
+	}
+}

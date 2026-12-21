@@ -12,6 +12,7 @@ import (
 	"gotta/internal/i18n"
 	"gotta/internal/sshconfig"
 	"gotta/internal/sshconn"
+	"gotta/internal/theme"
 	"gotta/internal/vfs"
 )
 
@@ -50,7 +51,7 @@ func (w *Workspace) sshDialog(c *ui.Context) {
 				Placeholder("[user@]host[:port]").
 				OnSubmit(func() { w.sshConnect() })
 			if a.bad {
-				ui.Text(c, i18n.T("gotta.ssh.invalid")).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(ui.Hex("#e05561"))
+				ui.Text(c, i18n.T("gotta.ssh.invalid")).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(theme.StatusError(c.Theme()))
 			}
 			ui.Checkbox(c, &a.save, i18n.T("gotta.ssh.save_config"))
 			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
@@ -115,7 +116,7 @@ func (w *Workspace) sshAuthDialog(c *ui.Context) {
 				Placeholder(i18n.T("gotta.ssh.password_placeholder")).
 				OnSubmit(func() { w.submitSSHAuth() })
 			if a.errMsg != "" {
-				ui.Text(c, a.errMsg).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(ui.Hex("#e05561"))
+				ui.Text(c, a.errMsg).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(theme.StatusError(c.Theme()))
 			}
 			ui.Row(c).Gap(8).Justify(ui.End).Children(func() {
 				if ui.Button(c, i18n.T("common.cancel")).Disabled(a.busy).Clicked() {

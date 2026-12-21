@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"path/filepath"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -14,10 +15,13 @@ import (
 
 func testStore(t *testing.T) *settings.Store {
 	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("APPDATA", dir)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(dir, "cfg"))
 	s := &settings.Store{}
 	old := settings.Current()
 	settings.SetCurrent(s)
-	if err := s.Init(t.TempDir()); err != nil {
+	if err := s.Init(dir); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
@@ -60,6 +64,7 @@ func realWSBare(t *testing.T, bare bool) *Workspace {
 				l.Leaf.Close()
 			}
 		}
+		w.CloseSources()
 	})
 	return w
 }

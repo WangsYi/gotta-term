@@ -9,7 +9,6 @@ import (
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
 	"gotta/internal/theme"
-	"path/filepath"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
@@ -39,13 +38,13 @@ func (p *Pane) View(c *ui.Context) ui.Element {
 		}
 		if p.errMsg != "" {
 			ui.Row(c).Padding(3, 10).Background(u.Surface).Children(func() {
-				ui.Text(c, p.errMsg).TextColor(u.Accent).FontSize(fonts.Scale(fonts.SizeCaption))
+				ui.Text(c, p.errMsg).TextColor(u.Danger).FontSize(fonts.Scale(fonts.SizeCaption))
 			})
 		}
 		if f.Conflict {
 			ui.Row(c).Gap(8).Padding(3, 10).Background(u.Surface).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, i18n.T("gotta.editor.changed_on_disk")).TextColor(u.Accent).FontSize(fonts.Scale(fonts.SizeCaption)).Grow(1)
-				ui.Button(c, "Reload").OnClick(func() {
+				ui.Text(c, i18n.T("gotta.editor.changed_on_disk")).TextColor(u.Danger).FontSize(fonts.Scale(fonts.SizeCaption)).Grow(1)
+				ui.Button(c, i18n.T("gotta.editor.reload")).OnClick(func() {
 					p.reload(f)
 					f.Conflict = false
 					p.invalidate()
@@ -59,7 +58,7 @@ func (p *Pane) View(c *ui.Context) ui.Element {
 			})
 		case f.OpenErr != "":
 			ui.Box(c).Grow(1).Center().Children(func() {
-				ui.Text(c, f.OpenErr).TextColor(u.Accent).FontSize(fonts.Scale(fonts.SizeItem))
+				ui.Text(c, f.OpenErr).TextColor(u.Danger).FontSize(fonts.Scale(fonts.SizeItem))
 			})
 		case f.Kind == fileLog:
 			p.logBody(c, u, f)
@@ -117,11 +116,11 @@ func (p *Pane) tabStrip(c *ui.Context, u *ui.Theme) {
 		bg = ui.Transparent
 	}
 	ui.Column(c).FillWidth().Children(func() {
-		ui.Row(c).Padding(5, 8, 3, 8).Gap(4).Background(bg).AlignItems(ui.Center).Children(func() {
+		ui.ScrollHorizontal(c).FillWidth().Padding(5, 8, 3, 8).Gap(4).Background(bg).AlignItems(ui.Center).Children(func() {
 			for i, f := range p.files {
 				i, f := i, f
 				active := i == p.active
-				t := ui.Row(c).Height(26).Gap(6).Padding(0, 8, 0, 10).Radius(6).AlignItems(ui.Center).
+				t := ui.Row(c).Height(26).MaxWidth(240).Shrink(0).Gap(6).Padding(0, 6, 0, 10).Radius(6).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Tooltip(fileTip(f)).
 					OnClick(func() { p.active = i; p.invalidate() })
 				t.PopoverMenu(func(m *ui.Menu) { p.fileTabMenu(m, i) })
@@ -133,9 +132,9 @@ func (p *Pane) tabStrip(c *ui.Context, u *ui.Theme) {
 				t.Children(func() {
 					if svg, colored := icons.ForFile(f.Path, false, false); svg != nil {
 						if colored {
-							ui.Image(c, svg).Width(14).Height(14)
+							ui.Image(c, svg).Width(14).Height(14).Shrink(0)
 						} else {
-							ui.Icon(c, svg).Width(14).TextColor(pick(u, active))
+							ui.Icon(c, svg).Width(14).Shrink(0).TextColor(pick(u, active))
 						}
 					}
 					name := f.Name()
@@ -149,11 +148,25 @@ func (p *Pane) tabStrip(c *ui.Context, u *ui.Theme) {
 					if active {
 						weight = 500
 					}
-					ui.Text(c, name).TextColor(pick(u, active)).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(weight).SingleLine()
+					ui.Text(c, name).TextColor(pick(u, active)).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(weight).
+						MinWidth(0).Shrink(1).SingleLine().Ellipsis("…")
 					if f.ReadOnly {
-						ui.Text(c, i18n.T("gotta.editor.read_only")).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge))
+						ui.Text(c, i18n.T("gotta.editor.read_only")).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge)).Shrink(0)
 					}
-					ui.Text(c, "✕").TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).OnClick(func() { p.CloseTab(i) })
+					closeBtn := ui.Box(c).Size(18, 18).Shrink(0).Radius(4).Center().
+						Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.editor.close_file")).
+						OnClick(func() { p.CloseTab(i) })
+					closeHov := closeBtn.Hovered()
+					if closeHov {
+						closeBtn = closeBtn.Background(theme.PillHover(u))
+					}
+					closeBtn.Children(func() {
+						col := u.TextMuted
+						if closeHov {
+							col = u.Text
+						}
+						ui.Text(c, "×").TextColor(col).FontSize(fonts.Scale(fonts.SizeCaption))
+					})
 				})
 			}
 		})
@@ -234,7 +247,8 @@ func (p *Pane) footer(c *ui.Context, u *ui.Theme, f *File) {
 	}
 	ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
 	ui.Row(c).Gap(14).Padding(5, 12).Background(theme.SidebarBg(u)).AlignItems(ui.Center).Children(func() {
-		ui.Text(c, fmt.Sprintf("%s  ·  %d files", filepath.Dir(f.Path), len(p.files))).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).Grow(1).SingleLine()
+		ui.Text(c, fmt.Sprintf("%s  ·  %s", f.fs().Dir(f.Path), i18n.T("gotta.editor.files_count", len(p.files)))).
+			TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 		switch f.Kind {
 		case fileDiff:
 			add, del := f.Diff.Stats()
@@ -247,7 +261,7 @@ func (p *Pane) footer(c *ui.Context, u *ui.Theme, f *File) {
 		case fileImage:
 			ui.Text(c, fmt.Sprintf("%d×%d  ·  %s", f.ImgW, f.ImgH, humanSize(f.Size))).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
 		case fileBinary:
-			ui.Text(c, fmt.Sprintf("Binary  ·  %s", humanSize(f.Size))).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
+			ui.Text(c, fmt.Sprintf("%s  ·  %s", i18n.T("gotta.editor.binary"), humanSize(f.Size))).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
 			return
 		default:
 			if f.Buf == nil { // a remote file still probing
@@ -261,7 +275,7 @@ func (p *Pane) footer(c *ui.Context, u *ui.Theme, f *File) {
 				ui.Text(c, label).TextColor(u.Accent).FontSize(fonts.Scale(fonts.SizeCaption)).Cursor(ui.CursorPointer).
 					OnClick(func() { f.Preview = !f.Preview; p.invalidate() })
 			}
-			ui.Text(c, fmt.Sprintf("Ln %d, Col %d", pos.Line+1, pos.Col+1)).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
+			ui.Text(c, i18n.T("gotta.editor.ln_col", pos.Line+1, pos.Col+1)).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
 			ui.Text(c, lang).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
 			ui.Text(c, f.Buf.LineEnding()).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
 			ui.Text(c, "UTF-8").TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))

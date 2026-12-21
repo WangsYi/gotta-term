@@ -17,10 +17,18 @@ type Session struct {
 	closed          bool
 	onChg           []func()
 	onExit          []func()
-	seq             int
-	toolIdx         map[string]int
-	pendingHandoff  string
-	recordedHistory bool
+	seq                 int
+	toolIdx             map[string]int
+	widgetIdx           map[string]int
+	activityIdx         map[string]int
+	stateUndoStack      []map[string]any
+	pendingHandoff      string
+	recordedHistory     bool
+	activeTurn          bool
+	cancelSuppressFlush bool
+	queue               []QueuedPrompt
+	allowAlways         map[string]map[string]bool
+	lastRuleCwd         string
 }
 
 // NewSession spawns the agent binary via SpawnTransport and connects using the
@@ -54,13 +62,17 @@ func NewSessionWithTransport(ctx context.Context, tr Transport, opts SessionOpts
 	s := &Session{
 		driver:         drv,
 		toolIdx:        map[string]int{},
+		widgetIdx:      map[string]int{},
+		activityIdx:    map[string]int{},
 		pendingHandoff: strings.TrimSpace(opts.HandoffContext),
+		lastRuleCwd:    normalizeRuleCwd(opts.Cwd),
 		snap: Snapshot{
 			AgentID:          opts.Agent.ID,
 			AgentName:        opts.Agent.Name,
 			Protocol:         drv.Name(),
 			TargetID:         opts.TargetID,
 			Cwd:              opts.Cwd,
+			ParentSessionID:  opts.ParentSessionID,
 			State:            StateStarting,
 			Yolo:             opts.Yolo,
 			SupportsApproval: caps.Permission != PermissionNone,
@@ -113,8 +125,10 @@ func NewDemoSession(snap Snapshot) *Session {
 	snap.SupportsApproval = caps.Permission != PermissionNone
 	snap.SupportsFastMode = caps.FastMode
 	return &Session{
-		snap:    snap,
-		toolIdx: map[string]int{},
+		snap:        snap,
+		toolIdx:     map[string]int{},
+		widgetIdx:   map[string]int{},
+		activityIdx: map[string]int{},
 	}
 }
 
@@ -127,16 +141,29 @@ func (s *Session) Snapshot() Snapshot {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	cp := s.snap
-	cp.Entries = append([]Entry(nil), s.snap.Entries...)
-	for i := range cp.Entries {
-		if len(cp.Entries[i].Images) > 0 {
-			cp.Entries[i].Images = append([]ImageBlock(nil), cp.Entries[i].Images...)
-		}
+	cp.Entries = cloneEntries(s.snap.Entries)
+	if s.snap.SharedState != nil {
+		cp.SharedState = DeepCloneJSONMap(s.snap.SharedState)
+	}
+	if len(s.snap.StateChanges) > 0 {
+		cp.StateChanges = append([]StateChange(nil), s.snap.StateChanges...)
+	}
+	if len(s.snap.ClientStatePatch) > 0 {
+		cp.ClientStatePatch = append([]JSONPatchOp(nil), s.snap.ClientStatePatch...)
 	}
 	cp.AvailableModes = append([]ModeOption(nil), s.snap.AvailableModes...)
 	cp.AvailableThinking = append([]string(nil), s.snap.AvailableThinking...)
 	cp.AvailableModels = cloneModelOptions(s.snap.AvailableModels)
 	cp.AvailableCommands = append([]SlashCommand(nil), s.snap.AvailableCommands...)
+	if len(s.snap.QueuedPrompts) > 0 {
+		cp.QueuedPrompts = make([]QueuedPrompt, len(s.snap.QueuedPrompts))
+		for i, qp := range s.snap.QueuedPrompts {
+			cp.QueuedPrompts[i] = qp
+			if len(qp.Images) > 0 {
+				cp.QueuedPrompts[i].Images = append([]ImageBlock(nil), qp.Images...)
+			}
+		}
+	}
 	if s.snap.PendingApproval != nil {
 		pa := *s.snap.PendingApproval
 		pa.Options = append([]ApprovalOption(nil), pa.Options...)
@@ -152,8 +179,16 @@ func (s *Session) SendPrompt(ctx context.Context, text string) error {
 
 // SendPromptWithAttachments appends a user message (plus optional image blocks)
 // and dispatches it over MultimodalDriver when supported, else falling back to
-// referencing attached image file paths in text.
+// referencing attached image file paths in text. When a turn is already active,
+// the prompt is queued locally and dispatched automatically once the turn finishes.
 func (s *Session) SendPromptWithAttachments(ctx context.Context, text string, images []ImageBlock) error {
+	return s.SendPromptWithOptions(ctx, text, images, false)
+}
+
+// SendPromptWithOptions dispatches a user prompt. If a turn is already active:
+//   - when steer is true and the driver supports SteerDriver, it steers immediately;
+//   - otherwise the prompt is queued locally and flushed when the active turn ends.
+func (s *Session) SendPromptWithOptions(ctx context.Context, text string, images []ImageBlock, steer bool) error {
 	text = strings.TrimSpace(text)
 	if text == "" && len(images) == 0 {
 		return nil
@@ -163,6 +198,248 @@ func (s *Session) SendPromptWithAttachments(ctx context.Context, text string, im
 		s.mu.Unlock()
 		return fmt.Errorf("agentproto: session closed")
 	}
+	s.cancelSuppressFlush = false
+	busy := s.activeTurn || s.snap.State == StateWorking || s.snap.State == StateBlocked || s.snap.State == StateStarting
+	if busy {
+		sd, canSteer := s.driver.(SteerDriver)
+		if steer && canSteer && s.snap.EffectiveCapabilities().Steer && s.activeTurn && s.snap.State == StateWorking {
+			s.seq++
+			entID := fmt.Sprintf("u-%d", s.seq)
+			ent := Entry{
+				ID:        entID,
+				Kind:      EntryUser,
+				Timestamp: time.Now(),
+				Text:      text,
+			}
+			if len(images) > 0 {
+				ent.Images = append([]ImageBlock(nil), images...)
+			}
+			s.snap.Entries = append(s.snap.Entries, ent)
+			wireText := text
+			if wireText == "" && len(images) > 0 {
+				wireText = "Analyze the attached image."
+			}
+			s.mu.Unlock()
+			s.notifyChange()
+			if ctx == nil {
+				ctx = context.Background()
+			}
+			if err := sd.SendSteer(ctx, wireText, images); err != nil {
+				s.rollbackEntry(entID)
+				return err
+			}
+			return nil
+		}
+		if len(s.queue) >= MaxQueuedPrompts {
+			s.mu.Unlock()
+			return fmt.Errorf("agentproto: prompt queue is full (max %d)", MaxQueuedPrompts)
+		}
+		s.seq++
+		qp := QueuedPrompt{
+			ID:        fmt.Sprintf("q-%d", s.seq),
+			Text:      text,
+			CreatedAt: time.Now(),
+		}
+		if len(images) > 0 {
+			qp.Images = append([]ImageBlock(nil), images...)
+		}
+		s.queue = append(s.queue, qp)
+		s.syncQueueLocked()
+		s.mu.Unlock()
+		s.notifyChange()
+		return nil
+	}
+
+	drv, wireText, rec := s.prepareDispatchLocked(text, images)
+	s.mu.Unlock()
+	if rec != nil {
+		DefaultHistory().Record(*rec)
+	}
+	s.notifyChange()
+	return s.dispatchToDriver(ctx, drv, wireText, images)
+}
+
+func (s *Session) syncQueueLocked() {
+	if len(s.queue) == 0 {
+		s.snap.QueuedPrompts = nil
+		return
+	}
+	s.snap.QueuedPrompts = append([]QueuedPrompt(nil), s.queue...)
+}
+
+func (s *Session) rollbackEntry(id string) {
+	s.mu.Lock()
+	changed := false
+	for i := len(s.snap.Entries) - 1; i >= 0; i-- {
+		if s.snap.Entries[i].ID == id {
+			s.snap.Entries = append(s.snap.Entries[:i], s.snap.Entries[i+1:]...)
+			changed = true
+			break
+		}
+	}
+	s.mu.Unlock()
+	if changed {
+		s.notifyChange()
+	}
+}
+
+// EditQueuedPrompt updates the text of a queued prompt identified by id.
+func (s *Session) EditQueuedPrompt(id, text string) error {
+	if s == nil || id == "" {
+		return fmt.Errorf("agentproto: queued prompt not found")
+	}
+	text = strings.TrimSpace(text)
+	s.mu.Lock()
+	idx := -1
+	for i := range s.queue {
+		if s.queue[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		s.mu.Unlock()
+		return fmt.Errorf("agentproto: queued prompt %q not found", id)
+	}
+	if text == "" && len(s.queue[idx].Images) == 0 {
+		s.mu.Unlock()
+		return fmt.Errorf("agentproto: queued prompt text cannot be empty")
+	}
+	s.queue[idx].Text = text
+	s.syncQueueLocked()
+	s.mu.Unlock()
+	s.notifyChange()
+	return nil
+}
+
+// SteerQueuedPrompt promotes a queued prompt:
+//   - if a turn is active and steer is supported, it steers immediately (rolling
+//     back the entry and restoring the prompt to the front of the queue on error);
+//   - if a turn is active without steer support, it moves the prompt to the front
+//     of the queue so it runs immediately next;
+//   - if idle, it dispatches the prompt immediately.
+func (s *Session) SteerQueuedPrompt(id string) error {
+	if s == nil || id == "" {
+		return fmt.Errorf("agentproto: queued prompt not found")
+	}
+	s.mu.Lock()
+	if s.closed || s.driver == nil {
+		s.mu.Unlock()
+		return fmt.Errorf("agentproto: session closed")
+	}
+	idx := -1
+	for i := range s.queue {
+		if s.queue[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		s.mu.Unlock()
+		return fmt.Errorf("agentproto: queued prompt %q not found", id)
+	}
+	qp := s.queue[idx]
+	busy := s.activeTurn || s.snap.State == StateWorking || s.snap.State == StateBlocked || s.snap.State == StateStarting
+	if busy {
+		sd, canSteer := s.driver.(SteerDriver)
+		if canSteer && s.snap.EffectiveCapabilities().Steer && s.activeTurn && s.snap.State == StateWorking {
+			s.queue = append(s.queue[:idx], s.queue[idx+1:]...)
+			s.syncQueueLocked()
+			s.seq++
+			entID := fmt.Sprintf("u-%d", s.seq)
+			ent := Entry{
+				ID:        entID,
+				Kind:      EntryUser,
+				Timestamp: time.Now(),
+				Text:      qp.Text,
+			}
+			if len(qp.Images) > 0 {
+				ent.Images = append([]ImageBlock(nil), qp.Images...)
+			}
+			s.snap.Entries = append(s.snap.Entries, ent)
+			wireText := qp.Text
+			if wireText == "" && len(qp.Images) > 0 {
+				wireText = "Analyze the attached image."
+			}
+			s.cancelSuppressFlush = false
+			s.mu.Unlock()
+			s.notifyChange()
+			if err := sd.SendSteer(context.Background(), wireText, qp.Images); err != nil {
+				s.mu.Lock()
+				for i := len(s.snap.Entries) - 1; i >= 0; i-- {
+					if s.snap.Entries[i].ID == entID {
+						s.snap.Entries = append(s.snap.Entries[:i], s.snap.Entries[i+1:]...)
+						break
+					}
+				}
+				s.queue = append([]QueuedPrompt{qp}, s.queue...)
+				s.syncQueueLocked()
+				s.mu.Unlock()
+				s.notifyChange()
+				return err
+			}
+			return nil
+		}
+		if idx > 0 {
+			s.queue = append(s.queue[:idx], s.queue[idx+1:]...)
+			s.queue = append([]QueuedPrompt{qp}, s.queue...)
+			s.syncQueueLocked()
+		}
+		s.cancelSuppressFlush = false
+		s.mu.Unlock()
+		s.notifyChange()
+		return nil
+	}
+
+	s.queue = append(s.queue[:idx], s.queue[idx+1:]...)
+	s.syncQueueLocked()
+	s.cancelSuppressFlush = false
+	drv, wireText, rec := s.prepareDispatchLocked(qp.Text, qp.Images)
+	s.mu.Unlock()
+	if rec != nil {
+		DefaultHistory().Record(*rec)
+	}
+	s.notifyChange()
+	return s.dispatchToDriver(context.Background(), drv, wireText, qp.Images)
+}
+
+// RemoveQueuedPrompt removes one pending prompt from the local queue by ID.
+func (s *Session) RemoveQueuedPrompt(id string) {
+	if s == nil || id == "" {
+		return
+	}
+	s.mu.Lock()
+	changed := false
+	for i := range s.queue {
+		if s.queue[i].ID == id {
+			s.queue = append(s.queue[:i], s.queue[i+1:]...)
+			s.syncQueueLocked()
+			changed = true
+			break
+		}
+	}
+	s.mu.Unlock()
+	if changed {
+		s.notifyChange()
+	}
+}
+
+// ClearQueue drops all queued prompts waiting for the current turn.
+func (s *Session) ClearQueue() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	changed := len(s.queue) > 0
+	s.queue = nil
+	s.syncQueueLocked()
+	s.mu.Unlock()
+	if changed {
+		s.notifyChange()
+	}
+}
+
+func (s *Session) prepareDispatchLocked(text string, images []ImageBlock) (Driver, string, *SavedSession) {
 	s.seq++
 	ent := Entry{
 		ID:        fmt.Sprintf("u-%d", s.seq),
@@ -178,16 +455,28 @@ func (s *Session) SendPromptWithAttachments(ctx context.Context, text string, im
 	s.snap.Activity = ""
 	s.snap.TurnStartedAt = time.Now()
 	s.snap.Err = ""
+	s.activeTurn = true
 	drv := s.driver
-	sid := s.snap.SessionID
-	sfile := s.snap.SessionFile
-	agID := s.snap.AgentID
-	tgt := s.snap.TargetID
-	cwd := s.snap.Cwd
-	mdl := s.snap.Usage.Model
-	shouldRecord := !s.recordedHistory
-	if sid != "" && shouldRecord {
+	var rec *SavedSession
+	if s.snap.SessionID != "" && !s.recordedHistory {
 		s.recordedHistory = true
+		titleSrc := text
+		if titleSrc == "" && len(images) > 0 {
+			titleSrc = "[Image] " + images[0].Alt
+		}
+		cp := SavedSession{
+			AgentID:         s.snap.AgentID,
+			SessionID:       s.snap.SessionID,
+			ParentSessionID: s.snap.ParentSessionID,
+			SessionFile:     s.snap.SessionFile,
+			TargetID:        s.snap.TargetID,
+			Cwd:             s.snap.Cwd,
+			Title:           extractTextPreview(titleSrc, 64),
+			Model:           s.snap.Usage.Model,
+			MessageCount:    1,
+			Source:          "gotta",
+		}
+		rec = &cp
 	}
 	wireText := text
 	if wireText == "" && len(images) > 0 {
@@ -197,49 +486,184 @@ func (s *Session) SendPromptWithAttachments(ctx context.Context, text string, im
 		wireText = s.pendingHandoff + "\n\n---\nUser's next message (continue directly from the conversation above):\n" + wireText
 		s.pendingHandoff = ""
 	}
-	s.mu.Unlock()
-	if sid != "" && shouldRecord {
-		titleSrc := text
-		if titleSrc == "" && len(images) > 0 {
-			titleSrc = "[Image] " + images[0].Alt
-		}
-		DefaultHistory().Record(SavedSession{
-			AgentID:      agID,
-			SessionID:    sid,
-			SessionFile:  sfile,
-			TargetID:     tgt,
-			Cwd:          cwd,
-			Title:        extractTextPreview(titleSrc, 64),
-			Model:        mdl,
-			MessageCount: 1,
-			Source:       "gotta",
-		})
-	}
-	s.notifyChange()
+	return drv, wireText, rec
+}
+
+func (s *Session) dispatchToDriver(ctx context.Context, drv Driver, wireText string, images []ImageBlock) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	var err error
 	if len(images) > 0 {
 		if md, ok := drv.(MultimodalDriver); ok {
-			return md.SendPromptWithImages(ctx, wireText, images)
+			err = md.SendPromptWithImages(ctx, wireText, images)
+		} else {
+			var refs []string
+			for _, ib := range images {
+				if p := strings.TrimSpace(ib.Path); p != "" {
+					refs = append(refs, "@"+p)
+				}
+			}
+			if len(refs) > 0 {
+				wireText = strings.Join(refs, " ") + "\n" + wireText
+			}
+			err = drv.SendPrompt(ctx, wireText)
 		}
-		var refs []string
-		for _, ib := range images {
-			if p := strings.TrimSpace(ib.Path); p != "" {
-				refs = append(refs, "@"+p)
+	} else {
+		err = drv.SendPrompt(ctx, wireText)
+	}
+	if err != nil {
+		s.mu.Lock()
+		s.activeTurn = false
+		if !s.closed && s.snap.State != StateExited {
+			if s.snap.State == StateWorking {
+				s.snap.State = StateError
+			}
+			s.snap.Err = err.Error()
+			s.seq++
+			s.snap.Entries = append(s.snap.Entries, Entry{
+				ID:        fmt.Sprintf("err-%d", s.seq),
+				Kind:      EntrySystem,
+				Timestamp: time.Now(),
+				Text:      err.Error(),
+			})
+		}
+		s.mu.Unlock()
+		s.notifyChange()
+	}
+	return err
+}
+
+// SetCwd updates the session's working directory and clears cached per-directory
+// Allow Always rules whenever the normalized directory changes.
+func (s *Session) SetCwd(cwd string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	norm := normalizeRuleCwd(cwd)
+	changed := s.snap.Cwd != cwd
+	cwdSwitched := norm != s.lastRuleCwd
+	s.snap.Cwd = cwd
+	if cwdSwitched {
+		s.lastRuleCwd = norm
+		s.allowAlways = nil
+		changed = true
+	}
+	s.mu.Unlock()
+	if changed {
+		s.notifyChange()
+	}
+}
+
+// AllowAlwaysRule reports whether (cwd, toolKey) has an active Allow Always rule.
+func (s *Session) AllowAlwaysRule(cwd, toolKey string) bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.isAllowedAlwaysLocked(cwd, toolKey)
+}
+
+func (s *Session) isAllowedAlwaysLocked(cwd, toolKey string) bool {
+	normCwd := normalizeRuleCwd(cwd)
+	normTool := strings.ToLower(strings.TrimSpace(toolKey))
+	if normTool == "" || len(s.allowAlways) == 0 {
+		return false
+	}
+	if normCwd != s.lastRuleCwd && s.lastRuleCwd != "" {
+		return false
+	}
+	return s.allowAlways[normCwd][normTool]
+}
+
+// RecordAllowAlways saves a per-directory Allow Always rule for non-destructive
+// approvals keyed by (normalizedCWD, toolKey).
+func (s *Session) RecordAllowAlways(cwd, toolKey string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.recordAllowAlwaysLocked(cwd, toolKey)
+	s.mu.Unlock()
+}
+
+func (s *Session) recordAllowAlwaysLocked(cwd, toolKey string) {
+	normCwd := normalizeRuleCwd(cwd)
+	normTool := strings.ToLower(strings.TrimSpace(toolKey))
+	if normTool == "" {
+		return
+	}
+	if normCwd != s.lastRuleCwd {
+		s.lastRuleCwd = normCwd
+		s.allowAlways = nil
+	}
+	if s.allowAlways == nil {
+		s.allowAlways = map[string]map[string]bool{}
+	}
+	if s.allowAlways[normCwd] == nil {
+		s.allowAlways[normCwd] = map[string]bool{}
+	}
+	s.allowAlways[normCwd][normTool] = true
+}
+
+// ClearAllowAlways removes all cached per-directory Allow Always rules.
+func (s *Session) ClearAllowAlways() {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.allowAlways = nil
+	s.mu.Unlock()
+}
+
+// AllowAlwaysRules returns a snapshot copy of active per-directory rules.
+func (s *Session) AllowAlwaysRules() map[string][]string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.allowAlways) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(s.allowAlways))
+	for dir, tools := range s.allowAlways {
+		for tool, ok := range tools {
+			if ok {
+				out[dir] = append(out[dir], tool)
 			}
 		}
-		if len(refs) > 0 {
-			wireText = strings.Join(refs, " ") + "\n" + wireText
-		}
 	}
-	return drv.SendPrompt(ctx, wireText)
+	return out
 }
 
 // RespondApproval resolves a pending permission/approval prompt on the session.
 func (s *Session) RespondApproval(approvalID, optionID, chosenLabel string, allow bool) error {
 	s.mu.Lock()
-	if s.driver == nil && s.snap.PendingApproval != nil && s.snap.PendingApproval.ApprovalID == approvalID {
+	var pending Entry
+	hasPending := false
+	if s.snap.PendingApproval != nil && s.snap.PendingApproval.ApprovalID == approvalID {
+		pending = *s.snap.PendingApproval
+		pending.Options = append([]ApprovalOption(nil), s.snap.PendingApproval.Options...)
+		hasPending = true
+	} else {
+		for i := len(s.snap.Entries) - 1; i >= 0; i-- {
+			if s.snap.Entries[i].Kind == EntryApproval && s.snap.Entries[i].ApprovalID == approvalID {
+				pending = s.snap.Entries[i]
+				pending.Options = append([]ApprovalOption(nil), s.snap.Entries[i].Options...)
+				hasPending = true
+				break
+			}
+		}
+	}
+	if allow && hasPending && !pending.Destructive && isAllowAlwaysChoice(optionID, chosenLabel, pending.Options) {
+		if tk := approvalToolKey(pending.ToolName, pending.Text, pending.Command); tk != "" {
+			s.recordAllowAlwaysLocked(s.snap.Cwd, tk)
+		}
+	}
+	if s.driver == nil && hasPending {
 		// In-memory demo mode.
 		s.markApprovalResolvedLocked(approvalID, chosenLabel, allow)
 		s.mu.Unlock()
@@ -441,6 +865,12 @@ func (s *Session) Clear(ctx context.Context) error {
 	s.snap.Entries = nil
 	s.snap.PendingApproval = nil
 	s.toolIdx = map[string]int{}
+	s.widgetIdx = map[string]int{}
+	s.activityIdx = map[string]int{}
+	s.activeTurn = false
+	s.cancelSuppressFlush = false
+	s.queue = nil
+	s.syncQueueLocked()
 	s.snap.State = StateIdle
 	s.snap.Activity = ""
 	s.seq++
@@ -500,9 +930,11 @@ func (s *Session) recordSystemError(err error) {
 	s.notifyChange()
 }
 
-// Cancel interrupts the active agent turn.
+// Cancel interrupts the active agent turn and suppresses auto-flushing the next
+// queued prompt on the resulting turn_done until the next explicit user send.
 func (s *Session) Cancel() error {
 	s.mu.Lock()
+	s.cancelSuppressFlush = true
 	drv := s.driver
 	s.mu.Unlock()
 	if drv == nil {
@@ -519,6 +951,10 @@ func (s *Session) Close() {
 		return
 	}
 	s.closed = true
+	s.activeTurn = false
+	s.cancelSuppressFlush = false
+	s.queue = nil
+	s.syncQueueLocked()
 	drv := s.driver
 	if s.snap.State != StateExited {
 		s.snap.State = StateExited
@@ -528,6 +964,7 @@ func (s *Session) Close() {
 	if drv != nil {
 		_ = drv.Close()
 	}
+	s.notifyChange()
 	for _, fn := range exits {
 		if fn != nil {
 			fn()
@@ -582,21 +1019,32 @@ func (s *Session) notifyChange() {
 
 func (s *Session) applyEvent(ev Event) {
 	s.mu.Lock()
+	if s.closed || s.snap.State == StateExited {
+		s.mu.Unlock()
+		return
+	}
 	var fireExits []func()
 	var recordSess *SavedSession
+	var flushDrv Driver
+	var flushText string
+	var flushImgs []ImageBlock
+	var autoApproveDrv Driver
+	var autoApproveID string
+	var autoApproveOpt string
 	switch ev.Kind {
 	case "session_id":
 		s.snap.SessionID = ev.SessionID
 		if s.driver != nil && ev.SessionID != "" && len(s.snap.Entries) > 0 {
 			cp := SavedSession{
-				AgentID:      s.snap.AgentID,
-				SessionID:    ev.SessionID,
-				SessionFile:  s.snap.SessionFile,
-				TargetID:     s.snap.TargetID,
-				Cwd:          s.snap.Cwd,
-				Model:        s.snap.Usage.Model,
-				MessageCount: len(s.snap.Entries),
-				Source:       "gotta",
+				AgentID:         s.snap.AgentID,
+				SessionID:       ev.SessionID,
+				ParentSessionID: s.snap.ParentSessionID,
+				SessionFile:     s.snap.SessionFile,
+				TargetID:        s.snap.TargetID,
+				Cwd:             s.snap.Cwd,
+				Model:           s.snap.Usage.Model,
+				MessageCount:    len(s.snap.Entries),
+				Source:          "gotta",
 			}
 			recordSess = &cp
 		}
@@ -604,14 +1052,15 @@ func (s *Session) applyEvent(ev Event) {
 		s.snap.SessionFile = ev.SessionFile
 		if s.driver != nil && s.snap.SessionID != "" && ev.SessionFile != "" && len(s.snap.Entries) > 0 {
 			cp := SavedSession{
-				AgentID:      s.snap.AgentID,
-				SessionID:    s.snap.SessionID,
-				SessionFile:  ev.SessionFile,
-				TargetID:     s.snap.TargetID,
-				Cwd:          s.snap.Cwd,
-				Model:        s.snap.Usage.Model,
-				MessageCount: len(s.snap.Entries),
-				Source:       "gotta",
+				AgentID:         s.snap.AgentID,
+				SessionID:       s.snap.SessionID,
+				ParentSessionID: s.snap.ParentSessionID,
+				SessionFile:     ev.SessionFile,
+				TargetID:        s.snap.TargetID,
+				Cwd:             s.snap.Cwd,
+				Model:           s.snap.Usage.Model,
+				MessageCount:    len(s.snap.Entries),
+				Source:          "gotta",
 			}
 			recordSess = &cp
 		}
@@ -744,6 +1193,17 @@ func (s *Session) applyEvent(ev Event) {
 		if ev.SupportsApproval != nil {
 			s.snap.SupportsApproval = *ev.SupportsApproval
 		}
+		if ev.State == StateIdle && !s.activeTurn && !s.closed && !s.cancelSuppressFlush && s.driver != nil && len(s.queue) > 0 {
+			next := s.queue[0]
+			s.queue = s.queue[1:]
+			s.syncQueueLocked()
+			var rec *SavedSession
+			flushDrv, flushText, rec = s.prepareDispatchLocked(next.Text, next.Images)
+			flushImgs = next.Images
+			if rec != nil {
+				recordSess = rec
+			}
+		}
 	case "approval_cap":
 		if ev.SupportsApproval != nil {
 			s.snap.SupportsApproval = *ev.SupportsApproval
@@ -798,21 +1258,52 @@ func (s *Session) applyEvent(ev Event) {
 			})
 		}
 	case "approval_request":
-		s.snap.State = StateBlocked
-		s.snap.Activity = ev.Text
+		risk := ev.RiskLevel
+		destructive := ev.Destructive
+		if risk == "" {
+			detailForRisk := ev.ToolDetail
+			if ev.Command != "" {
+				detailForRisk = ev.Command + " " + detailForRisk
+			}
+			if ev.TargetPath != "" {
+				detailForRisk = detailForRisk + " " + ev.TargetPath
+			}
+			risk, destructive = ClassifyApprovalRisk(ev.ToolName, ev.Text, detailForRisk)
+		}
+		toolKey := approvalToolKey(ev.ToolName, ev.Text, ev.Command)
 		s.seq++
 		ent := Entry{
-			ID:         fmt.Sprintf("app-%d", s.seq),
-			Kind:       EntryApproval,
-			Timestamp:  time.Now(),
-			Text:       ev.Text,
-			ToolDetail: ev.ToolDetail,
-			ApprovalID: ev.ApprovalID,
-			Options:    append([]ApprovalOption(nil), ev.Options...),
+			ID:          fmt.Sprintf("app-%d", s.seq),
+			Kind:        EntryApproval,
+			Timestamp:   time.Now(),
+			ToolName:    ev.ToolName,
+			Text:        ev.Text,
+			ToolDetail:  ev.ToolDetail,
+			ApprovalID:  ev.ApprovalID,
+			RiskLevel:   risk,
+			Destructive: destructive,
+			DiffText:    ev.DiffText,
+			Command:     ev.Command,
+			TargetPath:  ev.TargetPath,
+			Options:     append([]ApprovalOption(nil), ev.Options...),
 		}
-		s.snap.Entries = append(s.snap.Entries, ent)
-		cp := ent
-		s.snap.PendingApproval = &cp
+		if !destructive && s.driver != nil && s.isAllowedAlwaysLocked(s.snap.Cwd, toolKey) {
+			ent.Resolved = true
+			ent.ChosenLabel = "Allowed always (directory rule)"
+			s.snap.Entries = append(s.snap.Entries, ent)
+			if s.snap.State == StateBlocked {
+				s.snap.State = StateWorking
+			}
+			autoApproveDrv = s.driver
+			autoApproveID = ev.ApprovalID
+			autoApproveOpt = pickAllowOptionID(ev.Options)
+		} else {
+			s.snap.State = StateBlocked
+			s.snap.Activity = ev.Text
+			s.snap.Entries = append(s.snap.Entries, ent)
+			cp := ent
+			s.snap.PendingApproval = &cp
+		}
 	case "turn_done":
 		for i := len(s.snap.Entries) - 1; i >= 0; i-- {
 			e := &s.snap.Entries[i]
@@ -823,13 +1314,30 @@ func (s *Session) applyEvent(ev Event) {
 				e.ToolStatus = "completed"
 			}
 		}
+		s.activeTurn = false
 		if s.snap.State != StateExited {
 			s.snap.State = StateDone
 		}
 		s.snap.Activity = ""
+		if !s.closed && !s.cancelSuppressFlush && s.driver != nil && len(s.queue) > 0 {
+			next := s.queue[0]
+			s.queue = s.queue[1:]
+			s.syncQueueLocked()
+			var rec *SavedSession
+			flushDrv, flushText, rec = s.prepareDispatchLocked(next.Text, next.Images)
+			flushImgs = next.Images
+			if rec != nil {
+				recordSess = rec
+			}
+		}
 	case "error":
+		if ev.State != StateIdle {
+			s.activeTurn = false
+		}
 		if s.snap.State != StateExited {
-			if ev.State != "" {
+			if ev.State == StateIdle && s.activeTurn {
+				s.snap.State = StateWorking
+			} else if ev.State != "" {
 				s.snap.State = ev.State
 			} else {
 				s.snap.State = StateError
@@ -848,6 +1356,9 @@ func (s *Session) applyEvent(ev Event) {
 			})
 		}
 	case "exited":
+		s.activeTurn = false
+		s.queue = nil
+		s.syncQueueLocked()
 		s.snap.State = StateExited
 		fireExits = append([]func(){}, s.onExit...)
 		s.onExit = nil
@@ -857,6 +1368,20 @@ func (s *Session) applyEvent(ev Event) {
 		DefaultHistory().Record(*recordSess)
 	}
 	s.notifyChange()
+	if autoApproveDrv != nil {
+		go func() {
+			if err := autoApproveDrv.RespondApproval(context.Background(), autoApproveID, autoApproveOpt, true); err != nil {
+				s.recordSystemError(err)
+			}
+		}()
+	}
+	if flushDrv != nil {
+		go func() {
+			if err := s.dispatchToDriver(context.Background(), flushDrv, flushText, flushImgs); err != nil {
+				s.recordSystemError(err)
+			}
+		}()
+	}
 	for _, fn := range fireExits {
 		if fn != nil {
 			fn()
@@ -910,6 +1435,15 @@ func (s *Session) upsertToolLocked(ev Event) {
 			if ev.ToolDetail != "" {
 				s.snap.Entries[idx].ToolDetail = ev.ToolDetail
 			}
+			if ev.TargetPath != "" {
+				s.snap.Entries[idx].TargetPath = ev.TargetPath
+			}
+			if ev.Command != "" {
+				s.snap.Entries[idx].Command = ev.Command
+			}
+			if ev.DiffText != "" {
+				s.snap.Entries[idx].DiffText = ev.DiffText
+			}
 			return
 		}
 	}
@@ -926,6 +1460,9 @@ func (s *Session) upsertToolLocked(ev Event) {
 		ToolKind:   ev.ToolKind,
 		ToolStatus: st,
 		ToolDetail: ev.ToolDetail,
+		TargetPath: ev.TargetPath,
+		Command:    ev.Command,
+		DiffText:   ev.DiffText,
 	}
 	idx := len(s.snap.Entries)
 	s.snap.Entries = append(s.snap.Entries, ent)
@@ -963,8 +1500,273 @@ func cloneEntries(src []Entry) []Entry {
 		if len(out[i].PlanSteps) > 0 {
 			out[i].PlanSteps = append([]PlanStep(nil), out[i].PlanSteps...)
 		}
+		if out[i].Widget != nil {
+			out[i].Widget = cloneWidgetSpec(out[i].Widget)
+		}
+		if out[i].Activity != nil {
+			out[i].Activity = cloneActivityCard(out[i].Activity)
+		}
 	}
 	return out
+}
+
+// SetCapabilities updates the session's live capability flags (e.g. when a
+// per-session gotta-ui MCP bridge binds to the session).
+func (s *Session) SetCapabilities(fn func(*Capabilities)) {
+	if s == nil || fn == nil {
+		return
+	}
+	s.mu.Lock()
+	caps := s.snap.EffectiveCapabilities()
+	fn(&caps)
+	s.snap.Capabilities = caps
+	s.snap.SupportsApproval = caps.Permission != PermissionNone
+	s.snap.SupportsFastMode = caps.FastMode
+	s.mu.Unlock()
+	s.notifyChange()
+}
+
+// UpsertWidget inserts or updates a whitelisted Generative UI widget card in
+// the session timeline, returning the normalized widget ID.
+func (s *Session) UpsertWidget(spec WidgetSpec) string {
+	if s == nil {
+		return ""
+	}
+	norm := NormalizeWidgetSpec(spec)
+	s.mu.Lock()
+	if s.widgetIdx == nil {
+		s.widgetIdx = map[string]int{}
+	}
+	if idx, ok := s.widgetIdx[norm.ID]; ok && idx >= 0 && idx < len(s.snap.Entries) {
+		s.snap.Entries[idx].Widget = &norm
+		s.snap.Entries[idx].Timestamp = time.Now()
+	} else {
+		s.seq++
+		if norm.ID == "widget" {
+			norm.ID = fmt.Sprintf("w-%d", s.seq)
+		}
+		ent := Entry{
+			ID:        fmt.Sprintf("wdg-%d", s.seq),
+			Kind:      EntryWidget,
+			Timestamp: time.Now(),
+			Widget:    &norm,
+		}
+		s.widgetIdx[norm.ID] = len(s.snap.Entries)
+		s.snap.Entries = append(s.snap.Entries, ent)
+	}
+	id := norm.ID
+	s.mu.Unlock()
+	s.notifyChange()
+	return id
+}
+
+// ResolveWidget marks a Generative UI widget card as submitted or dismissed and
+// stores its result payload.
+func (s *Session) ResolveWidget(widgetID, status string, result map[string]any) bool {
+	if s == nil || strings.TrimSpace(widgetID) == "" {
+		return false
+	}
+	if status != "submitted" && status != "dismissed" {
+		status = "submitted"
+	}
+	s.mu.Lock()
+	idx, ok := -1, false
+	if s.widgetIdx != nil {
+		idx, ok = s.widgetIdx[widgetID]
+	}
+	if !ok || idx < 0 || idx >= len(s.snap.Entries) || s.snap.Entries[idx].Widget == nil {
+		for i := len(s.snap.Entries) - 1; i >= 0; i-- {
+			if s.snap.Entries[i].Widget != nil && s.snap.Entries[i].Widget.ID == widgetID {
+				idx = i
+				ok = true
+				break
+			}
+		}
+	}
+	if !ok {
+		s.mu.Unlock()
+		return false
+	}
+	cp := cloneWidgetSpec(s.snap.Entries[idx].Widget)
+	cp.Status = status
+	if result != nil {
+		cp.Result = DeepCloneJSONMap(result)
+	}
+	s.snap.Entries[idx].Widget = cp
+	s.mu.Unlock()
+	s.notifyChange()
+	return true
+}
+
+// UpsertActivity inserts or updates an inline AG-UI activity / subagent card.
+func (s *Session) UpsertActivity(act ActivityCard) string {
+	if s == nil {
+		return ""
+	}
+	now := time.Now()
+	cp := act
+	cp.ID = strings.TrimSpace(cp.ID)
+	if cp.UpdatedAt.IsZero() {
+		cp.UpdatedAt = now
+	}
+	if len(act.Steps) > 0 {
+		cp.Steps = append([]WidgetStep(nil), act.Steps...)
+	}
+	s.mu.Lock()
+	if s.activityIdx == nil {
+		s.activityIdx = map[string]int{}
+	}
+	if cp.ID != "" {
+		if idx, ok := s.activityIdx[cp.ID]; ok && idx >= 0 && idx < len(s.snap.Entries) {
+			if cp.StartedAt.IsZero() && s.snap.Entries[idx].Activity != nil {
+				cp.StartedAt = s.snap.Entries[idx].Activity.StartedAt
+			}
+			s.snap.Entries[idx].Activity = &cp
+			s.snap.Entries[idx].SubagentRunID = cp.ID
+			s.mu.Unlock()
+			s.notifyChange()
+			return cp.ID
+		}
+	}
+	s.seq++
+	if cp.ID == "" {
+		cp.ID = fmt.Sprintf("act-%d", s.seq)
+	}
+	if cp.StartedAt.IsZero() {
+		cp.StartedAt = now
+	}
+	ent := Entry{
+		ID:            fmt.Sprintf("act-%d", s.seq),
+		Kind:          EntryActivity,
+		Timestamp:     now,
+		Activity:      &cp,
+		SubagentRunID: cp.ID,
+	}
+	s.activityIdx[cp.ID] = len(s.snap.Entries)
+	s.snap.Entries = append(s.snap.Entries, ent)
+	id := cp.ID
+	s.mu.Unlock()
+	s.notifyChange()
+	return id
+}
+
+// SetSharedStateSnapshot replaces the session's shared state map (STATE_SNAPSHOT).
+func (s *Session) SetSharedStateSnapshot(state map[string]any) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.snap.SharedState = DeepCloneJSONMap(state)
+	s.snap.StateVersion++
+	s.snap.StateChanges = []StateChange{{Path: "/", Op: "replace", NewValue: DeepCloneJSONMap(state)}}
+	s.snap.ClientStatePatch = nil
+	s.stateUndoStack = nil
+	s.mu.Unlock()
+	s.notifyChange()
+}
+
+// PatchSharedState applies RFC 6902 patch ops to SharedState. When fromUser is
+// true, the prior state is saved for Undo and ops are queued in ClientStatePatch
+// to be synced back to the agent on the next prompt (or immediately).
+func (s *Session) PatchSharedState(ops []JSONPatchOp, fromUser bool) (int, error) {
+	if s == nil {
+		return 0, nil
+	}
+	if len(ops) == 0 {
+		s.mu.Lock()
+		v := s.snap.StateVersion
+		s.mu.Unlock()
+		return v, nil
+	}
+	s.mu.Lock()
+	prev := DeepCloneJSONMap(s.snap.SharedState)
+	next, changes, err := ApplyJSONPatch(s.snap.SharedState, ops)
+	if err != nil {
+		s.mu.Unlock()
+		return s.snap.StateVersion, err
+	}
+	if fromUser {
+		if len(s.stateUndoStack) >= 20 {
+			s.stateUndoStack = append([]map[string]any(nil), s.stateUndoStack[len(s.stateUndoStack)-19:]...)
+		}
+		s.stateUndoStack = append(s.stateUndoStack, prev)
+		// Compact pending ClientStatePatch by path (last write wins).
+		for _, op := range ops {
+			replaced := false
+			for i := range s.snap.ClientStatePatch {
+				if s.snap.ClientStatePatch[i].Path == op.Path {
+					s.snap.ClientStatePatch[i] = JSONPatchOp{
+						Op:    op.Op,
+						Path:  op.Path,
+						Value: deepCloneJSONValue(op.Value),
+					}
+					replaced = true
+					break
+				}
+			}
+			if !replaced {
+				s.snap.ClientStatePatch = append(s.snap.ClientStatePatch, JSONPatchOp{
+					Op:    op.Op,
+					Path:  op.Path,
+					Value: deepCloneJSONValue(op.Value),
+				})
+			}
+		}
+	}
+	s.snap.SharedState = next
+	s.snap.StateVersion++
+	s.snap.StateChanges = append(s.snap.StateChanges, changes...)
+	if len(s.snap.StateChanges) > 50 {
+		s.snap.StateChanges = append([]StateChange(nil), s.snap.StateChanges[len(s.snap.StateChanges)-50:]...)
+	}
+	ver := s.snap.StateVersion
+	s.mu.Unlock()
+	s.notifyChange()
+	return ver, nil
+}
+
+// UndoClientState reverts the most recent user-initiated SharedState edit.
+func (s *Session) UndoClientState() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	if len(s.stateUndoStack) == 0 {
+		s.mu.Unlock()
+		return false
+	}
+	prev := s.stateUndoStack[len(s.stateUndoStack)-1]
+	s.stateUndoStack = s.stateUndoStack[:len(s.stateUndoStack)-1]
+	s.snap.SharedState = prev
+	s.snap.StateVersion++
+	if len(s.snap.ClientStatePatch) > 0 {
+		s.snap.ClientStatePatch = s.snap.ClientStatePatch[:len(s.snap.ClientStatePatch)-1]
+	}
+	if len(s.stateUndoStack) == 0 {
+		s.snap.ClientStatePatch = nil
+	}
+	s.mu.Unlock()
+	s.notifyChange()
+	return true
+}
+
+// ConsumeClientStateContext formats and clears pending user edits to SharedState.
+func (s *Session) ConsumeClientStateContext() string {
+	if s == nil {
+		return ""
+	}
+	s.mu.Lock()
+	if len(s.snap.ClientStatePatch) == 0 {
+		s.mu.Unlock()
+		return ""
+	}
+	ops := append([]JSONPatchOp(nil), s.snap.ClientStatePatch...)
+	st := DeepCloneJSONMap(s.snap.SharedState)
+	s.snap.ClientStatePatch = nil
+	s.stateUndoStack = nil
+	s.mu.Unlock()
+	s.notifyChange()
+	return FormatStatePatchContext(ops, st)
 }
 
 func modelsTrackThinking(models []ModelOption, proto string) bool {
@@ -1088,6 +1890,149 @@ func BuildHandoffContext(prev Snapshot) string {
 	b.WriteString("\n")
 	b.WriteString(strings.Join(kept, "\n\n"))
 	b.WriteString("\n</session-handoff>")
+	return b.String()
+}
+
+// BuildForkContext produces a clean structured context block from this session
+// up to and including upToEntryID (or the entire session when upToEntryID is
+// empty), summarizing turn counts, files touched, and recent turns for a forked
+// child session.
+func (s *Session) BuildForkContext(upToEntryID string) string {
+	if s == nil {
+		return ""
+	}
+	return BuildForkContextFromSnapshot(s.Snapshot(), upToEntryID)
+}
+
+// BuildForkContextFromSnapshot formats a fork context block from snap up to and
+// including upToEntryID (or all entries when upToEntryID is empty). Returns ""
+// if upToEntryID is non-empty and not found, or if there are no prior turns.
+func BuildForkContextFromSnapshot(snap Snapshot, upToEntryID string) string {
+	entries := snap.Entries
+	upTo := strings.TrimSpace(upToEntryID)
+	if upTo != "" {
+		idx := -1
+		for i, ent := range entries {
+			if ent.ID == upTo {
+				idx = i
+				break
+			}
+		}
+		if idx < 0 {
+			return ""
+		}
+		entries = entries[:idx+1]
+	}
+
+	var turns []string
+	var files []string
+	seenFile := map[string]bool{}
+	addFile := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" || seenFile[p] {
+			return
+		}
+		seenFile[p] = true
+		files = append(files, p)
+	}
+	userCount, assistantCount, toolCount := 0, 0, 0
+	for _, ent := range entries {
+		if ent.TargetPath != "" {
+			addFile(ent.TargetPath)
+		}
+		switch ent.Kind {
+		case EntryUser:
+			if t := strings.TrimSpace(ent.Text); t != "" {
+				userCount++
+				turns = append(turns, "User:\n"+trimHandoffRunes(t, 2000))
+			}
+		case EntryAssistant:
+			if t := strings.TrimSpace(ent.Text); t != "" {
+				assistantCount++
+				turns = append(turns, "Assistant:\n"+trimHandoffRunes(t, 3200))
+			}
+		case EntryToolCall:
+			toolCount++
+			name := strings.TrimSpace(ent.ToolName)
+			if name == "" {
+				name = "tool"
+			}
+			st := strings.TrimSpace(ent.ToolStatus)
+			if st == "" {
+				st = "completed"
+			}
+			line := fmt.Sprintf("Tool %s [%s]", name, st)
+			if ent.TargetPath != "" {
+				line += " (" + ent.TargetPath + ")"
+			}
+			if detail := strings.Join(strings.Fields(ent.ToolDetail), " "); detail != "" {
+				line += ": " + trimHandoffRunes(detail, 240)
+			}
+			turns = append(turns, line)
+		case EntryPlan:
+			if len(ent.PlanSteps) > 0 {
+				var sb strings.Builder
+				sb.WriteString("Plan:")
+				for _, ps := range ent.PlanSteps {
+					fmt.Fprintf(&sb, "\n- [%s] %s", ps.Status, ps.Title)
+				}
+				turns = append(turns, sb.String())
+			}
+		}
+	}
+	if len(turns) == 0 {
+		return ""
+	}
+
+	const maxBodyRunes = 10500
+	var kept []string
+	used := 0
+	trimmedEarlier := false
+	for i := len(turns) - 1; i >= 0; i-- {
+		t := turns[i]
+		n := len([]rune(t)) + 2
+		if len(kept) > 0 && used+n > maxBodyRunes {
+			trimmedEarlier = true
+			break
+		}
+		if len(kept) == 0 && n > maxBodyRunes {
+			t = trimHandoffRunes(t, maxBodyRunes-64)
+			trimmedEarlier = i > 0
+		}
+		kept = append(kept, t)
+		used += n
+	}
+	for l, r := 0, len(kept)-1; l < r; l, r = l+1, r-1 {
+		kept[l], kept[r] = kept[r], kept[l]
+	}
+
+	var b strings.Builder
+	b.WriteString("<session-fork>\n")
+	if snap.SessionID != "" {
+		fmt.Fprintf(&b, "Forked from session %s", snap.SessionID)
+	} else {
+		b.WriteString("Forked from prior session")
+	}
+	if name := strings.TrimSpace(snap.AgentName); name != "" {
+		fmt.Fprintf(&b, " (%s)", name)
+	}
+	if cwd := strings.TrimSpace(snap.Cwd); cwd != "" {
+		fmt.Fprintf(&b, " in %s", cwd)
+	}
+	b.WriteString(".\n")
+	fmt.Fprintf(&b, "Summary: %d user message(s), %d assistant message(s), %d tool call(s).\n", userCount, assistantCount, toolCount)
+	if len(files) > 0 {
+		b.WriteString("Files touched:\n")
+		for _, f := range files {
+			fmt.Fprintf(&b, "- %s\n", f)
+		}
+	}
+	if trimmedEarlier {
+		b.WriteString("\n[Earlier conversation turns omitted for brevity]\n")
+	}
+	b.WriteString("\n")
+	b.WriteString(strings.Join(kept, "\n\n"))
+	b.WriteString("\n</session-fork>")
 	return b.String()
 }
 

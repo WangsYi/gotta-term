@@ -3,6 +3,7 @@ package workspace
 import (
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -45,18 +46,22 @@ func Palette(c *ui.Context, w *Workspace, th *theme.Theme) {
 	st := &w.pal
 	if !st.init {
 		st.init, st.idx = true, 0
+		st.wantFocus = true
 		st.prevTheme = settings.Current().Values().Theme
 	}
 	if st.fileCh != nil {
 		select {
-		case st.fileIdx = <-st.fileCh:
+		case files := <-st.fileCh:
+			st.fileIdx = files
+			st.fileLoading = false
+			st.fileDone = true
 		default:
 		}
 	}
 	query := st.query
 	switch st.mode {
 	case "theme":
-		// Keep pre-populated theme items sorted by enterThemeMode.
+		st.items = themeSearchItems(query)
 	case "files":
 		st.tab = palTabFiles
 		st.items = fileSearchItems(w, query, st.fileIdx)
@@ -93,13 +98,17 @@ func Palette(c *ui.Context, w *Workspace, th *theme.Theme) {
 					// Search input row
 					ui.Row(c).Padding(10, 14).Gap(8).AlignItems(ui.Center).Children(func() {
 						ui.Icon(c, icons.Search).Size(15, 15).TextColor(t.TextMuted).Shrink(0)
-						ui.TextInput(c, &st.query).Grow(1).Focus().FontSize(fonts.Scale(fonts.SizeSubtitle)).
+						inp := ui.TextInput(c, &st.query).Grow(1).FontSize(fonts.Scale(fonts.SizeSubtitle)).
 							Radius(7).Background(theme.InputBg(t)).Border(1, theme.CardBorder(t)).
 							Placeholder(i18n.T("gotta.sidebar.search") + "…").
 							OnSubmit(func() { w.paletteEnter() }).
-							OnChange(func() { st.idx = 0 })
-						if st.mode == "theme" {
-							ui.Text(c, i18n.T("workspace.binding.open_theme_picker")).TextColor(t.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
+							OnChange(func() {
+								st.idx = 0
+								st.scroll.Y = 0
+							})
+						if st.wantFocus {
+							inp.Focus()
+							st.wantFocus = false
 						}
 					})
 					// Category filter tabs (All | Agents | Workspaces | Actions | Files)
@@ -146,14 +155,18 @@ func Palette(c *ui.Context, w *Workspace, th *theme.Theme) {
 							}
 						})
 					}
-					ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(t))
-					if len(items) == 0 {
+					ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(t)).Shrink(0)
+					if st.mode == "files" && st.fileLoading && len(items) == 0 {
+						ui.Box(c).Padding(18, 16).Children(func() {
+							ui.Text(c, i18n.T("gotta.palette.files_loading")).TextColor(t.TextMuted).FontSize(fonts.Scale(fonts.SizeItem))
+						})
+					} else if len(items) == 0 {
 						ui.Box(c).Padding(18, 16).Children(func() {
 							ui.Text(c, i18n.T("gotta.find.no_results")).TextColor(t.TextMuted).FontSize(fonts.Scale(fonts.SizeItem))
 						})
 					}
-					ui.Scroll(c).Grow(1).MinHeight(0).FillWidth().Children(func() {
-						ui.Column(c).FillWidth().Padding(6, 8).Gap(2).Children(func() {
+					ui.Scroll(c).TrackScroll(&st.scroll).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
+						ui.Column(c).FillWidth().Padding(6, 8, 10, 8).Gap(2).Children(func() {
 							lastSec := ""
 							for i, it := range items {
 								if it.Section != "" && it.Section != lastSec {
@@ -218,8 +231,8 @@ func Palette(c *ui.Context, w *Workspace, th *theme.Theme) {
 							}
 						})
 					})
-					ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(t))
-					ui.Row(c).Height(28).FillWidth().Padding(0, 14).AlignItems(ui.Center).
+					ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(t)).Shrink(0)
+					ui.Row(c).Height(28).FillWidth().Shrink(0).Padding(0, 14).AlignItems(ui.Center).
 						Background(theme.ChromeBg(t)).Children(func() {
 						ui.Text(c, i18n.T("gotta.palette.legend")).FontSize(fonts.Scale(fonts.SizeBadge)).
 							TextColor(t.TextMuted).SingleLine()
@@ -246,6 +259,9 @@ func (w *Workspace) paletteKeys(c *ui.Context) {
 		}
 		if st.mode == "files" {
 			st.mode, st.items, st.fileIdx = "", nil, nil
+			st.tab = palTabAll
+			st.fileCh = nil
+			st.fileLoading = false
 			return
 		}
 		w.ClosePalette()
@@ -253,12 +269,14 @@ func (w *Workspace) paletteKeys(c *ui.Context) {
 	c.OnShortcut(0, ui.KeyDown, func() {
 		if len(st.items) > 0 {
 			st.idx = (st.idx + 1) % len(st.items)
+			keepPaletteRowInView(&st.scroll, st.idx)
 			w.palettePreview()
 		}
 	})
 	c.OnShortcut(0, ui.KeyUp, func() {
 		if len(st.items) > 0 {
 			st.idx = (st.idx + len(st.items) - 1) % len(st.items)
+			keepPaletteRowInView(&st.scroll, st.idx)
 			w.palettePreview()
 		}
 	})
@@ -291,23 +309,66 @@ func (w *Workspace) paletteKeys(c *ui.Context) {
 
 // paletteState is the palette's transient state on the workspace.
 type paletteState struct {
-	init, open bool
-	entered    bool   // entrance anim's Jump ran
-	mode       string // "", "theme" or "files"
-	tab        int    // palTabAll..palTabFiles
-	query      string
-	idx        int
-	items      []paletteItem
-	prevTheme  string
-	fileIdx    []string      // walked file paths for the files mode
-	fileCh     chan []string // the walk publishes here
+	init, open  bool
+	entered     bool // entrance anim's Jump ran
+	wantFocus   bool
+	mode        string // "", "theme" or "files"
+	tab         int    // palTabAll..palTabFiles
+	query       string
+	idx         int
+	scroll      ui.ScrollState
+	items       []paletteItem
+	prevTheme   string
+	fileIdx     []string      // walked file paths for the files mode
+	fileCh      chan []string // the walk publishes here
+	fileLoading bool
+	fileDone    bool
+}
+
+func keepPaletteRowInView(st *ui.ScrollState, idx int) {
+	const rowH = float32(36)
+	const viewH = float32(300)
+	top := float32(idx) * rowH
+	bottom := top + rowH
+	if top < st.Y {
+		st.Y = top
+	} else if bottom > st.Y+viewH {
+		st.Y = bottom - viewH
+	}
+}
+
+func themeSearchItems(query string) []paletteItem {
+	type scored struct {
+		it paletteItem
+		sc int
+	}
+	var hits []scored
+	for _, wt := range theme.All() {
+		wt := wt
+		sc := fuzzyScore(query, wt.Name)
+		if query != "" && sc < 0 {
+			continue
+		}
+		hits = append(hits, scored{
+			it: paletteItem{ID: wt.Name, Title: wt.Name, Swatch: wt},
+			sc: sc,
+		})
+	}
+	if query != "" {
+		sort.SliceStable(hits, func(i, j int) bool { return hits[i].sc > hits[j].sc })
+	}
+	out := make([]paletteItem, len(hits))
+	for i, h := range hits {
+		out[i] = h.it
+	}
+	return out
 }
 
 // OpenPalette shows the overlay (command-palette action).
 func (w *Workspace) PaletteFilesMode() { w.pal.mode = "files" }
 
 func (w *Workspace) OpenPalette() {
-	w.pal = paletteState{}
+	w.pal = paletteState{wantFocus: true}
 	w.paletteOpen = true
 	if w.invalidate != nil {
 		w.invalidate()
@@ -365,12 +426,9 @@ func (w *Workspace) enterThemeMode() {
 	st.mode = "theme"
 	st.query = ""
 	st.idx = 0
-	var items []paletteItem
-	for _, wt := range theme.All() {
-		wt := wt
-		items = append(items, paletteItem{ID: wt.Name, Title: wt.Name, Swatch: wt})
-	}
-	st.items = items
+	st.scroll.Y = 0
+	st.wantFocus = true
+	st.items = themeSearchItems("")
 }
 
 // enterFilesMode switches the palette to file search: the explorer
@@ -380,9 +438,12 @@ func (w *Workspace) enterFilesMode() {
 	st := &w.pal
 	st.mode, st.query, st.idx = "files", "", 0
 	st.tab = palTabFiles
+	st.scroll.Y = 0
+	st.wantFocus = true
 	st.items = nil
 	st.fileIdx = nil
 	st.fileCh = nil
+	st.fileDone = false
 	w.startPaletteFileWalk()
 }
 
@@ -392,6 +453,8 @@ func (w *Workspace) startPaletteFileWalk() {
 		return
 	}
 	st.fileCh = make(chan []string, 1)
+	st.fileLoading = true
+	st.fileDone = false
 	root := w.focusedCWD()
 	if w.explorer != nil && w.explorer.root != "" && w.explorer.fs().Local() {
 		root = w.explorer.root
@@ -418,16 +481,36 @@ func (w *Workspace) startPaletteFileWalk() {
 	}()
 }
 
-// fileSearchItems fuzzy-scores the walked paths against the query.
+// fileSearchItems fuzzy-scores the walked paths against the query and sorts descending.
 func fileSearchItems(w *Workspace, query string, idx []string) []paletteItem {
-	var items []paletteItem
+	type scoredFile struct {
+		rel string
+		sc  int
+	}
+	hits := make([]scoredFile, 0, min(len(idx), 256))
 	for _, rel := range idx {
-		if fuzzyScore(query, rel) < 0 {
+		sc := fuzzyScore(query, rel)
+		if sc < 0 {
 			continue
 		}
-		rel := rel
+		hits = append(hits, scoredFile{rel: rel, sc: sc})
+	}
+	if query != "" {
+		sort.SliceStable(hits, func(i, j int) bool {
+			if hits[i].sc != hits[j].sc {
+				return hits[i].sc > hits[j].sc
+			}
+			return len(hits[i].rel) < len(hits[j].rel)
+		})
+	}
+	if len(hits) > 60 {
+		hits = hits[:60]
+	}
+	items := make([]paletteItem, 0, len(hits))
+	for _, h := range hits {
+		rel := h.rel
 		items = append(items, paletteItem{
-			ID: "file:" + rel, Title: rel,
+			ID: "file:" + rel, Title: rel, Kind: "file",
 			run: func(w *Workspace) {
 				root := w.focusedCWD()
 				if w.explorer != nil && w.explorer.root != "" && w.explorer.fs().Local() {
@@ -437,9 +520,6 @@ func fileSearchItems(w *Workspace, query string, idx []string) []paletteItem {
 				w.paletteOpen = false
 			},
 		})
-		if len(items) >= 60 {
-			break
-		}
 	}
 	return items
 }
@@ -569,8 +649,20 @@ func paletteItems(w *Workspace) []paletteItem {
 			run: func(w *Workspace) { w.paletteOpen = false; w.OpenOverviewPage() },
 		},
 		paletteItem{
-			ID: "agent:launch", Title: i18n.T("gotta.palette.agent_launch"),
-			run: func(w *Workspace) { w.paletteOpen = false; w.OpenNewSession("", "") },
+			ID: "workspace:swarm", Title: i18n.T("gotta.palette.open_swarm"),
+			run: func(w *Workspace) { w.paletteOpen = false; w.OpenSwarmPage() },
+		},
+		paletteItem{
+			ID: "workspace:mcp", Title: i18n.T("gotta.palette.open_mcp"),
+			run: func(w *Workspace) { w.paletteOpen = false; w.OpenMCPHubPage() },
+		},
+		paletteItem{
+			ID: "workspace:workflows", Title: i18n.T("gotta.palette.open_workflows"),
+			run: func(w *Workspace) { w.paletteOpen = false; w.OpenWorkflowsPage() },
+		},
+		paletteItem{
+			ID: "workspace:artifacts", Title: i18n.T("gotta.palette.open_artifacts"),
+			run: func(w *Workspace) { w.paletteOpen = false; w.OpenArtifactsPage() },
 		},
 		paletteItem{
 			ID: "agents:manage", Title: i18n.T("gotta.palette.agents_manage"),
@@ -676,12 +768,15 @@ func agentSearchItems(w *Workspace, query string) []paletteItem {
 	var out []paletteItem
 	for idx, r := range entries {
 		r := r
-		title := navAgentTitle(r.msg, "", r.name)
+		title := stripInlineBackticks(navAgentTitle(r.msg, "", r.name))
 		hay := title + " " + r.name + " " + r.state + " " + r.where + " " + r.msg
 		if query != "" && fuzzyScore(query, hay) < 0 {
 			continue
 		}
-		hint := r.state
+		hint := agentStateLabel(r.state)
+		if hint == "" && r.state != "" {
+			hint = r.state
+		}
 		if r.where != "" {
 			if hint != "" {
 				hint += " · " + r.where

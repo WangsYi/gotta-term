@@ -41,6 +41,8 @@ type ServerInfo struct {
 	Addr       string    `json:"addr"`
 	PID        int       `json:"pid"`
 	AutoResume bool      `json:"auto_resume"`
+	Epoch      uint64    `json:"epoch"`
+	Revision   uint64    `json:"revision"`
 	StartedAt  time.Time `json:"started_at"`
 	Sessions   int       `json:"sessions"`
 	Panes      int       `json:"panes"`
@@ -98,8 +100,19 @@ type PaneInfo struct {
 	CreatedAt     time.Time     `json:"created_at"`
 	ExitedAt      *time.Time    `json:"exited_at,omitempty"`
 	AttachedCount int           `json:"attached_count"`
+	Epoch         uint64        `json:"epoch"`
+	Revision      uint64        `json:"revision"`
 	Status        ProgramStatus `json:"status"`
 	Resume        *ResumeInfo   `json:"resume,omitempty"`
+}
+
+// IsNewerThan reports whether p represents a strictly newer fenced snapshot
+// than prev (higher Epoch, or equal Epoch with higher Revision).
+func (p PaneInfo) IsNewerThan(prev PaneInfo) bool {
+	if p.Epoch != prev.Epoch {
+		return p.Epoch > prev.Epoch
+	}
+	return p.Revision > prev.Revision
 }
 
 // UIAction is an advisory layout event sent by CLI automation (`gotta split`,

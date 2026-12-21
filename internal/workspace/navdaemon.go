@@ -24,7 +24,7 @@ func (w *Workspace) navDaemon(c *ui.Context, u *ui.Theme) {
 	}
 	dm := w.daemon
 	q := w.outlineQ()
-	tint := navTrayTint()
+	tint := theme.BadgeTeal(u)
 
 	attached := map[string]bool{}
 	for _, tb := range w.Tabs {
@@ -153,15 +153,17 @@ func (w *Workspace) navDaemon(c *ui.Context, u *ui.Theme) {
 						ui.Text(c, name).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(u.Text.Alpha(0.88)).
 							SingleLine().Ellipsis("…").Grow(1).Shrink(0.2).MinWidth(64)
 						if it.pane.Status.State != "" {
-							ui.Text(c, it.pane.Status.State).FontSize(fonts.Scale(fonts.SizeBadge)).
-								TextColor(navAgentColor(it.pane.Status.State)).SingleLine().Shrink(3)
+							stLbl := agentStateLabel(it.pane.Status.State)
+							if stLbl == "" {
+								stLbl = it.pane.Status.State
+							}
+							ui.Text(c, stLbl).FontSize(fonts.Scale(fonts.SizeBadge)).
+								TextColor(navAgentColorFor(u, it.pane.Status.State)).SingleLine().Shrink(3)
 						}
 						navEnvBadge(c, navBadge{label: sub, col: tint})
-						if st.hover {
-							navAction(c, u, "×", i18n.T("gotta.outline.kill"), func() {
-								w.KillBackgroundPane(it.host, it.pane.ID)
-							})
-						}
+						navActionSlot(c, u, st.hover, "×", i18n.T("gotta.outline.kill"), func() {
+							w.KillBackgroundPane(it.host, it.pane.ID)
+						})
 					},
 				})
 			}
@@ -295,7 +297,8 @@ func navDaemonLabelPill(c *ui.Context, label string) {
 	if label == "" {
 		return
 	}
-	tint := navTrayTint()
+	u := c.Theme()
+	tint := theme.BadgeTeal(u)
 	ui.Row(c).Height(16).Padding(0, 5).Radius(4).Justify(ui.Center).AlignItems(ui.Center).
 		Background(tint.Alpha(0.14)).Border(1, tint.Alpha(0.28)).Shrink(3).Children(func() {
 		ui.Text(c, label).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(tint).SingleLine()

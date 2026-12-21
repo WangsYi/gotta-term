@@ -25,6 +25,15 @@ import (
 // user customizations later.
 const CurrentSchemaVersion = 1
 
+// Notifications controls OS desktop notification behavior for agent events.
+type Notifications struct {
+	Enabled    bool `toml:"enabled"`
+	OnApproval bool `toml:"on_approval"`
+	OnTurnDone bool `toml:"on_turn_done"`
+	OnError    bool `toml:"on_error"`
+	Sound      bool `toml:"sound"`
+}
+
 // Values mirrors the TOML file. Each field's Path is the Warp toml_path
 // of the setting it replicates.
 type Values struct {
@@ -66,6 +75,8 @@ type Values struct {
 	ConfirmCloseSession  bool    `key:"general.should_confirm_close_session"`
 	AutoCheckUpdates     bool    `key:"general.auto_check_updates"`
 	SkippedUpdateVersion string  `key:"general.skipped_update_version"`
+	UpdateChannel        string  `key:"general.update_channel"`
+	UpdateMirror         string  `key:"general.update_mirror"`
 	CopyOnSelect        bool    `key:"terminal.copy_on_select"`
 	AudibleBell         bool    `key:"terminal.use_audible_bell"`
 	// Editor settings (Warp's code.editor.*; app/src/settings/code.rs).
@@ -99,6 +110,22 @@ type Values struct {
 	DaemonAutoResume       bool   `key:"daemon.auto_resume"`
 	RemoteDaemonAutoDeploy bool   `key:"daemon.remote_auto_deploy"`
 	DefaultAgent           string `key:"agent.default"`
+	// AgentWorkingSendMode controls what happens when sending a prompt while an
+	// agent is already working: "queue" (default, wait and send next) or "steer"
+	// (send immediately / steer when supported by the agent, else queue).
+	AgentWorkingSendMode string `key:"agent.working_send_mode"`
+	// AgentExposeSwarmMCP controls whether regular structured chats and workflow
+	// nodes receive Gotta's built-in loopback MCP server ("gotta-hub", which
+	// exposes Swarm orchestration tools). Defaults to false so solo chats avoid
+	// extra tool-schema tokens and unintended swarm_spawn calls; Swarm rooms
+	// always inject gotta-hub regardless of this setting.
+	AgentExposeSwarmMCP bool `key:"agent.expose_swarm_mcp"`
+	// AgentExposeUIMCP controls whether local structured sessions receive the
+	// lightweight per-session gotta-ui MCP bridge (ui_render_widget, ui_ask_form,
+	// ui_patch_state). Defaults to true so local CLIs can render native AG-UI cards.
+	AgentExposeUIMCP bool `key:"agent.expose_ui_mcp"`
+	// Notifications configures desktop notifications for agent events.
+	Notifications Notifications `key:"notifications"`
 }
 
 // Default returns the settings a fresh file gets.
@@ -127,6 +154,15 @@ func Default() Values {
 		EditorTabSize: 4, EditorSoftWrap: false, EditorLineNumbers: true,
 		MuxTmux: true, MuxZellij: true,
 		DaemonEnabled: true, DaemonAutoResume: false, RemoteDaemonAutoDeploy: true,
+		AgentWorkingSendMode: "queue",
+		AgentExposeUIMCP:     true,
+		Notifications: Notifications{
+			Enabled:    true,
+			OnApproval: true,
+			OnTurnDone: true,
+			OnError:    true,
+			Sound:      false,
+		},
 		KeyOverrides: map[string]string{},
 	}
 }
@@ -385,6 +421,8 @@ func applyParsed(v *Values, m map[string]string) {
 	b("general.should_confirm_close_session", &v.ConfirmCloseSession)
 	b("general.auto_check_updates", &v.AutoCheckUpdates)
 	s("general.skipped_update_version", &v.SkippedUpdateVersion)
+	s("general.update_channel", &v.UpdateChannel)
+	s("general.update_mirror", &v.UpdateMirror)
 	b("terminal.copy_on_select", &v.CopyOnSelect)
 	b("terminal.use_audible_bell", &v.AudibleBell)
 	b("code.editor.show_hidden_files", &v.EditorShowHiddenFiles)
@@ -404,6 +442,14 @@ func applyParsed(v *Values, m map[string]string) {
 	b("daemon.auto_resume", &v.DaemonAutoResume)
 	b("daemon.remote_auto_deploy", &v.RemoteDaemonAutoDeploy)
 	s("agent.default", &v.DefaultAgent)
+	s("agent.working_send_mode", &v.AgentWorkingSendMode)
+	b("agent.expose_swarm_mcp", &v.AgentExposeSwarmMCP)
+	b("agent.expose_ui_mcp", &v.AgentExposeUIMCP)
+	b("notifications.enabled", &v.Notifications.Enabled)
+	b("notifications.on_approval", &v.Notifications.OnApproval)
+	b("notifications.on_turn_done", &v.Notifications.OnTurnDone)
+	b("notifications.on_error", &v.Notifications.OnError)
+	b("notifications.sound", &v.Notifications.Sound)
 	// [keys] section: "tab:new" = "Ctrl+..." overrides.
 	for k, x := range m {
 		if strings.HasPrefix(k, "keys.") {
@@ -492,6 +538,12 @@ func (s *Store) marshal() string {
 	if v.SkippedUpdateVersion != "" {
 		w("", "skipped_update_version", q(v.SkippedUpdateVersion))
 	}
+	if v.UpdateChannel != "" {
+		w("", "update_channel", q(v.UpdateChannel))
+	}
+	if v.UpdateMirror != "" {
+		w("", "update_mirror", q(v.UpdateMirror))
+	}
 	b.WriteString("\n[terminal]\n")
 	w("", "copy_on_select", strconv.FormatBool(v.CopyOnSelect))
 	w("", "use_audible_bell", strconv.FormatBool(v.AudibleBell))
@@ -518,10 +570,23 @@ func (s *Store) marshal() string {
 	w("", "enabled", strconv.FormatBool(v.DaemonEnabled))
 	w("", "auto_resume", strconv.FormatBool(v.DaemonAutoResume))
 	w("", "remote_auto_deploy", strconv.FormatBool(v.RemoteDaemonAutoDeploy))
-	if v.DefaultAgent != "" {
+	if v.DefaultAgent != "" || v.AgentWorkingSendMode != "" || v.AgentExposeSwarmMCP || !v.AgentExposeUIMCP {
 		b.WriteString("\n[agent]\n")
-		w("", "default", q(v.DefaultAgent))
+		if v.DefaultAgent != "" {
+			w("", "default", q(v.DefaultAgent))
+		}
+		if v.AgentWorkingSendMode != "" {
+			w("", "working_send_mode", q(v.AgentWorkingSendMode))
+		}
+		w("", "expose_swarm_mcp", strconv.FormatBool(v.AgentExposeSwarmMCP))
+		w("", "expose_ui_mcp", strconv.FormatBool(v.AgentExposeUIMCP))
 	}
+	b.WriteString("\n[notifications]\n")
+	w("", "enabled", strconv.FormatBool(v.Notifications.Enabled))
+	w("", "on_approval", strconv.FormatBool(v.Notifications.OnApproval))
+	w("", "on_turn_done", strconv.FormatBool(v.Notifications.OnTurnDone))
+	w("", "on_error", strconv.FormatBool(v.Notifications.OnError))
+	w("", "sound", strconv.FormatBool(v.Notifications.Sound))
 	if len(v.KeyOverrides) > 0 {
 		b.WriteString("\n[keys]\n")
 		for k, c := range v.KeyOverrides {

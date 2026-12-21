@@ -19,6 +19,7 @@ func TestPosixProbeScriptIncludesLoginShellAndToolDirs(t *testing.T) {
 		`$HOME/.local/share/pnpm`,
 		`$HOME/.local/share/mise/shims`,
 		`/usr/share/nvm/versions/node`,
+		`"$HOME"/.local/share/pi-node`,
 		`export PATH`,
 	} {
 		if !strings.Contains(s, want) {

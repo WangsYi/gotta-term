@@ -163,3 +163,159 @@ func TestAppMenuAndAboutHaveUpdateCheck(t *testing.T) {
 		t.Fatalf("About page missing version/update controls: %v", ts.Texts())
 	}
 }
+
+func TestUpdateBetaChannelReadyBadgeAndSettingsPersistence(t *testing.T) {
+	testStore(t)
+
+	mgr := updater.NewManager(updater.ManagerConfig{
+		CurrentVersion: func() string { return "0.2.0-beta.1" },
+		DetectMode:     func(string) updater.InstallMode { return updater.ModePortable },
+	})
+	mgr.SetChannelHook(func() updater.Channel {
+		return updater.EffectiveChannel(settings.Current().Values().UpdateChannel, "0.2.0-beta.1")
+	})
+	prev := updater.SetDefault(mgr)
+	t.Cleanup(func() { updater.SetDefault(prev) })
+
+	// Inject a staged Beta release in StatusReady.
+	mgr.SetSnapshotForScene(updater.Snapshot{
+		Status:         updater.StatusReady,
+		CurrentVersion: "0.2.0-beta.1",
+		Channel:        updater.ChannelBeta,
+		Mode:           updater.ModePortable,
+		StagedPath:     "cached.exe",
+		Release: &updater.Release{
+			Tag:        "v0.2.0-beta.2",
+			Version:    "0.2.0-beta.2",
+			Prerelease: true,
+		},
+	})
+
+	w := realWS(t)
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
+	tt.Frame()
+	if !tt.HasText("↻ v0.2.0-beta.2") {
+		t.Fatalf("ready badge missing: %v", tt.Texts())
+	}
+	if err := tt.Click("↻ v0.2.0-beta.2"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText(i18n.T("gotta.update.ready_title", "0.2.0-beta.2")) || !tt.HasText(i18n.T("gotta.update.restart_now")) {
+		t.Fatalf("ready modal missing title/restart button: %v", tt.Texts())
+	}
+	if !tt.HasText(i18n.T("gotta.update.beta_tag")) {
+		t.Fatalf("beta pill missing in modal: %v", tt.Texts())
+	}
+
+	// Switching channel inside modal persists UpdateChannel = "stable".
+	if err := tt.Click(i18n.T("gotta.update.channel_stable")); err != nil {
+		t.Fatalf("click stable channel: %v", err)
+	}
+	tt.Frame()
+	if got := settings.Current().Values().UpdateChannel; got != "stable" {
+		t.Fatalf("UpdateChannel = %q, want stable", got)
+	}
+
+	// Settings > About exposes channel switcher, BETA pill, and mirror input.
+	s := NewSettingsPane(w, "About")
+	ts := ui.NewTester(func(c *ui.Context) { s.View(c) }, 900, 700)
+	ts.Frame()
+	if !ts.HasText(i18n.T("gotta.update.channel")) || !ts.HasText(i18n.T("gotta.update.mirror_label")) {
+		t.Fatalf("About page missing channel/mirror controls: %v", ts.Texts())
+	}
+	if err := ts.Click(i18n.T("gotta.update.channel_beta")); err != nil {
+		t.Fatalf("click beta in About: %v", err)
+	}
+	ts.Frame()
+	if got := settings.Current().Values().UpdateChannel; got != "beta" {
+		t.Fatalf("UpdateChannel after About click = %q, want beta", got)
+	}
+}
+
+func TestAboutPageInlineUpdateWorkflow(t *testing.T) {
+	testStore(t)
+
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/WangsYi/gotta-term/releases":
+			_ = json.NewEncoder(w).Encode([]map[string]any{{
+				"tag_name":   "v0.2.0-beta.2",
+				"prerelease": true,
+				"body":       "Inline beta notes",
+				"html_url":   srv.URL + "/tag/v0.2.0-beta.2",
+				"assets": []map[string]any{
+					{"name": "SHA256SUMS.txt", "browser_download_url": srv.URL + "/sums"},
+					{"name": "gotta.exe", "size": 123, "browser_download_url": srv.URL + "/gotta.exe"},
+				},
+			}})
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	mgr := updater.NewManager(updater.ManagerConfig{
+		Client: &updater.Client{
+			Repo:                  "WangsYi/gotta-term",
+			APIBase:               srv.URL,
+			WebBase:               srv.URL,
+			HTTP:                  srv.Client(),
+			AllowInsecureTestURLs: true,
+		},
+		CurrentVersion: func() string { return "0.2.0-beta.1" },
+		DetectMode:     func(string) updater.InstallMode { return updater.ModePortable },
+	})
+	prev := updater.SetDefault(mgr)
+	t.Cleanup(func() { updater.SetDefault(prev) })
+
+	w := realWS(t)
+	s := NewSettingsPane(w, "About")
+	ts := ui.NewTester(func(c *ui.Context) { s.View(c) }, 960, 760)
+	ts.Frame()
+
+	// Clicking Check inline runs check without popping open the modal.
+	if err := ts.Click(i18n.T("gotta.update.check")); err != nil {
+		t.Fatalf("click inline check: %v", err)
+	}
+	if w.updateModalOpen {
+		t.Fatal("inline Check inside About must not open modal")
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if mgr.Snapshot().Status == updater.StatusAvailable {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	ts.Frame()
+	for _, want := range []string{
+		i18n.T("gotta.update.available_title", "0.2.0-beta.2"),
+		"Inline beta notes",
+		i18n.T("gotta.update.download_only"),
+		i18n.T("gotta.update.install_now"),
+	} {
+		if !ts.HasText(want) {
+			t.Fatalf("About inline StatusAvailable missing %q in %v", want, ts.Texts())
+		}
+	}
+
+	// StatusReady renders inline Restart & Update card.
+	mgr.SetSnapshotForScene(updater.Snapshot{
+		Status:         updater.StatusReady,
+		CurrentVersion: "0.2.0-beta.1",
+		Channel:        updater.ChannelBeta,
+		Mode:           updater.ModePortable,
+		StagedPath:     "cached.exe",
+		Release: &updater.Release{
+			Tag:        "v0.2.0-beta.2",
+			Version:    "0.2.0-beta.2",
+			Prerelease: true,
+		},
+	})
+	ts.Frame()
+	if !ts.HasText(i18n.T("gotta.update.ready_title", "0.2.0-beta.2")) || !ts.HasText(i18n.T("gotta.update.restart_now")) {
+		t.Fatalf("About inline StatusReady missing ready card: %v", ts.Texts())
+	}
+}

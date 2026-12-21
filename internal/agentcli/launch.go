@@ -10,6 +10,7 @@ type LaunchOptions struct {
 	Yolo            bool     `json:"yolo,omitempty"`
 	Prompt          string   `json:"prompt,omitempty"`
 	ResumeSessionID string   `json:"resume_session_id,omitempty"`
+	ParentSessionID string   `json:"parent_session_id,omitempty"`
 	ContinueLatest  bool     `json:"continue_latest,omitempty"`
 	Model           string   `json:"model,omitempty"`
 	ExtraArgs       []string `json:"extra_args,omitempty"`

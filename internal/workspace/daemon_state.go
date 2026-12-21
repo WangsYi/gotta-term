@@ -290,28 +290,55 @@ func (w *Workspace) DisconnectRemoteDaemon(host string) {
 	w.changed()
 }
 
+var daemonReconnectBackoffs = []time.Duration{
+	1500 * time.Millisecond,
+	4 * time.Second,
+	10 * time.Second,
+}
+
 func (w *Workspace) watchDaemonEvents(ctx context.Context, host string, cli *daemon.Client) {
-	ch, err := cli.SubscribeEvents(ctx)
-	if err != nil {
-		return
-	}
+	attempt := 0
 	for {
+		ch, err := cli.SubscribeEvents(ctx)
+		if err == nil {
+			streamClosed := false
+			for !streamClosed {
+				select {
+				case <-ctx.Done():
+					return
+				case ev, ok := <-ch:
+					if !ok {
+						streamClosed = true
+						break
+					}
+					attempt = 0
+					w.handleDaemonEvent(host, cli, ev)
+				}
+			}
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		retrying := attempt < len(daemonReconnectBackoffs)
+		w.post(func() {
+			dm := w.daemonMgrFor()
+			snap := dm.snaps[host]
+			snap.Connected = false
+			snap.Connecting = retrying
+			dm.snaps[host] = snap
+			w.changed()
+		})
+		if !retrying {
+			return
+		}
+		wait := daemonReconnectBackoffs[attempt]
+		attempt++
 		select {
 		case <-ctx.Done():
 			return
-		case ev, ok := <-ch:
-			if !ok {
-				w.post(func() {
-					dm := w.daemonMgrFor()
-					snap := dm.snaps[host]
-					snap.Connected = false
-					dm.snaps[host] = snap
-					w.changed()
-				})
-				return
-			}
-			w.handleDaemonEvent(host, cli, ev)
+		case <-time.After(wait):
 		}
+		w.refreshDaemonHost(host)
 	}
 }
 
@@ -324,6 +351,18 @@ func (w *Workspace) handleDaemonEvent(host string, cli *daemon.Client, ev daemon
 	if ev.Type == "pane.updated" && ev.Pane != nil {
 		p := *ev.Pane
 		w.post(func() {
+			dm := w.daemonMgrFor()
+			snap := dm.snaps[host]
+			for i := range snap.Panes {
+				if snap.Panes[i].ID == p.ID {
+					if snap.Panes[i].Epoch != 0 && !p.IsNewerThan(snap.Panes[i]) {
+						return
+					}
+					snap.Panes[i] = p
+					dm.snaps[host] = snap
+					break
+				}
+			}
 			if n := w.findDaemonLeaf(host, p.ID); n != nil {
 				n.DaemonLabel = p.Label
 			}
@@ -394,14 +433,30 @@ func (w *Workspace) refreshDaemonHost(host string) {
 		w.post(func() {
 			dm := w.daemonMgrFor()
 			dm.recordHost(host)
+			prev := dm.snaps[host]
+			merged := panes
+			if prev.Info.Epoch != 0 && prev.Info.Epoch == info.Epoch && len(prev.Panes) > 0 {
+				prevByID := make(map[string]daemon.PaneInfo, len(prev.Panes))
+				for _, pp := range prev.Panes {
+					prevByID[pp.ID] = pp
+				}
+				merged = make([]daemon.PaneInfo, len(panes))
+				for i, p := range panes {
+					if old, ok := prevByID[p.ID]; ok && old.IsNewerThan(p) {
+						merged[i] = old
+					} else {
+						merged[i] = p
+					}
+				}
+			}
 			dm.snaps[host] = daemonHostSnap{
 				Host:      host,
 				Connected: true,
 				Info:      *info,
-				Panes:     panes,
+				Panes:     merged,
 				Resumes:   resumes,
 			}
-			for _, p := range panes {
+			for _, p := range merged {
 				if n := w.findDaemonLeaf(host, p.ID); n != nil {
 					n.DaemonLabel = p.Label
 				}
@@ -578,6 +633,7 @@ func (w *Workspace) ProbeEnvironment(targetID string) {
 				dm.agents = res.Agents
 				dm.skills = agentcli.SkillStatus("")
 			}
+			w.dedupeProjects()
 			w.changed()
 		})
 	}()
@@ -722,6 +778,7 @@ type LaunchAgentRequest struct {
 	ContinueLatest  bool
 	Model           string
 	ThinkingLevel   string
+	ParentSessionID string
 	PriorEntries    []agentproto.Entry
 	HandoffContext  string
 	HandoffNotice   string
@@ -1153,6 +1210,12 @@ func (w *Workspace) attachAndMountPaneWithOpts(cli *daemon.Client, host string, 
 			opts.targetID = "ssh:" + host
 		} else if info != nil && strings.HasPrefix(info.Shell, "wsl:") {
 			opts.targetID = info.Shell
+		} else if info != nil {
+			if wslID := wslDistroFromDaemonCommand(info.Command); wslID != "" {
+				opts.targetID = wslID
+			} else {
+				opts.targetID = "local"
+			}
 		} else {
 			opts.targetID = "local"
 		}

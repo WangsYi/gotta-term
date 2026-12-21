@@ -228,3 +228,214 @@ func TestWorktreeLifecycle(t *testing.T) {
 		t.Fatalf("RemoveWorktree: %v", err)
 	}
 }
+
+func TestSwarmTurn2ReportingCleanupMergeAndPersistence(t *testing.T) {
+	hub := mcphub.NewServer(nil)
+	if err := hub.Start(); err != nil {
+		t.Fatalf("hub.Start: %v", err)
+	}
+	defer hub.Close()
+
+	storePath := filepath.Join(t.TempDir(), "swarms.json")
+	mgr := NewManager(hub)
+	mgr.SetStorePath(storePath)
+
+	// SeedDemo accepts optional repoDir and falls back to cwd when omitted.
+	demoDir := t.TempDir()
+	demoID := mgr.SeedDemo(demoDir)
+	demoSnap, ok := mgr.GetSnapshot(demoID)
+	if !ok || demoSnap.RepoDir != demoDir {
+		t.Fatalf("SeedDemo(demoDir) repoDir = %q, want %q", demoSnap.RepoDir, demoDir)
+	}
+
+	// DeleteSwarm removes demo room.
+	if err := mgr.DeleteSwarm(demoID); err != nil {
+		t.Fatalf("DeleteSwarm: %v", err)
+	}
+	if _, ok := mgr.GetSnapshot(demoID); ok {
+		t.Fatalf("deleted swarm still present")
+	}
+
+	// Create room and verify Turn 1 + Turn 2 completion both post to board,
+	// plus temp MCP config cleanup on StopMember.
+	sw := mgr.CreateSwarm("Multi-turn test", t.TempDir(), "local", false)
+	pp := agentproto.NewPipePair()
+	turn := 0
+	go func() {
+		sc := bufio.NewScanner(pp.ServerReader)
+		enc := json.NewEncoder(pp.ServerWriter)
+		for sc.Scan() {
+			var req struct {
+				ID     int64  `json:"id"`
+				Method string `json:"method"`
+			}
+			if json.Unmarshal(sc.Bytes(), &req) != nil {
+				continue
+			}
+			switch req.Method {
+			case "initialize":
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"protocolVersion": 1}})
+			case "session/new":
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"sessionId": "t2-1"}})
+			case "session/prompt":
+				turn++
+				msg := "Turn one complete"
+				if turn >= 2 {
+					msg = "Turn two complete"
+				}
+				_ = enc.Encode(map[string]any{
+					"jsonrpc": "2.0",
+					"method":  "session/update",
+					"params": map[string]any{
+						"sessionId": "t2-1",
+						"update": map[string]any{
+							"sessionUpdate": "agent_message_chunk",
+							"content":       map[string]any{"type": "text", "text": msg},
+						},
+					},
+				})
+				_ = enc.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": map[string]any{"stopReason": "end_turn"}})
+			}
+		}
+	}()
+
+	ms, err := mgr.SpawnMemberWithTransport(context.Background(), sw.ID, SpawnReq{
+		Name:    "coder",
+		AgentID: "agy",
+		Brief:   "Do turn 1",
+	}, pp.Client)
+	if err != nil {
+		t.Fatalf("SpawnMemberWithTransport: %v", err)
+	}
+
+	// Capture temp MCP config path before stopping.
+	mgr.mu.RLock()
+	cfgPath := mgr.swarms[sw.ID].members[0].mcpConfigPath
+	mgr.mu.RUnlock()
+	if cfgPath == "" {
+		t.Fatalf("expected temp MCP config path to be tracked")
+	}
+
+	waitBoard := func(substr string) {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			sn, _ := mgr.GetSnapshot(sw.ID)
+			for _, msg := range sn.Messages {
+				if msg.From == "coder" && strings.Contains(msg.Body, substr) {
+					return
+				}
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		sn, _ := mgr.GetSnapshot(sw.ID)
+		t.Fatalf("timed out waiting for board message containing %q (msgs=%+v)", substr, sn.Messages)
+	}
+
+	waitBoard("Turn one complete")
+	if err := mgr.PostMessage(sw.ID, "user", "coder", "Do turn 2"); err != nil {
+		t.Fatalf("PostMessage turn 2: %v", err)
+	}
+	waitBoard("Turn two complete")
+
+	if err := mgr.StopMember(sw.ID, ms.ID); err != nil {
+		t.Fatalf("StopMember: %v", err)
+	}
+	if _, err := os.Stat(cfgPath); !os.IsNotExist(err) {
+		t.Fatalf("expected temp MCP config %q removed on StopMember", cfgPath)
+	}
+
+	// Persistence round-trip.
+	mgr2 := NewManager(nil)
+	mgr2.SetStorePath(storePath)
+	if err := mgr2.Load(); err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	reloaded, ok := mgr2.GetSnapshot(sw.ID)
+	if !ok || len(reloaded.Members) != 1 || reloaded.Members[0].Name != "coder" {
+		t.Fatalf("reloaded swarm mismatch: ok=%v snap=%+v", ok, reloaded)
+	}
+}
+
+func TestWorktreeDiffMergeAndStaleCleanup(t *testing.T) {
+	if _, err := exec.LookPath("git"); err != nil {
+		t.Skip("git binary not installed")
+	}
+	repo := t.TempDir()
+	runGitMust := func(dir string, args ...string) {
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		hideCmdWindow(cmd)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGitMust(repo, "init")
+	runGitMust(repo, "config", "core.autocrlf", "false")
+	runGitMust(repo, "config", "user.email", "test@gotta.dev")
+	runGitMust(repo, "config", "user.name", "Gotta Test")
+	_ = os.WriteFile(filepath.Join(repo, "base.txt"), []byte("base\n"), 0o644)
+	runGitMust(repo, "add", "base.txt")
+	runGitMust(repo, "commit", "-m", "init")
+
+	mgr := NewManager(nil)
+	sw := mgr.CreateSwarm("Worktree ops", repo, "local", true)
+	wt, br, err := CreateWorktree(repo, sw.ID, "alpha")
+	if err != nil {
+		t.Fatalf("CreateWorktree: %v", err)
+	}
+
+	// Create an orphan stale worktree directory.
+	staleWT, _, err := CreateWorktree(repo, "sw-stale", "orphan")
+	if err != nil {
+		t.Fatalf("CreateWorktree stale: %v", err)
+	}
+
+	// Register alpha member directly in manager.
+	mgr.mu.Lock()
+	mgr.swarms[sw.ID].members = append(mgr.swarms[sw.ID].members, &member{
+		id:             "mb-alpha",
+		name:           "alpha",
+		agentID:        "codex",
+		cwd:            wt,
+		worktreePath:   wt,
+		worktreeBranch: br,
+		state:          agentproto.StateDone,
+	})
+	mgr.mu.Unlock()
+
+	// Commit a change inside alpha worktree and test DiffMember + MergeMember.
+	_ = os.WriteFile(filepath.Join(wt, "feature.txt"), []byte("hello merge\n"), 0o644)
+	runGitMust(wt, "add", "feature.txt")
+	runGitMust(wt, "commit", "-m", "add feature")
+
+	diff, err := mgr.DiffMember(sw.ID, "mb-alpha")
+	if err != nil || !strings.Contains(diff, "feature.txt") {
+		t.Fatalf("DiffMember = %q err=%v", diff, err)
+	}
+
+	if _, err := mgr.MergeMember(sw.ID, "mb-alpha"); err != nil {
+		t.Fatalf("MergeMember: %v", err)
+	}
+	if data, err := os.ReadFile(filepath.Join(repo, "feature.txt")); err != nil || strings.ReplaceAll(string(data), "\r\n", "\n") != "hello merge\n" {
+		t.Fatalf("merged file = %q err=%v", string(data), err)
+	}
+
+	// Stale cleanup removes orphan worktree while keeping active alpha worktree.
+	if err := mgr.CleanupStaleWorktrees(repo); err != nil {
+		t.Fatalf("CleanupStaleWorktrees: %v", err)
+	}
+	if _, err := os.Stat(staleWT); !os.IsNotExist(err) {
+		t.Fatalf("expected stale worktree %q removed", staleWT)
+	}
+	if _, err := os.Stat(wt); err != nil {
+		t.Fatalf("expected active worktree %q preserved: %v", wt, err)
+	}
+
+	// CleanupWorktree removes alpha worktree.
+	if err := mgr.CleanupWorktree(sw.ID, "mb-alpha"); err != nil {
+		t.Fatalf("CleanupWorktree: %v", err)
+	}
+	if _, err := os.Stat(wt); !os.IsNotExist(err) {
+		t.Fatalf("expected alpha worktree %q removed", wt)
+	}
+}

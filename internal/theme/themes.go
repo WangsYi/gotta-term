@@ -187,3 +187,7 @@ func Find(name string) *ThemeDef {
 // Dark is Warp's bundled "Dark" theme resolved, kept for callers that
 // have not moved to the settings-driven theme yet.
 var Dark = Builtins[0].Resolve()
+
+// Light is the bundled "Light" theme resolved, kept for callers and tests
+// that inspect light-mode palette tokens directly.
+var Light = Builtins[1].Resolve()

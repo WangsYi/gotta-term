@@ -310,7 +310,7 @@ func PillHover(u *ui.Theme) ui.Color {
 }
 
 // Semantic agent/process status colors tuned for editorial legibility on both
-// dark and light surfaces.
+// dark and light surfaces (≥4.5:1 contrast against the base background).
 func StatusWorking(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
 		return ui.Hex("#2563EB")
@@ -320,14 +320,14 @@ func StatusWorking(u *ui.Theme) ui.Color {
 
 func StatusBlocked(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#D9681A")
+		return ui.Hex("#B45309")
 	}
 	return ui.Hex("#F07C2E")
 }
 
 func StatusDone(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#16A34A")
+		return ui.Hex("#15803D")
 	}
 	return ui.Hex("#3CC47C")
 }
@@ -337,6 +337,13 @@ func StatusError(u *ui.Theme) ui.Color {
 		return ui.Hex("#DC2626")
 	}
 	return ui.Hex("#F87171")
+}
+
+func StatusIdle(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#64748B")
+	}
+	return ui.Hex("#94A3B8")
 }
 
 // InputBg returns the recessed fill for search and inline text inputs.
@@ -350,13 +357,224 @@ func InputBg(u *ui.Theme) ui.Color {
 	return blend(ui.Hex("#000000"), 0.035, u.Background)
 }
 
-// BadgeTeal returns the refined teal badge tint used for remote/SSH host and
-// workspace chips.
+// BadgeTeal returns the refined teal badge fill/tint used for remote/SSH host,
+// workspace, and protocol (e.g. ACP) chips.
 func BadgeTeal(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#1E8E8C")
+		return ui.Hex("#0F766E")
 	}
 	return ui.Hex("#6EC2BF")
+}
+
+// BadgeTealText returns the high-contrast foreground color paired with a solid
+// BadgeTeal fill on both dark and light themes.
+func BadgeTealText(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#FFFFFF")
+	}
+	return ui.Hex("#0D2426")
+}
+
+// Semantic diff hunk colors for inline and split diffs.
+func DiffAddBg(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#E6F7EC")
+	}
+	return ui.Hex("#1A3326")
+}
+
+func DiffAddFg(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#166534")
+	}
+	return ui.Hex("#6EE7B7")
+}
+
+func DiffDelBg(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#FDECEC")
+	}
+	return ui.Hex("#381E20")
+}
+
+func DiffDelFg(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#991B1B")
+	}
+	return ui.Hex("#FCA5A5")
+}
+
+// Semantic risk colors for approval cards and action badges.
+func RiskDestructiveBg(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#FEE2E2")
+	}
+	return ui.Hex("#3B181A")
+}
+
+func RiskDestructiveFg(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#B91C1C")
+	}
+	return ui.Hex("#FCA5A5")
+}
+
+func RiskCautionBg(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#FEF3C7")
+	}
+	return ui.Hex("#3A2813")
+}
+
+func RiskCautionFg(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#92400E")
+	}
+	return ui.Hex("#FCD34D")
+}
+
+// Semantic diagram palette for rendered flowcharts and architecture views.
+func DiagramBg(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#F8FAFC")
+	}
+	return ui.Hex("#14171E")
+}
+
+func DiagramBorder(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#CBD5E1")
+	}
+	return ui.Hex("#2E3442")
+}
+
+func DiagramNodeBg(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#FFFFFF")
+	}
+	return ui.Hex("#222631")
+}
+
+func DiagramNodeBorder(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#94A3B8")
+	}
+	return ui.Hex("#475569")
+}
+
+func DiagramText(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#0F172A")
+	}
+	return ui.Hex("#E2E8F0")
+}
+
+func DiagramSubtext(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#475569")
+	}
+	return ui.Hex("#94A3B8")
+}
+
+func DiagramLine(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#64748B")
+	}
+	return ui.Hex("#7C8AA0")
+}
+
+// Semantic git file-status colors.
+func GitAdded(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#15803D")
+	}
+	return ui.Hex("#4ADE80")
+}
+
+func GitModified(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#B45309")
+	}
+	return ui.Hex("#FBBF24")
+}
+
+func GitDeleted(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#DC2626")
+	}
+	return ui.Hex("#F87171")
+}
+
+func GitRenamed(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#1D4ED8")
+	}
+	return ui.Hex("#60A5FA")
+}
+
+func GitUntracked(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#64748B")
+	}
+	return ui.Hex("#94A3B8")
+}
+
+// HostBadgeBg and HostBadgeFg style remote/host chips with crisp contrast.
+func HostBadgeBg(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#E0F2FE")
+	}
+	return ui.Hex("#1C2A3B")
+}
+
+func HostBadgeFg(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#0369A1")
+	}
+	return ui.Hex("#7DD3FC")
+}
+
+// Semantic syntax-highlighting tokens for lightweight code blocks and previews.
+func SyntaxKeyword(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#7C3AED")
+	}
+	return ui.Hex("#C084FC")
+}
+
+func SyntaxString(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#15803D")
+	}
+	return ui.Hex("#86EFAC")
+}
+
+func SyntaxComment(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#64748B")
+	}
+	return ui.Hex("#94A3B8")
+}
+
+func SyntaxNumber(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#B45309")
+	}
+	return ui.Hex("#FDBA74")
+}
+
+func SyntaxType(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#0F766E")
+	}
+	return ui.Hex("#5EEAD4")
+}
+
+func SyntaxFunc(u *ui.Theme) ui.Color {
+	if u != nil && !u.Dark {
+		return ui.Hex("#1D4ED8")
+	}
+	return ui.Hex("#93C5FD")
 }
 
 // HexOf returns c as "#rrggbb", or "#rrggbbaa" when it is not opaque.

@@ -32,7 +32,7 @@ func semanticStatusColor(u *ui.Theme, state string) (ui.Color, bool) {
 	return ui.Color{}, false
 }
 
-// paneHeader renders the Rex-style 28px per-pane header strip carrying the
+// paneHeader renders the Rex-style 34px per-pane header strip carrying the
 // drag handle, semantic agent/shell indicator, Rex label / title, short CWD +
 // environment badge, and always-mounted split/detach/menu/close buttons.
 func (w *Workspace) paneHeader(c *ui.Context, th *theme.Theme, t *Tab, n *PaneNode, solo bool) {
@@ -262,6 +262,14 @@ func (w *Workspace) paneHeaderMeta(n *PaneNode) (title, cwd, hostBadge string, i
 		} else if d, ok := strings.CutPrefix(p.TargetID, "wsl:"); ok && hostBadge == "" {
 			hostBadge = "WSL:" + d
 		}
+	case *AgentsPane:
+		title = strings.TrimSpace(p.Title())
+		cwd = p.CWD()
+		if h, ok := strings.CutPrefix(p.TargetID, "ssh:"); ok && hostBadge == "" {
+			hostBadge = "@" + h
+		} else if d, ok := strings.CutPrefix(p.TargetID, "wsl:"); ok && hostBadge == "" {
+			hostBadge = "WSL:" + d
+		}
 	case *editorpane.Pane:
 		isEd = true
 		title = strings.TrimSpace(p.Title())
@@ -285,6 +293,16 @@ func (w *Workspace) paneHeaderMeta(n *PaneNode) (title, cwd, hostBadge string, i
 					title = sh
 				}
 			}
+		}
+		if hostBadge == "" {
+			if h, ok := strings.CutPrefix(n.TargetID, "ssh:"); ok && h != "" {
+				hostBadge = "@" + h
+			} else if d, ok := strings.CutPrefix(n.TargetID, "wsl:"); ok && d != "" {
+				hostBadge = "WSL:" + d
+			}
+		}
+		if cwd == "" && n.DaemonCwd != "" {
+			cwd = n.DaemonCwd
 		}
 	default:
 		title = strings.TrimSpace(n.Leaf.Title())

@@ -1,6 +1,7 @@
 package session
 
 import (
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -76,6 +77,12 @@ func TestWSLBareHonorsZshLoginShellAndOSC7(t *testing.T) {
 	}
 
 	t.Setenv("APPDATA", t.TempDir())
+	t.Setenv("DISABLE_AUTO_UPDATE", "true")
+	if cur := os.Getenv("WSLENV"); cur != "" {
+		t.Setenv("WSLENV", cur+":DISABLE_AUTO_UPDATE")
+	} else {
+		t.Setenv("WSLENV", "DISABLE_AUTO_UPDATE")
+	}
 	s, err := NewBare(120, 30, "wsl:"+distro, "")
 	if err != nil {
 		t.Fatalf("NewBare(wsl:%s): %v", distro, err)

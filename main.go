@@ -169,6 +169,7 @@ func openWindow(w *workspace.Workspace, sx, sy int32) {
 		closedTabs = append(closedTabs, workspace.PackTabs(w)...)
 		untrackWindow(w)
 		w.DetachDaemons()
+		w.CloseSources()
 		for _, t := range w.Tabs {
 			for _, l := range t.Leaves() {
 				l.Leaf.Close()
@@ -254,6 +255,12 @@ func main() {
 			settings.Current().Set(func(v *settings.Values) { v.SkippedUpdateVersion = ver })
 		},
 	)
+	upd.SetChannelHook(func() updater.Channel {
+		return updater.EffectiveChannel(settings.Current().Values().UpdateChannel, config.CurrentVersion())
+	})
+	upd.SetMirrorHook(func() string {
+		return settings.Current().Values().UpdateMirror
+	})
 	upd.SetOnBeforeRestart(func(portableRelaunch bool) {
 		updatingExit.Store(true)
 		mygo.RunOnMain(func() {
@@ -271,6 +278,8 @@ func main() {
 	})
 	var autoCheck atomic.Bool
 	autoCheck.Store(settings.Current().Values().AutoCheckUpdates)
+	var lastChannel updater.Channel = updater.EffectiveChannel(settings.Current().Values().UpdateChannel, config.CurrentVersion())
+	var lastMirror string = settings.Current().Values().UpdateMirror
 	fonts.SetTextScale(settings.Current().Values().UITextScale)
 	mygo.App.SetLanguages("en", "zh-Hans") // so SetLocale can pick zh-Hans
 	i18n.Set(settings.Current().Values().Language)
@@ -280,6 +289,12 @@ func main() {
 		mygo.RunOnMain(func() {
 			refreshTrayMenu()
 		})
+		curCh := updater.EffectiveChannel(v.UpdateChannel, config.CurrentVersion())
+		if curCh != lastChannel || v.UpdateMirror != lastMirror {
+			lastChannel = curCh
+			lastMirror = v.UpdateMirror
+			upd.NotifyConfigChanged()
+		}
 		if autoCheck.Swap(v.AutoCheckUpdates) != v.AutoCheckUpdates && os.Getenv("GOTTA_NO_AUTO_UPDATE") == "" {
 			if v.AutoCheckUpdates {
 				upd.StartBackground(8*time.Second, 12*time.Hour)

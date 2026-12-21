@@ -9,7 +9,7 @@ import (
 )
 
 // Version is the fallback app release version (mygo.json "version").
-const Version = "0.1.15"
+const Version = "0.2.0-beta.1"
 
 // Repo is the GitHub repository slug used for release checks and links.
 const Repo = "WangsYi/gotta-term"
@@ -34,12 +34,16 @@ func CurrentVersion() string {
 }
 
 // Dir returns the app's config directory, creating it when needed.
+// Setting GOTTA_CONFIG_DIR overrides the platform default.
 func Dir() (string, error) {
-	base, err := os.UserConfigDir()
-	if err != nil {
-		return "", err
+	dir := strings.TrimSpace(os.Getenv("GOTTA_CONFIG_DIR"))
+	if dir == "" {
+		base, err := os.UserConfigDir()
+		if err != nil {
+			return "", err
+		}
+		dir = filepath.Join(base, "gotta")
 	}
-	dir := filepath.Join(base, "gotta")
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return "", err
 	}

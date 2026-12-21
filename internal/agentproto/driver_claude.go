@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -11,15 +12,17 @@ import (
 )
 
 type claudeDriver struct {
-	tr       Transport
-	wr       *lineWriter
-	opts     SessionOpts
-	emit     func(Event)
-	mu       sync.Mutex
-	closed   bool
-	mode     string
-	fastMode bool
-	reqSeq   atomic.Int64
+	tr            Transport
+	wr            *lineWriter
+	opts          SessionOpts
+	emit          func(Event)
+	mu            sync.Mutex
+	closed        bool
+	mode          string
+	fastMode      bool
+	reqSeq        atomic.Int64
+	pendingInputs map[string]any
+	pendingTools  map[string]string
 }
 
 func init() {
@@ -35,6 +38,7 @@ func init() {
 			MultimodalImage: true,
 			Compact:         true,
 			Clear:           true,
+			ListSessions:    true,
 			Resume:          true,
 		},
 		NewDriver: func() Driver { return &claudeDriver{} },
@@ -51,6 +55,8 @@ func (d *claudeDriver) Start(ctx context.Context, tr Transport, opts SessionOpts
 	d.wr = &lineWriter{w: tr.Writer()}
 	d.opts = opts
 	d.emit = emit
+	d.pendingInputs = map[string]any{}
+	d.pendingTools = map[string]string{}
 	go d.readLoop()
 	if opts.ResumeSessionID != "" || opts.ContinueLatest {
 		if hist := LoadLocalHistoryEntries("claude", opts.ResumeSessionID, opts.Cwd); len(hist) > 0 {
@@ -110,18 +116,54 @@ func (d *claudeDriver) SendPromptWithImages(ctx context.Context, text string, im
 }
 
 func (d *claudeDriver) RespondApproval(ctx context.Context, approvalID, optionID string, allow bool) error {
-	behavior := "deny"
+	d.mu.Lock()
+	origInput := d.pendingInputs[approvalID]
+	toolName := d.pendingTools[approvalID]
+	delete(d.pendingInputs, approvalID)
+	delete(d.pendingTools, approvalID)
+	d.mu.Unlock()
+
+	respBody := map[string]any{"behavior": "deny", "message": "User denied permission"}
 	if allow {
-		behavior = "allow"
+		respBody = map[string]any{"behavior": "allow"}
+		if origInput != nil {
+			respBody["updatedInput"] = origInput
+		}
+		if strings.EqualFold(optionID, "allow_always") && toolName != "" {
+			respBody["updatedPermissions"] = []map[string]any{
+				{
+					"type":        "addRules",
+					"behavior":    "allow",
+					"destination": "session",
+					"rules": []map[string]any{
+						{"toolName": toolName},
+					},
+				},
+			}
+		}
 	}
 	return d.wr.writeJSON(map[string]any{
 		"type": "control_response",
 		"response": map[string]any{
 			"subtype":    "success",
 			"request_id": approvalID,
-			"response":   map[string]any{"behavior": behavior},
+			"response":   respBody,
 		},
 	})
+}
+
+func (d *claudeDriver) ListSessions(_ context.Context) ([]SavedSession, error) {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return nil, err
+	}
+	sessions := scanClaudeSessions(filepath.Join(home, ".claude", "projects"), 30)
+	if d.opts.TargetID != "" {
+		for i := range sessions {
+			sessions[i].TargetID = d.opts.TargetID
+		}
+	}
+	return sessions, nil
 }
 
 func (d *claudeDriver) Cancel(ctx context.Context) error {
@@ -344,21 +386,46 @@ func (d *claudeDriver) readLoop() {
 			reqID := strVal(m, "request_id")
 			req := mapVal(m, "request")
 			tool := strVal(req, "tool_name", "subtype")
-			detail := formatPiArgs(req["input"])
+			rawInput := req["input"]
+			detail := formatPiArgs(rawInput)
+			var cmdText, targetPath, diffText string
+			if im, ok := rawInput.(map[string]any); ok {
+				cmdText = strVal(im, "command", "cmd")
+				targetPath = strVal(im, "file_path", "path", "filePath")
+				oldStr := strVal(im, "old_string", "oldText")
+				newStr := strVal(im, "new_string", "newText")
+				if oldStr != "" || newStr != "" {
+					diffText = formatInlineDiff(targetPath, oldStr, newStr)
+				}
+			}
 			d.mu.Lock()
+			if d.pendingInputs != nil && rawInput != nil {
+				d.pendingInputs[reqID] = rawInput
+			}
+			if d.pendingTools != nil && tool != "" {
+				d.pendingTools[reqID] = tool
+			}
 			yolo := d.opts.Yolo
 			d.mu.Unlock()
 			if yolo {
 				_ = d.RespondApproval(context.Background(), reqID, "allow", true)
 				return
 			}
+			risk, destructive := ClassifyApprovalRisk(tool, tool, strings.Join([]string{cmdText, targetPath, detail}, " "))
 			d.emit(Event{
-				Kind:       "approval_request",
-				ApprovalID: reqID,
-				Text:       tool,
-				ToolDetail: detail,
+				Kind:        "approval_request",
+				ApprovalID:  reqID,
+				ToolName:    tool,
+				Text:        tool,
+				ToolDetail:  detail,
+				Command:     cmdText,
+				TargetPath:  targetPath,
+				DiffText:    diffText,
+				RiskLevel:   risk,
+				Destructive: destructive,
 				Options: []ApprovalOption{
 					{ID: "allow", Label: "Allow", Kind: "allow_once"},
+					{ID: "allow_always", Label: "Allow Always", Kind: "allow_always"},
 					{ID: "deny", Label: "Deny", Kind: "reject"},
 				},
 			})

@@ -624,7 +624,7 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 
 		stripRow.Children(func() {
 			if !w.explorerOpen {
-				sb := ui.Row(c).Size(26, 26).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+				sb := ui.Row(c).Key("sidebar-open-btn").Size(26, 26).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.sidebar.toggle")).Label(i18n.T("gotta.sidebar.toggle"))
 				if sb.Hovered() {
 					sb = sb.Background(theme.PillHover(u))
@@ -635,6 +635,8 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 				}).Children(func() {
 					ui.Icon(c, icons.PanelLeftOpen).Size(15, 15).TextColor(u.TextMuted)
 				})
+			} else {
+				ui.Box(c).Key("sidebar-open-btn").Size(0, 0).Shrink(0)
 			}
 
 			w.tabScrollArrow(c, th, true, scrollShown, w.tabScroll > 0, func() {
@@ -666,32 +668,8 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 			})
 		})
 
-		// Right cluster: Swarm trigger, layout splits, right drawer toggle, update badge, main menu, OS caption spacer.
+		// Right cluster: layout splits, right drawer toggle, update badge, main menu, OS caption spacer.
 		ui.Row(c).Height(capH).AlignSelf(ui.Start).Shrink(0).AlignItems(ui.Center).Children(func() {
-			swAct := w.ensureSwarmMgr().ActiveWorkerCount()
-			swBtn := ui.Row(c).Height(26).Padding(0, 8).Gap(5).Radius(6).
-				Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).
-				Tooltip(i18n.T("gotta.swarm.title"))
-			if at != nil && at.Focused != nil {
-				if _, isSw := at.Focused.Leaf.(*SwarmPane); isSw {
-					swBtn = swBtn.Background(theme.PillActive(u))
-				}
-			}
-			if swBtn.Hovered() {
-				swBtn = swBtn.Background(theme.PillHover(u))
-			}
-			swBtn.OnClick(func() {
-				w.OpenSwarmPage()
-			}).Children(func() {
-				ui.Icon(c, icons.ListTree).Size(12, 12).TextColor(u.TextMuted)
-				ui.Text(c, i18n.T("gotta.inspector.swarm")).FontSize(fonts.Scale(fonts.SizeBadge)).
-					FontWeight(600).TextColor(u.TextMuted).SingleLine()
-				if swAct > 0 {
-					ui.Box(c).Size(6, 6).Radius(3).Background(theme.StatusWorking(u))
-				}
-			})
-			ui.Box(c).Width(2).Shrink(0)
-
 			canSplit := at != nil && at.Focused != nil && !isUtilityLeaf(at.Focused.Leaf)
 			splitR := ui.Row(c).Size(28, 28).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
 				Tooltip(i18n.T("terminal.menu.split_pane_right")).Label(i18n.T("terminal.menu.split_pane_right"))
@@ -853,10 +831,15 @@ func (w *Workspace) topTabPill(c *ui.Context, th *theme.Theme, i int, width floa
 		el = el.Justify(ui.Center).Padding(0, 0)
 	}
 	b := el.Bounds()
-	if tab.stripBounds.W == 0 {
-		tab.stripBounds = b
+	pillBounds := b
+	tab.stripBounds = b
+	if d := w.paneDrag; d != nil && !d.pending && i != w.Active &&
+		d.x >= tab.stripBounds.X && d.x < tab.stripBounds.X+tab.stripBounds.W &&
+		d.y >= tab.stripBounds.Y && d.y < tab.stripBounds.Y+tab.stripBounds.H {
+		el = el.Background(t.Accent.Alpha(0.24))
 	}
 	hov := el.Hovered()
+	showClose := active || hov
 
 	el.Children(func() {
 		if tab.Pinned {
@@ -885,6 +868,12 @@ func (w *Workspace) topTabPill(c *ui.Context, th *theme.Theme, i int, width floa
 					icCol = t.Accent
 				case *MCPHubPane:
 					ic = icons.Globe
+					icCol = theme.BadgeTeal(t)
+				case *WorkflowPane:
+					ic = icons.GitBranch
+					icCol = t.Accent
+				case *ArtifactsPane:
+					ic = icons.File
 					icCol = theme.BadgeTeal(t)
 				case *NewSessionPane:
 					ic = icons.Plus
@@ -919,23 +908,34 @@ func (w *Workspace) topTabPill(c *ui.Context, th *theme.Theme, i int, width floa
 			TextColor(titleCol).SingleLine().Ellipsis("…").MaxWidth(mw)
 		ui.Spacer(c)
 
-		if active || hov {
-			x := ui.Row(c).Absolute().Top(4).Bottom(4).Right(4).Width(20).Radius(5).
-				Justify(ui.Center).AlignItems(ui.Center)
-			if x.Hovered() {
-				x = x.Background(theme.PillHover(t))
-			}
-			x.Children(func() {
-				ui.Icon(c, icons.Close).Size(11, 11).TextColor(t.TextMuted)
-			})
-			x.Cursor(ui.CursorPointer).HandleInput(func(ev ui.InputEvent) bool {
-				if ev.Kind == ui.InputPointerDown {
-					w.RequestCloseTab(i)
-					return true
-				}
-				return false
-			})
+		dotAlpha := float32(0)
+		if tab.Unread && !active && !showClose {
+			dotAlpha = 1
 		}
+		ui.Box(c).Key("tab-unread").Size(6, 6).Radius(3).Background(t.Accent).Opacity(dotAlpha).Shrink(0)
+
+		closeAlpha := float32(0)
+		if showClose {
+			closeAlpha = 1
+		}
+		x := ui.Row(c).Key("tab-close").Absolute().Top(4).Bottom(4).Right(4).Width(20).Radius(5).
+			Justify(ui.Center).AlignItems(ui.Center).Opacity(closeAlpha)
+		if showClose && x.Hovered() {
+			x = x.Background(theme.PillHover(t))
+		}
+		x.Children(func() {
+			ui.Icon(c, icons.Close).Size(11, 11).TextColor(t.TextMuted)
+		})
+		if showClose {
+			x = x.Cursor(ui.CursorPointer)
+		}
+		x.HandleInput(func(ev ui.InputEvent) bool {
+			if showClose && ev.Kind == ui.InputPointerDown {
+				w.RequestCloseTab(i)
+				return true
+			}
+			return false
+		})
 	})
 
 	if active {
@@ -954,8 +954,19 @@ func (w *Workspace) topTabPill(c *ui.Context, th *theme.Theme, i int, width floa
 	if from, ok := ui.Drop[int](el); ok && from != i {
 		w.MoveTab(from, i)
 	}
+	if d := w.tabDrag; d != nil && d.tab == tab && !d.pending && w.tabDragSrc == "topTabPill" && !el.Dragging() {
+		d.ended = true
+	}
 	el.HandleInput(func(ev ui.InputEvent) bool {
 		if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
+			px, py := pillBounds.X+ev.X, pillBounds.Y+ev.Y
+			w.tabDrag = &tabDrag{tab: tab, x: px, y: py, pressX: px, pressY: py, t0: time.Now(), pending: true, over: true}
+			w.tabDragSrc = "topTabPill"
+			w.watchRelease(120*time.Millisecond, func() {
+				if w.tabDrag != nil {
+					w.finishTabDrag()
+				}
+			})
 			w.Activate(i)
 			if fp := tab.Focused; fp != nil && fp.Leaf != nil {
 				if foc, ok2 := fp.Leaf.(interface{ Focus() }); ok2 {
@@ -1039,6 +1050,12 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 					icCol = t.Accent
 				case *MCPHubPane:
 					ic = icons.Globe
+					icCol = theme.BadgeTeal(t)
+				case *WorkflowPane:
+					ic = icons.GitBranch
+					icCol = t.Accent
+				case *ArtifactsPane:
+					ic = icons.File
 					icCol = theme.BadgeTeal(t)
 				case *NewSessionPane:
 					ic = icons.Plus
@@ -1134,7 +1151,7 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 	// — the only one injected input produces, since it never shows up in
 	// GetAsyncKeyState. Defer the commit to the View poll so position and
 	// over are fresh and Tabs isn't mutated mid-build.
-	if d := w.tabDrag; d != nil && d.tab == tab && !d.pending && !el.Dragging() {
+	if d := w.tabDrag; d != nil && d.tab == tab && !d.pending && w.tabDragSrc == "tabItem" && !el.Dragging() {
 		d.ended = true
 	}
 	el.HandleInput(func(ev ui.InputEvent) bool {
@@ -1144,6 +1161,7 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 		if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
 			px, py := tab.stripBounds.X+ev.X, tab.stripBounds.Y+ev.Y
 			w.tabDrag = &tabDrag{tab: tab, x: px, y: py, pressX: px, pressY: py, t0: time.Now(), pending: true, over: true}
+			w.tabDragSrc = "tabItem"
 			// The delay is the engine drop's head start: a tab released
 			// on an outline space row commits there first, and the
 			// release must find the drag already taken.
@@ -1169,26 +1187,29 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 }
 
 func (w *Workspace) colorFor(id string) ui.Color {
+	th := w.CurrentTheme()
+	if th == nil {
+		th = theme.Dark
+	}
 	for _, tc := range TabColors {
 		if tc.ID == id {
-			return theme.Dark.Normal[tc.Index]
+			return th.Normal[tc.Index]
 		}
 	}
-	return theme.Dark.Accent
+	return th.Accent
 }
 
 func (w *Workspace) tabMenu(m *ui.Menu, i int) {
 	t := w.Tabs[i]
-	pinLabel, pinTo := i18n.T("workspace.tab.pin_tab"), true
+	pinLabel := i18n.T("workspace.tab.pin_tab")
 	if t.Pinned {
-		pinLabel, pinTo = i18n.T("workspace.tab.unpin_tab"), false
+		pinLabel = i18n.T("workspace.tab.unpin_tab")
 	}
 	if m.Item(pinLabel).Chosen() {
-		if pinTo {
-			w.PinTab(i)
-		} else {
-			w.UnpinTab(i)
-		}
+		w.TogglePinTab(i)
+	}
+	if i != w.Active && m.Item(i18n.T("gotta.sidebar.mark_unread")).Chosen() {
+		w.MarkTabUnread(i)
 	}
 	if m.Item(i18n.T("workspace.tab.rename_tab")).Chosen() {
 		w.editTabName(t)
@@ -1421,7 +1442,9 @@ func (w *Workspace) appMenu(m *ui.Menu) {
 	}
 	snap := updater.Default().Snapshot()
 	updLabel := i18n.T("gotta.update.check")
-	if snap.Status == updater.StatusAvailable && snap.Release != nil {
+	if snap.Status == updater.StatusReady && snap.Release != nil {
+		updLabel = i18n.T("gotta.update.ready_menu", snap.Release.Version)
+	} else if snap.Status == updater.StatusAvailable && snap.Release != nil {
 		updLabel = i18n.T("gotta.update.available_menu", snap.Release.Version)
 	}
 	if m.Item(updLabel).Chosen() {

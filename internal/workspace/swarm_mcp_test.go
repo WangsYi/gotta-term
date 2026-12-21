@@ -24,12 +24,19 @@ func TestSwarmPaneAndRightInspectorDrawer(t *testing.T) {
 		"@architect",
 		"@backend",
 		"@verifier",
-		"gotta/swarm-sw-1-backend",
+		"backend",
+		i18n.T("gotta.swarm.diff"),
+		i18n.T("gotta.swarm.merge"),
+		i18n.T("gotta.swarm.cleanup"),
+		i18n.T("gotta.swarm.delete"),
 		i18n.T("gotta.swarm.board"),
 	} {
 		if !tt.HasText(want) {
 			t.Fatalf("SwarmPane missing %q: %v", want, tt.Texts())
 		}
+	}
+	if got := shortSwarmBranch("sw-1", "gotta/swarm-sw-1-backend"); got != "backend" {
+		t.Fatalf("shortSwarmBranch = %q, want %q", got, "backend")
 	}
 
 	at := w.ActiveTab()
@@ -67,6 +74,12 @@ func TestMCPHubPaneLoopbackAndExternalServers(t *testing.T) {
 
 	for _, want := range []string{
 		i18n.T("gotta.mcp.title"),
+		i18n.T("gotta.mcp.tab_overview"),
+		i18n.T("gotta.mcp.tab_tools"),
+		i18n.T("gotta.mcp.tab_calls"),
+		i18n.T("gotta.mcp.tab_logs"),
+		i18n.T("gotta.mcp.tab_settings"),
+		i18n.T("gotta.mcp.presets"),
 		"swarm_create",
 		"swarm_spawn",
 		"swarm_post",
@@ -88,12 +101,45 @@ func TestMCPHubPaneLoopbackAndExternalServers(t *testing.T) {
 	if !tt.HasText("context7") {
 		t.Fatalf("added external MCP server missing from UI: %v", tt.Texts())
 	}
-	if err := tt.Click("ON"); err != nil {
+	if err := tt.Click(i18n.T("gotta.mcp.on")); err != nil {
 		t.Fatalf("toggle server click failed: %v", err)
 	}
 	tt.Frame()
 	if got := w.ensureMCPStore().List(); len(got) != 1 || got[0].Enabled {
 		t.Fatalf("expected context7 disabled after toggle, got %+v", got)
+	}
+}
+
+func TestWorkflowAndArtifactsPanes(t *testing.T) {
+	testStore(t)
+	t.Setenv("GOTTA_CONFIG_DIR", t.TempDir())
+	w := newWS(t)
+	defer w.CloseSources()
+
+	w.OpenWorkflowDemo()
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
+	tt.Frame()
+	if !tt.HasText(i18n.T("gotta.workflow.title")) || !tt.HasText(i18n.T("gotta.workflow.run")) {
+		t.Fatalf("WorkflowPane missing title/run: %v", tt.Texts())
+	}
+
+	w.OpenArtifactsDemo()
+	tt.Frame()
+	for _, want := range []string{
+		i18n.T("gotta.artifact.title"),
+		"v1",
+		"v2",
+		i18n.T("gotta.artifact.send_feedback"),
+		i18n.T("gotta.artifact.export"),
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("ArtifactsPane missing %q: %v", want, tt.Texts())
+		}
+	}
+	w.OpenArtifactsDrawer()
+	tt.Advance(250 * time.Millisecond)
+	if !tt.HasText("Session Reconnect Plan") {
+		t.Fatalf("Artifacts drawer missing seeded artifact: %v", tt.Texts())
 	}
 }
 

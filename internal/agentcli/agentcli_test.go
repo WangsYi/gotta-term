@@ -198,6 +198,23 @@ func TestAgyPresetAndSkillSetup(t *testing.T) {
 	if !slices.Equal(argv, want) {
 		t.Fatalf("BuildCommand(agy) = %v, want %v", argv, want)
 	}
+	resArgv := BuildCommand(agy, `C:\Users\me\AppData\Local\agy\bin\agy.exe`, LaunchOptions{
+		ResumeSessionID: "conv-123",
+	})
+	wantRes := []string{`C:\Users\me\AppData\Local\agy\bin\agy.exe`, "--resume", "conv-123"}
+	if !slices.Equal(resArgv, wantRes) {
+		t.Fatalf("BuildCommand(agy resume) = %v, want %v", resArgv, wantRes)
+	}
+	contArgv := BuildCommand(agy, `C:\Users\me\AppData\Local\agy\bin\agy.exe`, LaunchOptions{
+		ContinueLatest: true,
+	})
+	wantCont := []string{`C:\Users\me\AppData\Local\agy\bin\agy.exe`, "--continue"}
+	if !slices.Equal(contArgv, wantCont) {
+		t.Fatalf("BuildCommand(agy continue) = %v, want %v", contArgv, wantCont)
+	}
+	if len(agy.StructuredFlags.ResumeFlag) != 0 || len(agy.StructuredFlags.ContinueArgs) != 0 {
+		t.Fatalf("agy StructuredFlags must not pass CLI resume/continue to acp: %+v", agy.StructuredFlags)
+	}
 	if got := ParseVersionOutput("1.5.31\n"); got != "1.5.31" {
 		t.Fatalf("ParseVersionOutput(1.5.31) = %q", got)
 	}
@@ -210,5 +227,47 @@ func TestAgyPresetAndSkillSetup(t *testing.T) {
 	wantPath := filepath.Join(home, ".gemini", "config", "skills", "gotta", "SKILL.md")
 	if _, err := os.Stat(wantPath); err != nil {
 		t.Fatalf("expected agy skill at %s: %v", wantPath, err)
+	}
+}
+
+func TestExpandedCatalogAndProbeHardening(t *testing.T) {
+	cat := Catalog()
+	if len(cat) < 30 {
+		t.Fatalf("Catalog len = %d, want >= 30", len(cat))
+	}
+	seen := map[string]bool{}
+	for _, p := range cat {
+		if p.ID == "" || len(p.Binaries) == 0 {
+			t.Fatalf("invalid preset: %+v", p)
+		}
+		if seen[p.ID] {
+			t.Fatalf("duplicate preset id: %q", p.ID)
+		}
+		seen[p.ID] = true
+	}
+	for _, id := range []string{
+		"aider", "cursor", "copilot", "goose", "cline",
+		"amp", "roo", "openhands", "auggie", "factory-droid",
+		"crush", "amazon-q", "continue", "plandex", "mentat",
+		"swe-agent", "forge", "vibe", "mistral-vibe", "junie",
+		"kilo-code", "zed-acp", "blackbox", "codebuddy", "qoder", "trae", "cody",
+	} {
+		p, ok := FindPreset(id)
+		if !ok {
+			t.Fatalf("missing preset/alias %q", id)
+		}
+		if p.SkillRelPath == "" {
+			t.Fatalf("preset %q missing SkillRelPath", p.ID)
+		}
+	}
+	for _, id := range []string{"aider", "cursor", "copilot", "goose", "cline"} {
+		p, _ := FindPreset(id)
+		if p.Flags.ModelFlag == "" {
+			t.Fatalf("preset %q missing Flags.ModelFlag", id)
+		}
+	}
+	scr := PosixProbeScript()
+	if !strings.Contains(scr, "DISABLE_AUTO_UPDATE=true ZSH_DISABLE_COMPFIX=true") {
+		t.Fatalf("PosixProbeScript missing oh-my-zsh prompt guard")
 	}
 }

@@ -550,7 +550,7 @@ func (p *Pane) CloseTab(idx int) {
 	}
 	f := p.files[idx]
 	if f.Dirty() && p.ask != nil {
-		p.ask("Close file?", fmt.Sprintf("“%s” has unsaved changes.", f.Name()), "Close anyway", func() { p.dropFile(idx) })
+		p.ask(i18n.T("gotta.editor.unsaved_title"), i18n.T("gotta.editor.unsaved_body", f.Name()), i18n.T("gotta.editor.close_anyway"), func() { p.dropFile(idx) })
 		return
 	}
 	p.dropFile(idx)
@@ -604,7 +604,7 @@ func (p *Pane) closeWhere(keep func(*File) bool) {
 				continue
 			}
 			if f.Dirty() && p.ask != nil {
-				p.ask("Close file?", fmt.Sprintf("“%s” has unsaved changes.", f.Name()), "Close anyway", func() {
+				p.ask(i18n.T("gotta.editor.unsaved_title"), i18n.T("gotta.editor.unsaved_body", f.Name()), i18n.T("gotta.editor.close_anyway"), func() {
 					if j := slices.Index(p.files, f); j >= 0 {
 						p.dropFile(j)
 					}
