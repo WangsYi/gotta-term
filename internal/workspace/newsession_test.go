@@ -8,6 +8,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/agentcli"
+	"gotta/internal/agentproto"
 	"gotta/internal/i18n"
 )
 
@@ -344,5 +345,118 @@ func TestNewSessionRemoteTargetCwdAndFolderBrowser(t *testing.T) {
 	}
 	if ns.browsingDir {
 		t.Fatal("expected ns.browsingDir = false after selecting folder")
+	}
+}
+
+func TestNewSessionUsesRealCachedModelsPerTarget(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	defer w.CloseSources()
+
+	piPre, ok := agentcli.FindPreset("pi")
+	if !ok {
+		t.Fatal("missing pi preset")
+	}
+
+	dm := w.daemonMgrFor()
+	dm.envProbes["local"] = agentcli.EnvProbeResult{
+		TargetID: "local",
+		Kind:     agentcli.EnvLocal,
+		HomeDir:  `C:\Users\dev`,
+		Agents: []agentcli.DetectedAgent{
+			{Preset: piPre, Installed: true, Path: `C:\nonexistent\pi.cmd`, Version: "1.10.0"},
+		},
+	}
+	dm.envProbes["ssh:dgx-head"] = agentcli.EnvProbeResult{
+		TargetID: "ssh:dgx-head",
+		Kind:     agentcli.EnvSSH,
+		HomeDir:  "/home/wangs",
+		Agents: []agentcli.DetectedAgent{
+			{Preset: piPre, Installed: true, Path: "/nonexistent/pi", Version: "1.10.0"},
+		},
+	}
+	dm.snaps["dgx-head"] = daemonHostSnap{Connected: true}
+	dm.hosts = append(dm.hosts, "dgx-head")
+	// Pre-mark both keys as probed so the test never spawns external CLIs or SSH dials.
+	dm.modelProbed[agentModelCacheKey("local", "pi")] = true
+	dm.modelProbed[agentModelCacheKey("ssh:dgx-head", "pi")] = true
+
+	w.OpenNewSession("local", t.TempDir())
+	ns, ok := w.ActiveTab().Focused.Leaf.(*NewSessionPane)
+	if !ok {
+		t.Fatalf("expected *NewSessionPane, got %T", w.ActiveTab().Focused.Leaf)
+	}
+	ns.AgentID = "pi"
+	ns.agentPickedManually = true
+
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 860)
+	tt.Frame()
+
+	// 1. Uncached state must never show hardcoded fake model presets.
+	if err := tt.Click(i18n.T("gotta.newsession.default")); err != nil {
+		t.Fatalf("open uncached model dropdown: %v (texts: %v)", err, tt.Texts())
+	}
+	tt.Frame()
+	for _, fake := range []string{"claude-sonnet-4-5", "gpt-5", "gemini-2.5-pro"} {
+		if tt.HasText(fake) {
+			t.Fatalf("uncached model dropdown leaked fake preset %q: %v", fake, tt.Texts())
+		}
+	}
+	if !tt.HasText(i18n.T("gotta.newsession.models_on_launch")) {
+		t.Fatalf("expected models_on_launch hint when uncached, got texts: %v", tt.Texts())
+	}
+	// Close menu by pressing Escape.
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	// 2. Cache distinct real models per machine.
+	w.CacheAgentModels("local", "pi", []agentproto.ModelOption{
+		{ID: "litellm/glm-5.3-flash", Name: "glm-5.3-flash", Provider: "litellm", ContextWindow: 524300, ThinkingLevels: []string{"low", "medium", "high", "max"}},
+	})
+	w.CacheAgentModels("ssh:dgx-head", "pi", []agentproto.ModelOption{
+		{ID: "vllm/qwen3-coder-480b", Name: "qwen3-coder-480b", Provider: "vllm", ContextWindow: 262100},
+	})
+
+	tt.Frame()
+	if err := tt.Click(i18n.T("gotta.newsession.default")); err != nil {
+		t.Fatalf("open local model dropdown: %v (texts: %v)", err, tt.Texts())
+	}
+	tt.Frame()
+	if !tt.HasText("glm-5.3-flash") {
+		t.Fatalf("local model dropdown missing cached real model glm-5.3-flash: %v", tt.Texts())
+	}
+	if tt.HasText("qwen3-coder-480b") {
+		t.Fatalf("local model dropdown leaked remote model qwen3-coder-480b: %v", tt.Texts())
+	}
+	if err := tt.Click("glm-5.3-flash"); err != nil {
+		t.Fatalf("select glm-5.3-flash: %v", err)
+	}
+	tt.Frame()
+	if ns.Model != "litellm/glm-5.3-flash" {
+		t.Fatalf("ns.Model = %q, want litellm/glm-5.3-flash", ns.Model)
+	}
+
+	// 3. Switching target clears stale model and shows only the remote host's real models.
+	ns.applyTargetAndDir("ssh:dgx-head", "/home/wangs")
+	if ns.Model != "" {
+		t.Fatalf("after target switch, ns.Model = %q, want empty", ns.Model)
+	}
+	tt.Frame()
+	if err := tt.Click(i18n.T("gotta.newsession.default")); err != nil {
+		t.Fatalf("open remote model dropdown: %v (texts: %v)", err, tt.Texts())
+	}
+	tt.Frame()
+	if !tt.HasText("qwen3-coder-480b") {
+		t.Fatalf("remote model dropdown missing cached real model qwen3-coder-480b: %v", tt.Texts())
+	}
+	if tt.HasText("glm-5.3-flash") {
+		t.Fatalf("remote model dropdown leaked local model glm-5.3-flash: %v", tt.Texts())
+	}
+	if err := tt.Click("qwen3-coder-480b"); err != nil {
+		t.Fatalf("select qwen3-coder-480b: %v", err)
+	}
+	tt.Frame()
+	if ns.Model != "vllm/qwen3-coder-480b" {
+		t.Fatalf("ns.Model = %q, want vllm/qwen3-coder-480b", ns.Model)
 	}
 }

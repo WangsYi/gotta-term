@@ -110,6 +110,7 @@ func (w *Workspace) OpenNewSession(targetID, cwd string) {
 			if _, ok := w.daemonMgrFor().envProbes[ns.TargetID]; !ok {
 				w.ProbeEnvironment(ns.TargetID)
 			}
+			ns.maybeProbeModels()
 			return
 		}
 	}
@@ -122,6 +123,7 @@ func (w *Workspace) OpenNewSession(targetID, cwd string) {
 	if _, ok := w.daemonMgrFor().envProbes[ns.TargetID]; !ok {
 		w.ProbeEnvironment(ns.TargetID)
 	}
+	ns.maybeProbeModels()
 	if w.invalidate != nil {
 		w.invalidate()
 	}
@@ -155,6 +157,7 @@ func (w *Workspace) OpenNewSessionReplacingEmpty() {
 	if _, ok := w.daemonMgrFor().envProbes[ns.TargetID]; !ok {
 		w.ProbeEnvironment(ns.TargetID)
 	}
+	ns.maybeProbeModels()
 }
 
 func (ns *NewSessionPane) applyTargetAndDir(targetID, cwd string) {
@@ -165,6 +168,8 @@ func (ns *NewSessionPane) applyTargetAndDir(targetID, cwd string) {
 		}
 		ns.TargetID = targetID
 		ns.Cwd = nextCwd
+		ns.Model = ""
+		ns.editingModel = false
 		ns.worktreeErr = ""
 		ns.editingDir = false
 		ns.browsingDir = false
@@ -175,6 +180,8 @@ func (ns *NewSessionPane) applyTargetAndDir(targetID, cwd string) {
 		ns.browseSeq++
 		if _, ok := ns.W.daemonMgrFor().envProbes[targetID]; !ok {
 			ns.W.ProbeEnvironment(targetID)
+		} else {
+			ns.maybeProbeModels()
 		}
 		return
 	}
@@ -184,6 +191,28 @@ func (ns *NewSessionPane) applyTargetAndDir(targetID, cwd string) {
 	}
 	if ns.Cwd == "" {
 		_, ns.Cwd = ns.W.suggestedCwdForTarget(ns.TargetID)
+	}
+}
+
+func (ns *NewSessionPane) maybeProbeModels() {
+	if ns == nil || ns.W == nil {
+		return
+	}
+	sel, agentID := ns.resolveEffectiveTargetAndAgent(ns.W.ListEnvTargets())
+	if agentID == "" || !agentcli.SupportsModelProbe(agentID) {
+		return
+	}
+	if !sel.Probed {
+		if sel.Kind == agentcli.EnvLocal {
+			ns.W.ProbeAgentModels(sel.ID, agentID, "", false)
+		}
+		return
+	}
+	for _, ag := range sel.Probe.Agents {
+		if ag.Preset.ID == agentID && ag.Installed {
+			ns.W.ProbeAgentModels(sel.ID, agentID, ag.Path, false)
+			return
+		}
 	}
 }
 
@@ -534,21 +563,6 @@ func (ns *NewSessionPane) dispatchLaunch(sel envTarget, agentID, cwd, resumeID s
 	}
 }
 
-func modelPresetsForAgent(agentID string) []string {
-	switch strings.ToLower(strings.TrimSpace(agentID)) {
-	case "claude":
-		return []string{"claude-sonnet-4-5", "claude-opus-4-5", "claude-haiku-4-5"}
-	case "codex":
-		return []string{"gpt-5", "o3", "o4-mini", "gpt-4.1"}
-	case "gemini", "agy":
-		return []string{"gemini-2.5-pro", "gemini-2.5-flash"}
-	case "opencode", "pi":
-		return []string{"claude-sonnet-4-5", "gpt-5", "gemini-2.5-pro"}
-	default:
-		return nil
-	}
-}
-
 type newSessionCaps struct {
 	structured bool
 	permission bool
@@ -802,8 +816,13 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 										lbl += "  ·  v" + ag.Version
 									}
 									if m.Item(lbl).Checked(agentID == ag.Preset.ID).Chosen() {
+										if ns.AgentID != ag.Preset.ID {
+											ns.Model = ""
+											ns.editingModel = false
+										}
 										ns.AgentID = ag.Preset.ID
 										ns.agentPickedManually = true
+										ns.maybeProbeModels()
 										w.changed()
 									}
 								}
@@ -811,6 +830,10 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 									m.Separator()
 								}
 								if m.Item(i18n.T("gotta.env.plain_shell")).Checked(agentID == "").Chosen() {
+									if ns.AgentID != "" {
+										ns.Model = ""
+										ns.editingModel = false
+									}
 									ns.AgentID = ""
 									ns.agentPickedManually = true
 									w.changed()
@@ -821,6 +844,10 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 										for _, ag := range missingAgents {
 											ag := ag
 											if sm.Item(ag.Preset.Name).Checked(agentID == ag.Preset.ID).Chosen() {
+												if ns.AgentID != ag.Preset.ID {
+													ns.Model = ""
+													ns.editingModel = false
+												}
 												ns.AgentID = ag.Preset.ID
 												ns.agentPickedManually = true
 												w.changed()
@@ -1080,33 +1107,92 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 						if agentID != "" && caps.model {
 							ui.Row(c).Shrink(0).Padding(0, 6, 4, 0).Children(func() {
 								mdlVal := ns.Model
+								mdlTip := i18n.T("gotta.newsession.model")
 								mdlFg := u.Text
 								mdlIc := u.Accent
 								if mdlVal == "" {
 									mdlVal = i18n.T("gotta.newsession.default")
 									mdlFg = u.TextMuted
 									mdlIc = u.TextMuted
+								} else {
+									mdlTip = mdlTip + ": " + ns.Model
+									if idx := strings.IndexByte(mdlVal, '/'); idx >= 0 && idx < len(mdlVal)-1 {
+										mdlVal = mdlVal[idx+1:]
+									}
 								}
-								mdlBox := compactSelect(ns.Model != "", i18n.T("gotta.newsession.model"))
+								mdlBox := compactSelect(ns.Model != "", mdlTip)
 								mdlBox.PopoverMenuButton(func(m *ui.Menu) {
 									if m.Item(i18n.T("gotta.newsession.default")).Checked(ns.Model == "").Chosen() {
 										ns.Model = ""
 										ns.editingModel = false
 										w.changed()
 									}
-									presets := modelPresetsForAgent(agentID)
-									if len(presets) > 0 {
+									cached := w.CachedAgentModels(sel.ID, agentID)
+									if len(cached) > 0 {
 										m.Separator()
-										for _, pm := range presets {
-											pm := pm
-											if m.Item(pm).Checked(ns.Model == pm).Chosen() {
-												ns.Model = pm
-												ns.editingModel = false
-												w.changed()
+										byProv := map[string][]agentproto.ModelOption{}
+										var providers []string
+										for _, pm := range cached {
+											pKey := strings.TrimSpace(pm.Provider)
+											if _, seen := byProv[pKey]; !seen {
+												providers = append(providers, pKey)
+											}
+											byProv[pKey] = append(byProv[pKey], pm)
+										}
+										modelItemLabel := func(pm agentproto.ModelOption, withProv bool) string {
+											name := strings.TrimSpace(pm.Name)
+											if name == "" {
+												name = pm.ID
+											}
+											if withProv && strings.TrimSpace(pm.Provider) != "" {
+												return name + "  ·  " + strings.TrimSpace(pm.Provider)
+											}
+											return name
+										}
+										if len(cached) > 12 && len(providers) > 1 {
+											for _, prov := range providers {
+												prov := prov
+												list := byProv[prov]
+												subTitle := prov
+												if subTitle == "" {
+													subTitle = i18n.T("gotta.newsession.default")
+												}
+												subTitle = fmt.Sprintf("%s (%d)", subTitle, len(list))
+												m.Submenu(subTitle, func(sm *ui.Menu) {
+													for _, pm := range list {
+														pm := pm
+														if sm.Item(modelItemLabel(pm, false)).Checked(ns.Model == pm.ID).Chosen() {
+															ns.Model = pm.ID
+															ns.editingModel = false
+															w.changed()
+														}
+													}
+												})
+											}
+										} else {
+											multiProv := len(providers) > 1
+											for _, pm := range cached {
+												pm := pm
+												if m.Item(modelItemLabel(pm, multiProv)).Checked(ns.Model == pm.ID).Chosen() {
+													ns.Model = pm.ID
+													ns.editingModel = false
+													w.changed()
+												}
 											}
 										}
+									} else if w.IsProbingAgentModels(sel.ID, agentID) {
+										m.Separator()
+										m.Item(i18n.T("gotta.newsession.models_loading")).Disabled(true)
+									} else {
+										m.Separator()
+										m.Item(i18n.T("gotta.newsession.models_on_launch")).Disabled(true)
 									}
 									m.Separator()
+									if agentcli.SupportsModelProbe(agentID) && curAgent != nil && curAgent.Installed {
+										if m.Item(i18n.T("gotta.newsession.refresh_models")).Chosen() {
+											w.ProbeAgentModels(sel.ID, agentID, curAgent.Path, true)
+										}
+									}
 									if m.Item(i18n.T("gotta.newsession.custom_model")).Chosen() {
 										ns.editingModel = !ns.editingModel
 										w.changed()
@@ -1466,7 +1552,7 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 					if agentID != "" && ns.editingModel && caps.model {
 						ui.Row(c).FillWidth().Padding(6, 0, 4, 0).Gap(8).AlignItems(ui.Center).Children(func() {
 							ui.TextInput(c, &ns.Model).Grow(1).Height(28).FontSize(fonts.Scale(fonts.SizeCaption)).
-								Placeholder("e.g. claude-sonnet-4-5").Radius(7).
+								Placeholder("provider/model").Radius(7).
 								Background(theme.InputBg(u)).Border(1, u.Accent).
 								OnSubmit(func() {
 									ns.editingModel = false

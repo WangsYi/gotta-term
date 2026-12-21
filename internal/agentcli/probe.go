@@ -134,9 +134,9 @@ func probeLocalBinaryVersion(ctx context.Context, bin string) string {
 	return ParseVersionOutput(out.String())
 }
 
-// PosixProbeScript builds a POSIX sh script that reports HOME, OS/Arch,
-// installed catalog agents, versions, and SKILL.md states in a single roundtrip.
-func PosixProbeScript() string {
+// posixPathSetupScript returns a POSIX sh snippet that enriches PATH with the
+// user's login-shell PATH and common CLI/node version-manager directories.
+func posixPathSetupScript() string {
 	var b strings.Builder
 	// Pull the user's login interactive shell PATH (nvm/fnm/mise/volta/custom RC)
 	// wrapped in sentinels so banner/motd output on noisy profiles never pollutes PATH.
@@ -148,6 +148,14 @@ func PosixProbeScript() string {
 	b.WriteString(`PATH="$PATH:$HOME/.pi/agent/bin:$HOME/.agy/bin:$HOME/.opencode/bin:$HOME/.claude/local:$HOME/.kimi-code/bin:$HOME/.bun/bin:$HOME/.volta/bin:$HOME/.local/share/pnpm:$HOME/.local/share/mise/shims:$HOME/.local/share/fnm/aliases/default/bin:$HOME/.asdf/shims:$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"; `)
 	b.WriteString(`for d in "$HOME"/.nvm/versions/node/*/bin /usr/share/nvm/versions/node/*/bin "$HOME"/.local/share/fnm/node-versions/*/installation/bin "$HOME"/.local/share/pi-node/*/bin; do [ -d "$d" ] && PATH="$PATH:$d"; done; `)
 	b.WriteString(`export PATH; `)
+	return b.String()
+}
+
+// PosixProbeScript builds a POSIX sh script that reports HOME, OS/Arch,
+// installed catalog agents, versions, and SKILL.md states in a single roundtrip.
+func PosixProbeScript() string {
+	var b strings.Builder
+	b.WriteString(posixPathSetupScript())
 	b.WriteString(`printf 'META\t%s\t%s\t%s\n' "$HOME" "$(uname -s 2>/dev/null)" "$(uname -m 2>/dev/null)"; `)
 	for _, p := range Catalog() {
 		bin := ""

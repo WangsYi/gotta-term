@@ -45,20 +45,24 @@ type daemonMgr struct {
 	snaps      map[string]daemonHostSnap
 	agents     []agentcli.DetectedAgent
 	skills     []agentcli.SkillTargetStatus
-	envProbes  map[string]agentcli.EnvProbeResult
-	envProbing map[string]bool
-	recentDirs map[string][]string
+	envProbes    map[string]agentcli.EnvProbeResult
+	envProbing   map[string]bool
+	modelProbing map[string]bool
+	modelProbed  map[string]bool
+	recentDirs   map[string][]string
 }
 
 func (w *Workspace) daemonMgrFor() *daemonMgr {
 	if w.daemon == nil {
 		w.daemon = &daemonMgr{
-			remotes:    map[string]*daemon.Client{},
-			cancels:    map[string]context.CancelFunc{},
-			snaps:      map[string]daemonHostSnap{},
-			envProbes:  map[string]agentcli.EnvProbeResult{},
-			envProbing: map[string]bool{},
-			recentDirs: map[string][]string{},
+			remotes:      map[string]*daemon.Client{},
+			cancels:      map[string]context.CancelFunc{},
+			snaps:        map[string]daemonHostSnap{},
+			envProbes:    map[string]agentcli.EnvProbeResult{},
+			envProbing:   map[string]bool{},
+			modelProbing: map[string]bool{},
+			modelProbed:  map[string]bool{},
+			recentDirs:   map[string][]string{},
 		}
 	}
 	if w.daemon.envProbes == nil {
@@ -66,6 +70,12 @@ func (w *Workspace) daemonMgrFor() *daemonMgr {
 	}
 	if w.daemon.envProbing == nil {
 		w.daemon.envProbing = map[string]bool{}
+	}
+	if w.daemon.modelProbing == nil {
+		w.daemon.modelProbing = map[string]bool{}
+	}
+	if w.daemon.modelProbed == nil {
+		w.daemon.modelProbed = map[string]bool{}
 	}
 	if w.daemon.recentDirs == nil {
 		w.daemon.recentDirs = map[string][]string{}
@@ -633,19 +643,112 @@ func (w *Workspace) ProbeEnvironment(targetID string) {
 				dm.agents = res.Agents
 				dm.skills = agentcli.SkillStatus("")
 			}
-			if res.HomeDir != "" {
-				for _, tb := range w.Tabs {
-					if tb == nil {
-						continue
-					}
-					for _, l := range tb.Leaves() {
-						if ns, ok := l.Leaf.(*NewSessionPane); ok && ns.TargetID == targetID && (ns.Cwd == "" || ns.Cwd == "~") {
+			for _, tb := range w.Tabs {
+				if tb == nil {
+					continue
+				}
+				for _, l := range tb.Leaves() {
+					if ns, ok := l.Leaf.(*NewSessionPane); ok && ns.TargetID == targetID {
+						if res.HomeDir != "" && (ns.Cwd == "" || ns.Cwd == "~") {
 							ns.Cwd = res.HomeDir
 						}
+						ns.maybeProbeModels()
 					}
 				}
 			}
 			w.dedupeProjects()
+			w.changed()
+		})
+	}()
+}
+
+// IsProbingAgentModels reports whether a model-list CLI probe is currently in
+// flight for (targetID, agentID).
+func (w *Workspace) IsProbingAgentModels(targetID, agentID string) bool {
+	if w == nil || w.daemon == nil {
+		return false
+	}
+	return w.daemon.modelProbing[agentModelCacheKey(targetID, agentID)]
+}
+
+// ProbeAgentModels asynchronously queries the target machine's agent CLI for
+// its real supported models (e.g. `pi --list-models`, `opencode models`) and
+// stores them in w.CacheAgentModels(targetID, agentID, ...).
+func (w *Workspace) ProbeAgentModels(targetID, agentID, binPath string, force bool) {
+	if w == nil {
+		return
+	}
+	targetID = strings.TrimSpace(targetID)
+	if targetID == "" {
+		targetID = "local"
+	}
+	agentID = strings.ToLower(strings.TrimSpace(agentID))
+	if !agentcli.SupportsModelProbe(agentID) {
+		return
+	}
+	dm := w.daemonMgrFor()
+	key := agentModelCacheKey(targetID, agentID)
+	if dm.modelProbing[key] {
+		return
+	}
+	if !force && (dm.modelProbed[key] || len(w.CachedAgentModels(targetID, agentID)) > 0) {
+		return
+	}
+	dm.modelProbing[key] = true
+	w.changed()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+
+		var models []agentcli.ProbedModel
+		switch {
+		case targetID == "local":
+			models, _ = agentcli.ProbeLocalModels(ctx, agentID, binPath)
+		case strings.HasPrefix(targetID, "wsl:"):
+			distro := strings.TrimPrefix(targetID, "wsl:")
+			models, _ = agentcli.ProbeWSLModels(ctx, distro, agentID, binPath)
+		case strings.HasPrefix(targetID, "ssh:"):
+			host := strings.TrimPrefix(targetID, "ssh:")
+			var execer agentcli.SSHExecer
+			if fsys := w.sshFSFor(host, nil, nil); fsys != nil {
+				execer = fsys
+			} else {
+				dctx, dcancel := context.WithTimeout(ctx, 12*time.Second)
+				sc, _ := w.pool().Acquire(host, "", nil)
+				if err := sc.Dial(dctx, nil); err == nil {
+					execer = sc
+				}
+				dcancel()
+			}
+			if execer != nil {
+				models, _ = agentcli.ProbeSSHModels(ctx, execer, agentID, binPath)
+			}
+		}
+
+		var opts []agentproto.ModelOption
+		if len(models) > 0 {
+			opts = make([]agentproto.ModelOption, len(models))
+			for i, m := range models {
+				opt := agentproto.ModelOption{
+					ID:            m.ID,
+					Name:          m.Name,
+					Provider:      m.Provider,
+					ContextWindow: m.ContextWindow,
+				}
+				if m.SupportsThinking {
+					opt.ThinkingLevels = []string{"low", "medium", "high", "max"}
+				}
+				opts[i] = opt
+			}
+		}
+
+		w.post(func() {
+			delete(dm.modelProbing, key)
+			dm.modelProbed[key] = true
+			if len(opts) > 0 {
+				w.CacheAgentModels(targetID, agentID, opts)
+			}
 			w.changed()
 		})
 	}()
