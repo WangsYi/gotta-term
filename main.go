@@ -314,11 +314,15 @@ func main() {
 			ws.Apply(saved)
 		}
 	}
+	ws.OnStateDirty = func() {
+		if !appReady.Load() || os.Getenv("GOTTA_DEMO") != "" || os.Getenv("GOTTA_SCENE") != "" {
+			return
+		}
+		_ = workspace.SaveWindows(closedTabs, wins)
+	}
 	if os.Getenv("GOTTA_DEMO") == "" && os.Getenv("GOTTA_SCENE") == "" {
 		if !hadSaved {
 			ws.OpenNewSessionReplacingEmpty()
-		} else {
-			ws.OpenNewSession("", "")
 		}
 	}
 	sceneInit(ws)

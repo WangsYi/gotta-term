@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"flag"
 	"fmt"
 	"math"
 	"os"
@@ -21,6 +22,8 @@ import (
 	"gotta/internal/agentcli"
 	"gotta/internal/agentproto"
 	"gotta/internal/artifacts"
+	"gotta/internal/config"
+	"gotta/internal/daemon"
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
@@ -104,6 +107,7 @@ type AgentSessionPane struct {
 	closed           bool
 	prevNotifyState  agentproto.State
 	prevNotifyErr    string
+	prevSessionID    string
 	composerHandle   ui.Handle
 }
 
@@ -237,8 +241,14 @@ func (p *AgentSessionPane) checkStateNotify() {
 	snap := p.Sess.Snapshot()
 	prev := p.prevNotifyState
 	prevErr := p.prevNotifyErr
+	prevSID := p.prevSessionID
 	p.prevNotifyState = snap.State
 	p.prevNotifyErr = snap.Err
+	p.prevSessionID = snap.SessionID
+	if p.W != nil && ((snap.SessionID != "" && snap.SessionID != prevSID) ||
+		((snap.State == agentproto.StateDone || snap.State == agentproto.StateIdle) && prev == agentproto.StateWorking)) {
+		p.W.markStateDirty()
+	}
 
 	nc := settings.Current().Values().Notifications
 	if !nc.Enabled {
@@ -5318,25 +5328,106 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 		if cwd != "" {
 			reqCopy.Cwd = cwd
 		}
-		sess, err := agentproto.NewSession(context.Background(), agentproto.SessionOpts{
-			Agent:           preset,
-			BinaryPath:      bin,
-			TargetID:        targetID,
-			Cwd:             cwd,
-			Yolo:            req.Yolo,
-			InitialPrompt:   req.Prompt,
-			ResumeSessionID: req.ResumeSessionID,
-			ContinueLatest:  req.ContinueLatest,
-			Model:           req.Model,
-			ThinkingLevel:   req.ThinkingLevel,
-			PriorEntries:    req.PriorEntries,
-			HandoffContext:  req.HandoffContext,
-			HandoffNotice:   req.HandoffNotice,
-			SSHStarter:      sshStarter,
-			MCPServers:      mcpServers,
-			ClaudeMCPConfig: claudeCfg,
-			ExtraEnv:        extraEnv,
-		})
+
+		// Try launching via persistent gotta-daemon when enabled (local, WSL, or SSH),
+		// falling back transparently to direct agentproto.NewSession if unavailable.
+		var (
+			sess          *agentproto.Session
+			daemonHost    string
+			daemonAgentID string
+		)
+		sv := settings.Current().Values()
+		if sv.DaemonEnabled && os.Getenv("GOTTA_NO_DAEMON") == "" &&
+			(targetID == "local" || strings.HasPrefix(targetID, "wsl:") || strings.HasPrefix(targetID, "ssh:")) {
+			dHost := "local"
+			dTarget := targetID
+			if strings.HasPrefix(targetID, "ssh:") {
+				dHost = strings.TrimPrefix(targetID, "ssh:")
+				dTarget = "local"
+			}
+			dCli := w.daemonClient(dHost)
+			if dCli == nil && dHost == "local" && flag.Lookup("test.v") == nil {
+				dCtx, dCancel := context.WithTimeout(context.Background(), 6*time.Second)
+				if c, cerr := daemon.EnsureLocal(dCtx, daemon.EnsureOpts{
+					StateDir:   daemon.DefaultStateDir(),
+					AutoResume: sv.DaemonAutoResume,
+				}); cerr == nil {
+					w.AttachDaemonClient("local", c)
+					dCli = c
+				}
+				dCancel()
+			} else if dCli == nil && dHost != "local" && sshStarter != nil {
+				if sc, ok := sshStarter.(*sshconn.Client); ok {
+					dCtx, dCancel := context.WithTimeout(context.Background(), 20*time.Second)
+					if c, cerr := daemon.ConnectSSH(dCtx, sc, daemon.RemoteOptions{
+						Host:       dHost,
+						AutoDeploy: sv.RemoteDaemonAutoDeploy,
+						AutoResume: sv.DaemonAutoResume,
+						Version:    config.CurrentVersion(),
+					}); cerr == nil {
+						w.AttachDaemonClient(dHost, c)
+						dCli = c
+					}
+					dCancel()
+				}
+			}
+			if dCli != nil {
+				cCtx, cCancel := context.WithTimeout(context.Background(), 15*time.Second)
+				created, cerr := dCli.CreateAgent(cCtx, daemon.CreateAgentRequest{
+					Label:           label,
+					AgentID:         preset.ID,
+					BinaryPath:      bin,
+					TargetID:        dTarget,
+					Cwd:             cwd,
+					Yolo:            req.Yolo,
+					InitialPrompt:   req.Prompt,
+					ResumeSessionID: req.ResumeSessionID,
+					ContinueLatest:  req.ContinueLatest,
+					Model:           req.Model,
+					ThinkingLevel:   req.ThinkingLevel,
+					ParentSessionID: req.ParentSessionID,
+					PriorEntries:    req.PriorEntries,
+					HandoffContext:  req.HandoffContext,
+					HandoffNotice:   req.HandoffNotice,
+					MCPServers:      mcpServers,
+					ExtraEnv:        extraEnv,
+				})
+				if cerr == nil && created != nil {
+					attached, _, aerr := dCli.AttachAgent(cCtx, created.Info.ID)
+					if aerr == nil && attached != nil {
+						sess = attached
+						daemonHost = dHost
+						daemonAgentID = created.Info.ID
+					} else {
+						_ = dCli.KillAgent(cCtx, created.Info.ID)
+					}
+				}
+				cCancel()
+			}
+		}
+
+		var err error
+		if sess == nil {
+			sess, err = agentproto.NewSession(context.Background(), agentproto.SessionOpts{
+				Agent:           preset,
+				BinaryPath:      bin,
+				TargetID:        targetID,
+				Cwd:             cwd,
+				Yolo:            req.Yolo,
+				InitialPrompt:   req.Prompt,
+				ResumeSessionID: req.ResumeSessionID,
+				ContinueLatest:  req.ContinueLatest,
+				Model:           req.Model,
+				ThinkingLevel:   req.ThinkingLevel,
+				PriorEntries:    req.PriorEntries,
+				HandoffContext:  req.HandoffContext,
+				HandoffNotice:   req.HandoffNotice,
+				SSHStarter:      sshStarter,
+				MCPServers:      mcpServers,
+				ClaudeMCPConfig: claudeCfg,
+				ExtraEnv:        extraEnv,
+			})
+		}
 		if err != nil {
 			if uiBridge != nil {
 				uiBridge.Close()
@@ -5367,10 +5458,14 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 				ns.launching = false
 			}
 			mOpts := mountOpts
+			mOpts.daemonAgentID = daemonAgentID
 			if cwd != "" && !strings.HasPrefix(cwd, "~") {
 				mOpts.projectDir = cwd
 			}
-			w.mountLaunchedPane(pane, "", "", mOpts)
+			w.mountLaunchedPane(pane, daemonHost, "", mOpts)
+			if daemonAgentID != "" {
+				w.refreshDaemonHost(daemonHost)
+			}
 		})
 	}()
 }

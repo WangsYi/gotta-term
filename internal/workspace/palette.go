@@ -700,7 +700,7 @@ func paletteItems(w *Workspace) []paletteItem {
 			ID: "pane:detach", Title: i18n.T("gotta.palette.pane_detach"),
 			run: func(w *Workspace) {
 				w.paletteOpen = false
-				if at := w.ActiveTab(); at != nil && at.Focused != nil && at.Focused.DaemonPaneID != "" {
+				if at := w.ActiveTab(); at != nil && at.Focused != nil && (at.Focused.DaemonPaneID != "" || at.Focused.DaemonAgentID != "") {
 					w.DetachPaneToBackground(at, at.Focused)
 				}
 			},
@@ -797,6 +797,8 @@ func agentSearchItems(w *Workspace, query string) []paletteItem {
 			Status:  r.state,
 			run: func(w *Workspace) {
 				switch {
+				case r.daemonAgentID != "":
+					w.ReattachBackgroundAgent(r.daemonHost, r.daemonAgentID)
 				case r.daemonPaneID != "":
 					w.ReattachBackgroundPane(r.daemonHost, r.daemonPaneID)
 				case r.tab != nil:

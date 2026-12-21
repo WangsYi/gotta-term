@@ -66,12 +66,14 @@ type PaneNode struct {
 	Dir          int
 	Percent      float32
 	Ch           [2]*PaneNode
-	DaemonHost   string // "local" or SSH host when backed by daemon.AttachStream
-	DaemonPaneID string
-	DaemonLabel  string
-	DaemonCwd    string // launched project directory when TUI agent emits no OSC 7
-	TargetID     string // "local", "wsl:<distro>", "ssh:<host>"
-	detachOnly   bool   // internal flag: DetachPaneToBackground skips KillPane
+	DaemonHost    string // "local" or SSH host when backed by daemon stream
+	DaemonPaneID  string
+	DaemonAgentID string
+	DaemonLabel   string
+	DaemonCwd      string // launched project directory when TUI agent emits no OSC 7
+	TargetID       string // "local", "wsl:<distro>", "ssh:<host>"
+	pendingRestore *NodeState
+	detachOnly     bool   // internal flag: DetachPaneToBackground skips KillPane
 	menuOpen     bool
 	split        splitState
 	hnd          ui.Handle // the leaf's element, for bounds/focus
@@ -275,8 +277,31 @@ type Workspace struct {
 	// 2-column agent/model switcher can show previously visited agents' real
 	// models without inventing fake defaults.
 	agentModelCache map[string][]agentproto.ModelOption
-	// Test seam: intercepts external URL clicks in headless tests.
-	onOpenURL func(string)
+	// OnStateDirty is invoked (debounced) after structural workspace or session changes.
+	OnStateDirty    func()
+	saveMu          sync.Mutex
+	saveTimer       *time.Timer
+	// Test seams.
+	onOpenURL       func(string)
+	resumeAgentHook func(LaunchAgentRequest)
+}
+
+func (w *Workspace) markStateDirty() {
+	if w == nil || w.OnStateDirty == nil {
+		return
+	}
+	w.saveMu.Lock()
+	if w.saveTimer != nil {
+		w.saveTimer.Stop()
+	}
+	w.saveTimer = time.AfterFunc(800*time.Millisecond, func() {
+		w.post(func() {
+			if w.OnStateDirty != nil {
+				w.OnStateDirty()
+			}
+		})
+	})
+	w.saveMu.Unlock()
 }
 
 // New returns a workspace with one tab on the default shell in dir.
@@ -875,6 +900,7 @@ func (w *Workspace) Activate(i int) {
 	w.Tabs[i].Unread = false
 	w.rememberSpaceTab(w.Tabs[i])
 	w.recordNavVisit(w.Tabs[i])
+	w.markStateDirty()
 	w.changed()
 }
 
@@ -1072,6 +1098,7 @@ func (w *Workspace) CloseTab(i int) {
 	}
 	defer w.pruneSSHClients()
 	w.Tabs = append(w.Tabs[:i], w.Tabs[i+1:]...)
+	w.markStateDirty()
 	sp := w.tabSpace(t)
 	switch {
 	case len(w.Tabs) == 0:
@@ -1161,6 +1188,7 @@ func (w *Workspace) PinTab(i int) {
 	t := w.Tabs[i]
 	t.Pinned = true
 	w.Tabs = append(w.Tabs[:i], w.Tabs[i+1:]...)
+	w.markStateDirty()
 	ins := 0
 	for ins < len(w.Tabs) && w.Tabs[ins].Pinned {
 		ins++
@@ -1470,6 +1498,7 @@ func (w *Workspace) MoveTab(i, j int) {
 	}
 	t := w.Tabs[i]
 	w.Tabs = append(w.Tabs[:i], w.Tabs[i+1:]...)
+	w.markStateDirty()
 	w.Tabs = append(w.Tabs[:j], append([]*Tab{t}, w.Tabs[j:]...)...)
 	w.Activate(indexOf(w.Tabs, t))
 }
@@ -1667,6 +1696,7 @@ func (w *Workspace) commitTabName(t *Tab) {
 	}
 	v := strings.TrimSpace(t.editBuf)
 	t.Rename = v
+	w.markStateDirty()
 	t.named = v != ""
 	w.changed()
 }
@@ -1827,6 +1857,7 @@ func (t *Tab) ClosePane(w *Workspace, n *PaneNode) {
 		}
 	}
 	t.Maxed = false
+	w.markStateDirty()
 	w.changed()
 }
 
@@ -1863,6 +1894,7 @@ func (t *Tab) MovePaneTo(w *Workspace, src, target *PaneNode, dir int, second bo
 	}
 	t.Focused = src
 	t.Maxed = false
+	w.markStateDirty()
 	w.changed()
 }
 

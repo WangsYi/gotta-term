@@ -217,7 +217,7 @@ func posixModelProbeScript(agentID, binPath string) (string, error) {
 	}
 	id := strings.ToLower(strings.TrimSpace(agentID))
 	var b strings.Builder
-	b.WriteString(posixPathSetupScript())
+	b.WriteString(PosixPathSetupScript())
 	if bp := strings.TrimSpace(binPath); bp != "" {
 		b.WriteString("_b=" + posixSingleQuote(bp) + `; `)
 		b.WriteString(`if [ ! -x "$_b" ]; then _b=$(command -v ` + posixSingleQuote(id) + ` 2>/dev/null || true); fi; `)

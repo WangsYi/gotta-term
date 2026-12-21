@@ -134,9 +134,9 @@ func probeLocalBinaryVersion(ctx context.Context, bin string) string {
 	return ParseVersionOutput(out.String())
 }
 
-// posixPathSetupScript returns a POSIX sh snippet that enriches PATH with the
+// PosixPathSetupScript returns a POSIX sh snippet that enriches PATH with the
 // user's login-shell PATH and common CLI/node version-manager directories.
-func posixPathSetupScript() string {
+func PosixPathSetupScript() string {
 	var b strings.Builder
 	// Pull the user's login interactive shell PATH (nvm/fnm/mise/volta/custom RC)
 	// wrapped in sentinels so banner/motd output on noisy profiles never pollutes PATH.
@@ -155,7 +155,7 @@ func posixPathSetupScript() string {
 // installed catalog agents, versions, and SKILL.md states in a single roundtrip.
 func PosixProbeScript() string {
 	var b strings.Builder
-	b.WriteString(posixPathSetupScript())
+	b.WriteString(PosixPathSetupScript())
 	b.WriteString(`printf 'META\t%s\t%s\t%s\n' "$HOME" "$(uname -s 2>/dev/null)" "$(uname -m 2>/dev/null)"; `)
 	for _, p := range Catalog() {
 		bin := ""

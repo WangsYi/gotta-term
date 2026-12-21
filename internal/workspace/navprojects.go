@@ -8,7 +8,6 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
-	"gotta/internal/daemon"
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
@@ -511,15 +510,24 @@ func (w *Workspace) navProjectSessionRow(c *ui.Context, u *ui.Theme, s sidebarSe
 }
 
 func (w *Workspace) navProjectBackgroundRow(c *ui.Context, u *ui.Theme, bg sidebarSession, indent float32) {
-	var dp daemon.PaneInfo
-	if bg.daemonPane != nil {
-		dp = *bg.daemonPane
+	isAgent := bg.daemonAgent != nil
+	id := ""
+	lbl := ""
+	cwd := ""
+	if isAgent {
+		id = bg.daemonAgent.ID
+		lbl = bg.daemonAgent.Label
+		cwd = bg.daemonAgent.Cwd
+	} else if bg.daemonPane != nil {
+		id = bg.daemonPane.ID
+		lbl = bg.daemonPane.Label
+		cwd = bg.daemonPane.Cwd
 	}
 	ui.Box(c).FillWidth().Radius(7).Clip().Children(func() {
 		navRow(c, navRowSpec{
 			height: 29,
 			indent: indent,
-			tip:    dp.Cwd,
+			tip:    cwd,
 			bg: func(st navRowState) ui.Color {
 				if st.hover {
 					return theme.PillHover(u)
@@ -527,20 +535,36 @@ func (w *Workspace) navProjectBackgroundRow(c *ui.Context, u *ui.Theme, bg sideb
 				return ui.Transparent
 			},
 			click: func() {
-				w.ReattachBackgroundPane(bg.daemonHost, dp.ID)
+				if isAgent {
+					w.ReattachBackgroundAgent(bg.daemonHost, id)
+				} else {
+					w.ReattachBackgroundPane(bg.daemonHost, id)
+				}
 			},
 			menu: func(m *ui.Menu) {
 				if m.Item(i18n.T("gotta.overview.reattach")).Chosen() {
-					w.ReattachBackgroundPane(bg.daemonHost, dp.ID)
+					if isAgent {
+						w.ReattachBackgroundAgent(bg.daemonHost, id)
+					} else {
+						w.ReattachBackgroundPane(bg.daemonHost, id)
+					}
 				}
 				if m.Item(i18n.T("gotta.daemon.set_label")).Chosen() {
-					w.promptTextValue(i18n.T("gotta.daemon.label_title"), dp.Label, i18n.T("gotta.daemon.label_hint"), i18n.T("gotta.outline.rename"), func(val string) {
-						w.RenameDaemonPane(bg.daemonHost, dp.ID, val)
+					w.promptTextValue(i18n.T("gotta.daemon.label_title"), lbl, i18n.T("gotta.daemon.label_hint"), i18n.T("gotta.outline.rename"), func(val string) {
+						if isAgent {
+							w.RenameDaemonAgent(bg.daemonHost, id, val)
+						} else {
+							w.RenameDaemonPane(bg.daemonHost, id, val)
+						}
 					})
 				}
 				m.Separator()
 				if m.Item(i18n.T("gotta.overview.kill")).Chosen() {
-					w.KillBackgroundPane(bg.daemonHost, dp.ID)
+					if isAgent {
+						w.KillBackgroundAgent(bg.daemonHost, id)
+					} else {
+						w.KillBackgroundPane(bg.daemonHost, id)
+					}
 				}
 			},
 			build: func(navRowState) {

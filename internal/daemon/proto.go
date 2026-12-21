@@ -4,29 +4,34 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"io"
+
+	"gotta/internal/agentproto"
 )
 
 // Binary attach frame types.
 const (
-	frameOutput byte = 0x01
-	frameInput  byte = 0x02
-	frameResize byte = 0x03
-	frameExited byte = 0x04
+	frameOutput   byte = 0x01
+	frameInput    byte = 0x02
+	frameResize   byte = 0x03
+	frameExited   byte = 0x04
+	frameSnapshot byte = 0x10
 )
 
 type handshakeReq struct {
-	Token  string `json:"token"`
-	Mode   string `json:"mode"` // "rpc", "events", "attach"
-	PaneID string `json:"pane_id,omitempty"`
-	Cols   int    `json:"cols,omitempty"`
-	Rows   int    `json:"rows,omitempty"`
-	Replay bool   `json:"replay,omitempty"`
+	Token   string `json:"token"`
+	Mode    string `json:"mode"` // "rpc", "events", "attach", "agent_attach"
+	PaneID  string `json:"pane_id,omitempty"`
+	AgentID string `json:"agent_id,omitempty"`
+	Cols    int    `json:"cols,omitempty"`
+	Rows    int    `json:"rows,omitempty"`
+	Replay  bool   `json:"replay,omitempty"`
 }
 
 type handshakeResp struct {
-	OK    bool      `json:"ok"`
-	Error string    `json:"error,omitempty"`
-	Pane  *PaneInfo `json:"pane,omitempty"`
+	OK    bool       `json:"ok"`
+	Error string     `json:"error,omitempty"`
+	Pane  *PaneInfo  `json:"pane,omitempty"`
+	Agent *AgentInfo `json:"agent,omitempty"`
 }
 
 type rpcReq struct {
@@ -128,6 +133,50 @@ type RestoreResumeRequest struct {
 	ID      string `json:"id,omitempty"`      // empty + All=true restores all
 	All     bool   `json:"all,omitempty"`
 	Session string `json:"session,omitempty"`
+}
+
+// CreateAgentRequest starts a persistent native structured agent session inside gotta-daemon.
+type CreateAgentRequest struct {
+	Label           string                 `json:"label,omitempty"`
+	AgentID         string                 `json:"agent_id"`
+	BinaryPath      string                 `json:"binary_path,omitempty"`
+	TargetID        string                 `json:"target_id,omitempty"`
+	Cwd             string                 `json:"cwd,omitempty"`
+	Yolo            bool                   `json:"yolo,omitempty"`
+	InitialPrompt   string                 `json:"initial_prompt,omitempty"`
+	ResumeSessionID string                 `json:"resume_session_id,omitempty"`
+	ContinueLatest  bool                   `json:"continue_latest,omitempty"`
+	Model           string                 `json:"model,omitempty"`
+	ThinkingLevel   string                 `json:"thinking_level,omitempty"`
+	ParentSessionID string                 `json:"parent_session_id,omitempty"`
+	PriorEntries    []agentproto.Entry     `json:"prior_entries,omitempty"`
+	HandoffContext  string                 `json:"handoff_context,omitempty"`
+	HandoffNotice   string                 `json:"handoff_notice,omitempty"`
+	MCPServers      []map[string]any       `json:"mcp_servers,omitempty"`
+	ExtraEnv        []string               `json:"extra_env,omitempty"`
+}
+
+// CreateAgentResult returns metadata and the initial snapshot of a newly created daemon agent.
+type CreateAgentResult struct {
+	Info     AgentInfo           `json:"info"`
+	Snapshot agentproto.Snapshot `json:"snapshot"`
+}
+
+// InspectAgentResult returns metadata and the full snapshot of one daemon agent.
+type InspectAgentResult struct {
+	Info     AgentInfo           `json:"info"`
+	Snapshot agentproto.Snapshot `json:"snapshot"`
+}
+
+// AgentActionRequest forwards a ProxyActionRequest to a daemon-hosted agent session.
+type AgentActionRequest struct {
+	Target string                        `json:"target"`
+	Req    agentproto.ProxyActionRequest `json:"req"`
+}
+
+// AgentActionResult wraps the ProxyActionResult returned by a daemon-hosted agent session.
+type AgentActionResult struct {
+	Res agentproto.ProxyActionResult `json:"res"`
 }
 
 func writeFrame(w io.Writer, typ byte, payload []byte) error {

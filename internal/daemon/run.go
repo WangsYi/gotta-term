@@ -9,6 +9,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"gotta/internal/config"
 )
 
 // EnsureOpts configures EnsureLocal when discovering or starting the local daemon.
@@ -26,9 +28,19 @@ func EnsureLocal(ctx context.Context, opts EnsureOpts) (*Client, error) {
 	}
 	if cli, err := DialStateDir(ctx, opts.StateDir); err == nil {
 		if pingErr := cli.Ping(ctx); pingErr == nil {
-			return cli, nil
+			wantVer := strings.TrimSpace(config.CurrentVersion())
+			if info, ierr := cli.ServerInfo(ctx); ierr == nil &&
+				wantVer != "" && info.Version != "" && info.Version != wantVer &&
+				info.Panes == 0 && info.AgentSessions == 0 {
+				_ = cli.Shutdown(ctx)
+				_ = cli.Close()
+				time.Sleep(200 * time.Millisecond)
+			} else {
+				return cli, nil
+			}
+		} else {
+			_ = cli.Close()
 		}
-		_ = cli.Close()
 	}
 
 	bin := strings.TrimSpace(opts.Bin)

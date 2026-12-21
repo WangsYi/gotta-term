@@ -248,7 +248,29 @@ func SpawnTransport(ctx context.Context, opts SessionOpts) (Transport, error) {
 	}
 
 	_ = ctx // process lifetime is governed explicitly by Transport.Close()
-	return startExecCmd(cmd, sessionExtraEnv(opts))
+	extraEnv := sessionExtraEnv(opts)
+	if targetID == "local" && runtime.GOOS != "windows" && strings.ContainsRune(argv[0], filepath.Separator) {
+		if binDir := filepath.Dir(argv[0]); binDir != "" && binDir != "." {
+			extraEnv = prependPathEnv(extraEnv, binDir)
+		}
+	}
+	return startExecCmd(cmd, extraEnv)
+}
+
+func prependPathEnv(extraEnv []string, dir string) []string {
+	sep := string(os.PathListSeparator)
+	for i, kv := range extraEnv {
+		if strings.HasPrefix(kv, "PATH=") {
+			cur := strings.TrimPrefix(kv, "PATH=")
+			extraEnv[i] = "PATH=" + dir + sep + cur
+			return extraEnv
+		}
+	}
+	base := os.Getenv("PATH")
+	if base == "" {
+		return append(extraEnv, "PATH="+dir)
+	}
+	return append(extraEnv, "PATH="+dir+sep+base)
 }
 
 func sessionExtraEnv(opts SessionOpts) []string {

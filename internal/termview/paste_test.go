@@ -291,6 +291,7 @@ func TestPasteHookTextPasses(t *testing.T) {
 // capConn is a terminal.Conn capturing what the program would get; its
 // read side blocks like a real PTY (an instant EOF ends the terminal).
 type capConn struct {
+	mu  sync.Mutex
 	buf bytes.Buffer
 	pr  *io.PipeReader
 	pw  *io.PipeWriter
@@ -302,8 +303,17 @@ func newCapConn() *capConn {
 	return c
 }
 
-func (c *capConn) Write(b []byte) (int, error) { return c.buf.Write(b) }
-func (c *capConn) Read(b []byte) (int, error)  { return c.pr.Read(b) }
+func (c *capConn) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.Write(b)
+}
+func (c *capConn) String() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.buf.String()
+}
+func (c *capConn) Read(b []byte) (int, error) { return c.pr.Read(b) }
 func (c *capConn) Close() error {
 	c.pr.Close()
 	c.pw.Close()
@@ -325,8 +335,8 @@ func TestCtrlCReachesConn(t *testing.T) {
 	tt.Key(ui.Ctrl, ui.KeyC)
 	tt.Frame()
 	time.Sleep(150 * time.Millisecond)
-	if !strings.Contains(conn.buf.String(), "\x03") {
-		t.Fatalf("conn got %q, want a ^C", conn.buf.String())
+	if got := conn.String(); !strings.Contains(got, "\x03") {
+		t.Fatalf("conn got %q, want a ^C", got)
 	}
 }
 

@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"flag"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -15,6 +16,7 @@ import (
 	"gotta/internal/agentproto"
 	"gotta/internal/config"
 	"gotta/internal/daemon"
+	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/session"
 	"gotta/internal/settings"
@@ -22,16 +24,19 @@ import (
 	"gotta/internal/sshconfig"
 	"gotta/internal/sshconn"
 	"gotta/internal/termview"
+	"gotta/internal/theme"
 )
 
 type daemonHostSnap struct {
-	Host      string
-	Connected bool
-	Connecting bool
-	Err       string
-	Info      daemon.ServerInfo
-	Panes     []daemon.PaneInfo
-	Resumes   []daemon.ResumeInfo
+	Host           string
+	Connected      bool
+	Connecting     bool
+	UpgradePending bool
+	Err            string
+	Info           daemon.ServerInfo
+	Panes          []daemon.PaneInfo
+	Agents         []daemon.AgentInfo
+	Resumes        []daemon.ResumeInfo
 }
 
 type daemonMgr struct {
@@ -108,6 +113,10 @@ func (w *Workspace) StartDaemon() {
 	if !sv.DaemonEnabled || os.Getenv("GOTTA_NO_DAEMON") != "" {
 		return
 	}
+	if w.daemonClient("local") != nil {
+		w.refreshDaemonHost("local")
+		return
+	}
 	dm := w.daemonMgrFor()
 	dm.recordHost("local")
 	w.post(func() {
@@ -159,6 +168,30 @@ func (w *Workspace) AttachDaemonClient(host string, cli *daemon.Client) {
 	dm.recordHost(host)
 	w.refreshDaemonHost(host)
 	go w.watchDaemonEvents(ctx, host, cli)
+	// Reattach any restored placeholder native agent or CLI leaves waiting for this host.
+	for _, tb := range w.Tabs {
+		if tb == nil {
+			continue
+		}
+		for _, n := range tb.Leaves() {
+			nh := n.DaemonHost
+			if nh == "" {
+				nh = "local"
+			}
+			if nh != host {
+				continue
+			}
+			if n.DaemonAgentID != "" {
+				if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap.Sess != nil && !ap.Sess.IsDaemonBacked() && ap.Sess.Snapshot().State == agentproto.StateStarting {
+					go w.reattachPendingAgentLeaf(host, cli, n)
+				}
+			} else if n.DaemonPaneID != "" {
+				if _, ok := n.Leaf.(*reconnectingPane); ok {
+					go w.reattachPendingPaneLeaf(host, cli, n)
+				}
+			}
+		}
+	}
 }
 
 func (dm *daemonMgr) clientLocked(host string) *daemon.Client {
@@ -378,6 +411,51 @@ func (w *Workspace) handleDaemonEvent(host string, cli *daemon.Client, ev daemon
 			}
 		})
 	}
+	if strings.HasPrefix(ev.Type, "agent.") {
+		w.post(func() {
+			dm := w.daemonMgrFor()
+			snap := dm.snaps[host]
+			switch ev.Type {
+			case "agent.created", "agent.updated", "agent.exited":
+				if ev.Agent != nil {
+					a := *ev.Agent
+					snap.Connected = true
+					found := false
+					for i := range snap.Agents {
+						if snap.Agents[i].ID == a.ID {
+							if snap.Agents[i].Epoch != 0 && !a.IsNewerThan(snap.Agents[i]) {
+								return
+							}
+							snap.Agents[i] = a
+							found = true
+							break
+						}
+					}
+					if !found {
+						snap.Agents = append(snap.Agents, a)
+					}
+					dm.snaps[host] = snap
+					if n := w.findDaemonAgentLeaf(host, a.ID); n != nil {
+						n.DaemonLabel = a.Label
+					}
+					w.changed()
+				}
+			case "agent.removed":
+				if ev.AgentID != "" {
+					kept := snap.Agents[:0]
+					for _, a := range snap.Agents {
+						if a.ID != ev.AgentID {
+							kept = append(kept, a)
+						}
+					}
+					snap.Agents = kept
+					dm.snaps[host] = snap
+					w.changed()
+				}
+			}
+		})
+		return
+	}
 	w.refreshDaemonHost(host)
 }
 
@@ -439,6 +517,7 @@ func (w *Workspace) refreshDaemonHost(host string) {
 			return
 		}
 		panes, _ := cli.ListPanes(ctx, "")
+		agents, _ := cli.ListAgents(ctx)
 		resumes, _ := cli.ListResumes(ctx)
 		w.post(func() {
 			dm := w.daemonMgrFor()
@@ -459,16 +538,40 @@ func (w *Workspace) refreshDaemonHost(host string) {
 					}
 				}
 			}
+			mergedAgents := agents
+			if prev.Info.Epoch != 0 && prev.Info.Epoch == info.Epoch && len(prev.Agents) > 0 && len(agents) > 0 {
+				prevAg := make(map[string]daemon.AgentInfo, len(prev.Agents))
+				for _, pa := range prev.Agents {
+					prevAg[pa.ID] = pa
+				}
+				mergedAgents = make([]daemon.AgentInfo, len(agents))
+				for i, a := range agents {
+					if old, ok := prevAg[a.ID]; ok && old.IsNewerThan(a) {
+						mergedAgents[i] = old
+					} else {
+						mergedAgents[i] = a
+					}
+				}
+			}
+			wantVer := strings.TrimSpace(config.CurrentVersion())
+			upgradePending := wantVer != "" && info.Version != "" && info.Version != wantVer
 			dm.snaps[host] = daemonHostSnap{
-				Host:      host,
-				Connected: true,
-				Info:      *info,
-				Panes:     merged,
-				Resumes:   resumes,
+				Host:           host,
+				Connected:      true,
+				UpgradePending: upgradePending,
+				Info:           *info,
+				Panes:          merged,
+				Agents:         mergedAgents,
+				Resumes:        resumes,
 			}
 			for _, p := range merged {
 				if n := w.findDaemonLeaf(host, p.ID); n != nil {
 					n.DaemonLabel = p.Label
+				}
+			}
+			for _, a := range mergedAgents {
+				if n := w.findDaemonAgentLeaf(host, a.ID); n != nil {
+					n.DaemonLabel = a.Label
 				}
 			}
 			w.triggerAgentPoll()
@@ -1146,14 +1249,15 @@ func (w *Workspace) LaunchAgent(req LaunchAgentRequest) {
 }
 
 type launchMountOpts struct {
-	targetID    string
-	projectDir  string
-	label       string
-	replaceTab  *Tab
-	replaceNode *PaneNode
-	splitTab    *Tab
-	splitNode   *PaneNode
-	dir         int
+	targetID      string
+	projectDir    string
+	label         string
+	daemonAgentID string
+	replaceTab    *Tab
+	replaceNode   *PaneNode
+	splitTab      *Tab
+	splitNode     *PaneNode
+	dir           int
 }
 
 // LaunchCLIAgent runs a coding-agent preset inside a persistent daemon pane
@@ -1205,14 +1309,119 @@ func (w *Workspace) ReattachBackgroundPane(host, paneID string) {
 }
 
 // DetachPaneToBackground removes n from its tab and closes only its
-// AttachStream, keeping the underlying daemon PTY running in the background.
+// attach stream, keeping the underlying daemon PTY or native agent running.
 func (w *Workspace) DetachPaneToBackground(t *Tab, n *PaneNode) {
-	if t == nil || n == nil || n.DaemonPaneID == "" {
+	if t == nil || n == nil || (n.DaemonPaneID == "" && n.DaemonAgentID == "") {
 		return
 	}
 	n.detachOnly = true
 	t.ClosePane(w, n)
+	w.markStateDirty()
 	w.refreshDaemonHost(n.DaemonHost)
+}
+
+// ReattachBackgroundAgent attaches an unattached daemon-hosted native agent into a tab.
+func (w *Workspace) ReattachBackgroundAgent(host, agentID string) {
+	if host == "" {
+		host = "local"
+	}
+	if existingTab, existingNode := w.findDaemonAgentTabAndLeaf(host, agentID); existingTab != nil {
+		w.Activate(indexOf(w.Tabs, existingTab))
+		existingTab.Focused = existingNode
+		w.changed()
+		return
+	}
+	cli := w.daemonClient(host)
+	if cli == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer cancel()
+		sess, info, err := cli.AttachAgent(ctx, agentID)
+		if err != nil {
+			w.post(func() { w.say(err.Error()) })
+			return
+		}
+		displayTarget := "local"
+		if host != "local" {
+			displayTarget = "ssh:" + host
+		} else if info != nil && info.TargetID != "" {
+			displayTarget = info.TargetID
+		}
+		agID := ""
+		lbl := agentID
+		cwd := ""
+		if info != nil {
+			agID = info.AgentID
+			if info.Label != "" {
+				lbl = info.Label
+			}
+			cwd = info.Cwd
+		}
+		pane := NewAgentSessionPane(w, sess, LaunchAgentRequest{
+			TargetID: displayTarget,
+			AgentID:  agID,
+			Cwd:      cwd,
+			Label:    lbl,
+		})
+		w.post(func() {
+			w.mountLaunchedPane(pane, host, "", launchMountOpts{
+				targetID:      displayTarget,
+				projectDir:    cwd,
+				label:         lbl,
+				daemonAgentID: agentID,
+			})
+			w.refreshDaemonHost(host)
+		})
+	}()
+}
+
+// KillBackgroundAgent permanently stops a daemon-hosted native agent session.
+func (w *Workspace) KillBackgroundAgent(host, agentID string) {
+	if host == "" {
+		host = "local"
+	}
+	cli := w.daemonClient(host)
+	if cli == nil {
+		return
+	}
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = cli.KillAgent(ctx, agentID)
+		w.refreshDaemonHost(host)
+	}()
+}
+
+// RenameDaemonAgent updates the display label of a daemon-hosted native agent session.
+func (w *Workspace) RenameDaemonAgent(host, agentID, label string) {
+	if host == "" {
+		host = "local"
+	}
+	cli := w.daemonClient(host)
+	if cli == nil || agentID == "" {
+		return
+	}
+	label = strings.TrimSpace(label)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		a, err := cli.RenameAgent(ctx, agentID, label)
+		if err != nil {
+			w.post(func() { w.say(err.Error()) })
+			return
+		}
+		w.post(func() {
+			if n := w.findDaemonAgentLeaf(host, a.ID); n != nil {
+				n.DaemonLabel = a.Label
+				if ap, ok := n.Leaf.(*AgentSessionPane); ok {
+					ap.CustomLabel = a.Label
+				}
+			}
+			w.refreshDaemonHost(host)
+		})
+	}()
 }
 
 // KillBackgroundPane kills a daemon pane (usually unattached) from the sidebar.
@@ -1366,6 +1575,7 @@ func (w *Workspace) mountLaunchedPane(pane PaneContent, host, paneID string, opt
 		opts.replaceNode.Leaf = pane
 		opts.replaceNode.DaemonHost = host
 		opts.replaceNode.DaemonPaneID = paneID
+		opts.replaceNode.DaemonAgentID = opts.daemonAgentID
 		opts.replaceNode.DaemonLabel = opts.label
 		opts.replaceNode.DaemonCwd = opts.projectDir
 		opts.replaceNode.TargetID = opts.targetID
@@ -1380,24 +1590,28 @@ func (w *Workspace) mountLaunchedPane(pane PaneContent, host, paneID string, opt
 		if opts.projectDir != "" {
 			w.AddProject(opts.targetID, opts.projectDir)
 		}
+		w.markStateDirty()
 		w.changed()
 		return
 	}
 	if opts.splitTab != nil && indexOf(w.Tabs, opts.splitTab) >= 0 {
 		w.mountSplitPane(opts.splitTab, opts.splitNode, pane, host, paneID, opts.label, opts.dir, true)
 		if opts.splitTab.Focused != nil {
+			opts.splitTab.Focused.DaemonAgentID = opts.daemonAgentID
 			opts.splitTab.Focused.DaemonCwd = opts.projectDir
 			opts.splitTab.Focused.TargetID = opts.targetID
 		}
 		if opts.projectDir != "" {
 			w.AddProject(opts.targetID, opts.projectDir)
 		}
+		w.markStateDirty()
 		return
 	}
 	tb := w.pushTabIn(pane, opts.label, w.curSpaceKey())
 	if tb != nil && tb.Focused != nil {
 		tb.Focused.DaemonHost = host
 		tb.Focused.DaemonPaneID = paneID
+		tb.Focused.DaemonAgentID = opts.daemonAgentID
 		tb.Focused.DaemonLabel = opts.label
 		tb.Focused.DaemonCwd = opts.projectDir
 		tb.Focused.TargetID = opts.targetID
@@ -1405,6 +1619,7 @@ func (w *Workspace) mountLaunchedPane(pane PaneContent, host, paneID string, opt
 	if opts.projectDir != "" {
 		w.AddProject(opts.targetID, opts.projectDir)
 	}
+	w.markStateDirty()
 }
 
 func (w *Workspace) mountSplitPane(t *Tab, target *PaneNode, pane PaneContent, host, paneID, label string, dir int, focus bool) {
@@ -1459,6 +1674,23 @@ func (w *Workspace) tryRebuildDaemonLeaf(ns *NodeState) *PaneNode {
 		}
 	}
 	if cli == nil {
+		if host != "local" {
+			targetID := strings.TrimSpace(ns.TargetID)
+			if targetID == "" {
+				targetID = "ssh:" + host
+			}
+			nsCopy := *ns
+			w.ConnectRemoteDaemon(host)
+			return &PaneNode{
+				Leaf:           &reconnectingPane{host: host, cwd: ns.Cwd, label: ns.DaemonLabel},
+				DaemonHost:     host,
+				DaemonPaneID:   ns.DaemonPaneID,
+				DaemonLabel:    ns.DaemonLabel,
+				DaemonCwd:      ns.Cwd,
+				TargetID:       targetID,
+				pendingRestore: &nsCopy,
+			}
+		}
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
@@ -1515,8 +1747,392 @@ func (w *Workspace) tryRebuildDaemonLeaf(ns *NodeState) *PaneNode {
 	}
 }
 
+func (w *Workspace) tryRebuildDaemonAgentLeaf(ns *NodeState) *PaneNode {
+	if ns == nil || ns.DaemonAgentID == "" {
+		return nil
+	}
+	host := ns.DaemonHost
+	if host == "" {
+		host = "local"
+	}
+	cli := w.daemonClient(host)
+	if cli == nil && host == "local" {
+		sv := settings.Current().Values()
+		if sv.DaemonEnabled && os.Getenv("GOTTA_NO_DAEMON") == "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+			c, err := daemon.EnsureLocal(ctx, daemon.EnsureOpts{
+				StateDir:   daemon.DefaultStateDir(),
+				AutoResume: sv.DaemonAutoResume,
+			})
+			cancel()
+			if err == nil {
+				w.AttachDaemonClient("local", c)
+				cli = c
+			}
+		}
+	}
+	if cli != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		sess, info, err := cli.AttachAgent(ctx, ns.DaemonAgentID)
+		cancel()
+		if err == nil {
+			targetID := strings.TrimSpace(ns.TargetID)
+			if targetID == "" {
+				if host != "local" {
+					targetID = "ssh:" + host
+				} else if info != nil && info.TargetID != "" {
+					targetID = info.TargetID
+				} else {
+					targetID = "local"
+				}
+			}
+			agID := strings.TrimSpace(ns.AgentID)
+			lbl := strings.TrimSpace(ns.DaemonLabel)
+			cwd := strings.TrimSpace(ns.Cwd)
+			if info != nil {
+				if agID == "" {
+					agID = info.AgentID
+				}
+				if info.Label != "" {
+					lbl = info.Label
+				}
+				if cwd == "" {
+					cwd = info.Cwd
+				}
+			}
+			pane := NewAgentSessionPane(w, sess, LaunchAgentRequest{
+				TargetID: targetID,
+				AgentID:  agID,
+				Cwd:      cwd,
+				Label:    lbl,
+			})
+			return &PaneNode{
+				Leaf:          pane,
+				DaemonHost:    host,
+				DaemonAgentID: ns.DaemonAgentID,
+				DaemonLabel:   lbl,
+				DaemonCwd:     cwd,
+				TargetID:      targetID,
+			}
+		}
+		return nil
+	}
+	if host != "local" {
+		// Remote SSH daemon is not connected yet: show a reconnecting placeholder
+		// with prior transcript and kick off ConnectRemoteDaemon (AttachDaemonClient reattaches automatically).
+		targetID := strings.TrimSpace(ns.TargetID)
+		if targetID == "" {
+			targetID = "ssh:" + host
+		}
+		prior := loadAgentTranscript(ns.AgentSnapshotID)
+		agName := strings.TrimSpace(ns.DaemonLabel)
+		if pre, ok := agentcli.FindPreset(ns.AgentID); ok && agName == "" {
+			agName = pre.Name
+		}
+		demo := agentproto.NewDemoSession(agentproto.Snapshot{
+			AgentID:       ns.AgentID,
+			AgentName:     agName,
+			TargetID:      targetID,
+			Cwd:           ns.Cwd,
+			Usage:         agentproto.Usage{Model: ns.AgentModel},
+			ThinkingLevel: ns.AgentThinking,
+			Yolo:          ns.AgentYolo,
+			Entries:       prior,
+			State:         agentproto.StateStarting,
+			Activity:      "Reconnecting to " + host + "…",
+			StartedAt:     time.Now(),
+		})
+		pane := NewAgentSessionPane(w, demo, LaunchAgentRequest{
+			TargetID: targetID,
+			AgentID:  ns.AgentID,
+			Cwd:      ns.Cwd,
+			Label:    ns.DaemonLabel,
+		})
+		nsCopy := *ns
+		w.ConnectRemoteDaemon(host)
+		return &PaneNode{
+			Leaf:           pane,
+			DaemonHost:     host,
+			DaemonAgentID:  ns.DaemonAgentID,
+			DaemonLabel:    ns.DaemonLabel,
+			DaemonCwd:      ns.Cwd,
+			TargetID:       targetID,
+			pendingRestore: &nsCopy,
+		}
+	}
+	return nil
+}
+
+type reconnectingPane struct {
+	host  string
+	cwd   string
+	label string
+}
+
+func (r *reconnectingPane) Title() string {
+	if strings.TrimSpace(r.label) != "" {
+		return r.label
+	}
+	return r.host
+}
+func (r *reconnectingPane) CWD() string   { return r.cwd }
+func (r *reconnectingPane) Close()        {}
+func (r *reconnectingPane) Exited() bool  { return false }
+func (r *reconnectingPane) OnExit(func()) {}
+func (r *reconnectingPane) View(c *ui.Context) ui.Element {
+	u := c.Theme()
+	return ui.Column(c).Fill().Background(theme.PaneCardBg(u)).
+		Justify(ui.Center).AlignItems(ui.Center).Gap(10).Children(func() {
+		ui.Spinner(c).Size(18, 18).TextColor(u.Accent)
+		ui.Text(c, "Reconnecting to "+r.host+"…").
+			FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(500).TextColor(u.Text)
+		if r.cwd != "" {
+			ui.Text(c, r.cwd).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted)
+		}
+	})
+}
+
+func (w *Workspace) tryRebuildAgentResumeLeaf(ns *NodeState) *PaneNode {
+	if ns == nil || strings.TrimSpace(ns.AgentID) == "" {
+		return nil
+	}
+	targetID := strings.TrimSpace(ns.TargetID)
+	if targetID == "" {
+		if ns.DaemonHost != "" && ns.DaemonHost != "local" {
+			targetID = "ssh:" + ns.DaemonHost
+		} else {
+			targetID = "local"
+		}
+	}
+	prior := loadAgentTranscript(ns.AgentSnapshotID)
+	agName := strings.TrimSpace(ns.DaemonLabel)
+	if pre, ok := agentcli.FindPreset(ns.AgentID); ok && agName == "" {
+		agName = pre.Name
+	}
+	demo := agentproto.NewDemoSession(agentproto.Snapshot{
+		AgentID:       ns.AgentID,
+		AgentName:     agName,
+		TargetID:      targetID,
+		Cwd:           ns.Cwd,
+		Usage:         agentproto.Usage{Model: ns.AgentModel},
+		ThinkingLevel: ns.AgentThinking,
+		Yolo:          ns.AgentYolo,
+		Entries:       prior,
+		State:         agentproto.StateStarting,
+		Activity:      "Resuming session…",
+		StartedAt:     time.Now(),
+	})
+	pane := NewAgentSessionPane(w, demo, LaunchAgentRequest{
+		TargetID: targetID,
+		AgentID:  ns.AgentID,
+		Cwd:      ns.Cwd,
+		Label:    ns.DaemonLabel,
+	})
+	nsCopy := *ns
+	node := &PaneNode{
+		Leaf:           pane,
+		DaemonHost:     ns.DaemonHost,
+		DaemonLabel:    ns.DaemonLabel,
+		DaemonCwd:      ns.Cwd,
+		TargetID:       targetID,
+		pendingRestore: &nsCopy,
+	}
+	w.post(func() {
+		w.resumeRestoredAgentLeaf(node, &nsCopy, prior)
+	})
+	return node
+}
+
+func (w *Workspace) resumeRestoredAgentLeaf(n *PaneNode, ns *NodeState, prior []agentproto.Entry) {
+	if n == nil || ns == nil || strings.TrimSpace(ns.AgentID) == "" {
+		return
+	}
+	var owner *Tab
+	for _, tb := range w.Tabs {
+		if tb != nil && tb.rootHas(n) {
+			owner = tb
+			break
+		}
+	}
+	if owner == nil {
+		return
+	}
+	targetID := strings.TrimSpace(ns.TargetID)
+	if targetID == "" {
+		if ns.DaemonHost != "" && ns.DaemonHost != "local" {
+			targetID = "ssh:" + ns.DaemonHost
+		} else {
+			targetID = "local"
+		}
+	}
+	handoff := ""
+	if strings.TrimSpace(ns.AgentResumeToken) == "" && len(prior) > 0 {
+		if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap.Sess != nil {
+			handoff = ap.Sess.BuildForkContext("")
+		}
+	}
+	req := LaunchAgentRequest{
+		TargetID:        targetID,
+		AgentID:         ns.AgentID,
+		Cwd:             ns.Cwd,
+		Label:           ns.DaemonLabel,
+		Yolo:            ns.AgentYolo,
+		ResumeSessionID: strings.TrimSpace(ns.AgentResumeToken),
+		Model:           ns.AgentModel,
+		ThinkingLevel:   ns.AgentThinking,
+		PriorEntries:    prior,
+		HandoffContext:  handoff,
+		Placement:       "replace",
+		ReplaceTab:      owner,
+		ReplaceNode:     n,
+	}
+	if w.resumeAgentHook != nil {
+		w.resumeAgentHook(req)
+		return
+	}
+	if flag.Lookup("test.v") != nil {
+		return
+	}
+	w.LaunchStructuredAgent(req)
+}
+
+func (w *Workspace) reattachPendingPaneLeaf(host string, cli *daemon.Client, n *PaneNode) {
+	if cli == nil || n == nil || n.DaemonPaneID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	st, info, err := cli.Attach(ctx, n.DaemonPaneID, 120, 32, true)
+	cancel()
+	if err != nil {
+		// Remote host may have rebooted: spawn a fresh remote daemon pane in the same cwd.
+		sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
+		created, cerr := cli.CreatePane(sctx, daemon.CreatePaneRequest{
+			Label: n.DaemonLabel,
+			Cwd:   n.DaemonCwd,
+			Cols:  120,
+			Rows:  32,
+		})
+		if cerr != nil {
+			scancel()
+			return
+		}
+		st, info, err = cli.Attach(sctx, created.ID, 120, 32, true)
+		scancel()
+		if err != nil {
+			return
+		}
+	}
+	sess, serr := session.NewStream(st, 120, 32)
+	if serr != nil {
+		_ = st.Close()
+		return
+	}
+	if host != "local" {
+		sess.SSHHost = host
+		sess.SSHFS = w.sshFSFor(host, nil, nil)
+	}
+	initCwd := strings.TrimSpace(n.DaemonCwd)
+	if initCwd == "" && info != nil {
+		initCwd = strings.TrimSpace(info.Cwd)
+	}
+	if initCwd != "" {
+		sess.SetInitialCWD(initCwd)
+	}
+	tp, terr := termview.NewOn(sess, w.CurrentTheme())
+	if terr != nil {
+		sess.Close()
+		return
+	}
+	w.wireTerminalPane(tp)
+	w.post(func() {
+		n.Leaf = tp
+		if info != nil {
+			n.DaemonPaneID = info.ID
+			if info.Label != "" {
+				n.DaemonLabel = info.Label
+			}
+		}
+		n.DaemonCwd = initCwd
+		n.pendingRestore = nil
+		w.changed()
+	})
+}
+
+func (w *Workspace) reattachPendingAgentLeaf(host string, cli *daemon.Client, n *PaneNode) {
+	if cli == nil || n == nil || n.DaemonAgentID == "" {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	sess, info, err := cli.AttachAgent(ctx, n.DaemonAgentID)
+	cancel()
+	if err != nil {
+		w.post(func() {
+			if n.pendingRestore != nil && strings.TrimSpace(n.pendingRestore.AgentID) != "" {
+				pr := loadAgentTranscript(n.pendingRestore.AgentSnapshotID)
+				w.resumeRestoredAgentLeaf(n, n.pendingRestore, pr)
+				return
+			}
+			if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap.Sess != nil {
+				ap.Sess.MarkRemoteExited(err.Error())
+			}
+			w.changed()
+		})
+		return
+	}
+	w.post(func() {
+		targetID := n.TargetID
+		if targetID == "" {
+			targetID = "ssh:" + host
+		}
+		agID := ""
+		lbl := n.DaemonLabel
+		cwd := n.DaemonCwd
+		if info != nil {
+			agID = info.AgentID
+			if info.Label != "" {
+				lbl = info.Label
+			}
+			if info.Cwd != "" {
+				cwd = info.Cwd
+			}
+		}
+		pane := NewAgentSessionPane(w, sess, LaunchAgentRequest{
+			TargetID: targetID,
+			AgentID:  agID,
+			Cwd:      cwd,
+			Label:    lbl,
+		})
+		n.Leaf = pane
+		n.DaemonLabel = lbl
+		n.DaemonCwd = cwd
+		n.pendingRestore = nil
+		w.changed()
+	})
+}
+
 func (w *Workspace) killDaemonLeaf(n *PaneNode) {
-	if n == nil || n.DaemonPaneID == "" || n.detachOnly {
+	if n == nil || n.detachOnly {
+		return
+	}
+	if n.DaemonAgentID != "" {
+		host := n.DaemonHost
+		if host == "" {
+			host = "local"
+		}
+		cli := w.daemonClient(host)
+		if cli == nil {
+			return
+		}
+		agentID := n.DaemonAgentID
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			defer cancel()
+			_ = cli.KillAgent(ctx, agentID)
+			w.refreshDaemonHost(host)
+		}()
+		return
+	}
+	if n.DaemonPaneID == "" {
 		return
 	}
 	host := n.DaemonHost
@@ -1534,6 +2150,37 @@ func (w *Workspace) killDaemonLeaf(n *PaneNode) {
 		_ = cli.KillPane(ctx, paneID)
 		w.refreshDaemonHost(host)
 	}()
+}
+
+func (w *Workspace) findDaemonAgentLeaf(host, agentID string) *PaneNode {
+	_, n := w.findDaemonAgentTabAndLeaf(host, agentID)
+	return n
+}
+
+func (w *Workspace) findDaemonAgentTabAndLeaf(host, agentID string) (*Tab, *PaneNode) {
+	if agentID == "" {
+		return nil, nil
+	}
+	if host == "" {
+		host = "local"
+	}
+	for _, tb := range w.Tabs {
+		if tb == nil {
+			continue
+		}
+		for _, n := range tb.Leaves() {
+			if n.DaemonAgentID == agentID {
+				nh := n.DaemonHost
+				if nh == "" {
+					nh = "local"
+				}
+				if nh == host {
+					return tb, n
+				}
+			}
+		}
+	}
+	return nil, nil
 }
 
 func (w *Workspace) findDaemonLeaf(host, paneID string) *PaneNode {
@@ -1574,17 +2221,21 @@ func (w *Workspace) daemonStats() (localUp bool, bgCount, remoteHosts, resumeCou
 		return false, 0, 0, 0
 	}
 	attached := map[string]bool{}
+	attachedAgents := map[string]bool{}
 	for _, tb := range w.Tabs {
 		if tb == nil {
 			continue
 		}
 		for _, n := range tb.Leaves() {
+			h := n.DaemonHost
+			if h == "" {
+				h = "local"
+			}
 			if n.DaemonPaneID != "" {
-				h := n.DaemonHost
-				if h == "" {
-					h = "local"
-				}
 				attached[h+"\x00"+n.DaemonPaneID] = true
+			}
+			if n.DaemonAgentID != "" {
+				attachedAgents[h+"\x00"+n.DaemonAgentID] = true
 			}
 		}
 	}
@@ -1600,6 +2251,11 @@ func (w *Workspace) daemonStats() (localUp bool, bgCount, remoteHosts, resumeCou
 		resumeCount += len(snap.Resumes)
 		for _, p := range snap.Panes {
 			if !attached[host+"\x00"+p.ID] {
+				bgCount++
+			}
+		}
+		for _, a := range snap.Agents {
+			if !attachedAgents[host+"\x00"+a.ID] {
 				bgCount++
 			}
 		}

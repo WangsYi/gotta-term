@@ -54,9 +54,10 @@ type navAgentEntry struct {
 	where string
 	// screen marks a row whose agent and state came from reading the
 	// pane's own screen with agentrules, rather than from OSC 7501.
-	screen       bool
-	daemonHost   string
-	daemonPaneID string
+	screen        bool
+	daemonHost    string
+	daemonPaneID  string
+	daemonAgentID string
 }
 
 // navAgentRank orders the list: the state that needs a person first.
@@ -103,17 +104,24 @@ func (w *Workspace) navAgentEntries() []navAgentEntry {
 	}
 	if w.daemon != nil {
 		attached := map[string]bool{}
+		attachedAgents := map[string]bool{}
 		for _, t := range w.Tabs {
 			if t == nil {
 				continue
 			}
 			for _, n := range t.Leaves() {
-				if n != nil && n.DaemonPaneID != "" {
-					h := n.DaemonHost
-					if h == "" {
-						h = "local"
-					}
+				if n == nil {
+					continue
+				}
+				h := n.DaemonHost
+				if h == "" {
+					h = "local"
+				}
+				if n.DaemonPaneID != "" {
 					attached[h+"\x00"+n.DaemonPaneID] = true
+				}
+				if n.DaemonAgentID != "" {
+					attachedAgents[h+"\x00"+n.DaemonAgentID] = true
 				}
 			}
 		}
@@ -143,6 +151,23 @@ func (w *Workspace) navAgentEntries() []navAgentEntry {
 				rows = append(rows, navAgentEntry{
 					name: name, state: p.Status.State, msg: p.Status.Msg,
 					where: where, daemonHost: host, daemonPaneID: p.ID,
+				})
+			}
+			for _, a := range snap.Agents {
+				if attachedAgents[host+"\x00"+a.ID] {
+					continue
+				}
+				name := a.AgentID
+				if name == "" {
+					name = a.Label
+				}
+				st := string(a.State)
+				if name == "" || !outlineHit(q, name, a.Label, st, a.Activity, where) {
+					continue
+				}
+				rows = append(rows, navAgentEntry{
+					name: name, state: st, msg: a.Activity,
+					where: where, daemonHost: host, daemonAgentID: a.ID,
 				})
 			}
 		}
@@ -360,6 +385,8 @@ func navAgentIcon(c *ui.Context, agentName, visibleTitle string, size float32, c
 func (w *Workspace) navAgentRow(c *ui.Context, u *ui.Theme, r navAgentEntry) {
 	activate := func() {
 		switch {
+		case r.daemonAgentID != "":
+			w.ReattachBackgroundAgent(r.daemonHost, r.daemonAgentID)
 		case r.daemonPaneID != "":
 			w.ReattachBackgroundPane(r.daemonHost, r.daemonPaneID)
 		case r.mux != nil && r.muxChild != nil:

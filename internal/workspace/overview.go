@@ -8,7 +8,6 @@ import (
 
 	"gotta/internal/agentcli"
 	"gotta/internal/agentproto"
-	"gotta/internal/daemon"
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
@@ -254,7 +253,9 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 			continue
 		}
 		cwd := ""
-		if bg.daemonPane != nil {
+		if bg.daemonAgent != nil {
+			cwd = bg.daemonAgent.Cwd
+		} else if bg.daemonPane != nil {
 			cwd = bg.daemonPane.Cwd
 		}
 		if overviewMatch(o.query, bg.title, bg.agentID, bg.daemonHost, cwd) {
@@ -264,10 +265,11 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 
 	// Build linear keyboard navigation list
 	type ovTarget struct {
-		tabIdx int
-		node   *PaneNode
-		bgHost string
-		bgPane string
+		tabIdx  int
+		node    *PaneNode
+		bgHost  string
+		bgPane  string
+		bgAgent string
 	}
 	var navTargets []ovTarget
 	for _, e := range visBlocked {
@@ -275,17 +277,20 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 		if e.tab != nil {
 			ti = indexOf(w.Tabs, e.tab)
 		}
-		navTargets = append(navTargets, ovTarget{tabIdx: ti, node: e.node, bgHost: e.daemonHost, bgPane: e.daemonPaneID})
+		navTargets = append(navTargets, ovTarget{tabIdx: ti, node: e.node, bgHost: e.daemonHost, bgPane: e.daemonPaneID, bgAgent: e.daemonAgentID})
 	}
 	for _, s := range visActive {
 		navTargets = append(navTargets, ovTarget{tabIdx: s.tabIdx, node: s.node})
 	}
 	for _, bg := range visBg {
 		pid := ""
-		if bg.daemonPane != nil {
+		aid := ""
+		if bg.daemonAgent != nil {
+			aid = bg.daemonAgent.ID
+		} else if bg.daemonPane != nil {
 			pid = bg.daemonPane.ID
 		}
-		navTargets = append(navTargets, ovTarget{tabIdx: -1, bgHost: bg.daemonHost, bgPane: pid})
+		navTargets = append(navTargets, ovTarget{tabIdx: -1, bgHost: bg.daemonHost, bgPane: pid, bgAgent: aid})
 	}
 
 	selIdx := o.selectedIdx
@@ -298,6 +303,10 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 				w.Tabs[tgt.tabIdx].Focused = tgt.node
 			}
 			w.Activate(tgt.tabIdx)
+			return
+		}
+		if tgt.bgHost != "" && tgt.bgAgent != "" {
+			w.ReattachBackgroundAgent(tgt.bgHost, tgt.bgAgent)
 			return
 		}
 		if tgt.bgHost != "" && tgt.bgPane != "" {
@@ -671,9 +680,15 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 						bg := bg
 						isSel := rowCursor == selIdx && len(navTargets) > 1
 						rowCursor++
-						var dp daemon.PaneInfo
-						if bg.daemonPane != nil {
-							dp = *bg.daemonPane
+						isAgent := bg.daemonAgent != nil
+						bgID := ""
+						bgCwd := ""
+						if isAgent {
+							bgID = bg.daemonAgent.ID
+							bgCwd = bg.daemonAgent.Cwd
+						} else if bg.daemonPane != nil {
+							bgID = bg.daemonPane.ID
+							bgCwd = bg.daemonPane.Cwd
 						}
 						bd := theme.CardBorder(u)
 						if isSel {
@@ -689,13 +704,17 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 							ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(2).Children(func() {
 								ui.Text(c, bg.title).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(500).
 									TextColor(u.Text).SingleLine().Ellipsis("…")
-								ui.Text(c, fmt.Sprintf("%s  ·  %s", bg.daemonHost, dp.Cwd)).
+								ui.Text(c, fmt.Sprintf("%s  ·  %s", bg.daemonHost, bgCwd)).
 									FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine().Ellipsis("…")
 							})
 							reBtn := ui.Row(c).Height(26).Padding(0, 10).Radius(6).Background(u.Accent).
 								AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
 							reBtn.OnClick(func() {
-								w.ReattachBackgroundPane(bg.daemonHost, dp.ID)
+								if isAgent {
+									w.ReattachBackgroundAgent(bg.daemonHost, bgID)
+								} else {
+									w.ReattachBackgroundPane(bg.daemonHost, bgID)
+								}
 							}).Children(func() {
 								ui.Text(c, i18n.T("gotta.overview.reattach")).FontSize(fonts.Scale(fonts.SizeBadge)).
 									FontWeight(600).TextColor(u.AccentText).SingleLine()
@@ -704,7 +723,11 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 								Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
 								AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
 							killBtn.OnClick(func() {
-								w.KillBackgroundPane(bg.daemonHost, dp.ID)
+								if isAgent {
+									w.KillBackgroundAgent(bg.daemonHost, bgID)
+								} else {
+									w.KillBackgroundPane(bg.daemonHost, bgID)
+								}
 							}).Children(func() {
 								ui.Text(c, i18n.T("gotta.overview.kill")).FontSize(fonts.Scale(fonts.SizeBadge)).
 									TextColor(u.Danger).SingleLine()

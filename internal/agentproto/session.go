@@ -13,6 +13,8 @@ import (
 type Session struct {
 	mu              sync.Mutex
 	driver          Driver
+	proxy           ProxyBackend
+	remoteExited    bool
 	snap            Snapshot
 	closed          bool
 	onChg           []func()
@@ -194,6 +196,24 @@ func (s *Session) SendPromptWithOptions(ctx context.Context, text string, images
 		return nil
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		closed := s.closed || s.remoteExited
+		s.mu.Unlock()
+		if closed {
+			return fmt.Errorf("agentproto: session closed")
+		}
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		_, err := pr.Action(ctx, ProxyActionRequest{
+			Action: "send_prompt",
+			Text:   text,
+			Images: images,
+			Steer:  steer,
+		})
+		return err
+	}
 	if s.closed || s.driver == nil {
 		s.mu.Unlock()
 		return fmt.Errorf("agentproto: session closed")
@@ -290,6 +310,16 @@ func (s *Session) EditQueuedPrompt(id, text string) error {
 	}
 	text = strings.TrimSpace(text)
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		_, err := pr.Action(context.Background(), ProxyActionRequest{
+			Action:  "edit_queued",
+			QueueID: id,
+			Text:    text,
+		})
+		return err
+	}
 	idx := -1
 	for i := range s.queue {
 		if s.queue[i].ID == id {
@@ -323,6 +353,19 @@ func (s *Session) SteerQueuedPrompt(id string) error {
 		return fmt.Errorf("agentproto: queued prompt not found")
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		closed := s.closed || s.remoteExited
+		s.mu.Unlock()
+		if closed {
+			return fmt.Errorf("agentproto: session closed")
+		}
+		_, err := pr.Action(context.Background(), ProxyActionRequest{
+			Action:  "steer_queued",
+			QueueID: id,
+		})
+		return err
+	}
 	if s.closed || s.driver == nil {
 		s.mu.Unlock()
 		return fmt.Errorf("agentproto: session closed")
@@ -409,6 +452,15 @@ func (s *Session) RemoveQueuedPrompt(id string) {
 		return
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		_, _ = pr.Action(context.Background(), ProxyActionRequest{
+			Action:  "remove_queued",
+			QueueID: id,
+		})
+		return
+	}
 	changed := false
 	for i := range s.queue {
 		if s.queue[i].ID == id {
@@ -430,6 +482,14 @@ func (s *Session) ClearQueue() {
 		return
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		_, _ = pr.Action(context.Background(), ProxyActionRequest{
+			Action: "clear_queue",
+		})
+		return
+	}
 	changed := len(s.queue) > 0
 	s.queue = nil
 	s.syncQueueLocked()
@@ -585,6 +645,16 @@ func (s *Session) RecordAllowAlways(cwd, toolKey string) {
 		return
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		_, _ = pr.Action(context.Background(), ProxyActionRequest{
+			Action:  "record_allow_always",
+			Cwd:     cwd,
+			ToolKey: toolKey,
+		})
+		return
+	}
 	s.recordAllowAlwaysLocked(cwd, toolKey)
 	s.mu.Unlock()
 }
@@ -614,6 +684,14 @@ func (s *Session) ClearAllowAlways() {
 		return
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		_, _ = pr.Action(context.Background(), ProxyActionRequest{
+			Action: "clear_allow_always",
+		})
+		return
+	}
 	s.allowAlways = nil
 	s.mu.Unlock()
 }
@@ -642,6 +720,22 @@ func (s *Session) AllowAlwaysRules() map[string][]string {
 // RespondApproval resolves a pending permission/approval prompt on the session.
 func (s *Session) RespondApproval(approvalID, optionID, chosenLabel string, allow bool) error {
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		closed := s.closed || s.remoteExited
+		s.mu.Unlock()
+		if closed {
+			return fmt.Errorf("agentproto: session closed")
+		}
+		_, err := pr.Action(context.Background(), ProxyActionRequest{
+			Action:     "respond_approval",
+			ApprovalID: approvalID,
+			OptionID:   optionID,
+			Label:      chosenLabel,
+			Allow:      allow,
+		})
+		return err
+	}
 	var pending Entry
 	hasPending := false
 	if s.snap.PendingApproval != nil && s.snap.PendingApproval.ApprovalID == approvalID {
@@ -709,6 +803,17 @@ func (s *Session) SetYolo(enabled bool) {
 		return
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.snap.Yolo = enabled
+		s.mu.Unlock()
+		s.notifyChange()
+		_, _ = pr.Action(context.Background(), ProxyActionRequest{
+			Action:  "set_yolo",
+			BoolVal: enabled,
+		})
+		return
+	}
 	s.snap.Yolo = enabled
 	drv := s.driver
 	s.mu.Unlock()
@@ -725,6 +830,20 @@ func (s *Session) SetModel(ctx context.Context, model string) error {
 		return nil
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.snap.Usage.Model = model
+		s.mu.Unlock()
+		s.notifyChange()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		_, err := pr.Action(ctx, ProxyActionRequest{
+			Action: "set_model",
+			StrVal: model,
+		})
+		return err
+	}
 	s.snap.Usage.Model = model
 	if opt, ok := findModelOption(s.snap.AvailableModels, model); ok {
 		if len(opt.ThinkingLevels) > 0 {
@@ -759,6 +878,29 @@ func (s *Session) SetThinking(ctx context.Context, level string) error {
 		return nil
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		prev := s.snap.ThinkingLevel
+		s.snap.ThinkingLevel = level
+		s.mu.Unlock()
+		s.notifyChange()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		_, err := pr.Action(ctx, ProxyActionRequest{
+			Action: "set_thinking",
+			StrVal: level,
+		})
+		if err != nil {
+			s.mu.Lock()
+			if s.snap.ThinkingLevel == level {
+				s.snap.ThinkingLevel = prev
+			}
+			s.mu.Unlock()
+			s.notifyChange()
+		}
+		return err
+	}
 	prev := s.snap.ThinkingLevel
 	s.snap.ThinkingLevel = level
 	drv := s.driver
@@ -789,6 +931,20 @@ func (s *Session) SetMode(ctx context.Context, mode string) error {
 		return nil
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.snap.Mode = mode
+		s.mu.Unlock()
+		s.notifyChange()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		_, err := pr.Action(ctx, ProxyActionRequest{
+			Action: "set_mode",
+			StrVal: mode,
+		})
+		return err
+	}
 	s.snap.Mode = mode
 	drv := s.driver
 	s.mu.Unlock()
@@ -811,6 +967,20 @@ func (s *Session) SetFastMode(ctx context.Context, enabled bool) error {
 		return nil
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.snap.FastMode = enabled
+		s.mu.Unlock()
+		s.notifyChange()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		_, err := pr.Action(ctx, ProxyActionRequest{
+			Action:  "set_fast_mode",
+			BoolVal: enabled,
+		})
+		return err
+	}
 	s.snap.FastMode = enabled
 	drv := s.driver
 	s.mu.Unlock()
@@ -833,6 +1003,17 @@ func (s *Session) Compact(ctx context.Context) error {
 		return nil
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		_, err := pr.Action(ctx, ProxyActionRequest{
+			Action: "compact",
+		})
+		return err
+	}
 	drv := s.driver
 	s.seq++
 	s.snap.Entries = append(s.snap.Entries, Entry{
@@ -861,6 +1042,17 @@ func (s *Session) Clear(ctx context.Context) error {
 		return nil
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		_, err := pr.Action(ctx, ProxyActionRequest{
+			Action: "clear",
+		})
+		return err
+	}
 	drv := s.driver
 	s.snap.Entries = nil
 	s.snap.PendingApproval = nil
@@ -900,6 +1092,20 @@ func (s *Session) ListRemoteSessions(ctx context.Context) []SavedSession {
 		return nil
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		res, err := pr.Action(ctx, ProxyActionRequest{
+			Action: "list_remote_sessions",
+		})
+		if err == nil && res != nil {
+			return res.RemoteSessions
+		}
+		return nil
+	}
 	drv := s.driver
 	s.mu.Unlock()
 	if sl, ok := drv.(SessionLister); ok {
@@ -934,6 +1140,14 @@ func (s *Session) recordSystemError(err error) {
 // queued prompt on the resulting turn_done until the next explicit user send.
 func (s *Session) Cancel() error {
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		_, err := pr.Action(context.Background(), ProxyActionRequest{
+			Action: "cancel",
+		})
+		return err
+	}
 	s.cancelSuppressFlush = true
 	drv := s.driver
 	s.mu.Unlock()
@@ -943,11 +1157,19 @@ func (s *Session) Cancel() error {
 	return drv.Cancel(context.Background())
 }
 
-// Close shuts down the underlying agent transport and releases resources.
+// Close shuts down the underlying agent transport (or detaches only the
+// stream for a daemon-backed session, keeping the agent alive).
 func (s *Session) Close() {
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
+		return
+	}
+	if s.proxy != nil {
+		s.closed = true
+		pr := s.proxy
+		s.mu.Unlock()
+		_ = pr.CloseStream()
 		return
 	}
 	s.closed = true
@@ -979,6 +1201,9 @@ func (s *Session) Exited() bool {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.proxy != nil {
+		return s.remoteExited || s.snap.State == StateExited
+	}
 	return s.closed || s.snap.State == StateExited
 }
 
@@ -1534,6 +1759,18 @@ func (s *Session) UpsertWidget(spec WidgetSpec) string {
 	}
 	norm := NormalizeWidgetSpec(spec)
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		res, err := pr.Action(context.Background(), ProxyActionRequest{
+			Action: "upsert_widget",
+			Widget: &norm,
+		})
+		if err == nil && res != nil {
+			return res.StrVal
+		}
+		return ""
+	}
 	if s.widgetIdx == nil {
 		s.widgetIdx = map[string]int{}
 	}
@@ -1570,6 +1807,17 @@ func (s *Session) ResolveWidget(widgetID, status string, result map[string]any) 
 		status = "submitted"
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		res, err := pr.Action(context.Background(), ProxyActionRequest{
+			Action:       "resolve_widget",
+			WidgetID:     widgetID,
+			WidgetStatus: status,
+			WidgetResult: result,
+		})
+		return err == nil && res != nil && res.BoolVal
+	}
 	idx, ok := -1, false
 	if s.widgetIdx != nil {
 		idx, ok = s.widgetIdx[widgetID]
@@ -1613,6 +1861,18 @@ func (s *Session) UpsertActivity(act ActivityCard) string {
 		cp.Steps = append([]WidgetStep(nil), act.Steps...)
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		res, err := pr.Action(context.Background(), ProxyActionRequest{
+			Action:   "upsert_activity",
+			Activity: &cp,
+		})
+		if err == nil && res != nil {
+			return res.StrVal
+		}
+		return ""
+	}
 	if s.activityIdx == nil {
 		s.activityIdx = map[string]int{}
 	}
@@ -1656,6 +1916,15 @@ func (s *Session) SetSharedStateSnapshot(state map[string]any) {
 		return
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		_, _ = pr.Action(context.Background(), ProxyActionRequest{
+			Action:      "set_shared_state",
+			SharedState: state,
+		})
+		return
+	}
 	s.snap.SharedState = DeepCloneJSONMap(state)
 	s.snap.StateVersion++
 	s.snap.StateChanges = []StateChange{{Path: "/", Op: "replace", NewValue: DeepCloneJSONMap(state)}}
@@ -1679,6 +1948,20 @@ func (s *Session) PatchSharedState(ops []JSONPatchOp, fromUser bool) (int, error
 		return v, nil
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		ver := s.snap.StateVersion
+		s.mu.Unlock()
+		res, err := pr.Action(context.Background(), ProxyActionRequest{
+			Action:   "patch_shared_state",
+			PatchOps: ops,
+			FromUser: fromUser,
+		})
+		if res != nil {
+			ver = res.IntVal
+		}
+		return ver, err
+	}
 	prev := DeepCloneJSONMap(s.snap.SharedState)
 	next, changes, err := ApplyJSONPatch(s.snap.SharedState, ops)
 	if err != nil {
@@ -1731,6 +2014,14 @@ func (s *Session) UndoClientState() bool {
 		return false
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		res, err := pr.Action(context.Background(), ProxyActionRequest{
+			Action: "undo_client_state",
+		})
+		return err == nil && res != nil && res.BoolVal
+	}
 	if len(s.stateUndoStack) == 0 {
 		s.mu.Unlock()
 		return false
@@ -1756,6 +2047,17 @@ func (s *Session) ConsumeClientStateContext() string {
 		return ""
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		res, err := pr.Action(context.Background(), ProxyActionRequest{
+			Action: "consume_client_state",
+		})
+		if err == nil && res != nil {
+			return res.StrVal
+		}
+		return ""
+	}
 	if len(s.snap.ClientStatePatch) == 0 {
 		s.mu.Unlock()
 		return ""

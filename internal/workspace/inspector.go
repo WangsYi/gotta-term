@@ -378,6 +378,8 @@ func (w *Workspace) renderTermInfoCard(c *ui.Context, u *ui.Theme, mono string, 
 		}
 		if n.DaemonPaneID != "" {
 			infoRow(c, u, i18n.T("gotta.inspector.info_session"), n.DaemonPaneID, mono)
+		} else if n.DaemonAgentID != "" {
+			infoRow(c, u, i18n.T("gotta.inspector.info_session"), n.DaemonAgentID, mono)
 		}
 	})
 }

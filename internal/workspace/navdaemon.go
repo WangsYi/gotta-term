@@ -27,25 +27,29 @@ func (w *Workspace) navDaemon(c *ui.Context, u *ui.Theme) {
 	tint := theme.BadgeTeal(u)
 
 	attached := map[string]bool{}
+	attachedAgents := map[string]bool{}
 	for _, tb := range w.Tabs {
 		if tb == nil {
 			continue
 		}
 		for _, n := range tb.Leaves() {
-			if n.DaemonPaneID == "" {
-				continue
-			}
 			h := n.DaemonHost
 			if h == "" {
 				h = "local"
 			}
-			attached[h+"\x00"+n.DaemonPaneID] = true
+			if n.DaemonPaneID != "" {
+				attached[h+"\x00"+n.DaemonPaneID] = true
+			}
+			if n.DaemonAgentID != "" {
+				attachedAgents[h+"\x00"+n.DaemonAgentID] = true
+			}
 		}
 	}
 
 	type bgEntry struct {
-		host string
-		pane daemon.PaneInfo
+		host  string
+		pane  daemon.PaneInfo
+		agent *daemon.AgentInfo
 	}
 	var bg []bgEntry
 	var remoteSnaps []daemonHostSnap
@@ -75,6 +79,17 @@ func (w *Workspace) navDaemon(c *ui.Context, u *ui.Theme) {
 				continue
 			}
 			bg = append(bg, bgEntry{host: host, pane: p})
+		}
+		for i := range snap.Agents {
+			a := snap.Agents[i]
+			if attachedAgents[host+"\x00"+a.ID] {
+				continue
+			}
+			if !outlineHit(q, host, a.ID, a.Label, a.Cwd, a.AgentID, string(a.State)) {
+				continue
+			}
+			ac := a
+			bg = append(bg, bgEntry{host: host, agent: &ac})
 		}
 		for _, r := range snap.Resumes {
 			if !outlineHit(q, host, r.Label, r.Cwd, strings.Join(r.Argv, " ")) {
@@ -108,15 +123,34 @@ func (w *Workspace) navDaemon(c *ui.Context, u *ui.Theme) {
 		if open {
 			for _, item := range bg {
 				it := item
+				isAgent := it.agent != nil
+				id := it.pane.ID
+				lbl := it.pane.Label
 				name := it.pane.Label
-				if name == "" {
-					name = it.pane.Title
-				}
-				if name == "" && len(it.pane.Command) > 0 {
-					name = it.pane.Command[0]
-				}
-				if name == "" {
-					name = it.pane.ID
+				state := it.pane.Status.State
+				agIconName := ""
+				if isAgent {
+					id = it.agent.ID
+					lbl = it.agent.Label
+					name = it.agent.Label
+					if name == "" {
+						name = it.agent.AgentName
+					}
+					if name == "" {
+						name = it.agent.ID
+					}
+					state = string(it.agent.State)
+					agIconName = it.agent.AgentID
+				} else {
+					if name == "" {
+						name = it.pane.Title
+					}
+					if name == "" && len(it.pane.Command) > 0 {
+						name = it.pane.Command[0]
+					}
+					if name == "" {
+						name = it.pane.ID
+					}
 				}
 				sub := it.host
 				if it.host == "local" {
@@ -125,44 +159,70 @@ func (w *Workspace) navDaemon(c *ui.Context, u *ui.Theme) {
 				navRow(c, navRowSpec{
 					height: navRowHPane,
 					indent: 14,
-					tip:    fmt.Sprintf("%s (%s · %s)", name, it.pane.ID, sub),
+					tip:    fmt.Sprintf("%s (%s · %s)", name, id, sub),
 					bg: func(s navRowState) ui.Color {
 						if s.hover {
 							return tint.Alpha(navWHover)
 						}
 						return ui.Transparent
 					},
-					click: func() { w.ReattachBackgroundPane(it.host, it.pane.ID) },
+					click: func() {
+						if isAgent {
+							w.ReattachBackgroundAgent(it.host, id)
+						} else {
+							w.ReattachBackgroundPane(it.host, id)
+						}
+					},
 					menu: func(m *ui.Menu) {
 						if m.Item(i18n.T("gotta.daemon.reattach")).Chosen() {
-							w.ReattachBackgroundPane(it.host, it.pane.ID)
+							if isAgent {
+								w.ReattachBackgroundAgent(it.host, id)
+							} else {
+								w.ReattachBackgroundPane(it.host, id)
+							}
 						}
 						if m.Item(i18n.T("gotta.daemon.set_label")).Chosen() {
-							w.promptTextValue(i18n.T("gotta.daemon.label_title"), it.pane.Label,
+							w.promptTextValue(i18n.T("gotta.daemon.label_title"), lbl,
 								i18n.T("gotta.daemon.label_hint"), i18n.T("gotta.outline.rename"), func(v string) {
-									w.RenameDaemonPane(it.host, it.pane.ID, v)
+									if isAgent {
+										w.RenameDaemonAgent(it.host, id, v)
+									} else {
+										w.RenameDaemonPane(it.host, id, v)
+									}
 								})
 						}
 						m.Separator()
 						if m.Item(i18n.T("gotta.outline.kill")).Chosen() {
-							w.KillBackgroundPane(it.host, it.pane.ID)
+							if isAgent {
+								w.KillBackgroundAgent(it.host, id)
+							} else {
+								w.KillBackgroundPane(it.host, id)
+							}
 						}
 					},
 					build: func(st navRowState) {
-						ui.Icon(c, icons.Terminal).Size(12, 12).TextColor(u.TextMuted)
+						if agIconName != "" {
+							ui.Icon(c, icons.ForAgent(agIconName)).Size(12, 12).TextColor(agentBrandColor(u, agIconName))
+						} else {
+							ui.Icon(c, icons.Terminal).Size(12, 12).TextColor(u.TextMuted)
+						}
 						ui.Text(c, name).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(u.Text.Alpha(0.88)).
 							SingleLine().Ellipsis("…").Grow(1).Shrink(0.2).MinWidth(64)
-						if it.pane.Status.State != "" {
-							stLbl := agentStateLabel(it.pane.Status.State)
+						if state != "" {
+							stLbl := agentStateLabel(state)
 							if stLbl == "" {
-								stLbl = it.pane.Status.State
+								stLbl = state
 							}
 							ui.Text(c, stLbl).FontSize(fonts.Scale(fonts.SizeBadge)).
-								TextColor(navAgentColorFor(u, it.pane.Status.State)).SingleLine().Shrink(3)
+								TextColor(navAgentColorFor(u, state)).SingleLine().Shrink(3)
 						}
 						navEnvBadge(c, navBadge{label: sub, col: tint})
 						navActionSlot(c, u, st.hover, "×", i18n.T("gotta.outline.kill"), func() {
-							w.KillBackgroundPane(it.host, it.pane.ID)
+							if isAgent {
+								w.KillBackgroundAgent(it.host, id)
+							} else {
+								w.KillBackgroundPane(it.host, id)
+							}
 						})
 					},
 				})
@@ -225,7 +285,7 @@ func (w *Workspace) navDaemon(c *ui.Context, u *ui.Theme) {
 						ui.Icon(c, icons.Globe).Size(12, 12).TextColor(sshTint)
 						ui.Text(c, s.Host).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(u.Text).
 							SingleLine().Ellipsis("…").Grow(1).Shrink(0.2).MinWidth(64)
-						badge := fmt.Sprintf("%d", len(s.Panes))
+						badge := fmt.Sprintf("%d", len(s.Panes)+len(s.Agents))
 						if s.Connecting {
 							badge = "…"
 						} else if !s.Connected {

@@ -210,8 +210,8 @@ func (w *Workspace) paneHeaderActions(c *ui.Context, u *ui.Theme, t *Tab, n *Pan
 		hdrBtn("pane-split-down", icons.PanelBottom, i18n.T("terminal.menu.split_pane_down"), false,
 			func() { split(DirV) }, func(m *ui.Menu) { w.splitEnvTargetsMenu(m, t, n, DirV) })
 
-		// Detach daemon pane to background OR toggle pane maximize for local panes.
-		if n.DaemonPaneID != "" {
+		// Detach daemon pane/agent to background OR toggle pane maximize for local panes.
+		if n.DaemonPaneID != "" || n.DaemonAgentID != "" {
 			hdrBtn("pane-detach", icons.PiP, i18n.T("gotta.daemon.detach"), false, func() {
 				w.DetachPaneToBackground(t, n)
 			}, nil)

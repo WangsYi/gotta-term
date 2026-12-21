@@ -1,18 +1,22 @@
 package workspace
 
 import (
+	"crypto/sha1"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"time"
-
-	"gotta/internal/editorpane"
-	"gotta/internal/termview"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
+	"gotta/internal/agentcli"
+	"gotta/internal/agentproto"
 	"gotta/internal/config"
+	"gotta/internal/editorpane"
+	"gotta/internal/termview"
 )
 
 // Persisted layout, written to workspace.json on quit: every window's
@@ -69,10 +73,17 @@ type NodeState struct {
 	Shell        string        `json:"shell,omitempty"` // "pwsh", "wsl:<distro>"; "" is the default
 	SSHHost      string        `json:"ssh_host,omitempty"`
 	SSHArgs      []string      `json:"ssh_args,omitempty"`
-	DaemonHost   string        `json:"daemon_host,omitempty"`
-	DaemonPaneID string        `json:"daemon_pane_id,omitempty"`
-	DaemonLabel  string        `json:"daemon_label,omitempty"`
-	TargetID     string        `json:"target_id,omitempty"`
+	DaemonHost       string        `json:"daemon_host,omitempty"`
+	DaemonPaneID     string        `json:"daemon_pane_id,omitempty"`
+	DaemonAgentID    string        `json:"daemon_agent_id,omitempty"`
+	DaemonLabel      string        `json:"daemon_label,omitempty"`
+	AgentID          string        `json:"agent_id,omitempty"`
+	AgentResumeToken string        `json:"agent_resume_token,omitempty"`
+	AgentModel       string        `json:"agent_model,omitempty"`
+	AgentThinking    string        `json:"agent_thinking,omitempty"`
+	AgentYolo        bool          `json:"agent_yolo,omitempty"`
+	AgentSnapshotID  string        `json:"agent_snapshot_id,omitempty"`
+	TargetID         string        `json:"target_id,omitempty"`
 	Dir          int           `json:"dir,omitempty"`
 	Percent      float32       `json:"percent,omitempty"`
 	Ch           [2]*NodeState `json:"ch,omitempty"`
@@ -182,6 +193,10 @@ func SaveWindows(closed []TabState, wss []*Workspace) error {
 	// already packed, and restore flattens everything into one window
 	// anyway.
 	out.Tabs = append(out.Tabs, closed...)
+	keepSnaps := map[string]bool{}
+	for _, ts := range closed {
+		collectSnapshotIDs(ts.Root, keepSnaps)
+	}
 	for _, ws := range wss {
 		if ws == nil {
 			continue
@@ -194,14 +209,139 @@ func SaveWindows(closed []TabState, wss []*Workspace) error {
 			if ws == wss[0] && t == ws.ActiveTab() {
 				out.Active = len(out.Tabs)
 			}
-			out.Tabs = append(out.Tabs, packTab(ws, t))
+			out.Tabs = append(out.Tabs, packTabWithKeep(ws, t, keepSnaps))
 		}
 	}
+	pruneAgentTranscripts(keepSnaps)
 	b, err := json.MarshalIndent(out, "", "  ")
 	if err != nil {
 		return err
 	}
 	return os.WriteFile(p, b, 0o644)
+}
+
+func collectSnapshotIDs(n *NodeState, keep map[string]bool) {
+	if n == nil {
+		return
+	}
+	if n.AgentSnapshotID != "" {
+		keep[n.AgentSnapshotID] = true
+	}
+	collectSnapshotIDs(n.Ch[0], keep)
+	collectSnapshotIDs(n.Ch[1], keep)
+}
+
+func restoredSessionsDir() (string, error) {
+	p, err := file()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(filepath.Dir(p), "restored-sessions"), nil
+}
+
+func safeSnapshotID(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+		if b.Len() >= 64 {
+			break
+		}
+	}
+	if b.Len() == 0 {
+		return ""
+	}
+	return b.String()
+}
+
+func deriveSnapshotID(daemonAgentID, sessionID, targetID, agentID, cwd string, startedAt time.Time) string {
+	if s := safeSnapshotID(daemonAgentID); s != "" {
+		return "ag-" + s
+	}
+	if s := safeSnapshotID(sessionID); s != "" {
+		return "sid-" + s
+	}
+	sum := sha1.Sum([]byte(fmt.Sprintf("%s|%s|%s|%d", targetID, agentID, cwd, startedAt.UnixNano())))
+	return "tmp-" + hex.EncodeToString(sum[:8])
+}
+
+func saveAgentTranscript(id string, entries []agentproto.Entry) {
+	id = safeSnapshotID(id)
+	if id == "" || len(entries) == 0 {
+		return
+	}
+	dir, err := restoredSessionsDir()
+	if err != nil {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return
+	}
+	const maxEntries = 200
+	src := entries
+	if len(src) > maxEntries {
+		src = src[len(src)-maxEntries:]
+	}
+	cp := make([]agentproto.Entry, len(src))
+	for i, e := range src {
+		cp[i] = e
+		if len(e.Images) > 0 {
+			imgs := make([]agentproto.ImageBlock, len(e.Images))
+			for j, im := range e.Images {
+				if len(im.DataBase64) > 64*1024 {
+					im.DataBase64 = ""
+				}
+				imgs[j] = im
+			}
+			cp[i].Images = imgs
+		}
+	}
+	b, err := json.Marshal(cp)
+	if err != nil {
+		return
+	}
+	_ = os.WriteFile(filepath.Join(dir, id+".json"), b, 0o600)
+}
+
+func loadAgentTranscript(id string) []agentproto.Entry {
+	id = safeSnapshotID(id)
+	if id == "" {
+		return nil
+	}
+	dir, err := restoredSessionsDir()
+	if err != nil {
+		return nil
+	}
+	b, err := os.ReadFile(filepath.Join(dir, id+".json"))
+	if err != nil {
+		return nil
+	}
+	var out []agentproto.Entry
+	if json.Unmarshal(b, &out) != nil {
+		return nil
+	}
+	return out
+}
+
+func pruneAgentTranscripts(keep map[string]bool) {
+	dir, err := restoredSessionsDir()
+	if err != nil {
+		return
+	}
+	ents, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, ent := range ents {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".json") {
+			continue
+		}
+		id := strings.TrimSuffix(ent.Name(), ".json")
+		if !keep[id] {
+			_ = os.Remove(filepath.Join(dir, ent.Name()))
+		}
+	}
 }
 
 // Load reads the saved state, nil when absent or corrupt.
@@ -232,12 +372,20 @@ func Load() *WinState {
 
 // packTab is a tab's saved form.
 func packTab(_ *Workspace, t *Tab) TabState {
+	return packTabWithKeep(nil, t, nil)
+}
+
+func packTabWithKeep(_ *Workspace, t *Tab, keep map[string]bool) TabState {
 	st := TabState{Rename: t.Rename, Named: t.named, Color: t.Color, Pinned: t.Pinned, Space: t.Space}
-	st.Root = packNode(t.Root)
+	st.Root = packNodeWithKeep(t.Root, keep)
 	return st
 }
 
 func packNode(n *PaneNode) *NodeState {
+	return packNodeWithKeep(n, nil)
+}
+
+func packNodeWithKeep(n *PaneNode, keep map[string]bool) *NodeState {
 	if n == nil {
 		return nil
 	}
@@ -246,14 +394,61 @@ func packNode(n *PaneNode) *NodeState {
 			return &NodeState{Files: ep.Paths(), Active: ep.ActivePath()}
 		}
 		st := &NodeState{
-			Cwd:          n.Leaf.CWD(),
-			DaemonHost:   n.DaemonHost,
-			DaemonPaneID: n.DaemonPaneID,
-			DaemonLabel:  n.DaemonLabel,
-			TargetID:     n.TargetID,
+			Cwd:           n.Leaf.CWD(),
+			DaemonHost:    n.DaemonHost,
+			DaemonPaneID:  n.DaemonPaneID,
+			DaemonAgentID: n.DaemonAgentID,
+			DaemonLabel:   n.DaemonLabel,
+			TargetID:      n.TargetID,
 		}
 		if st.Cwd == "" {
 			st.Cwd = n.DaemonCwd
+		}
+		if ap, ok := n.Leaf.(*AgentSessionPane); ok {
+			st.AgentID = ap.AgentID
+			if ap.CustomLabel != "" {
+				st.DaemonLabel = ap.CustomLabel
+			}
+			if ap.CWD() != "" {
+				st.Cwd = ap.CWD()
+			}
+			if st.TargetID == "" {
+				st.TargetID = ap.TargetID
+			}
+			if ap.Sess != nil {
+				snap := ap.Sess.Snapshot()
+				if pre, ok := agentcli.FindPreset(ap.AgentID); ok && pre.ResumeByFile && strings.TrimSpace(snap.SessionFile) != "" {
+					st.AgentResumeToken = strings.TrimSpace(snap.SessionFile)
+				} else if strings.TrimSpace(snap.SessionID) != "" {
+					st.AgentResumeToken = strings.TrimSpace(snap.SessionID)
+				}
+				st.AgentModel = snap.Usage.Model
+				st.AgentThinking = snap.ThinkingLevel
+				st.AgentYolo = snap.Yolo
+				if len(snap.Entries) > 0 {
+					snapID := deriveSnapshotID(n.DaemonAgentID, snap.SessionID, st.TargetID, st.AgentID, st.Cwd, snap.StartedAt)
+					st.AgentSnapshotID = snapID
+					if keep != nil {
+						saveAgentTranscript(snapID, snap.Entries)
+						keep[snapID] = true
+					}
+				}
+				if strings.TrimSpace(snap.SessionID) != "" {
+					agentproto.DefaultHistory().Record(agentproto.SavedSession{
+						AgentID:         st.AgentID,
+						SessionID:       snap.SessionID,
+						ParentSessionID: snap.ParentSessionID,
+						SessionFile:     snap.SessionFile,
+						TargetID:        st.TargetID,
+						Cwd:             st.Cwd,
+						Title:           st.DaemonLabel,
+						Model:           snap.Usage.Model,
+						MessageCount:    len(snap.Entries),
+						UpdatedAt:       time.Now(),
+						Source:          "gotta",
+					})
+				}
+			}
 		}
 		if tp, ok := n.Leaf.(*termview.Pane); ok {
 			st.Shell = tp.Sess.ShellID()
@@ -262,7 +457,7 @@ func packNode(n *PaneNode) *NodeState {
 		}
 		return st
 	}
-	return &NodeState{Dir: n.Dir, Percent: n.Percent, Ch: [2]*NodeState{packNode(n.Ch[0]), packNode(n.Ch[1])}}
+	return &NodeState{Dir: n.Dir, Percent: n.Percent, Ch: [2]*NodeState{packNodeWithKeep(n.Ch[0], keep), packNodeWithKeep(n.Ch[1], keep)}}
 }
 
 // Apply builds the workspace from a saved state (Load): one pane per
@@ -379,6 +574,16 @@ func (w *Workspace) rebuild(n *NodeState) (*PaneNode, error) {
 				return nil, errEmpty // nothing left to restore
 			}
 			return &PaneNode{Leaf: ep}, nil
+		}
+		if n.DaemonAgentID != "" {
+			if node := w.tryRebuildDaemonAgentLeaf(n); node != nil {
+				return node, nil
+			}
+		}
+		if n.AgentID != "" {
+			if node := w.tryRebuildAgentResumeLeaf(n); node != nil {
+				return node, nil
+			}
 		}
 		if n.DaemonPaneID != "" {
 			if node := w.tryRebuildDaemonLeaf(n); node != nil {

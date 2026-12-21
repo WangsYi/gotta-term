@@ -10,6 +10,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"gotta/internal/agentproto"
 )
 
 // DialFunc opens a transport connection to a daemon server's TCP addr.
@@ -442,4 +444,130 @@ func (c *Client) Attach(ctx context.Context, paneTarget string, cols, rows int, 
 	}
 	st := newAttachStream(conn, br, pid)
 	return st, resp.Pane, nil
+}
+
+// CreateAgent starts a persistent native structured agent session inside the daemon.
+func (c *Client) CreateAgent(ctx context.Context, req CreateAgentRequest) (*CreateAgentResult, error) {
+	var out CreateAgentResult
+	return &out, c.call(ctx, "agent.create", req, &out)
+}
+
+// ListAgents returns all daemon-hosted native structured agent sessions.
+func (c *Client) ListAgents(ctx context.Context) ([]AgentInfo, error) {
+	var out []AgentInfo
+	return out, c.call(ctx, "agent.list", nil, &out)
+}
+
+// InspectAgent fetches metadata and the full snapshot of one daemon-hosted agent session.
+func (c *Client) InspectAgent(ctx context.Context, target string) (*InspectAgentResult, error) {
+	var out InspectAgentResult
+	return &out, c.call(ctx, "agent.inspect", TargetRequest{Target: target}, &out)
+}
+
+// AgentAction forwards a ProxyActionRequest to a daemon-hosted agent session.
+func (c *Client) AgentAction(ctx context.Context, target string, req agentproto.ProxyActionRequest) (*agentproto.ProxyActionResult, error) {
+	var out AgentActionResult
+	if err := c.call(ctx, "agent.action", AgentActionRequest{Target: target, Req: req}, &out); err != nil {
+		return nil, err
+	}
+	return &out.Res, nil
+}
+
+// RenameAgent updates the display label of a daemon-hosted agent session.
+func (c *Client) RenameAgent(ctx context.Context, target, label string) (*AgentInfo, error) {
+	var out AgentInfo
+	return &out, c.call(ctx, "agent.rename", RenameRequest{Target: target, Label: label}, &out)
+}
+
+// KillAgent permanently terminates and removes a daemon-hosted agent session.
+func (c *Client) KillAgent(ctx context.Context, target string) error {
+	return c.call(ctx, "agent.kill", TargetRequest{Target: target}, nil)
+}
+
+type daemonAgentProxy struct {
+	cli     *Client
+	agentID string
+	conn    net.Conn
+	once    sync.Once
+}
+
+func (p *daemonAgentProxy) Action(ctx context.Context, req agentproto.ProxyActionRequest) (*agentproto.ProxyActionResult, error) {
+	return p.cli.AgentAction(ctx, p.agentID, req)
+}
+
+func (p *daemonAgentProxy) CloseStream() error {
+	var err error
+	p.once.Do(func() {
+		if p.conn != nil {
+			err = p.conn.Close()
+		}
+	})
+	return err
+}
+
+// AttachAgent attaches to a daemon-hosted native structured agent session.
+// Closing the returned *agentproto.Session ONLY detaches the client socket and
+// leaves the daemon-hosted agent running.
+func (c *Client) AttachAgent(ctx context.Context, agentID string) (*agentproto.Session, *AgentInfo, error) {
+	conn, br, resp, err := c.openModeConn(ctx, handshakeReq{
+		Token:   c.token,
+		Mode:    "agent_attach",
+		AgentID: agentID,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("agent_attach %s: %w", agentID, err)
+	}
+
+	var initialSnap agentproto.Snapshot
+	hasInitial := false
+	// Read initial snapshot frame pushed immediately after handshake.
+	_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	typ, payload, rerr := readFrame(br)
+	_ = conn.SetReadDeadline(time.Time{})
+	if rerr == nil && typ == frameSnapshot {
+		if json.Unmarshal(payload, &initialSnap) == nil {
+			hasInitial = true
+		}
+	}
+	if !hasInitial {
+		if insp, ierr := c.InspectAgent(ctx, agentID); ierr == nil && insp != nil {
+			initialSnap = insp.Snapshot
+			if resp.Agent == nil {
+				cp := insp.Info
+				resp.Agent = &cp
+			}
+		} else if rerr != nil {
+			_ = conn.Close()
+			return nil, nil, fmt.Errorf("agent_attach %s initial snapshot: %w", agentID, rerr)
+		}
+	}
+
+	proxy := &daemonAgentProxy{
+		cli:     c,
+		agentID: agentID,
+		conn:    conn,
+	}
+	sess := agentproto.NewProxySession(initialSnap, proxy)
+
+	go func() {
+		defer proxy.CloseStream()
+		for {
+			ftyp, fpayload, err := readFrame(br)
+			if err != nil {
+				return
+			}
+			switch ftyp {
+			case frameSnapshot:
+				var snap agentproto.Snapshot
+				if json.Unmarshal(fpayload, &snap) == nil {
+					sess.ApplyRemoteSnapshot(snap)
+				}
+			case frameExited:
+				sess.MarkRemoteExited(string(fpayload))
+				return
+			}
+		}
+	}()
+
+	return sess, resp.Agent, nil
 }

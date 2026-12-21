@@ -143,6 +143,7 @@ func (w *Workspace) OpenNewSessionReplacingEmpty() {
 		n.Leaf = ns
 		n.DaemonHost = ""
 		n.DaemonPaneID = ""
+		n.DaemonAgentID = ""
 		n.DaemonLabel = ""
 		n.confKey = ""
 		w.Tabs[0].Focused = n

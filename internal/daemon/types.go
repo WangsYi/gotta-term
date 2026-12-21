@@ -9,6 +9,8 @@ import (
 	"runtime"
 	"strings"
 	"time"
+
+	"gotta/internal/agentproto"
 )
 
 // DefaultStateDir returns the directory used to store daemon.json and resume.json.
@@ -44,9 +46,10 @@ type ServerInfo struct {
 	Epoch      uint64    `json:"epoch"`
 	Revision   uint64    `json:"revision"`
 	StartedAt  time.Time `json:"started_at"`
-	Sessions   int       `json:"sessions"`
-	Panes      int       `json:"panes"`
-	Resumes    int       `json:"resumes"`
+	Sessions      int       `json:"sessions"`
+	Panes         int       `json:"panes"`
+	AgentSessions int       `json:"agent_sessions,omitempty"`
+	Resumes       int       `json:"resumes"`
 }
 
 // SessionInfo describes one daemon workspace/session container.
@@ -127,14 +130,46 @@ type UIAction struct {
 	Focus        bool   `json:"focus"`
 }
 
+// AgentInfo describes one daemon-hosted native structured agent session.
+type AgentInfo struct {
+	ID                 string           `json:"id"`
+	Label              string           `json:"label,omitempty"`
+	AgentID            string           `json:"agent_id"`
+	AgentName          string           `json:"agent_name,omitempty"`
+	Protocol           string           `json:"protocol,omitempty"`
+	TargetID           string           `json:"target_id,omitempty"`
+	Cwd                string           `json:"cwd,omitempty"`
+	Model              string           `json:"model,omitempty"`
+	State              agentproto.State `json:"state"`
+	Activity           string           `json:"activity,omitempty"`
+	HasPendingApproval bool             `json:"has_pending_approval,omitempty"`
+	SessionID          string           `json:"session_id,omitempty"`
+	Running            bool             `json:"running"`
+	CreatedAt          time.Time        `json:"created_at"`
+	AttachedCount      int              `json:"attached_count"`
+	Epoch              uint64           `json:"epoch"`
+	Revision           uint64           `json:"revision"`
+}
+
+// IsNewerThan reports whether a represents a strictly newer fenced snapshot
+// than prev (higher Epoch, or equal Epoch with higher Revision).
+func (a AgentInfo) IsNewerThan(prev AgentInfo) bool {
+	if a.Epoch != prev.Epoch {
+		return a.Epoch > prev.Epoch
+	}
+	return a.Revision > prev.Revision
+}
+
 // Event is pushed over the daemon's "events" stream to attached GUIs/watchers.
 type Event struct {
 	Type      string       `json:"type"`
 	Host      string       `json:"host,omitempty"`
 	SessionID string       `json:"session_id,omitempty"`
 	PaneID    string       `json:"pane_id,omitempty"`
+	AgentID   string       `json:"agent_id,omitempty"`
 	Session   *SessionInfo `json:"session,omitempty"`
 	Pane      *PaneInfo    `json:"pane,omitempty"`
+	Agent     *AgentInfo   `json:"agent,omitempty"`
 	Resume    *ResumeInfo  `json:"resume,omitempty"`
 	Action    *UIAction    `json:"action,omitempty"`
 }

@@ -30,9 +30,10 @@ type sidebarSession struct {
 	leafCount  int
 	pinned     bool
 	unread     bool
-	daemonHost string
-	daemonPane *daemon.PaneInfo
-	projectKey string
+	daemonHost  string
+	daemonPane  *daemon.PaneInfo
+	daemonAgent *daemon.AgentInfo
+	projectKey  string
 }
 
 type sidebarProject struct {
@@ -282,6 +283,7 @@ func (w *Workspace) AddProject(targetID, dir string) {
 		Dir:      norm,
 		Name:     projectDisplayName(targetID, norm),
 	})
+	w.markStateDirty()
 	w.changed()
 }
 
@@ -294,6 +296,7 @@ func (w *Workspace) RemoveProject(targetID, dir string) {
 		}
 	}
 	w.projects = out
+	w.markStateDirty()
 	w.changed()
 }
 
@@ -520,17 +523,21 @@ func (w *Workspace) sidebarProjects(query string) (pinned []sidebarSession, proj
 	}
 
 	attachedDaemon := map[string]bool{}
+	attachedAgents := map[string]bool{}
 	for idx, t := range w.Tabs {
 		if t == nil {
 			continue
 		}
 		for _, l := range t.Leaves() {
+			h := l.DaemonHost
+			if h == "" {
+				h = "local"
+			}
 			if l.DaemonPaneID != "" {
-				h := l.DaemonHost
-				if h == "" {
-					h = "local"
-				}
 				attachedDaemon[h+"\x00"+l.DaemonPaneID] = true
+			}
+			if l.DaemonAgentID != "" {
+				attachedAgents[h+"\x00"+l.DaemonAgentID] = true
 			}
 		}
 		if isUtilityTab(t) {
@@ -589,6 +596,40 @@ func (w *Workspace) sidebarProjects(query string) (pinned []sidebarSession, proj
 					daemonHost: host,
 					daemonPane: &pi,
 					projectKey: proj.key,
+				}
+				if q != "" && !strings.Contains(strings.ToLower(bg.title+" "+proj.name+" "+proj.dir+" "+proj.envLabel+" "+bg.agentID), q) {
+					continue
+				}
+				proj.background = append(proj.background, bg)
+			}
+			for i := range snap.Agents {
+				ai := snap.Agents[i]
+				if attachedAgents[host+"\x00"+ai.ID] {
+					continue
+				}
+				targetID := "local"
+				if host != "" && host != "local" {
+					targetID = "ssh:" + host
+				} else if ai.TargetID != "" {
+					targetID = ai.TargetID
+				}
+				proj := ensureProj(targetID, ai.Cwd, false)
+				title := strings.TrimSpace(ai.Label)
+				if title == "" {
+					title = strings.TrimSpace(ai.AgentName)
+				}
+				if title == "" {
+					title = ai.ID
+				}
+				aiCopy := ai
+				bg := sidebarSession{
+					tabIdx:      -1,
+					title:       title,
+					agentID:     ai.AgentID,
+					state:       strings.ToLower(strings.TrimSpace(string(ai.State))),
+					daemonHost:  host,
+					daemonAgent: &aiCopy,
+					projectKey:  proj.key,
 				}
 				if q != "" && !strings.Contains(strings.ToLower(bg.title+" "+proj.name+" "+proj.dir+" "+proj.envLabel+" "+bg.agentID), q) {
 					continue

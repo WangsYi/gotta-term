@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"gotta/internal/agentcli"
 	"gotta/internal/config"
 )
 
@@ -93,15 +94,27 @@ func ConnectSSH(ctx context.Context, sshCli SSHRunner, opts RemoteOptions) (*Cli
 
 	// Check if an existing remote daemon is already reachable.
 	if cli, derr := tryDialRemoteState(ctx, sshCli, host, remoteStateDir); derr == nil {
-		return cli, nil
+		if needDeploy {
+			if info, ierr := cli.ServerInfo(ctx); ierr == nil &&
+				info.Version != "" && info.Version != wantVer &&
+				info.Panes == 0 && info.AgentSessions == 0 {
+				_ = cli.Shutdown(ctx)
+				_ = cli.Close()
+				time.Sleep(200 * time.Millisecond)
+			} else {
+				return cli, nil
+			}
+		} else {
+			return cli, nil
+		}
 	}
 
 	resumeFlag := ""
 	if opts.AutoResume {
 		resumeFlag = " --auto-resume"
 	}
-	launchCmd := fmt.Sprintf(`mkdir -p "%s" && nohup "%s" --state-dir "%s" --host %s%s >/dev/null 2>&1 </dev/null &`,
-		remoteStateDir, remoteBin, remoteStateDir, shQuote(host), resumeFlag)
+	launchCmd := fmt.Sprintf(`%smkdir -p "%s" && nohup "%s" --state-dir "%s" --host %s%s >/dev/null 2>&1 </dev/null &`,
+		agentcli.PosixPathSetupScript(), remoteStateDir, remoteBin, remoteStateDir, shQuote(host), resumeFlag)
 	if _, lerr := sshCli.Exec(launchCmd, 12*time.Second); lerr != nil {
 		return nil, fmt.Errorf("daemon: starting remote gotta-daemon on %s: %w", host, lerr)
 	}

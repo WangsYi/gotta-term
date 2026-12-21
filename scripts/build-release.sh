@@ -102,8 +102,8 @@ rm -rf build/.staging-* build/.tmp-base resources/daemon
 mkdir -p "$OUT_DIR" resources/daemon
 
 # Cross-compile standalone remote daemon assets for Linux SSH targets.
-CGO_ENABLED=0 GOOS=linux GOARCH=amd64 "$GO" build -ldflags="-s -w" -o resources/daemon/gotta-daemon-linux-amd64 ./cmd/gotta-daemon
-CGO_ENABLED=0 GOOS=linux GOARCH=arm64 "$GO" build -ldflags="-s -w" -o resources/daemon/gotta-daemon-linux-arm64 ./cmd/gotta-daemon
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 "$GO" build -ldflags="-s -w -X gotta/internal/config.Version=$VERSION" -o resources/daemon/gotta-daemon-linux-amd64 ./cmd/gotta-daemon
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 "$GO" build -ldflags="-s -w -X gotta/internal/config.Version=$VERSION" -o resources/daemon/gotta-daemon-linux-arm64 ./cmd/gotta-daemon
 
 has_shim=0
 if setup_makensis_shim; then
@@ -126,7 +126,7 @@ if [ ! -f "$shim_dir/used" ]; then
 fi
 
 cp "build/.tmp-base/windows-amd64/gotta.exe" "$OUT_DIR/gotta.exe"
-CGO_ENABLED=0 GOOS=windows GOARCH=amd64 "$GO" build -ldflags="-s -w" -o "$OUT_DIR/gotta-cli.exe" ./cmd/gotta-cli
+CGO_ENABLED=0 GOOS=windows GOARCH=amd64 "$GO" build -ldflags="-s -w -X gotta/internal/config.Version=$VERSION" -o "$OUT_DIR/gotta-cli.exe" ./cmd/gotta-cli
 cp "build/.tmp-base/windows-amd64/gotta-setup-$VERSION-amd64.exe" \
 	"$OUT_DIR/gotta-setup-$VERSION-amd64.exe"
 

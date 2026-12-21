@@ -45,10 +45,13 @@ type Server struct {
 
 	mu       sync.Mutex
 	closed   bool
-	sessions map[string]*daemonSession
-	sesOrder []string // session IDs in creation order
-	panes    map[string]*daemonPane
-	paneOrd  []string // pane IDs in creation order
+	sessions          map[string]*daemonSession
+	sesOrder          []string // session IDs in creation order
+	panes             map[string]*daemonPane
+	paneOrd           []string // pane IDs in creation order
+	agents            map[string]*daemonAgent
+	agentOrd          []string // agent IDs in creation order
+	newAgentSessionFn agentSessionFactory
 
 	evMu   sync.Mutex
 	evSubs map[uint64]chan Event
@@ -92,6 +95,7 @@ func NewServer(opts Options) (*Server, error) {
 		resumes:    loadResumeStore(opts.StateDir),
 		sessions:   map[string]*daemonSession{},
 		panes:      map[string]*daemonPane{},
+		agents:     map[string]*daemonAgent{},
 		evSubs:     map[uint64]chan Event{},
 		shutdownCh: make(chan struct{}),
 	}
@@ -148,15 +152,24 @@ func (s *Server) Close() error {
 	for _, p := range s.panes {
 		panes = append(panes, p)
 	}
+	agents := make([]*daemonAgent, 0, len(s.agents))
+	for _, a := range s.agents {
+		agents = append(agents, a)
+	}
 	s.sessions = map[string]*daemonSession{}
 	s.sesOrder = nil
 	s.panes = map[string]*daemonPane{}
 	s.paneOrd = nil
+	s.agents = map[string]*daemonAgent{}
+	s.agentOrd = nil
 	s.mu.Unlock()
 
 	_ = s.ln.Close()
 	for _, p := range panes {
 		_ = p.Kill()
+	}
+	for _, a := range agents {
+		a.close()
 	}
 
 	s.evMu.Lock()
@@ -241,6 +254,8 @@ func (s *Server) handleConn(conn net.Conn) {
 		s.handleEvents(conn, br)
 	case "attach":
 		s.handleAttach(conn, br, req)
+	case "agent_attach":
+		s.handleAgentAttach(conn, br, req)
 	default:
 		writeJSONLine(conn, handshakeResp{OK: false, Error: "unknown mode"})
 	}
@@ -553,6 +568,38 @@ func (s *Server) dispatchRPC(ctx context.Context, method string, raw json.RawMes
 			s.resumes.Delete(req.Target)
 		}
 		return map[string]bool{"ok": true}, nil
+	case "agent.create":
+		var req CreateAgentRequest
+		if err := unmarshalParams(raw, &req); err != nil {
+			return nil, err
+		}
+		return s.createAgent(req)
+	case "agent.list":
+		return s.listAgents(), nil
+	case "agent.inspect":
+		var req TargetRequest
+		if err := unmarshalParams(raw, &req); err != nil {
+			return nil, err
+		}
+		return s.inspectAgent(req.Target)
+	case "agent.action":
+		var req AgentActionRequest
+		if err := unmarshalParams(raw, &req); err != nil {
+			return nil, err
+		}
+		return s.agentAction(req)
+	case "agent.rename":
+		var req RenameRequest
+		if err := unmarshalParams(raw, &req); err != nil {
+			return nil, err
+		}
+		return s.renameAgent(req.Target, req.Label)
+	case "agent.kill", "agent.close":
+		var req TargetRequest
+		if err := unmarshalParams(raw, &req); err != nil {
+			return nil, err
+		}
+		return nil, s.killAgent(req.Target)
 	case "ui.action":
 		var act UIAction
 		if err := unmarshalParams(raw, &act); err != nil {
@@ -570,19 +617,21 @@ func (s *Server) serverInfo() ServerInfo {
 	s.mu.Lock()
 	sessN := len(s.sessions)
 	paneN := len(s.panes)
+	agentN := len(s.agents)
 	s.mu.Unlock()
 	return ServerInfo{
-		Version:    s.version,
-		Host:       s.host,
-		Addr:       s.Addr(),
-		PID:        s.pid,
-		AutoResume: s.autoResume,
-		Epoch:      s.epoch,
-		Revision:   s.rev.Load(),
-		StartedAt:  s.startedAt,
-		Sessions:   sessN,
-		Panes:      paneN,
-		Resumes:    len(s.resumes.List()),
+		Version:       s.version,
+		Host:          s.host,
+		Addr:          s.Addr(),
+		PID:           s.pid,
+		AutoResume:    s.autoResume,
+		Epoch:         s.epoch,
+		Revision:      s.rev.Load(),
+		StartedAt:     s.startedAt,
+		Sessions:      sessN,
+		Panes:         paneN,
+		AgentSessions: agentN,
+		Resumes:       len(s.resumes.List()),
 	}
 }
 
