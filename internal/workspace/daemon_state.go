@@ -39,6 +39,17 @@ type daemonHostSnap struct {
 	Resumes        []daemon.ResumeInfo
 }
 
+type agentUpgradeState struct {
+	Running   bool
+	Done      bool
+	Command   string
+	Output    string
+	LastLine  string
+	Err       string
+	Warning   string
+	UpdatedAt time.Time
+}
+
 type daemonMgr struct {
 	mu      sync.Mutex
 	local   *daemon.Client
@@ -46,28 +57,34 @@ type daemonMgr struct {
 	cancels map[string]context.CancelFunc
 
 	// Snapshot caches owned by UI thread (updated via w.post).
-	hosts      []string // stable display order ("local", then remote hosts)
-	snaps      map[string]daemonHostSnap
-	agents     []agentcli.DetectedAgent
-	skills     []agentcli.SkillTargetStatus
-	envProbes    map[string]agentcli.EnvProbeResult
-	envProbing   map[string]bool
-	modelProbing map[string]bool
-	modelProbed  map[string]bool
-	recentDirs   map[string][]string
+	hosts          []string // stable display order ("local", then remote hosts)
+	snaps          map[string]daemonHostSnap
+	agents         []agentcli.DetectedAgent
+	skills         []agentcli.SkillTargetStatus
+	envProbes      map[string]agentcli.EnvProbeResult
+	envProbing     map[string]bool
+	latestVersions map[string]agentcli.LatestInfo
+	latestChecking map[string]bool
+	agentUpgrades  map[string]*agentUpgradeState
+	modelProbing   map[string]bool
+	modelProbed    map[string]bool
+	recentDirs     map[string][]string
 }
 
 func (w *Workspace) daemonMgrFor() *daemonMgr {
 	if w.daemon == nil {
 		w.daemon = &daemonMgr{
-			remotes:      map[string]*daemon.Client{},
-			cancels:      map[string]context.CancelFunc{},
-			snaps:        map[string]daemonHostSnap{},
-			envProbes:    map[string]agentcli.EnvProbeResult{},
-			envProbing:   map[string]bool{},
-			modelProbing: map[string]bool{},
-			modelProbed:  map[string]bool{},
-			recentDirs:   map[string][]string{},
+			remotes:        map[string]*daemon.Client{},
+			cancels:        map[string]context.CancelFunc{},
+			snaps:          map[string]daemonHostSnap{},
+			envProbes:      map[string]agentcli.EnvProbeResult{},
+			envProbing:     map[string]bool{},
+			latestVersions: map[string]agentcli.LatestInfo{},
+			latestChecking: map[string]bool{},
+			agentUpgrades:  map[string]*agentUpgradeState{},
+			modelProbing:   map[string]bool{},
+			modelProbed:    map[string]bool{},
+			recentDirs:     map[string][]string{},
 		}
 	}
 	if w.daemon.envProbes == nil {
@@ -75,6 +92,15 @@ func (w *Workspace) daemonMgrFor() *daemonMgr {
 	}
 	if w.daemon.envProbing == nil {
 		w.daemon.envProbing = map[string]bool{}
+	}
+	if w.daemon.latestVersions == nil {
+		w.daemon.latestVersions = map[string]agentcli.LatestInfo{}
+	}
+	if w.daemon.latestChecking == nil {
+		w.daemon.latestChecking = map[string]bool{}
+	}
+	if w.daemon.agentUpgrades == nil {
+		w.daemon.agentUpgrades = map[string]*agentUpgradeState{}
 	}
 	if w.daemon.modelProbing == nil {
 		w.daemon.modelProbing = map[string]bool{}
@@ -761,7 +787,412 @@ func (w *Workspace) ProbeEnvironment(targetID string) {
 			}
 			w.dedupeProjects()
 			w.changed()
+			if res.Err == "" {
+				w.CheckAgentUpdates(targetID, false)
+			}
 		})
+	}()
+}
+
+func agentUpgradeKey(targetID, agentID string) string {
+	if targetID == "" {
+		targetID = "local"
+	}
+	return targetID + "|" + strings.ToLower(strings.TrimSpace(agentID))
+}
+
+// AgentLatestVersion returns the cached latest-version info for ag, if checked.
+func (w *Workspace) AgentLatestVersion(ag agentcli.DetectedAgent) (agentcli.LatestInfo, bool) {
+	if w == nil || w.daemon == nil || w.daemon.latestVersions == nil {
+		return agentcli.LatestInfo{}, false
+	}
+	info, ok := w.daemon.latestVersions[agentcli.LatestCacheKey(ag)]
+	return info, ok
+}
+
+// AgentUpgradeState returns the live or completed upgrade state for (targetID, agentID).
+func (w *Workspace) AgentUpgradeState(targetID, agentID string) *agentUpgradeState {
+	if w == nil || w.daemon == nil || w.daemon.agentUpgrades == nil {
+		return nil
+	}
+	return w.daemon.agentUpgrades[agentUpgradeKey(targetID, agentID)]
+}
+
+// IsCheckingAgentUpdates reports whether registry version checks are currently
+// in flight for targetID.
+func (w *Workspace) IsCheckingAgentUpdates(targetID string) bool {
+	if w == nil || w.daemon == nil || w.daemon.latestChecking == nil {
+		return false
+	}
+	if targetID == "" {
+		targetID = "local"
+	}
+	return w.daemon.latestChecking[targetID]
+}
+
+// CheckAgentUpdates queries npm/PyPI/GitHub Releases off the UI thread for all
+// installed agents in targetID's last probe result.
+func (w *Workspace) CheckAgentUpdates(targetID string, force bool) {
+	if w == nil {
+		return
+	}
+	if targetID == "" {
+		targetID = "local"
+	}
+	dm := w.daemonMgrFor()
+	if dm.latestChecking[targetID] {
+		return
+	}
+	probe, ok := dm.envProbes[targetID]
+	if !ok || len(probe.Agents) == 0 {
+		return
+	}
+	var installed []agentcli.DetectedAgent
+	for _, ag := range probe.Agents {
+		if ag.Installed {
+			installed = append(installed, ag)
+		}
+	}
+	if len(installed) == 0 {
+		return
+	}
+	dm.latestChecking[targetID] = true
+	w.changed()
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+
+		type item struct {
+			key  string
+			info agentcli.LatestInfo
+		}
+		results := make([]item, len(installed))
+		sem := make(chan struct{}, 4)
+		var wg sync.WaitGroup
+		for i, ag := range installed {
+			wg.Add(1)
+			go func(idx int, a agentcli.DetectedAgent) {
+				defer wg.Done()
+				sem <- struct{}{}
+				defer func() { <-sem }()
+				info := agentcli.FetchLatestVersion(ctx, a, force)
+				results[idx] = item{key: agentcli.LatestCacheKey(a), info: info}
+			}(i, ag)
+		}
+		wg.Wait()
+
+		w.post(func() {
+			delete(dm.latestChecking, targetID)
+			for _, r := range results {
+				if r.key != "" && (r.info.Version != "" || r.info.Err != "" || r.info.Source == "") {
+					dm.latestVersions[r.key] = r.info
+				}
+			}
+			w.changed()
+		})
+	}()
+}
+
+func (w *Workspace) hasActiveLocalAgentSession(agentID string) bool {
+	if w == nil || agentID == "" {
+		return false
+	}
+	for _, tb := range w.Tabs {
+		if tb == nil {
+			continue
+		}
+		for _, n := range tb.Leaves() {
+			if n == nil || n.Leaf == nil || n.Leaf.Exited() {
+				continue
+			}
+			if n.TargetID != "" && n.TargetID != "local" {
+				continue
+			}
+			if ap, ok := n.Leaf.(*AgentSessionPane); ok && strings.EqualFold(ap.AgentID, agentID) {
+				return true
+			}
+			if tp, ok := n.Leaf.(*termview.Pane); ok && tp.Sess != nil && tp.Sess.SSHHost == "" && !strings.HasPrefix(tp.Sess.ShellID(), "wsl:") {
+				id := strings.ToLower(agentID)
+				if strings.Contains(strings.ToLower(n.DaemonLabel), id) || strings.Contains(strings.ToLower(tp.Title()), id) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// runOneAgentUpgrade executes a single agent upgrade synchronously (safe to
+// call from a background goroutine for both single and sequential batch runs).
+func (w *Workspace) runOneAgentUpgrade(targetID string, ag agentcli.DetectedAgent) bool {
+	if targetID == "" {
+		targetID = "local"
+	}
+	key := agentUpgradeKey(targetID, ag.Preset.ID)
+	plan := agentcli.BuildUpgradePlan(ag)
+	dm := w.daemonMgrFor()
+	if !plan.Supported {
+		w.post(func() {
+			dm.agentUpgrades[key] = &agentUpgradeState{
+				Done:      true,
+				Err:       plan.Reason,
+				UpdatedAt: time.Now(),
+			}
+			w.changed()
+		})
+		return false
+	}
+
+	warn := ""
+	if runtime.GOOS == "windows" && targetID == "local" && ag.InstallMethod == agentcli.InstallNative {
+		if w.hasActiveLocalAgentSession(ag.Preset.ID) {
+			warn = i18n.T("gotta.env.upgrade_active_warn")
+		}
+	}
+
+	w.post(func() {
+		dm.agentUpgrades[key] = &agentUpgradeState{
+			Running:   true,
+			Command:   plan.DisplayCmd,
+			Warning:   warn,
+			UpdatedAt: time.Now(),
+		}
+		w.changed()
+	})
+
+	var (
+		lineMu     sync.Mutex
+		lastUpdate time.Time
+		tailLines  []string
+	)
+	onLine := func(line string) {
+		lineMu.Lock()
+		tailLines = append(tailLines, line)
+		if len(tailLines) > 40 {
+			tailLines = tailLines[len(tailLines)-40:]
+		}
+		shouldPost := time.Since(lastUpdate) >= 150*time.Millisecond
+		if shouldPost {
+			lastUpdate = time.Now()
+		}
+		outSnap := strings.Join(tailLines, "\n")
+		lineMu.Unlock()
+		if !shouldPost {
+			return
+		}
+		w.post(func() {
+			if st := dm.agentUpgrades[key]; st != nil && st.Running {
+				st.LastLine = line
+				st.Output = outSnap
+				w.changed()
+			}
+		})
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
+	defer cancel()
+
+	var res agentcli.UpgradeResult
+	switch {
+	case targetID == "local":
+		res = agentcli.UpgradeLocal(ctx, ag, onLine)
+	case strings.HasPrefix(targetID, "wsl:"):
+		res = agentcli.UpgradeWSL(ctx, strings.TrimPrefix(targetID, "wsl:"), ag, onLine)
+	case strings.HasPrefix(targetID, "ssh:"):
+		host := strings.TrimPrefix(targetID, "ssh:")
+		dctx, dcancel := context.WithTimeout(ctx, 15*time.Second)
+		sc, _ := w.pool().Acquire(host, "", nil)
+		err := sc.Dial(dctx, nil)
+		dcancel()
+		if err != nil {
+			res = agentcli.UpgradeResult{Command: plan.DisplayCmd, Err: err}
+		} else {
+			res = agentcli.UpgradeSSH(ctx, sc, ag)
+		}
+	default:
+		res = agentcli.UpgradeResult{Command: plan.DisplayCmd, Err: context.DeadlineExceeded}
+	}
+
+	ok := res.Err == nil
+	errMsg := ""
+	if res.Err != nil {
+		errMsg = res.Err.Error()
+	}
+	lastLine := ""
+	if res.Output != "" {
+		lines := strings.Split(strings.TrimSpace(res.Output), "\n")
+		lastLine = strings.TrimSpace(lines[len(lines)-1])
+	}
+	w.post(func() {
+		dm.agentUpgrades[key] = &agentUpgradeState{
+			Running:   false,
+			Done:      true,
+			Command:   res.Command,
+			Output:    res.Output,
+			LastLine:  lastLine,
+			Err:       errMsg,
+			Warning:   warn,
+			UpdatedAt: time.Now(),
+		}
+		if ok {
+			w.say(i18n.T("gotta.env.upgrade_ok", ag.Preset.Name))
+		} else {
+			w.say(i18n.T("gotta.env.upgrade_fail", ag.Preset.Name, res.Err))
+		}
+		w.changed()
+	})
+	return ok
+}
+
+// UpgradeAgent runs a single agent's upgrade command off the UI thread and
+// re-probes targetID on success.
+func (w *Workspace) UpgradeAgent(targetID string, ag agentcli.DetectedAgent) {
+	if w == nil {
+		return
+	}
+	if targetID == "" {
+		targetID = "local"
+	}
+	dm := w.daemonMgrFor()
+	key := agentUpgradeKey(targetID, ag.Preset.ID)
+	if st := dm.agentUpgrades[key]; st != nil && st.Running {
+		return
+	}
+	plan := agentcli.BuildUpgradePlan(ag)
+	if !plan.Supported {
+		dm.agentUpgrades[key] = &agentUpgradeState{
+			Done:      true,
+			Err:       plan.Reason,
+			UpdatedAt: time.Now(),
+		}
+		w.changed()
+		return
+	}
+	go func() {
+		if w.runOneAgentUpgrade(targetID, ag) {
+			w.post(func() { w.ProbeEnvironment(targetID) })
+		}
+	}()
+}
+
+// UpgradeAllAgents upgrades all installed agents in targetID that have a newer
+// version available and a supported upgrade command, running sequentially to
+// avoid package-manager lockfile contention.
+func (w *Workspace) UpgradeAllAgents(targetID string) {
+	if w == nil {
+		return
+	}
+	if targetID == "" {
+		targetID = "local"
+	}
+	dm := w.daemonMgrFor()
+	probe, ok := dm.envProbes[targetID]
+	if !ok {
+		return
+	}
+	var queue []agentcli.DetectedAgent
+	for _, ag := range probe.Agents {
+		if !ag.Installed {
+			continue
+		}
+		if st := dm.agentUpgrades[agentUpgradeKey(targetID, ag.Preset.ID)]; st != nil && st.Running {
+			continue
+		}
+		latest, has := w.AgentLatestVersion(ag)
+		if !has || !agentcli.IsNewerVersion(latest.Version, ag.Version) {
+			continue
+		}
+		if !agentcli.BuildUpgradePlan(ag).Supported {
+			continue
+		}
+		queue = append(queue, ag)
+	}
+	if len(queue) == 0 {
+		return
+	}
+	go func() {
+		anyOK := false
+		for _, ag := range queue {
+			if w.runOneAgentUpgrade(targetID, ag) {
+				anyOK = true
+			}
+		}
+		if anyOK {
+			w.post(func() { w.ProbeEnvironment(targetID) })
+		}
+	}()
+}
+
+// DismissAgentUpgrade clears the inline upgrade status strip for (targetID, agentID).
+func (w *Workspace) DismissAgentUpgrade(targetID, agentID string) {
+	if w == nil || w.daemon == nil || w.daemon.agentUpgrades == nil {
+		return
+	}
+	delete(w.daemon.agentUpgrades, agentUpgradeKey(targetID, agentID))
+	w.changed()
+}
+
+// RunUpgradeInTerminal opens a terminal tab on targetID and types ag's upgrade
+// command so interactive prompts (sudo, confirmations, passwords) can proceed.
+func (w *Workspace) RunUpgradeInTerminal(targetID string, ag agentcli.DetectedAgent) {
+	if w == nil {
+		return
+	}
+	plan := agentcli.BuildUpgradePlan(ag)
+	if !plan.Supported {
+		return
+	}
+	if targetID == "" {
+		targetID = "local"
+	}
+	cmdStr := plan.DisplayCmd
+	switch {
+	case targetID == "local":
+		if runtime.GOOS == "windows" && strings.HasPrefix(cmdStr, `"`) {
+			cmdStr = "& " + cmdStr
+		}
+		if err := w.AddTabShell(w.Shell, ""); err != nil {
+			return
+		}
+	case strings.HasPrefix(targetID, "wsl:"):
+		cmdStr = plan.ShellCmd
+		if err := w.AddTabShell(targetID, ""); err != nil {
+			return
+		}
+	case strings.HasPrefix(targetID, "ssh:"):
+		cmdStr = plan.ShellCmd
+		host := strings.TrimPrefix(targetID, "ssh:")
+		p, err := w.makeSSHPane(host, nil)
+		if err != nil {
+			return
+		}
+		w.pushTabIn(p, "upgrade "+ag.Preset.ID, w.curSpaceKey())
+	default:
+		return
+	}
+
+	at := w.ActiveTab()
+	if at == nil || at.Focused == nil {
+		return
+	}
+	pane, ok := at.Focused.Leaf.(*termview.Pane)
+	if !ok || pane.Sess == nil {
+		return
+	}
+	go func() {
+		// Briefly wait for the new shell to initialize before typing.
+		deadline := time.Now().Add(4 * time.Second)
+		for time.Now().Before(deadline) {
+			if pane.Sess.CWD() != "" || pane.Sess.SSHHost != "" {
+				break
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if pane.Sess.SSHHost != "" {
+			time.Sleep(600 * time.Millisecond)
+		}
+		pane.Sess.SendInput([]byte(cmdStr + "\r"))
 	}()
 }
 

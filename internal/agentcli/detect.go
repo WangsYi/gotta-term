@@ -14,7 +14,10 @@ type DetectedAgent struct {
 	Preset         Preset `json:"preset"`
 	Installed      bool   `json:"installed"`
 	Path           string `json:"path,omitempty"`
+	RealPath       string `json:"real_path,omitempty"`
 	Version        string `json:"version,omitempty"`
+	InstallMethod  string `json:"install_method,omitempty"`
+	InstallPackage string `json:"install_package,omitempty"`
 	SkillInstalled bool   `json:"skill_installed,omitempty"`
 	SkillCurrent   bool   `json:"skill_current,omitempty"`
 }
@@ -90,6 +93,10 @@ func searchDirs() []string {
 			add(filepath.Join(lad, "agy", "bin"))
 		}
 		if home != "" {
+			add(filepath.Join(home, ".pi", "agent", "bin"))
+			add(filepath.Join(home, ".opencode", "bin"))
+			add(filepath.Join(home, ".claude", "local"))
+			add(filepath.Join(home, ".bun", "bin"))
 			add(filepath.Join(home, ".local", "bin"))
 			add(filepath.Join(home, ".cargo", "bin"))
 			add(filepath.Join(home, "scoop", "shims"))

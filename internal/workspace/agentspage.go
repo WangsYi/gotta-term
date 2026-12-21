@@ -86,6 +86,8 @@ func (w *Workspace) OpenAgentsPage(targetID string) {
 				w.Activate(i)
 				if _, ok := w.daemonMgrFor().envProbes[ap.TargetID]; !ok {
 					w.ProbeEnvironment(ap.TargetID)
+				} else {
+					w.CheckAgentUpdates(ap.TargetID, false)
 				}
 				return
 			}
@@ -99,6 +101,8 @@ func (w *Workspace) OpenAgentsPage(targetID string) {
 	w.ProbeAllEnvironments()
 	if _, ok := w.daemonMgrFor().envProbes[ap.TargetID]; !ok {
 		w.ProbeEnvironment(ap.TargetID)
+	} else {
+		w.CheckAgentUpdates(ap.TargetID, false)
 	}
 	if w.invalidate != nil {
 		w.invalidate()
@@ -573,7 +577,11 @@ func (a *AgentsPane) selectTarget(id string) {
 	a.TargetID = id
 	a.agentPickedManually = false
 	_, a.Cwd = a.W.suggestedCwdForTarget(id)
-	a.W.ProbeEnvironment(id)
+	if _, ok := a.W.daemonMgrFor().envProbes[id]; !ok {
+		a.W.ProbeEnvironment(id)
+	} else {
+		a.W.CheckAgentUpdates(id, false)
+	}
 	a.W.changed()
 }
 
@@ -693,11 +701,21 @@ func (a *AgentsPane) envAgentsSection(c *ui.Context, u *ui.Theme, sel envTarget,
 	})
 
 	installedCnt := 0
+	upgradableCnt := 0
+	anyUpgrading := false
 	for _, ag := range sorted {
-		if ag.Installed {
-			installedCnt++
+		if !ag.Installed {
+			continue
+		}
+		installedCnt++
+		if up := a.W.AgentUpgradeState(sel.ID, ag.Preset.ID); up != nil && up.Running {
+			anyUpgrading = true
+		}
+		if latest, has := a.W.AgentLatestVersion(ag); has && agentcli.IsNewerVersion(latest.Version, ag.Version) && agentcli.BuildUpgradePlan(ag).Supported {
+			upgradableCnt++
 		}
 	}
+	checking := a.W.IsCheckingAgentUpdates(sel.ID)
 
 	cols := 2
 	if availW > 0 && availW < 560 {
@@ -713,6 +731,43 @@ func (a *AgentsPane) envAgentsSection(c *ui.Context, u *ui.Theme, sel envTarget,
 			ui.Spacer(c)
 			if sel.Probing {
 				ui.Text(c, i18n.T("gotta.env.probing")).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.Accent).SingleLine()
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
+			if upgradableCnt > 0 {
+				upAllBtn := ui.Row(c).Height(26).Padding(0, 10).Gap(5).Radius(7).
+					Background(u.Accent).AlignItems(ui.Center).Shrink(0)
+				fg := u.AccentText
+				if anyUpgrading {
+					upAllBtn = upAllBtn.Background(u.Accent.Alpha(0.5))
+				} else {
+					upAllBtn = upAllBtn.Cursor(ui.CursorPointer)
+					if upAllBtn.Hovered() {
+						upAllBtn = upAllBtn.Background(u.Accent.Alpha(0.88))
+					}
+				}
+				upAllBtn.OnClick(func() {
+					if !anyUpgrading {
+						a.W.UpgradeAllAgents(sel.ID)
+					}
+				}).Children(func() {
+					ui.Icon(c, icons.ArrowUp).Size(12, 12).TextColor(fg).Shrink(0)
+					ui.Text(c, i18n.T("gotta.env.upgrade_all", upgradableCnt)).
+						FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(fg).SingleLine()
+				})
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
+			if installedCnt > 0 {
+				chkLabel := i18n.T("gotta.env.check_updates")
+				if checking {
+					chkLabel = i18n.T("gotta.env.checking_updates")
+				}
+				deltaGhostBtn(c, u, chkLabel, sel.Probing || checking, func() {
+					a.W.CheckAgentUpdates(sel.ID, true)
+				})
+			} else {
+				ui.Box(c).Size(0, 0)
 			}
 		})
 
@@ -740,6 +795,12 @@ func (a *AgentsPane) envAgentCard(c *ui.Context, u *ui.Theme, sel envTarget, ag 
 	} else if !ag.Installed {
 		bg = theme.SidebarBg(u)
 	}
+
+	latest, hasLatest := a.W.AgentLatestVersion(ag)
+	hasUpdate := ag.Installed && hasLatest && agentcli.IsNewerVersion(latest.Version, ag.Version)
+	plan := agentcli.BuildUpgradePlan(ag)
+	up := a.W.AgentUpgradeState(sel.ID, ag.Preset.ID)
+
 	card := ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Padding(12, 14).Gap(6).Radius(8).
 		Background(bg).Border(1, bdr).Cursor(ui.CursorPointer)
 	if !selected && card.Hovered() {
@@ -754,7 +815,8 @@ func (a *AgentsPane) envAgentCard(c *ui.Context, u *ui.Theme, sel envTarget, ag 
 		}
 		a.W.changed()
 	}).Children(func() {
-		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+		// Row 1: icon + name + install-method pill + version/update pill + upgrade action
+		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 			icCol := u.TextMuted
 			if ag.Installed {
 				icCol = u.Accent
@@ -765,28 +827,103 @@ func (a *AgentsPane) envAgentCard(c *ui.Context, u *ui.Theme, sel envTarget, ag 
 				nameCol = u.Text
 			}
 			ui.Text(c, ag.Preset.Name).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
-				TextColor(nameCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(40)
+				TextColor(nameCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(44)
 
-			// Version or missing pill
 			if ag.Installed {
-				ver := ag.Version
-				if ver == "" {
-					ver = i18n.T("gotta.env.installed")
-				} else {
-					ver = "v" + strings.TrimPrefix(ver, "v")
+				// Install method pill (npm / pnpm / native / scoop / brew / uv / manual)
+				method := agentcli.InstallMethodLabel(ag.InstallMethod)
+				mTip := i18n.T("gotta.env.install_via", method)
+				if ag.InstallPackage != "" {
+					mTip += " (" + ag.InstallPackage + ")"
 				}
-				ui.Row(c).Padding(2, 6).Radius(5).Background(theme.StatusDone(u).Alpha(0.14)).Shrink(0).Children(func() {
-					ui.Text(c, ver).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
-						TextColor(theme.StatusDone(u)).SingleLine()
+				if ag.RealPath != "" && ag.RealPath != ag.Path {
+					mTip += "\n" + ag.RealPath
+				}
+				ui.Row(c).Padding(2, 5).Radius(5).Background(theme.PillHover(u)).Shrink(0).Tooltip(mTip).Children(func() {
+					ui.Text(c, method).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(500).
+						TextColor(u.TextMuted).SingleLine()
 				})
+
+				// Version or vCurrent → vLatest badge
+				curVer := strings.TrimPrefix(ag.Version, "v")
+				if hasUpdate {
+					vText := "v" + curVer + " → v" + strings.TrimPrefix(latest.Version, "v")
+					vTip := i18n.T("gotta.env.update_available", curVer, strings.TrimPrefix(latest.Version, "v"))
+					ui.Row(c).Padding(2, 6).Radius(5).Background(u.Accent.Alpha(0.16)).Shrink(0).Tooltip(vTip).Children(func() {
+						ui.Text(c, vText).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+							TextColor(u.Accent).SingleLine()
+					})
+				} else {
+					ver := i18n.T("gotta.env.installed")
+					if curVer != "" {
+						ver = "v" + curVer
+					}
+					vTip := ""
+					if hasLatest && latest.Version != "" && latest.Err == "" {
+						vTip = i18n.T("gotta.env.up_to_date")
+					}
+					pill := ui.Row(c).Padding(2, 6).Radius(5).Background(theme.StatusDone(u).Alpha(0.14)).Shrink(0)
+					if vTip != "" {
+						pill = pill.Tooltip(vTip)
+					}
+					pill.Children(func() {
+						ui.Text(c, ver).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+							TextColor(theme.StatusDone(u)).SingleLine()
+					})
+				}
+
+				// One-click Upgrade control
+				if up != nil && up.Running {
+					ui.Row(c).Height(20).Padding(0, 6).Radius(5).Background(u.Accent.Alpha(0.12)).
+						AlignItems(ui.Center).Shrink(0).Tooltip(up.Command).Children(func() {
+						ui.Text(c, i18n.T("gotta.env.upgrading")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+							FontWeight(600).TextColor(u.Accent).SingleLine()
+					})
+				} else if plan.Supported {
+					if hasUpdate {
+						ub := ui.Row(c).Height(20).Padding(0, 7).Gap(3).Radius(5).
+							Background(u.Accent).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+							Tooltip(plan.DisplayCmd)
+						if ub.Hovered() {
+							ub = ub.Background(u.Accent.Alpha(0.86))
+						}
+						ub.OnClick(func() {
+							a.W.UpgradeAgent(sel.ID, ag)
+						}).Children(func() {
+							ui.Icon(c, icons.ArrowUp).Size(10, 10).TextColor(u.AccentText).Shrink(0)
+							ui.Text(c, i18n.T("gotta.env.upgrade")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+								FontWeight(600).TextColor(u.AccentText).SingleLine()
+						})
+					} else {
+						ub := ui.Row(c).Size(20, 20).Radius(5).Background(theme.InputBg(u)).
+							Border(1, theme.CardBorder(u)).Justify(ui.Center).AlignItems(ui.Center).
+							Cursor(ui.CursorPointer).Shrink(0).
+							Tooltip(i18n.T("gotta.env.upgrade") + ": " + plan.DisplayCmd)
+						icFg := u.TextMuted
+						if ub.Hovered() {
+							ub = ub.Background(theme.PillHover(u))
+							icFg = u.Text
+						}
+						ub.OnClick(func() {
+							a.W.UpgradeAgent(sel.ID, ag)
+						}).Children(func() {
+							ui.Icon(c, icons.ArrowUp).Size(11, 11).TextColor(icFg).Shrink(0)
+						})
+					}
+				} else {
+					ui.Box(c).Size(0, 0).Tooltip(i18n.T("gotta.env.upgrade_unsupported"))
+				}
 			} else {
+				ui.Box(c).Size(0, 0)
 				ui.Row(c).Padding(2, 6).Radius(5).Background(theme.PillHover(u)).Shrink(0).Children(func() {
 					ui.Text(c, i18n.T("gotta.agent.missing_tag")).FontSize(fonts.Scale(fonts.SizeBadge)).
 						TextColor(u.TextMuted).SingleLine()
 				})
+				ui.Box(c).Size(0, 0)
 			}
 		})
 
+		// Row 2: resolved path + skill state
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 			pathText := ag.Path
 			if pathText == "" && sel.Probed {
@@ -794,8 +931,11 @@ func (a *AgentsPane) envAgentCard(c *ui.Context, u *ui.Theme, sel envTarget, ag 
 			} else if pathText == "" {
 				pathText = i18n.T("gotta.env.click_refresh")
 			}
-			ui.Text(c, pathText).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).
+			pt := ui.Text(c, pathText).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).
 				SingleLine().Ellipsis("…").Grow(1).MinWidth(40)
+			if ag.RealPath != "" && ag.RealPath != ag.Path {
+				pt.Tooltip(ag.Path + "\n→ " + ag.RealPath)
+			}
 
 			// Show skill state consistently on all installed or skill-applicable cards
 			if ag.Preset.SkillRelPath != "" || ag.Installed {
@@ -809,8 +949,100 @@ func (a *AgentsPane) envAgentCard(c *ui.Context, u *ui.Theme, sel envTarget, ag 
 					skCol = theme.StatusBlocked(u)
 				}
 				ui.Text(c, skText).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(skCol).SingleLine().Shrink(0)
+			} else {
+				ui.Box(c).Size(0, 0)
 			}
 		})
+
+		// Row 3: inline upgrade progress / outcome strip (0x0 placeholder when idle)
+		if up != nil {
+			stripBg := u.Accent.Alpha(0.10)
+			stripFg := u.Accent
+			msg := up.LastLine
+			if msg == "" {
+				msg = up.Command
+			}
+			switch {
+			case up.Running:
+				stripBg = u.Accent.Alpha(0.10)
+				stripFg = u.Accent
+				if msg == "" {
+					msg = i18n.T("gotta.env.upgrading")
+				}
+			case up.Err != "":
+				stripBg = theme.RiskDestructiveBg(u)
+				stripFg = theme.RiskDestructiveFg(u)
+				msg = i18n.T("gotta.env.upgrade_failed")
+				if up.LastLine != "" {
+					msg += ": " + up.LastLine
+				} else {
+					msg += ": " + up.Err
+				}
+			default:
+				stripBg = theme.StatusDone(u).Alpha(0.12)
+				stripFg = theme.StatusDone(u)
+				msg = i18n.T("gotta.env.upgraded")
+				if up.Command != "" {
+					msg += " · " + up.Command
+				}
+			}
+
+			tip := strings.TrimSpace(up.Output)
+			if tip == "" {
+				tip = up.Err
+			}
+			strip := ui.Column(c).FillWidth().Padding(6, 8).Gap(4).Radius(6).Background(stripBg)
+			if tip != "" {
+				strip = strip.Tooltip(tip)
+			}
+			strip.Children(func() {
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, msg).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(stripFg).
+						SingleLine().Ellipsis("…").Grow(1).MinWidth(24)
+					if up.Err != "" && plan.Supported {
+						a.cardMiniAction(c, u, i18n.T("gotta.env.upgrade_retry"), stripFg, func() {
+							a.W.UpgradeAgent(sel.ID, ag)
+						})
+						a.cardMiniAction(c, u, i18n.T("gotta.env.upgrade_in_terminal"), stripFg, func() {
+							a.W.RunUpgradeInTerminal(sel.ID, ag)
+						})
+					} else {
+						ui.Box(c).Size(0, 0)
+						ui.Box(c).Size(0, 0)
+					}
+					if !up.Running {
+						a.cardMiniAction(c, u, i18n.T("gotta.env.upgrade_dismiss"), u.TextMuted, func() {
+							a.W.DismissAgentUpgrade(sel.ID, ag.Preset.ID)
+						})
+					} else {
+						ui.Box(c).Size(0, 0)
+					}
+				})
+				if up.Warning != "" && (up.Running || up.Err != "") {
+					ui.Text(c, up.Warning).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+						TextColor(theme.StatusBlocked(u)).SingleLine().Ellipsis("…")
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
+			})
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
+	})
+}
+
+func (a *AgentsPane) cardMiniAction(c *ui.Context, u *ui.Theme, label string, fg ui.Color, onClick func()) {
+	btn := ui.Row(c).Padding(1, 5).Radius(4).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+	if btn.Hovered() {
+		btn = btn.Background(u.Text.Alpha(0.08))
+	}
+	btn.OnClick(func() {
+		if onClick != nil {
+			onClick()
+		}
+	}).Children(func() {
+		ui.Text(c, label).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).
+			TextColor(fg).SingleLine()
 	})
 }
 

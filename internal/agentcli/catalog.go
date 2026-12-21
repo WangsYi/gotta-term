@@ -20,23 +20,37 @@ type CLIFlags struct {
 	MCPConfigFlag string   `json:"mcp_config_flag,omitempty"`
 }
 
+// InstallSpec declares package identifiers and native self-update arguments
+// used to detect how an agent CLI was installed, check the latest version, and
+// run one-click upgrades.
+type InstallSpec struct {
+	NpmPkg           string   `json:"npm_pkg,omitempty"`
+	PyPIPkg          string   `json:"pypi_pkg,omitempty"`
+	BrewFormula      string   `json:"brew_formula,omitempty"`
+	ScoopApp         string   `json:"scoop_app,omitempty"`
+	CargoCrate       string   `json:"cargo_crate,omitempty"`
+	GitHubRepo       string   `json:"github_repo,omitempty"`
+	NativeUpdateArgs []string `json:"native_update_args,omitempty"`
+}
+
 // Preset describes one supported external coding-agent CLI.
 type Preset struct {
-	ID              string   `json:"id"`
-	Name            string   `json:"name"`
-	Aliases         []string `json:"aliases,omitempty"`
-	Binaries        []string `json:"binaries"`
-	DefaultArgs     []string `json:"default_args,omitempty"`
-	YoloArgs        []string `json:"yolo_args,omitempty"`
-	PromptFlag      string   `json:"prompt_flag,omitempty"` // "" means positional prompt arg
-	SkillRelPath    string   `json:"skill_rel_path,omitempty"`
-	SupportsOSC7501 bool     `json:"supports_osc7501"`
-	Flags           CLIFlags `json:"flags,omitempty"`
-	StructuredMode  string   `json:"structured_mode,omitempty"` // registered protocol ID (e.g. "acp", "pi-rpc", "claude-stream", "codex-rpc")
-	StructuredArgs  []string `json:"structured_args,omitempty"`
-	StructuredFlags CLIFlags `json:"structured_flags,omitempty"`
-	StructuredYolo  bool     `json:"structured_yolo,omitempty"`
-	ResumeByFile    bool     `json:"resume_by_file,omitempty"`
+	ID              string      `json:"id"`
+	Name            string      `json:"name"`
+	Aliases         []string    `json:"aliases,omitempty"`
+	Binaries        []string    `json:"binaries"`
+	DefaultArgs     []string    `json:"default_args,omitempty"`
+	YoloArgs        []string    `json:"yolo_args,omitempty"`
+	PromptFlag      string      `json:"prompt_flag,omitempty"` // "" means positional prompt arg
+	SkillRelPath    string      `json:"skill_rel_path,omitempty"`
+	SupportsOSC7501 bool        `json:"supports_osc7501"`
+	Flags           CLIFlags    `json:"flags,omitempty"`
+	StructuredMode  string      `json:"structured_mode,omitempty"` // registered protocol ID (e.g. "acp", "pi-rpc", "claude-stream", "codex-rpc")
+	StructuredArgs  []string    `json:"structured_args,omitempty"`
+	StructuredFlags CLIFlags    `json:"structured_flags,omitempty"`
+	StructuredYolo  bool        `json:"structured_yolo,omitempty"`
+	ResumeByFile    bool        `json:"resume_by_file,omitempty"`
+	Install         InstallSpec `json:"install,omitempty"`
 }
 
 var (
@@ -109,6 +123,11 @@ func Catalog() []Preset {
 				MCPConfigFlag: "--mcp-config",
 			},
 			StructuredYolo: true,
+			Install: InstallSpec{
+				NpmPkg:           "@anthropic-ai/claude-code",
+				BrewFormula:      "claude-code",
+				NativeUpdateArgs: []string{"update"},
+			},
 		},
 		{
 			ID:              "codex",
@@ -125,6 +144,11 @@ func Catalog() []Preset {
 			},
 			StructuredMode: "codex-rpc",
 			StructuredArgs: []string{"app-server"},
+			Install: InstallSpec{
+				NpmPkg:      "@openai/codex",
+				BrewFormula: "codex",
+				GitHubRepo:  "openai/codex",
+			},
 		},
 		{
 			ID:              "gemini",
@@ -140,6 +164,11 @@ func Catalog() []Preset {
 			},
 			StructuredMode: "acp",
 			StructuredArgs: []string{"--experimental-acp"},
+			Install: InstallSpec{
+				NpmPkg:      "@google/gemini-cli",
+				BrewFormula: "gemini-cli",
+				GitHubRepo:  "google-gemini/gemini-cli",
+			},
 		},
 		{
 			ID:              "opencode",
@@ -154,6 +183,13 @@ func Catalog() []Preset {
 			},
 			StructuredMode: "acp",
 			StructuredArgs: []string{"acp"},
+			Install: InstallSpec{
+				NpmPkg:           "opencode-ai",
+				BrewFormula:      "opencode",
+				ScoopApp:         "opencode",
+				GitHubRepo:       "anomalyco/opencode",
+				NativeUpdateArgs: []string{"upgrade"},
+			},
 		},
 		{
 			ID:              "pi",
@@ -175,6 +211,10 @@ func Catalog() []Preset {
 				ThinkingFlag: "--thinking",
 			},
 			ResumeByFile: true,
+			Install: InstallSpec{
+				NpmPkg:           "@mariozechner/pi-coding-agent",
+				NativeUpdateArgs: []string{"update", "self"},
+			},
 		},
 		{
 			ID:              "agy",
@@ -192,6 +232,9 @@ func Catalog() []Preset {
 			},
 			StructuredMode: "acp",
 			StructuredArgs: []string{"acp"},
+			Install: InstallSpec{
+				NativeUpdateArgs: []string{"update"},
+			},
 		},
 		{
 			ID:           "aider",
@@ -204,6 +247,10 @@ func Catalog() []Preset {
 				ContinueArgs: []string{"--restore-chat-history"},
 				ModelFlag:    "--model",
 			},
+			Install: InstallSpec{
+				PyPIPkg:     "aider-chat",
+				BrewFormula: "aider",
+			},
 		},
 		{
 			ID:              "kimi",
@@ -215,6 +262,9 @@ func Catalog() []Preset {
 			SupportsOSC7501: true,
 			StructuredMode:  "acp",
 			StructuredArgs:  []string{"acp"},
+			Install: InstallSpec{
+				PyPIPkg: "kimi-cli",
+			},
 		},
 		{
 			ID:              "qwen",
@@ -226,6 +276,9 @@ func Catalog() []Preset {
 			SupportsOSC7501: true,
 			StructuredMode:  "acp",
 			StructuredArgs:  []string{"--acp"},
+			Install: InstallSpec{
+				NpmPkg: "@qwen-code/qwen-code",
+			},
 		},
 		{
 			ID:              "cursor",
@@ -240,6 +293,9 @@ func Catalog() []Preset {
 			},
 			StructuredMode: "acp",
 			StructuredArgs: []string{"acp"},
+			Install: InstallSpec{
+				NativeUpdateArgs: []string{"update"},
+			},
 		},
 		{
 			ID:              "copilot",
@@ -253,6 +309,9 @@ func Catalog() []Preset {
 			},
 			StructuredMode: "acp",
 			StructuredArgs: []string{"--acp"},
+			Install: InstallSpec{
+				NpmPkg: "@github/copilot",
+			},
 		},
 		{
 			ID:           "goose",
@@ -265,6 +324,11 @@ func Catalog() []Preset {
 			},
 			StructuredMode: "acp",
 			StructuredArgs: []string{"acp"},
+			Install: InstallSpec{
+				BrewFormula:      "goose",
+				GitHubRepo:       "block/goose",
+				NativeUpdateArgs: []string{"update"},
+			},
 		},
 		{
 			ID:              "cline",
@@ -277,6 +341,9 @@ func Catalog() []Preset {
 			},
 			StructuredMode: "acp",
 			StructuredArgs: []string{"--acp"},
+			Install: InstallSpec{
+				NpmPkg: "cline",
+			},
 		},
 		{
 			ID:           "amp",
@@ -291,6 +358,9 @@ func Catalog() []Preset {
 			},
 			StructuredMode: "acp",
 			StructuredArgs: []string{"acp"},
+			Install: InstallSpec{
+				NpmPkg: "@sourcegraph/amp",
+			},
 		},
 		{
 			ID:           "roo",
@@ -315,6 +385,9 @@ func Catalog() []Preset {
 			},
 			StructuredMode: "acp",
 			StructuredArgs: []string{"acp"},
+			Install: InstallSpec{
+				PyPIPkg: "openhands-ai",
+			},
 		},
 		{
 			ID:           "auggie",
@@ -330,6 +403,9 @@ func Catalog() []Preset {
 			},
 			StructuredMode: "acp",
 			StructuredArgs: []string{"--acp"},
+			Install: InstallSpec{
+				NpmPkg: "@augmentcode/auggie",
+			},
 		},
 		{
 			ID:           "factory-droid",
@@ -357,6 +433,10 @@ func Catalog() []Preset {
 			},
 			StructuredMode: "acp",
 			StructuredArgs: []string{"acp"},
+			Install: InstallSpec{
+				BrewFormula: "charmbracelet/tap/crush",
+				GitHubRepo:  "charmbracelet/crush",
+			},
 		},
 		{
 			ID:           "amazon-q",
@@ -382,6 +462,9 @@ func Catalog() []Preset {
 			},
 			StructuredMode: "acp",
 			StructuredArgs: []string{"--acp"},
+			Install: InstallSpec{
+				NpmPkg: "@continuedev/cli",
+			},
 		},
 		{
 			ID:           "plandex",
@@ -424,6 +507,9 @@ func Catalog() []Preset {
 			},
 			StructuredMode: "acp",
 			StructuredArgs: []string{"acp"},
+			Install: InstallSpec{
+				NpmPkg: "forgecode",
+			},
 		},
 		{
 			ID:           "vibe",
@@ -438,6 +524,9 @@ func Catalog() []Preset {
 			},
 			StructuredMode: "acp",
 			StructuredArgs: []string{"--acp"},
+			Install: InstallSpec{
+				PyPIPkg: "mistral-vibe",
+			},
 		},
 		{
 			ID:           "junie",
@@ -462,6 +551,9 @@ func Catalog() []Preset {
 			},
 			StructuredMode: "acp",
 			StructuredArgs: []string{"acp"},
+			Install: InstallSpec{
+				NpmPkg: "@kilocode/cli",
+			},
 		},
 		{
 			ID:             "zed-acp",

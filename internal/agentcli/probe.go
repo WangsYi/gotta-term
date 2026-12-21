@@ -92,15 +92,19 @@ func ProbeLocal(ctx context.Context) EnvProbeResult {
 			continue
 		}
 		wg.Add(1)
-		go func(idx int, bin string) {
+		go func(idx int, bin string, preset Preset) {
 			defer wg.Done()
 			ver := probeLocalBinaryVersion(ctx, bin)
+			method, pkg, realPath := InspectLocalInstall(preset, bin)
+			mu.Lock()
 			if ver != "" {
-				mu.Lock()
 				res.Agents[idx].Version = ver
-				mu.Unlock()
 			}
-		}(i, res.Agents[i].Path)
+			res.Agents[idx].InstallMethod = method
+			res.Agents[idx].InstallPackage = pkg
+			res.Agents[idx].RealPath = realPath
+			mu.Unlock()
+		}(i, res.Agents[i].Path, res.Agents[i].Preset)
 	}
 	wg.Wait()
 	return res
@@ -171,10 +175,16 @@ func PosixProbeScript() string {
 			sf := `"$HOME/` + p.SkillRelPath + `"`
 			skillExpr = `sk="none"; if [ -f ` + sf + ` ]; then if grep -q "` + skillVersionMarker + `" ` + sf + ` 2>/dev/null; then sk="ok"; else sk="old"; fi; fi`
 		}
-		b.WriteString(skillExpr + `; ver=""; `)
-		b.WriteString(`if [ -n "$p" ]; then if command -v timeout >/dev/null 2>&1; then ver=$(timeout 2 "$p" --version 2>/dev/null | head -n 1); else ver=$("$p" --version 2>/dev/null | head -n 1); fi; fi; `)
-		b.WriteString(`ver=$(printf '%s' "$ver" | tr '\t\r\n' '   '); `)
-		b.WriteString(fmt.Sprintf(`printf 'AGENT\t%s\t%%s\t%%s\t%%s\n' "$p" "$sk" "$ver"; `, p.ID))
+		b.WriteString(skillExpr + `; ver=""; rp=""; pk=""; `)
+		b.WriteString(`if [ -n "$p" ]; then `)
+		b.WriteString(`if command -v timeout >/dev/null 2>&1; then ver=$(timeout 2 "$p" --version 2>/dev/null | head -n 1); else ver=$("$p" --version 2>/dev/null | head -n 1); fi; `)
+		b.WriteString(`rp=$(readlink -f "$p" 2>/dev/null || realpath "$p" 2>/dev/null || printf '%s' "$p"); `)
+		b.WriteString(`pd=$(dirname "$p" 2>/dev/null || true); `)
+		b.WriteString(`if [ -n "$pd" ] && [ -f "$pd/pi-launcher.js" ]; then pk=$(sed -n 's/.*packageName[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$pd/pi-launcher.js" 2>/dev/null | head -n 1); fi; `)
+		b.WriteString(`if [ -z "$pk" ]; then case "$rp" in */node_modules/*) _nm="${rp##*/node_modules/}"; case "$_nm" in @*/*) pk=$(printf '%s' "$_nm" | cut -d/ -f1,2);; *) pk=$(printf '%s' "$_nm" | cut -d/ -f1);; esac;; esac; fi; `)
+		b.WriteString(`fi; `)
+		b.WriteString(`ver=$(printf '%s' "$ver" | tr '\t\r\n' '   '); rp=$(printf '%s' "$rp" | tr '\t\r\n' '   '); pk=$(printf '%s' "$pk" | tr '\t\r\n' '   '); `)
+		b.WriteString(fmt.Sprintf(`printf 'AGENT\t%s\t%%s\t%%s\t%%s\t%%s\t%%s\n' "$p" "$sk" "$ver" "$rp" "$pk"; `, p.ID))
 	}
 	return b.String()
 }
@@ -219,6 +229,19 @@ func ParsePosixProbeOutput(raw string) EnvProbeResult {
 				res.Agents[idx].Version = ver
 				res.Agents[idx].SkillInstalled = sk == "ok" || sk == "old"
 				res.Agents[idx].SkillCurrent = sk == "ok"
+				if binPath != "" {
+					var realPath, pkgName string
+					if len(cols) >= 6 {
+						realPath = strings.TrimSpace(cols[5])
+					}
+					if len(cols) >= 7 {
+						pkgName = strings.TrimSpace(cols[6])
+					}
+					method, pkg := DetectInstallMethod(res.Agents[idx].Preset, binPath, realPath, "", pkgName)
+					res.Agents[idx].RealPath = realPath
+					res.Agents[idx].InstallMethod = method
+					res.Agents[idx].InstallPackage = pkg
+				}
 			}
 		}
 	}
