@@ -101,6 +101,38 @@ func TestInstallerHelperInstallsExpectedVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Snapshot and restore the real HKCU uninstall registry entry and Start Menu
+	// shortcut so running the real NSIS installer against t.TempDir() never
+	// leaves subsequent interactive installs defaulting to a deleted test folder.
+	const uninstKey = `HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\com.example.gotta`
+	backupDir := t.TempDir()
+	regBackup := filepath.Join(backupDir, "uninstall-backup.reg")
+	hadReg := exec.Command("reg.exe", "export", uninstKey, regBackup, "/y").Run() == nil
+
+	var shortcutPath string
+	var shortcutBytes []byte
+	hadShortcut := false
+	if appData := os.Getenv("APPDATA"); appData != "" {
+		shortcutPath = filepath.Join(appData, "Microsoft", "Windows", "Start Menu", "Programs", "gotta.lnk")
+		if b, rerr := os.ReadFile(shortcutPath); rerr == nil {
+			shortcutBytes = b
+			hadShortcut = true
+		}
+	}
+	t.Cleanup(func() {
+		_ = exec.Command("reg.exe", "delete", uninstKey, "/f").Run()
+		if hadReg {
+			_ = exec.Command("reg.exe", "import", regBackup).Run()
+		}
+		if shortcutPath != "" {
+			if hadShortcut {
+				_ = os.WriteFile(shortcutPath, shortcutBytes, 0o644)
+			} else {
+				_ = os.Remove(shortcutPath)
+			}
+		}
+	})
+
 	dir := filepath.Join(t.TempDir(), "installed gotta")
 	exe := filepath.Join(dir, "gotta.exe")
 	work := t.TempDir()

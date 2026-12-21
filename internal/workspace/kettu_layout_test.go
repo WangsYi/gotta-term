@@ -313,14 +313,17 @@ func TestNewSessionModelThinkingWorktreeAndNoViewMutation(t *testing.T) {
 		t.Fatalf("View mutated NewSessionPane state: target=%q agent=%q", ns.TargetID, ns.AgentID)
 	}
 
-	for _, want := range []string{
-		i18n.T("gotta.newsession.model"),
-		i18n.T("gotta.newsession.thinking"),
-		i18n.T("gotta.newsession.worktree"),
-	} {
-		if !tt.HasText(want) {
-			t.Fatalf("NewSessionPane missing %q: %v", want, tt.Texts())
+	if !tt.HasText(i18n.T("gotta.newsession.worktree")) {
+		t.Fatalf("NewSessionPane missing %q: %v", i18n.T("gotta.newsession.worktree"), tt.Texts())
+	}
+	defCount := 0
+	for _, tx := range tt.Texts() {
+		if tx == i18n.T("gotta.newsession.default") {
+			defCount++
 		}
+	}
+	if defCount < 2 {
+		t.Fatalf("expected Model and Thinking default dropdowns (>=2), got %d in %v", defCount, tt.Texts())
 	}
 
 	// Toggle worktree on and verify Esc closes NewSessionPane back to prior tab.
