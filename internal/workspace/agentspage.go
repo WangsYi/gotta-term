@@ -174,11 +174,6 @@ func (w *Workspace) focusedEnvAndCwd() (targetID, cwd string) {
 		default:
 			if n.Leaf != nil && !isUtilityLeaf(n.Leaf) {
 				cwd = strings.TrimSpace(n.Leaf.CWD())
-			} else if np, ok := n.Leaf.(*NewSessionPane); ok {
-				if np.TargetID != "" {
-					targetID = np.TargetID
-				}
-				cwd = strings.TrimSpace(np.CWD())
 			}
 			if cwd == "" && n.DaemonCwd != "" {
 				cwd = strings.TrimSpace(n.DaemonCwd)
@@ -253,6 +248,10 @@ func (w *Workspace) focusedEnvAndCwd() (targetID, cwd string) {
 	return targetID, cwd
 }
 
+func isWindowsDrivePath(d string) bool {
+	return len(d) >= 2 && d[1] == ':' && (('a' <= d[0] && d[0] <= 'z') || ('A' <= d[0] && d[0] <= 'Z'))
+}
+
 func (w *Workspace) suggestedCwdForTarget(targetID string) ([]string, string) {
 	if targetID == "" {
 		targetID = "local"
@@ -281,6 +280,12 @@ func (w *Workspace) suggestedCwdForTarget(targetID string) ([]string, string) {
 	addForTarget := func(d string) {
 		if targetID == "local" {
 			add(resolveLocalAgentCwd(d))
+		} else if strings.HasPrefix(targetID, "ssh:") {
+			t := strings.TrimSpace(d)
+			if t == "" || isWindowsDrivePath(t) || strings.HasPrefix(strings.ToLower(t), "//wsl") || strings.HasPrefix(strings.ToLower(t), `\\wsl`) {
+				return
+			}
+			add(strings.ReplaceAll(t, `\`, `/`))
 		} else {
 			add(resolvePOSIXCwd(d))
 		}
@@ -313,7 +318,7 @@ func (w *Workspace) suggestedCwdForTarget(targetID string) ([]string, string) {
 		}
 	}
 	for _, d := range dm.recentDirs[targetID] {
-		add(d)
+		addForTarget(d)
 	}
 	if p, ok := dm.envProbes[targetID]; ok && p.HomeDir != "" {
 		add(p.HomeDir)

@@ -633,6 +633,18 @@ func (w *Workspace) ProbeEnvironment(targetID string) {
 				dm.agents = res.Agents
 				dm.skills = agentcli.SkillStatus("")
 			}
+			if res.HomeDir != "" {
+				for _, tb := range w.Tabs {
+					if tb == nil {
+						continue
+					}
+					for _, l := range tb.Leaves() {
+						if ns, ok := l.Leaf.(*NewSessionPane); ok && ns.TargetID == targetID && (ns.Cwd == "" || ns.Cwd == "~") {
+							ns.Cwd = res.HomeDir
+						}
+					}
+				}
+			}
 			w.dedupeProjects()
 			w.changed()
 		})

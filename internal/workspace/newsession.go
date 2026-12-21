@@ -1,7 +1,9 @@
 package workspace
 
 import (
+	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -16,6 +18,7 @@ import (
 	"gotta/internal/settings"
 	"gotta/internal/swarm"
 	"gotta/internal/theme"
+	"gotta/internal/vfs"
 )
 
 // NewSessionPane is Kettu's inline New Session Canvas — a distraction-free
@@ -38,6 +41,14 @@ type NewSessionPane struct {
 	editingDir          bool
 	editingModel        bool
 	showLabel           bool
+	browsingDir         bool
+	browseDir           string
+	browseEntries       []string
+	browseLoading       bool
+	browseErr           string
+	browseSeq           uint64
+	browseScroll        ui.ScrollState
+	browseReadDir       func(targetID, dir string) (resolvedDir string, dirs []string, err error) // optional test hook
 	launching           bool
 	wantFocus           bool
 	promptComposing     bool
@@ -148,14 +159,24 @@ func (w *Workspace) OpenNewSessionReplacingEmpty() {
 
 func (ns *NewSessionPane) applyTargetAndDir(targetID, cwd string) {
 	if targetID != "" && targetID != ns.TargetID {
-		ns.TargetID = targetID
-		ns.worktreeErr = ""
-		if cwd == "" {
-			_, ns.Cwd = ns.W.suggestedCwdForTarget(targetID)
+		nextCwd := cwd
+		if nextCwd == "" {
+			_, nextCwd = ns.W.suggestedCwdForTarget(targetID)
 		}
+		ns.TargetID = targetID
+		ns.Cwd = nextCwd
+		ns.worktreeErr = ""
+		ns.editingDir = false
+		ns.browsingDir = false
+		ns.browseDir = ""
+		ns.browseEntries = nil
+		ns.browseLoading = false
+		ns.browseErr = ""
+		ns.browseSeq++
 		if _, ok := ns.W.daemonMgrFor().envProbes[targetID]; !ok {
 			ns.W.ProbeEnvironment(targetID)
 		}
+		return
 	}
 	if cwd != "" {
 		ns.Cwd = cwd
@@ -167,6 +188,11 @@ func (ns *NewSessionPane) applyTargetAndDir(targetID, cwd string) {
 }
 
 func (ns *NewSessionPane) closeOrBack() {
+	if ns.browsingDir {
+		ns.browsingDir = false
+		ns.W.changed()
+		return
+	}
 	if ns.editingDir {
 		ns.editingDir = false
 		ns.W.changed()
@@ -212,6 +238,163 @@ func (ns *NewSessionPane) pickLocalFolder() {
 				ns.W.changed()
 			})
 		}
+	}()
+}
+
+func posixParentDir(p string) string {
+	p = strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(p), `\`, `/`), "/")
+	if p == "" || p == "/" {
+		return "/"
+	}
+	idx := strings.LastIndex(p, "/")
+	if idx <= 0 {
+		return "/"
+	}
+	return p[:idx]
+}
+
+func posixJoinDir(base, name string) string {
+	base = strings.TrimRight(strings.ReplaceAll(strings.TrimSpace(base), `\`, `/`), "/")
+	name = strings.TrimLeft(strings.ReplaceAll(strings.TrimSpace(name), `\`, `/`), "/")
+	if base == "" {
+		return "/" + name
+	}
+	return base + "/" + name
+}
+
+func sortDirNames(names []string) {
+	sort.Slice(names, func(i, j int) bool {
+		di := strings.HasPrefix(names[i], ".")
+		dj := strings.HasPrefix(names[j], ".")
+		if di != dj {
+			return !di
+		}
+		return strings.ToLower(names[i]) < strings.ToLower(names[j])
+	})
+}
+
+func (ns *NewSessionPane) openRemoteFolderBrowser(sel envTarget) {
+	ns.browsingDir = true
+	ns.editingDir = false
+	start := strings.TrimSpace(ns.Cwd)
+	if start == "" || isWindowsDrivePath(start) {
+		start = strings.TrimSpace(sel.Probe.HomeDir)
+		if start == "" {
+			start = "~"
+		}
+	}
+	ns.loadRemoteFolder(sel, start)
+}
+
+func (ns *NewSessionPane) loadRemoteFolder(sel envTarget, dir string) {
+	ns.browseSeq++
+	seq := ns.browseSeq
+	ns.browseLoading = true
+	ns.browseErr = ""
+	if dir != "" {
+		ns.browseDir = dir
+	}
+	ns.W.changed()
+
+	readFn := ns.browseReadDir
+	probeHome := strings.TrimSpace(sel.Probe.HomeDir)
+	targetID := sel.ID
+	kind := sel.Kind
+
+	go func() {
+		var (
+			resolved string
+			dirs     []string
+			err      error
+		)
+		if readFn != nil {
+			resolved, dirs, err = readFn(targetID, dir)
+		} else if kind == agentcli.EnvSSH {
+			host := strings.TrimPrefix(targetID, "ssh:")
+			fsys := ns.W.sshFSFor(host, nil, nil)
+			if fsys == nil {
+				ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+				sc, _ := ns.W.pool().Acquire(host, "", nil)
+				if derr := sc.Dial(ctx, nil); derr != nil {
+					cancel()
+					err = derr
+				} else {
+					cancel()
+					fsys = vfs.NewSSHWithBackend(host, nil, sc)
+				}
+			}
+			if err == nil && fsys != nil {
+				resolved = strings.TrimSpace(dir)
+				if resolved == "" || resolved == "~" {
+					if h, herr := fsys.Home(); herr == nil && h != "" {
+						resolved = h
+					} else if probeHome != "" {
+						resolved = probeHome
+					} else {
+						resolved = "/"
+					}
+				} else if strings.HasPrefix(resolved, "~/") {
+					if h, herr := fsys.Home(); herr == nil && h != "" {
+						resolved = posixJoinDir(h, strings.TrimPrefix(resolved, "~/"))
+					} else if probeHome != "" {
+						resolved = posixJoinDir(probeHome, strings.TrimPrefix(resolved, "~/"))
+					}
+				}
+				var ents []vfs.Entry
+				ents, err = fsys.ReadDir(resolved)
+				if err == nil {
+					for _, e := range ents {
+						if e.Dir && e.Name != "." && e.Name != ".." {
+							dirs = append(dirs, e.Name)
+						}
+					}
+					sortDirNames(dirs)
+				}
+			}
+		} else if kind == agentcli.EnvWSL {
+			distro := strings.TrimPrefix(targetID, "wsl:")
+			resolved = strings.TrimSpace(dir)
+			if resolved == "" || resolved == "~" {
+				if probeHome != "" {
+					resolved = probeHome
+				} else {
+					resolved = "/"
+				}
+			} else if strings.HasPrefix(resolved, "~/") && probeHome != "" {
+				resolved = posixJoinDir(probeHome, strings.TrimPrefix(resolved, "~/"))
+			}
+			resolved = "/" + strings.TrimLeft(strings.ReplaceAll(resolved, `\`, "/"), "/")
+			unc := "//wsl.localhost/" + distro + resolved
+			if !strings.HasSuffix(unc, "/") {
+				unc += "/"
+			}
+			var ents []vfs.Entry
+			ents, err = vfs.Posix.ReadDir(unc)
+			if err == nil {
+				for _, e := range ents {
+					if e.Dir && e.Name != "." && e.Name != ".." {
+						dirs = append(dirs, e.Name)
+					}
+				}
+				sortDirNames(dirs)
+			}
+		} else {
+			err = fmt.Errorf("unsupported environment: %s", targetID)
+		}
+
+		ns.W.post(func() {
+			if ns.browseSeq != seq || ns.TargetID != targetID {
+				return
+			}
+			ns.browseLoading = false
+			if err != nil {
+				ns.browseErr = err.Error()
+			} else {
+				ns.browseDir = resolved
+				ns.browseEntries = dirs
+			}
+			ns.W.changed()
+		})
 	}()
 }
 
@@ -728,22 +911,30 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 							_, projects := w.sidebarProjects("")
 							quickDirs, _ := w.suggestedCwdForTarget(sel.ID)
 							dirBox.PopoverMenuButton(func(m *ui.Menu) {
-								if sel.Kind == agentcli.EnvLocal {
-									if m.Item(i18n.T("gotta.newsession.pick_dir")).Chosen() {
+								if m.Item(i18n.T("gotta.newsession.pick_dir")).Chosen() {
+									if sel.Kind == agentcli.EnvLocal {
 										ns.pickLocalFolder()
+									} else {
+										ns.openRemoteFolderBrowser(sel)
 									}
-									m.Separator()
 								}
-								limit := min(len(projects), 8)
+								m.Separator()
+
+								var sameProjects, otherProjects []sidebarProject
+								for _, p := range projects {
+									if p.targetID == sel.ID {
+										sameProjects = append(sameProjects, p)
+									} else {
+										otherProjects = append(otherProjects, p)
+									}
+								}
+								limit := min(len(sameProjects), 8)
 								seenDirs := make([]struct{ targetID, dir string }, 0, limit+len(quickDirs))
-								for _, p := range projects[:limit] {
+								for _, p := range sameProjects[:limit] {
 									p := p
 									lbl := p.name
 									if sp := shortHeaderPath(p.dir); sp != "" && sp != p.name {
 										lbl += "  ·  " + sp
-									}
-									if p.envLabel != "" {
-										lbl += "  " + p.envLabel
 									}
 									seenDirs = append(seenDirs, struct{ targetID, dir string }{p.targetID, p.dir})
 									if m.Item(lbl).Checked(w.sameProject(p.targetID, p.dir, sel.ID, ns.Cwd)).Chosen() {
@@ -774,15 +965,40 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 									if m.Item(qd).Checked(strings.EqualFold(qd, ns.Cwd)).Chosen() {
 										ns.Cwd = qd
 										ns.editingDir = false
+										ns.browsingDir = false
 										ns.worktreeErr = ""
 										w.changed()
 									}
 								}
-								if limit > 0 || len(extra) > 0 {
-									m.Separator()
+								if len(otherProjects) > 0 {
+									if limit > 0 || len(extra) > 0 {
+										m.Separator()
+									}
+									m.Submenu(i18n.T("gotta.newsession.other_envs"), func(sm *ui.Menu) {
+										otherLim := min(len(otherProjects), 8)
+										for _, p := range otherProjects[:otherLim] {
+											p := p
+											lbl := p.name
+											if sp := shortHeaderPath(p.dir); sp != "" && sp != p.name {
+												lbl += "  ·  " + sp
+											}
+											if p.envLabel != "" {
+												lbl += "  " + p.envLabel
+											}
+											if sm.Item(lbl).Chosen() {
+												ns.applyTargetAndDir(p.targetID, p.dir)
+												ns.editingDir = false
+												w.changed()
+											}
+										}
+									})
 								}
+								m.Separator()
 								if m.Item(i18n.T("gotta.newsession.edit_dir")).Chosen() {
 									ns.editingDir = !ns.editingDir
+									if ns.editingDir {
+										ns.browsingDir = false
+									}
 									w.changed()
 								}
 							}).Children(func() {
@@ -793,27 +1009,40 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 							})
 						})
 
-						// 2. Local folder browse icon button
-						if sel.Kind == agentcli.EnvLocal {
-							ui.Row(c).Shrink(0).Padding(0, 6, 4, 0).Children(func() {
-								brBtn := ui.Row(c).Size(28, 28).Radius(6).
-									Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
-									Justify(ui.Center).AlignItems(ui.Center).
-									Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.env.browse_dir"))
-								brFg := u.TextMuted
+						// 2. Folder browse icon button (local OS dialog or inline remote/WSL browser)
+						ui.Row(c).Shrink(0).Padding(0, 6, 4, 0).Children(func() {
+							brActive := ns.browsingDir && sel.Kind != agentcli.EnvLocal
+							brTip := i18n.T("gotta.env.browse_dir")
+							if sel.Kind != agentcli.EnvLocal {
+								brTip = i18n.T("gotta.newsession.browse_title")
+							}
+							brBtn := ui.Row(c).Size(28, 28).Radius(6).
+								Justify(ui.Center).AlignItems(ui.Center).
+								Cursor(ui.CursorPointer).Shrink(0).Tooltip(brTip)
+							brFg := u.TextMuted
+							if brActive {
+								brBtn = brBtn.Background(theme.PillActive(u)).Border(1, theme.PillActiveBorder(u))
+								brFg = u.Accent
+							} else {
+								brBtn = brBtn.Background(theme.InputBg(u)).Border(1, theme.CardBorder(u))
 								if brBtn.Hovered() {
 									brBtn = brBtn.Background(theme.PillHover(u))
 									brFg = u.Text
 								}
-								brBtn.OnClick(func() {
+							}
+							brBtn.OnClick(func() {
+								if sel.Kind == agentcli.EnvLocal {
 									ns.pickLocalFolder()
-								}).Children(func() {
-									ui.Icon(c, icons.FolderOpen).Size(13, 13).TextColor(brFg)
-								})
+								} else if ns.browsingDir {
+									ns.browsingDir = false
+									w.changed()
+								} else {
+									ns.openRemoteFolderBrowser(sel)
+								}
+							}).Children(func() {
+								ui.Icon(c, icons.FolderOpen).Size(13, 13).TextColor(brFg)
 							})
-						} else {
-							ui.Box(c).Size(0, 0)
-						}
+						})
 
 						// 3. Permission compact dropdown (icon + value only)
 						if agentID != "" && caps.permission {
@@ -1040,6 +1269,170 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 							})
 						})
 					})
+
+					// Inline remote/WSL folder browser underneath Row 2
+					if ns.browsingDir && sel.Kind != agentcli.EnvLocal {
+						ui.Column(c).FillWidth().Padding(6, 0, 4, 0).Children(func() {
+							ui.Column(c).FillWidth().Radius(8).Background(theme.InputBg(u)).
+								Border(1, theme.CardBorder(u)).Padding(8, 10).Gap(6).Children(func() {
+								curBrowse := ns.browseDir
+								if curBrowse == "" {
+									curBrowse = ns.Cwd
+								}
+								canUp := curBrowse != "" && curBrowse != "/" && curBrowse != "~"
+								ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+									upBtn := ui.Row(c).Size(24, 24).Radius(5).
+										Justify(ui.Center).AlignItems(ui.Center).Shrink(0).
+										Tooltip(i18n.T("gotta.newsession.browse_up"))
+									upFg := u.TextMuted.Alpha(0.35)
+									if canUp {
+										upBtn = upBtn.Cursor(ui.CursorPointer)
+										upFg = u.TextMuted
+										if upBtn.Hovered() {
+											upBtn = upBtn.Background(theme.PillHover(u))
+											upFg = u.Text
+										}
+									}
+									upBtn.OnClick(func() {
+										if canUp && !ns.browseLoading {
+											ns.loadRemoteFolder(sel, posixParentDir(curBrowse))
+										}
+									}).Children(func() {
+										ui.Icon(c, icons.ArrowUp).Size(12, 12).TextColor(upFg)
+									})
+
+									ui.Text(c, curBrowse).FontSize(fonts.Scale(fonts.SizeBadge)).
+										FontWeight(500).TextColor(u.Text).Grow(1).MinWidth(0).
+										SingleLine().Ellipsis("…")
+
+									refBtn := ui.Row(c).Size(24, 24).Radius(5).
+										Justify(ui.Center).AlignItems(ui.Center).
+										Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.env.refresh"))
+									if refBtn.Hovered() {
+										refBtn = refBtn.Background(theme.PillHover(u))
+									}
+									refBtn.OnClick(func() {
+										if !ns.browseLoading {
+											ns.loadRemoteFolder(sel, curBrowse)
+										}
+									}).Children(func() {
+										ui.Icon(c, icons.Refresh).Size(12, 12).TextColor(u.TextMuted)
+									})
+
+									useBtn := ui.Row(c).Height(24).Padding(0, 10).Radius(5).
+										Background(u.Accent).Justify(ui.Center).AlignItems(ui.Center).
+										Cursor(ui.CursorPointer).Shrink(0)
+									if useBtn.Hovered() {
+										useBtn = useBtn.Background(u.Accent.Alpha(0.88))
+									}
+									useBtn.OnClick(func() {
+										if curBrowse != "" {
+											ns.Cwd = curBrowse
+											ns.browsingDir = false
+											ns.worktreeErr = ""
+											w.AddProject(sel.ID, ns.Cwd)
+											w.changed()
+										}
+									}).Children(func() {
+										ui.Text(c, i18n.T("gotta.newsession.browse_select")).
+											FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+											TextColor(u.AccentText).SingleLine()
+									})
+
+									clsBtn := ui.Row(c).Size(24, 24).Radius(5).
+										Justify(ui.Center).AlignItems(ui.Center).
+										Cursor(ui.CursorPointer).Shrink(0)
+									if clsBtn.Hovered() {
+										clsBtn = clsBtn.Background(theme.PillHover(u))
+									}
+									clsBtn.OnClick(func() {
+										ns.browsingDir = false
+										w.changed()
+									}).Children(func() {
+										ui.Icon(c, icons.Close).Size(12, 12).TextColor(u.TextMuted)
+									})
+								})
+
+								ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
+
+								ui.Scroll(c).TrackScroll(&ns.browseScroll).FillWidth().Height(180).Children(func() {
+									ui.Column(c).FillWidth().Gap(2).Children(func() {
+										if ns.browseLoading {
+											ui.Row(c).FillWidth().Height(48).Gap(8).
+												Justify(ui.Center).AlignItems(ui.Center).Children(func() {
+												ui.Spinner(c).Size(13, 13).TextColor(u.Accent)
+												ui.Text(c, i18n.T("gotta.newsession.browse_loading")).
+													FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
+											})
+										} else if ns.browseErr != "" {
+											ui.Row(c).FillWidth().Padding(8, 6).Gap(8).AlignItems(ui.Center).Children(func() {
+												ui.Text(c, ns.browseErr).FontSize(fonts.Scale(fonts.SizeBadge)).
+													TextColor(theme.StatusError(u)).Grow(1).MinWidth(0).Wrap()
+												rtBtn := ui.Row(c).Height(24).Padding(0, 10).Radius(5).
+													Background(theme.PillHover(u)).Justify(ui.Center).
+													AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+												rtBtn.OnClick(func() {
+													ns.loadRemoteFolder(sel, curBrowse)
+												}).Children(func() {
+													ui.Text(c, i18n.T("gotta.newsession.browse_retry")).
+														FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).
+														TextColor(u.Text).SingleLine()
+												})
+											})
+										} else if len(ns.browseEntries) == 0 {
+											ui.Row(c).FillWidth().Height(44).
+												Justify(ui.Center).AlignItems(ui.Center).Children(func() {
+												ui.Text(c, i18n.T("gotta.newsession.browse_empty")).
+													FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
+											})
+										} else {
+											for _, name := range ns.browseEntries {
+												name := name
+												full := posixJoinDir(curBrowse, name)
+												row := ui.Row(c).FillWidth().Height(26).Padding(0, 6).Gap(6).
+													Radius(5).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+												hov := row.Hovered()
+												if hov {
+													row = row.Background(theme.PillHover(u))
+												}
+												row.OnClick(func() {
+													ns.loadRemoteFolder(sel, full)
+												}).Children(func() {
+													ui.Icon(c, icons.FolderOpen).Size(12, 12).
+														TextColor(u.Accent.Alpha(0.85)).Shrink(0)
+													ui.Text(c, name).FontSize(fonts.Scale(fonts.SizeBadge)).
+														FontWeight(500).TextColor(u.Text).
+														Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+													chkBtn := ui.Row(c).Size(20, 20).Radius(4).
+														Justify(ui.Center).AlignItems(ui.Center).
+														Cursor(ui.CursorPointer).Shrink(0).
+														Tooltip(i18n.T("gotta.newsession.browse_select"))
+													if chkBtn.Hovered() {
+														chkBtn = chkBtn.Background(theme.PillActive(u))
+													}
+													chkBtn.OnClick(func() {
+														ns.Cwd = full
+														ns.browsingDir = false
+														ns.worktreeErr = ""
+														w.AddProject(sel.ID, ns.Cwd)
+														w.changed()
+													}).Children(func() {
+														icCol := u.TextMuted.Alpha(0.6)
+														if hov {
+															icCol = u.Accent
+														}
+														ui.Icon(c, icons.Check).Size(11, 11).TextColor(icCol)
+													})
+												})
+											}
+										}
+									})
+								})
+							})
+						})
+					} else {
+						ui.Box(c).Size(0, 0)
+					}
 
 					// Inline editors underneath Row 2
 					if ns.editingDir {

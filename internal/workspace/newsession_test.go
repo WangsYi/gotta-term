@@ -1,7 +1,9 @@
 package workspace
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -236,5 +238,111 @@ func TestNewSessionStructuredDropdownSelection(t *testing.T) {
 	}
 	if tt.HasText(i18n.T("gotta.proto.mode_cli")) || tt.HasText(i18n.T("gotta.newsession.ask_mode")) || tt.HasText(i18n.T("gotta.newsession.yolo_mode")) {
 		t.Fatalf("Plain Shell must hide Mode and Permission fields, got texts: %v", tt.Texts())
+	}
+}
+
+func TestNewSessionRemoteTargetCwdAndFolderBrowser(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	defer w.CloseSources()
+
+	localDir := t.TempDir()
+	w.AddProject("local", localDir)
+
+	dm := w.daemonMgrFor()
+	dm.envProbes["local"] = agentcli.EnvProbeResult{
+		TargetID: "local",
+		Kind:     agentcli.EnvLocal,
+		HomeDir:  `C:\Users\dev`,
+	}
+	dm.envProbes["ssh:dgx-head"] = agentcli.EnvProbeResult{
+		TargetID: "ssh:dgx-head",
+		Kind:     agentcli.EnvSSH,
+		HomeDir:  "/home/wangs",
+	}
+	dm.snaps["dgx-head"] = daemonHostSnap{
+		Connected: true,
+	}
+	dm.hosts = append(dm.hosts, "dgx-head")
+
+	// Ensure switching to SSH never leaks a Windows drive path even if one sits in recentDirs.
+	dm.recentDirs["ssh:dgx-head"] = []string{localDir}
+
+	w.OpenNewSession("local", localDir)
+	ns, ok := w.ActiveTab().Focused.Leaf.(*NewSessionPane)
+	if !ok {
+		t.Fatalf("expected *NewSessionPane, got %T", w.ActiveTab().Focused.Leaf)
+	}
+
+	// Verify suggestedCwdForTarget strips Windows/WSL paths for SSH targets.
+	quick, def := w.suggestedCwdForTarget("ssh:dgx-head")
+	for _, q := range quick {
+		if isWindowsDrivePath(q) || strings.HasPrefix(strings.ToLower(q), "//wsl") {
+			t.Fatalf("suggestedCwdForTarget(ssh:dgx-head) leaked non-SSH path %q in %v", q, quick)
+		}
+	}
+	if def != "/home/wangs" {
+		t.Fatalf("default cwd for ssh:dgx-head = %q, want /home/wangs (quick=%v)", def, quick)
+	}
+
+	// Switch from local to remote SSH target via applyTargetAndDir.
+	ns.applyTargetAndDir("ssh:dgx-head", "")
+	if ns.Cwd != "/home/wangs" {
+		t.Fatalf("after switching to ssh:dgx-head, ns.Cwd = %q, want /home/wangs", ns.Cwd)
+	}
+
+	// Stub remote directory listing and test inline browser navigation + selection.
+	ns.browseReadDir = func(targetID, dir string) (string, []string, error) {
+		switch dir {
+		case "/home/wangs", "~", "":
+			return "/home/wangs", []string{"llm", "work"}, nil
+		case "/home/wangs/work":
+			return "/home/wangs/work", []string{"gotta"}, nil
+		default:
+			return dir, nil, nil
+		}
+	}
+
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 860)
+	tt.Frame()
+
+	sel, _ := ns.resolveEffectiveTargetAndAgent(w.ListEnvTargets())
+	if sel.ID != "ssh:dgx-head" {
+		// Still proceed with synthetic SSH target so unit test stays hermetic even without ~/.ssh/config entry.
+		sel = envTarget{ID: "ssh:dgx-head", Kind: agentcli.EnvSSH, Name: "dgx-head", Probed: true, Probe: dm.envProbes["ssh:dgx-head"]}
+	}
+	ns.openRemoteFolderBrowser(sel)
+	waitFor(t, tt, func() bool {
+		w.drainWork()
+		return !ns.browseLoading && tt.HasText("llm") && tt.HasText("work")
+	}, "remote folder browser did not load llm and work")
+
+	// Navigate into "work".
+	if err := tt.Click("work"); err != nil {
+		t.Fatalf("click remote folder 'work': %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		w.drainWork()
+		tt.Frame()
+		if ns.browseDir == "/home/wangs/work" && !ns.browseLoading && tt.HasText("gotta") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if ns.browseDir != "/home/wangs/work" || !tt.HasText("gotta") {
+		t.Fatalf("expected browseDir=/home/wangs/work with 'gotta', got dir=%q texts=%v", ns.browseDir, tt.Texts())
+	}
+
+	// Confirm "Use this folder".
+	if err := tt.Click(i18n.T("gotta.newsession.browse_select")); err != nil {
+		t.Fatalf("click browse_select: %v", err)
+	}
+	tt.Frame()
+	if ns.Cwd != "/home/wangs/work" {
+		t.Fatalf("ns.Cwd = %q, want /home/wangs/work", ns.Cwd)
+	}
+	if ns.browsingDir {
+		t.Fatal("expected ns.browsingDir = false after selecting folder")
 	}
 }
