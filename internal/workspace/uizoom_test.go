@@ -123,9 +123,9 @@ func TestMenuButtonAlignsWithCaptionButtonsAcrossZoomAndScale(t *testing.T) {
 			tt.Frame()
 			tt.Frame()
 
-			r, ok := tt.Find(i18n.T("gotta.menu.main_menu"))
+			r, ok := tt.Find(i18n.T("gotta.inspector.toggle"))
 			if !ok {
-				t.Fatalf("menu button not found: texts=%v", tt.Texts())
+				t.Fatalf("inspector toggle button not found: texts=%v", tt.Texts())
 			}
 			wantCenterY := capH / 2
 			gotCenterY := r.Y + r.H/2
@@ -138,11 +138,11 @@ func TestMenuButtonAlignsWithCaptionButtonsAcrossZoomAndScale(t *testing.T) {
 			if math.Abs(float64(gotRight-wantRight)) > 1.5 {
 				t.Errorf("right edge = %.2f (rect=%+v), want %.2f (caption starts at %.2f)", gotRight, r, wantRight, winW-captionRight)
 			}
-			// Verify the button itself still opens the menu at its zoomed coordinates.
+			// Verify the button itself still toggles the drawer at its zoomed coordinates.
 			tt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
 			tt.Frame()
-			if !tt.HasText(i18n.T("workspace.binding.create_new_tab")) {
-				t.Fatalf("clicking menu button at (%.1f, %.1f) did not open app menu: texts=%v", r.X+r.W/2, r.Y+r.H/2, tt.Texts())
+			if !w.rightOpen {
+				t.Fatalf("clicking inspector toggle at (%.1f, %.1f) did not open drawer", r.X+r.W/2, r.Y+r.H/2)
 			}
 		})
 	}

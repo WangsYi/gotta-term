@@ -53,11 +53,23 @@ func TestPaneHeaderRendersLabelAndOmitsSettings(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1200, 760)
 	tt.Frame()
 
-	if !tt.HasText("rex-worker") {
-		t.Fatalf("pane header missing Rex DaemonLabel: %v", tt.Texts())
+	// Panes have no permanent title bar; hover controls expand only over the top-center grip cue.
+	if tt.HasText(i18n.T("terminal.menu.close_pane")) {
+		t.Fatalf("pane should not show permanent header actions when idle: %v", tt.Texts())
 	}
-	if !tt.HasText("@prod") {
-		t.Fatalf("pane header missing host badge @prod: %v", tt.Texts())
+
+	// Hover the pane, then move onto its top-center grip cue to expand actions.
+	r := tb.bounds[n]
+	tt.Move(r.X+r.W/2, r.Y+r.H/2)
+	tt.Frame()
+	grip, ok := tt.Find(i18n.T("gotta.pane.drag"))
+	if !ok {
+		t.Fatalf("hovering pane should expose top-center drag cue: %v", tt.Texts())
+	}
+	tt.Move(grip.X+grip.W/2, grip.Y+grip.H/2)
+	tt.Frame()
+	if !tt.HasText(i18n.T("terminal.menu.close_pane")) {
+		t.Fatalf("hovering drag cue should expand pane actions: %v", tt.Texts())
 	}
 
 	// Settings opens as a floating modal overlay without replacing or adding tabs.

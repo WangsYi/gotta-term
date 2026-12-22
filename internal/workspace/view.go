@@ -525,8 +525,10 @@ func (w *Workspace) leafView(c *ui.Context, th *theme.Theme, t *Tab, n *PaneNode
 		}
 	}
 	outer := ui.Box(c).Fill().Padding(pad, pad, pad, pad).Bind(&n.hnd)
+	paneHov := outer.Hovered()
+	dragging := w.paneDrag != nil && w.paneDrag.src == n
 	outer.Children(func() {
-		box := ui.Column(c).Fill().Radius(rad).Background(theme.PaneCardBg(u)).Border(bdW, cardBorder).Clip()
+		box := ui.Box(c).Fill().Radius(rad).Background(theme.PaneCardBg(u)).Border(bdW, cardBorder).Clip()
 		if !n.entered {
 			box.Jump("in", 0.35)
 			n.entered = true
@@ -534,13 +536,13 @@ func (w *Workspace) leafView(c *ui.Context, th *theme.Theme, t *Tab, n *PaneNode
 		box = box.Opacity(box.AnimateTo("in", 1, easeIn))
 		hideHdr := t.LeafCount() == 1 && isUtilityLeaf(p)
 		box = box.Children(func() {
-			if !hideHdr {
-				w.paneHeader(c, th, t, n, solo)
-			}
-			ui.Box(c).Grow(1).Shrink(1).MinHeight(0).Fill().Clip().Children(func() {
+			ui.Box(c).Fill().Clip().Children(func() {
 				p.View(c)
-				w.dropZones(c, n)
 			})
+			w.dropZones(c, n)
+			if !hideHdr {
+				w.paneTools(c, t, n, paneHov, dragging, n.menuOpen)
+			}
 		})
 		box.HandleInput(func(ev ui.InputEvent) bool {
 			if ev.Kind == ui.InputPointerDown {
@@ -719,9 +721,7 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 			ui.Box(c).Width(4).Shrink(0)
 
 			w.rightDrawerToggleButton(c, u)
-			ui.Box(c).Width(2).Shrink(0)
 			w.updateBadge(c, th)
-			w.menuButton(c, th)
 			capRight := c.TitleBar().Right
 			if capRight > 0 {
 				pad := capRight + 6
@@ -1349,26 +1349,6 @@ func (w *Workspace) newTabButtons(c *ui.Context, th *theme.Theme) {
 	})
 }
 
-// menuButton is the hamburger at the tab bar's right, left of the native
-// window buttons: every feature the keymap exposes has a visible entry
-// here, as Warp's app menu does.
-func (w *Workspace) menuButton(c *ui.Context, th *theme.Theme) {
-	t := c.Theme()
-	capH := captionBarHeight(c)
-	btnH := min(float32(28), capH)
-	el := ui.Row(c).Height(capH).AlignSelf(ui.Start).Shrink(0).Padding(0, 4).AlignItems(ui.Center)
-	hov := el.Hovered()
-	el.Children(func() {
-		btn := ui.Row(c).Size(28, btnH).Radius(6).Justify(ui.Center).AlignItems(ui.Center)
-		if hov || btn.Hovered() {
-			btn = btn.Background(theme.PillHover(t))
-		}
-		btn.Children(func() {
-			ui.Icon(c, icons.Menu).Size(15, 15).TextColor(t.TextMuted)
-		})
-	}).Label(i18n.T("gotta.menu.main_menu")).Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.menu.main_menu")).PopoverMenuButton(w.appMenu)
-}
-
 // newSessionMenu lists the shells a new tab can start, SSH hosts from
 // ~/.ssh/config, plus reopening the last closed session. The connection +
 // and the app menu share it.
@@ -1416,79 +1396,6 @@ func (w *Workspace) newSessionMenu(m *ui.Menu) {
 	m.Separator()
 	if m.Item(i18n.T("workspace.new_session.reopen_closed_session")).Disabled(len(w.closed) == 0).Chosen() {
 		w.ReopenClosedSession()
-	}
-}
-
-// menuItem adds a keymap action to the menu under its binding's label,
-// with the live shortcut shown.
-func (w *Workspace) menuItem(m *ui.Menu, action string) {
-	lbl := action
-	for _, b := range keymap.Defaults {
-		if b.Action == action {
-			lbl = b.Label()
-			break
-		}
-	}
-	it := m.Item(lbl)
-	if ch := w.EffectiveChord(action); ch != "" {
-		if mods, key, err := keymap.Chord(ch); err == nil {
-			it.Shortcut(mods, key)
-		}
-	}
-	if it.Chosen() {
-		w.Run(action)
-	}
-}
-
-// appMenu is the main menu: session creation, the palette and finders,
-// view toggles, pane layout, settings and window control.
-func (w *Workspace) appMenu(m *ui.Menu) {
-	t := w.ActiveTab()
-	w.menuItem(m, "tab:new")
-	w.menuItem(m, "window:new")
-	m.Submenu(i18n.T("gotta.menu.new_session"), w.newSessionMenu)
-	m.Separator()
-	w.menuItem(m, "command-palette")
-	w.menuItem(m, "file:open-palette")
-	w.menuItem(m, "explorer:toggle")
-	m.Separator()
-	m.Submenu(i18n.T("gotta.menu.split_pane"), func(m *ui.Menu) {
-		w.menuItem(m, "pane:split-right")
-		w.menuItem(m, "pane:split-down")
-		w.menuItem(m, "pane:split-left")
-		w.menuItem(m, "pane:split-up")
-	})
-	if m.Item(i18n.T("settings.keybinding.toggle_maximize_active_pane")).Checked(t != nil && t.Maxed).Chosen() {
-		w.ToggleMaximize()
-	}
-	if m.Item(i18n.T("menu.synchronize_inputs")).Checked(w.syncInputs).Chosen() {
-		w.syncInputs = !w.syncInputs
-		w.changed()
-	}
-	m.Separator()
-	if m.Item(i18n.T("menu.settings")).Chosen() {
-		w.OpenSettingsPage(settingPages[0])
-	}
-	snap := updater.Default().Snapshot()
-	updLabel := i18n.T("gotta.update.check")
-	if snap.Status == updater.StatusReady && snap.Release != nil {
-		updLabel = i18n.T("gotta.update.ready_menu", snap.Release.Version)
-	} else if snap.Status == updater.StatusAvailable && snap.Release != nil {
-		updLabel = i18n.T("gotta.update.available_menu", snap.Release.Version)
-	}
-	if m.Item(updLabel).Chosen() {
-		if w.updateBadgeShown(snap) {
-			w.OpenUpdateDialog()
-		} else {
-			w.CheckForUpdates()
-		}
-	}
-	m.Separator()
-	if m.Item(i18n.T("workspace.binding.close_window")).Chosen() {
-		w.RequestCloseWindow()
-	}
-	if w.OnQuitCompletely != nil && m.Item(i18n.T("gotta.tray.quit_completely")).Chosen() {
-		w.OnQuitCompletely()
 	}
 }
 

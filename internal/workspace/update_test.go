@@ -4,7 +4,6 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -96,14 +95,14 @@ func TestUpdateBadgeAndModalFlow(t *testing.T) {
 		t.Fatalf("tab bar badge missing: %v", tt.Texts())
 	}
 
-	// Badge must keep menuButton aligned cleanly left of window caption controls.
-	menuRect, ok := tt.Find(i18n.T("gotta.menu.main_menu"))
+	// Badge must stay aligned cleanly left of window caption controls.
+	badgeRect, ok := tt.Find("↑ v0.2.0")
 	if !ok {
-		t.Fatalf("menu button missing: %v", tt.Texts())
+		t.Fatalf("update badge missing: %v", tt.Texts())
 	}
 	wantRight := float32(960) - captionRight - 6
-	if math.Abs(float64(menuRect.X+menuRect.W-wantRight)) > 1.5 {
-		t.Fatalf("menu right edge shifted with badge = %.2f, want %.2f", menuRect.X+menuRect.W, wantRight)
+	if badgeRect.X+badgeRect.W > wantRight+1.5 {
+		t.Fatalf("update badge crossed caption boundary: right=%.2f > %.2f", badgeRect.X+badgeRect.W, wantRight)
 	}
 
 	if err := tt.Click("↑ v0.2.0"); err != nil {
@@ -146,20 +145,10 @@ func TestAppMenuAndAboutHaveUpdateCheck(t *testing.T) {
 	t.Cleanup(func() { updater.SetDefault(prev) })
 
 	w := realWS(t)
-	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
-	tt.Frame()
-	if err := tt.Click(i18n.T("gotta.menu.main_menu")); err != nil {
-		t.Fatal(err)
-	}
-	tt.Frame()
-	if !tt.HasText(i18n.T("gotta.update.check")) {
-		t.Fatalf("app menu missing update check: %v", tt.Texts())
-	}
-
 	s := NewSettingsPane(w, "About")
 	ts := ui.NewTester(func(c *ui.Context) { s.View(c) }, 900, 700)
 	ts.Frame()
-	if !ts.HasText("Version "+config.CurrentVersion()) || !ts.HasText(i18n.T("gotta.update.auto_check")) || !ts.HasText(i18n.T("gotta.update.check")) {
+	if !ts.HasText("v"+config.CurrentVersion()) || !ts.HasText(i18n.T("gotta.update.auto_check")) || !ts.HasText(i18n.T("gotta.update.check")) {
 		t.Fatalf("About page missing version/update controls: %v", ts.Texts())
 	}
 }

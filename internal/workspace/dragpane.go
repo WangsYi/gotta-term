@@ -184,7 +184,7 @@ func (w *Workspace) watchRelease(delay time.Duration, commit func()) {
 // box or border; hovering the cue (or dragging / keeping its menu open)
 // expands it symmetrically into split-right, split-down, the center drag
 // grip, the ⋯ menu and × close.
-func (w *Workspace) paneTools(c *ui.Context, t *Tab, n *PaneNode, dragging, menuOpen bool) {
+func (w *Workspace) paneTools(c *ui.Context, t *Tab, n *PaneNode, paneHov, dragging, menuOpen bool) {
 	th := c.Theme()
 	ui.Row(c).Key("pane-tools").Absolute().Top(0).Left(0).Right(0).Justify(ui.Center).PassThrough().Children(func() {
 		chip := ui.Row(c).Key("pane-chip").AlignItems(ui.Center)
@@ -249,7 +249,11 @@ func (w *Workspace) paneTools(c *ui.Context, t *Tab, n *PaneNode, dragging, menu
 				}
 			} else {
 				el = el.Padding(0, 2)
-				gripCol = th.TextMuted.Alpha(0.75)
+				if paneHov {
+					gripCol = th.TextMuted.Alpha(0.75)
+				} else {
+					gripCol = th.TextMuted.Alpha(0)
+				}
 			}
 			el.Children(func() {
 				ui.Icon(c, icons.GripHorizontal).Size(14, 14).TextColor(gripCol)

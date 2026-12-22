@@ -14,15 +14,9 @@ import (
 
 func openSSHMenu(t *testing.T, tt *ui.Tester) {
 	t.Helper()
-	if err := tt.Click(i18n.T("gotta.menu.main_menu")); err != nil {
+	if err := tt.RightClick(i18n.T("gotta.newsession.title")); err != nil {
 		t.Fatal(err)
 	}
-	tt.Frame()
-	r, ok := tt.Find(i18n.T("gotta.menu.new_session"))
-	if !ok {
-		t.Fatalf("new session submenu missing: %v", tt.Texts())
-	}
-	tt.Move(r.X+r.W/2, r.Y+r.H/2)
 	tt.Frame()
 }
 
