@@ -353,8 +353,7 @@ func TestComposerCapabilityGatingPerAgent(t *testing.T) {
 	if err := tt.Click(i18n.T("gotta.composer.fast_mode")); err != nil {
 		t.Fatalf("click Codex fast toggle failed: %v", err)
 	}
-	tt.Frame()
-	if !cxPane.Sess.Snapshot().FastMode {
-		t.Fatalf("expected Codex FastMode=true after toggle")
-	}
+	waitFor(t, tt, func() bool {
+		return cxPane.Sess.Snapshot().FastMode
+	}, "Codex FastMode=true after toggle")
 }

@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -16,18 +17,19 @@ import (
 func TestKettuNewSessionInPlaceMorphAndProjectRegistration(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
+	projDir := t.TempDir()
 	dm := w.daemonMgrFor()
-	dm.envProbes["wsl:archlinux"] = agentcli.EnvProbeResult{
-		TargetID: "wsl:archlinux",
-		Kind:     agentcli.EnvWSL,
-		HomeDir:  "/home/wangs",
-		OS:       "Linux",
-		Arch:     "x86_64",
+	dm.envProbes["local"] = agentcli.EnvProbeResult{
+		TargetID: "local",
+		Kind:     agentcli.EnvLocal,
+		HomeDir:  projDir,
+		OS:       "windows",
+		Arch:     "amd64",
 		Agents: []agentcli.DetectedAgent{
 			{
 				Preset:    agentcli.Catalog()[4], // pi
 				Installed: true,
-				Path:      "/home/wangs/.pi/agent/bin/pi",
+				Path:      filepath.Join(projDir, "pi.exe"),
 				Version:   "1.10.0",
 			},
 		},
@@ -41,7 +43,7 @@ func TestKettuNewSessionInPlaceMorphAndProjectRegistration(t *testing.T) {
 	if !ok {
 		t.Fatalf("focused leaf = %T, want *NewSessionPane", w.Tabs[0].Focused.Leaf)
 	}
-	ns.applyTargetAndDir("wsl:archlinux", "/home/wangs/proj")
+	ns.applyTargetAndDir("local", projDir)
 	ns.AgentID = "" // plain shell launch replaces leaf cleanly in tests
 	ns.Placement = "replace"
 
@@ -49,8 +51,8 @@ func TestKettuNewSessionInPlaceMorphAndProjectRegistration(t *testing.T) {
 	tt.Frame()
 	for _, want := range []string{
 		i18n.T("gotta.newsession.title"),
-		"archlinux",
-		"…/wangs/proj",
+		i18n.T("gotta.env.local_name"),
+		shortHeaderPath(projDir),
 		i18n.T("gotta.newsession.start"),
 	} {
 		if !tt.HasText(want) {
@@ -59,9 +61,9 @@ func TestKettuNewSessionInPlaceMorphAndProjectRegistration(t *testing.T) {
 	}
 
 	w.LaunchAgent(LaunchAgentRequest{
-		TargetID:    "wsl:archlinux",
+		TargetID:    "local",
 		AgentID:     "",
-		Cwd:         "/home/wangs/proj",
+		Cwd:         projDir,
 		Placement:   "replace",
 		ReplaceTab:  w.Tabs[0],
 		ReplaceNode: w.Tabs[0].Focused,
@@ -76,7 +78,7 @@ func TestKettuNewSessionInPlaceMorphAndProjectRegistration(t *testing.T) {
 	_, projects := w.sidebarProjects("")
 	foundProj := false
 	for _, p := range projects {
-		if p.targetID == "wsl:archlinux" && p.dir == "/home/wangs/proj" {
+		if p.targetID == "local" && strings.EqualFold(filepath.Clean(p.dir), filepath.Clean(projDir)) {
 			foundProj = true
 			break
 		}

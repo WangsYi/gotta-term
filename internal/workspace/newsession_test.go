@@ -507,6 +507,7 @@ func TestNewSessionUnifiedDirPickerFlow(t *testing.T) {
 	defer w.CloseSources()
 
 	dm := w.daemonMgrFor()
+	dm.hosts = append(dm.hosts, "dgx-head")
 	dm.envProbes["ssh:dgx-head"] = agentcli.EnvProbeResult{
 		TargetID: "ssh:dgx-head",
 		Kind:     agentcli.EnvSSH,
@@ -555,6 +556,7 @@ func TestNewSessionUnifiedDirPickerFlow(t *testing.T) {
 		w.drainWork()
 		return !ns.browseLoading && tt.HasText("deep")
 	}, "unified picker did not load deep")
+	tt.Advance(350 * time.Millisecond)
 
 	// Breadcrumb jump: click "workspace" directly from /home/wangs/workspace/sub.
 	if err := tt.Click("workspace"); err != nil {

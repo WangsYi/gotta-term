@@ -82,8 +82,14 @@ func TestAnAgentOnAScreenJoinsTheListWithoutAReport(t *testing.T) {
 	}
 	tt := frameOutline(w)
 	tt.Frame()
-	if got := countText(tt.Texts(), "pi"); got < 2 {
-		t.Fatalf("the tree row and the list should each say the agent once, found %d: %v",
+	// The project tree row shows the tab title ("ps") with the agent icon,
+	// while the Agents list at the bottom names the agent ("pi") and state.
+	if got := countText(tt.Texts(), "pi"); got < 1 {
+		t.Fatalf("the agents list should name the agent 'pi', found %d: %v",
+			got, tt.Texts())
+	}
+	if got := countText(tt.Texts(), "ps"); got < 2 {
+		t.Fatalf("both the tree row and the agents list should show tab 'ps', found %d: %v",
 			got, tt.Texts())
 	}
 }

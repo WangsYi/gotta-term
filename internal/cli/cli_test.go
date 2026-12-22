@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"gotta/internal/config"
 	"gotta/internal/daemon"
 )
 
@@ -34,7 +35,7 @@ func TestIsCLICommand(t *testing.T) {
 
 func TestCLIWorkflowAgainstDaemon(t *testing.T) {
 	dir := t.TempDir()
-	srv, err := daemon.NewServer(daemon.Options{StateDir: dir, Host: "local", Version: "test-v1"})
+	srv, err := daemon.NewServer(daemon.Options{StateDir: dir, Host: "local", Version: config.CurrentVersion()})
 	if err != nil {
 		t.Fatal(err)
 	}
