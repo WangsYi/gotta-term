@@ -162,14 +162,10 @@ func PosixProbeScript() string {
 	b.WriteString(PosixPathSetupScript())
 	b.WriteString(`printf 'META\t%s\t%s\t%s\n' "$HOME" "$(uname -s 2>/dev/null)" "$(uname -m 2>/dev/null)"; `)
 	for _, p := range Catalog() {
-		bin := ""
-		if len(p.Binaries) > 0 {
-			bin = p.Binaries[0]
-		}
-		if bin == "" {
+		if len(p.Binaries) == 0 || p.Binaries[0] == "" {
 			continue
 		}
-		b.WriteString("p=$(command -v " + bin + " 2>/dev/null || true); ")
+		b.WriteString(`p=""; for _b in ` + strings.Join(p.Binaries, " ") + `; do p=$(command -v "$_b" 2>/dev/null || true); [ -n "$p" ] && break; done; `)
 		skillExpr := `sk="none"`
 		if p.SkillRelPath != "" {
 			sf := `"$HOME/` + p.SkillRelPath + `"`
@@ -180,7 +176,7 @@ func PosixProbeScript() string {
 		b.WriteString(`if command -v timeout >/dev/null 2>&1; then ver=$(timeout 2 "$p" --version 2>/dev/null | head -n 1); else ver=$("$p" --version 2>/dev/null | head -n 1); fi; `)
 		b.WriteString(`rp=$(readlink -f "$p" 2>/dev/null || realpath "$p" 2>/dev/null || printf '%s' "$p"); `)
 		b.WriteString(`pd=$(dirname "$p" 2>/dev/null || true); `)
-		b.WriteString(`if [ -n "$pd" ] && [ -f "$pd/pi-launcher.js" ]; then pk=$(sed -n 's/.*packageName[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$pd/pi-launcher.js" 2>/dev/null | head -n 1); fi; `)
+		b.WriteString(`if [ -n "$pd" ] && [ -f "$pd/pi-launcher.js" ]; then pk=$(sed -n "s/.*packageName[[:space:]]*=[[:space:]]*[\"']\([^\"']*\)[\"'].*/\1/p" "$pd/pi-launcher.js" 2>/dev/null | head -n 1); fi; `)
 		b.WriteString(`if [ -z "$pk" ]; then case "$rp" in */node_modules/*) _nm="${rp##*/node_modules/}"; case "$_nm" in @*/*) pk=$(printf '%s' "$_nm" | cut -d/ -f1,2);; *) pk=$(printf '%s' "$_nm" | cut -d/ -f1);; esac;; esac; fi; `)
 		b.WriteString(`fi; `)
 		b.WriteString(`ver=$(printf '%s' "$ver" | tr '\t\r\n' '   '); rp=$(printf '%s' "$rp" | tr '\t\r\n' '   '); pk=$(printf '%s' "$pk" | tr '\t\r\n' '   '); `)

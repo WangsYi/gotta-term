@@ -184,7 +184,7 @@ func Catalog() []Preset {
 			StructuredMode: "acp",
 			StructuredArgs: []string{"acp"},
 			Install: InstallSpec{
-				NpmPkg:           "opencode-ai",
+				NpmPkg:           "@opencode/cli",
 				BrewFormula:      "opencode",
 				ScoopApp:         "opencode",
 				GitHubRepo:       "anomalyco/opencode",
@@ -212,7 +212,7 @@ func Catalog() []Preset {
 			},
 			ResumeByFile: true,
 			Install: InstallSpec{
-				NpmPkg:           "@mariozechner/pi-coding-agent",
+				NpmPkg:           "@earendil-works/pi-coding-agent",
 				NativeUpdateArgs: []string{"update", "self"},
 			},
 		},
@@ -263,7 +263,9 @@ func Catalog() []Preset {
 			StructuredMode:  "acp",
 			StructuredArgs:  []string{"acp"},
 			Install: InstallSpec{
-				PyPIPkg: "kimi-cli",
+				NpmPkg:           "@moonshot-ai/kimi-code",
+				PyPIPkg:          "kimi-cli",
+				NativeUpdateArgs: []string{"upgrade", "--yes"},
 			},
 		},
 		{
@@ -419,6 +421,10 @@ func Catalog() []Preset {
 			},
 			StructuredMode: "acp",
 			StructuredArgs: []string{"exec", "--acp"},
+			Install: InstallSpec{
+				NpmPkg:           "@factory/cli",
+				NativeUpdateArgs: []string{"update"},
+			},
 		},
 		{
 			ID:           "crush",
@@ -474,6 +480,9 @@ func Catalog() []Preset {
 			SkillRelPath: ".plandex/skills/gotta/SKILL.md",
 			Flags: CLIFlags{
 				ModelFlag: "--model",
+			},
+			Install: InstallSpec{
+				GitHubRepo: "plandex-ai/plandex",
 			},
 		},
 		{
@@ -539,6 +548,9 @@ func Catalog() []Preset {
 			},
 			StructuredMode: "acp",
 			StructuredArgs: []string{"--acp"},
+			Install: InstallSpec{
+				NpmPkg: "@jetbrains/junie-cli",
+			},
 		},
 		{
 			ID:           "kilo-code",
@@ -573,6 +585,9 @@ func Catalog() []Preset {
 			Flags: CLIFlags{
 				ModelFlag: "--model",
 			},
+			Install: InstallSpec{
+				NpmPkg: "blackbox-cli",
+			},
 		},
 		{
 			ID:           "codebuddy",
@@ -588,6 +603,9 @@ func Catalog() []Preset {
 			},
 			StructuredMode: "acp",
 			StructuredArgs: []string{"--acp"},
+			Install: InstallSpec{
+				NpmPkg: "@tencent-ai/codebuddy-code",
+			},
 		},
 		{
 			ID:           "qoder",
@@ -601,6 +619,9 @@ func Catalog() []Preset {
 			},
 			StructuredMode: "acp",
 			StructuredArgs: []string{"--acp"},
+			Install: InstallSpec{
+				NpmPkg: "@qoder-ai/qodercli",
+			},
 		},
 		{
 			ID:           "trae",
@@ -622,6 +643,9 @@ func Catalog() []Preset {
 			SkillRelPath: ".sourcegraph/skills/gotta/SKILL.md",
 			Flags: CLIFlags{
 				ModelFlag: "--model",
+			},
+			Install: InstallSpec{
+				NpmPkg: "@sourcegraph/cody",
 			},
 		},
 	}

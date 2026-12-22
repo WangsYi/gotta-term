@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -30,9 +31,22 @@ var (
 	githubAPIBase    = "https://api.github.com"
 	latestHTTPClient = &http.Client{Timeout: 5 * time.Second}
 
+	semverTagRe = regexp.MustCompile(`(\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.+-]+)?)`)
+
 	latestCacheMu sync.Mutex
 	latestCache   = map[string]LatestInfo{}
 )
+
+func extractSemver(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	if m := semverTagRe.FindString(s); m != "" {
+		return m
+	}
+	return strings.TrimPrefix(strings.TrimPrefix(s, "v"), "V")
+}
 
 // LatestCacheKey returns a deterministic cache key for an agent's latest-version lookup.
 func LatestCacheKey(ag DetectedAgent) string {
@@ -193,11 +207,29 @@ func fetchLatestUncached(ctx context.Context, ag DetectedAgent) LatestInfo {
 	case InstallNPM, InstallPNPM, InstallYarn, InstallBun:
 		target := firstNonEmpty(pkg, ag.Preset.Install.NpmPkg)
 		if target != "" {
-			return fetchNPMLatest(ctx, target)
+			info := fetchNPMLatest(ctx, target)
+			if info.Err == "" || ag.Preset.Install.GitHubRepo == "" {
+				return info
+			}
+			if gh := fetchGitHubLatest(ctx, ag.Preset.Install.GitHubRepo); gh.Err == "" {
+				return gh
+			}
+			return info
 		}
 	case InstallNative:
-		if pkg != "" {
-			return fetchNPMLatest(ctx, pkg)
+		target := firstNonEmpty(pkg, ag.Preset.Install.NpmPkg)
+		if target != "" {
+			info := fetchNPMLatest(ctx, target)
+			if info.Err == "" || ag.Preset.Install.GitHubRepo == "" {
+				return info
+			}
+			if gh := fetchGitHubLatest(ctx, ag.Preset.Install.GitHubRepo); gh.Err == "" {
+				return gh
+			}
+			return info
+		}
+		if ag.Preset.ID == "kimi" {
+			return LatestInfo{}
 		}
 	case InstallUV, InstallPipx, InstallPip:
 		target := firstNonEmpty(pkg, ag.Preset.Install.PyPIPkg)
@@ -206,11 +238,15 @@ func fetchLatestUncached(ctx context.Context, ag DetectedAgent) LatestInfo {
 		}
 	}
 
+	// Prefer npm before GitHub Releases to avoid unauthenticated 60/hr GitHub rate limits.
+	if npmPkg := strings.TrimSpace(ag.Preset.Install.NpmPkg); npmPkg != "" {
+		info := fetchNPMLatest(ctx, npmPkg)
+		if info.Err == "" || ag.Preset.Install.GitHubRepo == "" {
+			return info
+		}
+	}
 	if repo := strings.TrimSpace(ag.Preset.Install.GitHubRepo); repo != "" {
 		return fetchGitHubLatest(ctx, repo)
-	}
-	if npmPkg := strings.TrimSpace(ag.Preset.Install.NpmPkg); npmPkg != "" {
-		return fetchNPMLatest(ctx, npmPkg)
 	}
 	if pypiPkg := strings.TrimSpace(ag.Preset.Install.PyPIPkg); pypiPkg != "" {
 		return fetchPyPILatest(ctx, pypiPkg)
@@ -258,7 +294,7 @@ func fetchGitHubLatest(ctx context.Context, repo string) LatestInfo {
 		info.Err = err.Error()
 		return info
 	}
-	info.Version = strings.TrimPrefix(strings.TrimSpace(payload.TagName), "v")
+	info.Version = extractSemver(payload.TagName)
 	return info
 }
 

@@ -867,16 +867,22 @@ func (a *AgentsPane) envAgentCard(c *ui.Context, u *ui.Theme, sel envTarget, ag 
 						ver = "v" + curVer
 					}
 					vTip := ""
-					if hasLatest && latest.Version != "" && latest.Err == "" {
+					pillBg := theme.StatusDone(u).Alpha(0.14)
+					pillFg := theme.StatusDone(u)
+					if hasLatest && latest.Err != "" {
+						vTip = latest.Err
+						pillBg = theme.StatusBlocked(u).Alpha(0.14)
+						pillFg = theme.StatusBlocked(u)
+					} else if hasLatest && latest.Version != "" {
 						vTip = i18n.T("gotta.env.up_to_date")
 					}
-					pill := ui.Row(c).Padding(2, 6).Radius(5).Background(theme.StatusDone(u).Alpha(0.14)).Shrink(0)
+					pill := ui.Row(c).Padding(2, 6).Radius(5).Background(pillBg).Shrink(0)
 					if vTip != "" {
 						pill = pill.Tooltip(vTip)
 					}
 					pill.Children(func() {
 						ui.Text(c, ver).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
-							TextColor(theme.StatusDone(u)).SingleLine()
+							TextColor(pillFg).SingleLine()
 					})
 				}
 

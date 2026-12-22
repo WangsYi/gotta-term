@@ -46,7 +46,7 @@ func TestDetectInstallMethod(t *testing.T) {
 			binPath:    `C:\Users\wangs\scoop\apps\nodejs\current\bin\opencode.cmd`,
 			realPath:   `C:\Users\wangs\scoop\apps\nodejs\current\bin\opencode.cmd`,
 			wantMethod: InstallNPM,
-			wantPkg:    "opencode-ai",
+			wantPkg:    "@opencode/cli",
 		},
 		{
 			name:       "managed pi launcher",
@@ -206,6 +206,101 @@ func TestParsePosixProbeOutputBackwardCompatAndExtended(t *testing.T) {
 	}
 	if byID["pi"].InstallMethod != InstallNative || byID["pi"].InstallPackage != "@earendil-works/pi-coding-agent" {
 		t.Fatalf("unexpected pi install: %+v", byID["pi"])
+	}
+}
+
+func TestKimiCodeCLINativeInstallAndUpgrade(t *testing.T) {
+	kimi, ok := FindPreset("kimi")
+	if !ok {
+		t.Fatal("kimi preset missing")
+	}
+	method, _ := DetectInstallMethod(kimi, "/home/wangs/.kimi-code/bin/kimi", "/home/wangs/.kimi-code/bin/kimi", "", "")
+	if method != InstallNative {
+		t.Fatalf("kimi native binary method = %q, want %q", method, InstallNative)
+	}
+	if kimi.Install.NpmPkg != "@moonshot-ai/kimi-code" {
+		t.Fatalf("kimi NpmPkg = %q, want @moonshot-ai/kimi-code", kimi.Install.NpmPkg)
+	}
+	plan := BuildUpgradePlan(DetectedAgent{
+		Preset:        kimi,
+		Installed:     true,
+		Path:          "/home/wangs/.kimi-code/bin/kimi",
+		InstallMethod: method,
+	})
+	if !plan.Supported || plan.DisplayCmd != "/home/wangs/.kimi-code/bin/kimi upgrade --yes" {
+		t.Fatalf("unexpected kimi upgrade plan: %+v", plan)
+	}
+	// Legacy uv/pipx/pip installs still classify as Python package installs.
+	uvMethod, uvPkg := DetectInstallMethod(kimi, "/home/u/.local/share/uv/tools/kimi-cli/bin/kimi", "/home/u/.local/share/uv/tools/kimi-cli/bin/kimi", "", "")
+	if uvMethod != InstallUV || uvPkg != "kimi-cli" {
+		t.Fatalf("legacy uv kimi = (%q, %q), want (uv, kimi-cli)", uvMethod, uvPkg)
+	}
+
+	// Verify modern package names & self-update metadata for pi, opencode, droid, qoder.
+	pi, _ := FindPreset("pi")
+	if pi.Install.NpmPkg != "@earendil-works/pi-coding-agent" {
+		t.Fatalf("pi NpmPkg = %q, want @earendil-works/pi-coding-agent", pi.Install.NpmPkg)
+	}
+	oc, _ := FindPreset("opencode")
+	if oc.Install.NpmPkg != "@opencode/cli" {
+		t.Fatalf("opencode NpmPkg = %q, want @opencode/cli", oc.Install.NpmPkg)
+	}
+	droid, _ := FindPreset("factory-droid")
+	if droid.Install.NpmPkg != "@factory/cli" || len(droid.Install.NativeUpdateArgs) == 0 {
+		t.Fatalf("unexpected factory-droid install spec: %+v", droid.Install)
+	}
+	qoder, _ := FindPreset("qoder")
+	if qoder.Install.NpmPkg != "@qoder-ai/qodercli" {
+		t.Fatalf("qoder NpmPkg = %q, want @qoder-ai/qodercli", qoder.Install.NpmPkg)
+	}
+	roo, _ := FindPreset("roo")
+	if roo.Install.NpmPkg != "" {
+		t.Fatalf("roo NpmPkg = %q, want empty", roo.Install.NpmPkg)
+	}
+	junie, _ := FindPreset("junie")
+	if junie.Install.NpmPkg != "@jetbrains/junie-cli" {
+		t.Fatalf("junie NpmPkg = %q, want @jetbrains/junie-cli", junie.Install.NpmPkg)
+	}
+	codebuddy, _ := FindPreset("codebuddy")
+	if codebuddy.Install.NpmPkg != "@tencent-ai/codebuddy-code" {
+		t.Fatalf("codebuddy NpmPkg = %q, want @tencent-ai/codebuddy-code", codebuddy.Install.NpmPkg)
+	}
+	cody, _ := FindPreset("cody")
+	if cody.Install.NpmPkg != "@sourcegraph/cody" {
+		t.Fatalf("cody NpmPkg = %q, want @sourcegraph/cody", cody.Install.NpmPkg)
+	}
+	blackbox, _ := FindPreset("blackbox")
+	if blackbox.Install.NpmPkg != "blackbox-cli" {
+		t.Fatalf("blackbox NpmPkg = %q, want blackbox-cli", blackbox.Install.NpmPkg)
+	}
+	plandex, _ := FindPreset("plandex")
+	if plandex.Install.GitHubRepo != "plandex-ai/plandex" {
+		t.Fatalf("plandex GitHubRepo = %q, want plandex-ai/plandex", plandex.Install.GitHubRepo)
+	}
+
+	// Guard against duplicate NpmPkg copy-paste across distinct presets.
+	seenNpm := map[string]string{}
+	for _, p := range Catalog() {
+		if p.Install.NpmPkg == "" {
+			continue
+		}
+		if prev, dup := seenNpm[p.Install.NpmPkg]; dup {
+			t.Fatalf("duplicate NpmPkg %q on presets %q and %q", p.Install.NpmPkg, prev, p.ID)
+		}
+		seenNpm[p.Install.NpmPkg] = p.ID
+	}
+
+	// Verify prefixed GitHub release tags (e.g. openai/codex rust-v0.179.0, plandex cli/v2.2.1).
+	for raw, want := range map[string]string{
+		"rust-v0.179.0":  "0.179.0",
+		"cli/v2.2.1":     "2.2.1",
+		"v2.6.6":         "2.6.6",
+		"cli-v1.2.3-rc1": "1.2.3-rc1",
+		"1.52.0":         "1.52.0",
+	} {
+		if got := extractSemver(raw); got != want {
+			t.Fatalf("extractSemver(%q) = %q, want %q", raw, got, want)
+		}
 	}
 }
 
