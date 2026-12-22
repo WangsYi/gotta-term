@@ -354,14 +354,6 @@ func (w *Workspace) followFocusedPaneMode(e *explorer, jump bool) {
 				w.followTargetAndDir(e, lp.TargetID, lp.Cwd, jump)
 				return
 			}
-		case *SwarmPane:
-			if mgr := w.swarmMgr; mgr != nil {
-				snaps := mgr.ListSnapshots()
-				if cur := lp.currentSwarm(snaps); cur != nil && cur.RepoDir != "" && !strings.HasPrefix(cur.TargetID, "ssh:") {
-					w.followTargetAndDir(e, cur.TargetID, cur.RepoDir, jump)
-					return
-				}
-			}
 		case *termview.Pane:
 			cwd := ""
 			if lp.Sess != nil {

@@ -29,10 +29,8 @@ import (
 	"gotta/internal/mcphub"
 	"gotta/internal/notify"
 	"gotta/internal/settings"
-	"gotta/internal/swarm"
 	"gotta/internal/theme"
 	"gotta/internal/vfs"
-	"gotta/internal/workflow"
 )
 
 func kettuPipeSession(t *testing.T, agentID string, onCmd func(cmd map[string]any, wr *testJSONLineWriter)) (*agentproto.Session, *testJSONLineWriter) {
@@ -624,14 +622,13 @@ func TestKettuE2E_GitExplorerInspectorEditorAndOutline(t *testing.T) {
 		t.Fatalf("Git Branches tab missing 'main': %v", tt.Texts())
 	}
 
-	// Switch Inspector tabs: Files -> Artifacts -> Swarm -> Info.
+	// Switch Inspector tabs: Files -> Artifacts -> Info.
 	for _, tab := range []struct {
 		label string
 		page  int
 	}{
 		{i18n.T("gotta.inspector.files"), rightFiles},
 		{i18n.T("gotta.inspector.tab_artifacts"), rightArtifacts},
-		{i18n.T("gotta.inspector.swarm"), rightSwarm},
 		{i18n.T("gotta.inspector.tab_info"), rightInfo},
 	} {
 		if err := tt.Click(tab.label); err != nil {
@@ -1006,110 +1003,7 @@ func TestKettuE2E_SettingsThemeI18nKeysAndFonts(t *testing.T) {
 	}
 }
 
-// 8. SwarmPane & internal/swarm E2E: create swarm, spawn worktree-isolated worker,
-// post board message, diff worker changes, merge back, cleanup worktree.
-func TestKettuE2E_SwarmCreateSpawnBoardDiffMergeCleanup(t *testing.T) {
-	testStore(t)
-	repoDir := t.TempDir()
-	initTempGitRepo(t, repoDir)
-
-	w := newWS(t)
-	defer w.CloseSources()
-	mgr := w.ensureSwarmMgr()
-	mgr.SetStorePath(filepath.Join(t.TempDir(), "swarms.json"))
-
-	sn := mgr.CreateSwarm("Build auth module", repoDir, "local", true)
-	pp := agentproto.NewPipePair()
-	go func() {
-		sc := bufio.NewScanner(pp.ServerReader)
-		wr := &testJSONLineWriter{w: pp.ServerWriter}
-		for sc.Scan() {
-			var cmd map[string]any
-			if json.Unmarshal(sc.Bytes(), &cmd) != nil {
-				continue
-			}
-			typ, _ := cmd["type"].(string)
-			id, _ := cmd["id"].(string)
-			switch typ {
-			case "get_state":
-				_ = wr.write(map[string]any{"id": id, "type": "response", "command": "get_state", "success": true, "data": map[string]any{"sessionId": "sw-pi"}})
-			case "get_available_models", "get_commands", "get_messages", "get_session_stats":
-				_ = wr.write(map[string]any{"id": id, "type": "response", "command": typ, "success": true, "data": map[string]any{}})
-			case "prompt":
-				_ = wr.write(map[string]any{"id": id, "type": "response", "command": "prompt", "success": true})
-				_ = wr.write(map[string]any{"type": "agent_start"})
-				_ = wr.write(map[string]any{"type": "message_update", "assistantMessageEvent": map[string]any{"type": "text_delta", "delta": "Worker ready"}})
-				_ = wr.write(map[string]any{"type": "agent_end"})
-			}
-		}
-	}()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	mb, err := mgr.SpawnMemberWithTransport(ctx, sn.ID, swarm.SpawnReq{
-		Name:    "worker1",
-		Role:    "backend",
-		AgentID: "pi",
-		Brief:   "Create auth.txt",
-	}, pp.Client)
-	if err != nil {
-		t.Fatalf("SpawnMemberWithTransport: %v", err)
-	}
-	if mb.WorktreePath == "" {
-		t.Fatalf("expected isolated worktree directory for worker1")
-	}
-
-	// Simulate worker editing and committing inside its isolated worktree.
-	if err := os.WriteFile(filepath.Join(mb.WorktreePath, "auth.txt"), []byte("package auth\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runGit(t, mb.WorktreePath, "add", "auth.txt")
-	runGit(t, mb.WorktreePath, "commit", "-m", "worker1 auth.txt")
-
-	w.OpenSwarmPage()
-	sp := w.ActiveTab().Focused.Leaf.(*SwarmPane)
-	sp.activeID = sn.ID
-	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
-	tt.Frame()
-
-	if !tt.HasText("@worker1") {
-		t.Fatalf("SwarmPane missing @worker1: %v", tt.Texts())
-	}
-
-	// Post board message via UI submit.
-	sp.postInput = "status @worker1"
-	sp.postBoardSubmit(sn.ID)
-	tt.Frame()
-	if !tt.HasText("status @worker1") {
-		t.Fatalf("posted board message missing: %v", tt.Texts())
-	}
-
-	// Click Diff / Merge / Cleanup UI buttons in SwarmPane and verify real repo & worktree effects.
-	if err := tt.Click(i18n.T("gotta.swarm.diff")); err != nil {
-		t.Fatalf("click Swarm Diff button: %v", err)
-	}
-	waitFor(t, tt, func() bool {
-		return strings.Contains(sp.diffText, "auth.txt") && tt.HasText("auth.txt")
-	}, "SwarmPane Diff card displayed auth.txt")
-
-	if err := tt.Click(i18n.T("gotta.swarm.merge")); err != nil {
-		t.Fatalf("click Swarm Merge button: %v", err)
-	}
-	waitFor(t, tt, func() bool {
-		_, err := os.Stat(filepath.Join(repoDir, "auth.txt"))
-		return err == nil && strings.Contains(sp.bannerOK, i18n.T("gotta.swarm.merge_ok"))
-	}, "SwarmPane Merge merged auth.txt into main repo")
-
-	if err := tt.Click(i18n.T("gotta.swarm.cleanup")); err != nil {
-		t.Fatalf("click Swarm Cleanup button: %v", err)
-	}
-	waitFor(t, tt, func() bool {
-		_, err := os.Stat(mb.WorktreePath)
-		return os.IsNotExist(err) && strings.Contains(sp.bannerOK, i18n.T("gotta.swarm.cleanup_ok"))
-	}, "SwarmPane Cleanup removed worker1 worktree")
-}
-
-// 9. MCPHubPane & internal/mcphub E2E: presets, add custom HTTP server, probe live tools,
+// 8. MCPHubPane & internal/mcphub E2E: presets, add custom HTTP server, probe live tools,
 // external config discovery, toggle enable/disable, and remove.
 func TestKettuE2E_MCPHubPresetsCustomProbeExternalAndToggle(t *testing.T) {
 	testStore(t)
@@ -1206,100 +1100,7 @@ func TestKettuE2E_MCPHubPresetsCustomProbeExternalAndToggle(t *testing.T) {
 	}
 }
 
-// 10. WorkflowPane & internal/workflow E2E: template creation, cron validation,
-// manual run, and human approval gate approve/reject.
-func TestKettuE2E_WorkflowTemplateRunCronAndGate(t *testing.T) {
-	testStore(t)
-	t.Setenv("GOTTA_CONFIG_DIR", t.TempDir())
-	w := newWS(t)
-	defer w.CloseSources()
-
-	// Cron schedule validation.
-	if _, err := workflow.ParseCron("*/15 * * * 1-5"); err != nil {
-		t.Fatalf("expected valid cron expression, got %v", err)
-	}
-	if _, err := workflow.ParseCron("not a cron"); err == nil {
-		t.Fatalf("expected invalid cron expression to error")
-	}
-	sc := workflow.Schedule{CronExpr: "0 9 * * 1-5", Timezone: "UTC"}
-	if next, err := sc.NextRun(time.Date(2026, 12, 20, 8, 0, 0, 0, time.UTC)); err != nil || next.IsZero() {
-		t.Fatalf("Schedule.NextRun = (%v, %v)", next, err)
-	}
-
-	mgr := w.Workflows()
-	mgr.SetShellRunner(func(ctx context.Context, cwd, command string) (string, error) {
-		return "ok: " + command, nil
-	})
-	mgr.SetAgentRunner(func(ctx context.Context, cwd, agentID, prompt string) (string, error) {
-		return "agent ok", nil
-	})
-
-	w.OpenWorkflowsPage()
-	wp := w.ActiveTab().Focused.Leaf.(*WorkflowPane)
-	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 840)
-	tt.Frame()
-
-	// Empty state renders templates directly; click a template containing a human approval gate.
-	tpls := mgr.Templates()
-	if len(tpls) == 0 {
-		t.Fatal("expected builtin workflow templates")
-	}
-	// Pick a template containing a human approval gate (or create one directly if needed).
-	var gateTpl *workflow.Workflow
-	for i := range tpls {
-		for _, n := range tpls[i].Nodes {
-			if n.Kind == workflow.NodeGate {
-				gateTpl = &tpls[i]
-				break
-			}
-		}
-		if gateTpl != nil {
-			break
-		}
-	}
-	if gateTpl == nil {
-		t.Fatal("expected at least one builtin workflow template with NodeGate")
-	}
-	if err := tt.Click(gateTpl.Name); err != nil {
-		t.Fatalf("click template %q: %v", gateTpl.Name, err)
-	}
-	tt.Frame()
-	if wp.activeWFID == "" {
-		t.Fatalf("expected activeWFID set after creating from template")
-	}
-
-	// Run 1 -> pauses at gate -> click Reject -> RunFailed/cancelled.
-	if err := tt.Click(i18n.T("gotta.workflow.run")); err != nil {
-		t.Fatalf("click Run workflow (1): %v", err)
-	}
-	waitFor(t, tt, func() bool {
-		return tt.HasText(i18n.T("gotta.workflow.gate_reject")) && tt.HasText(i18n.T("gotta.workflow.gate_approve"))
-	}, "workflow run paused at approval gate")
-	if err := tt.Click(i18n.T("gotta.workflow.gate_reject")); err != nil {
-		t.Fatalf("click Reject gate: %v", err)
-	}
-	waitFor(t, tt, func() bool {
-		r, ok := mgr.GetRun(wp.activeRunID)
-		return ok && r.Status == workflow.RunFailed
-	}, "rejected workflow gate marked run failed")
-
-	// Run 2 -> pauses at gate -> click Approve -> RunCompleted.
-	if err := tt.Click(i18n.T("gotta.workflow.run")); err != nil {
-		t.Fatalf("click Run workflow (2): %v", err)
-	}
-	waitFor(t, tt, func() bool {
-		return tt.HasText(i18n.T("gotta.workflow.gate_approve"))
-	}, "2nd workflow run paused at approval gate")
-	if err := tt.Click(i18n.T("gotta.workflow.gate_approve")); err != nil {
-		t.Fatalf("click Approve gate: %v", err)
-	}
-	waitFor(t, tt, func() bool {
-		r, ok := mgr.GetRun(wp.activeRunID)
-		return ok && r.Status == workflow.RunCompleted
-	}, "approved workflow gate completed run")
-}
-
-// 11. ArtifactsPane & internal/artifacts E2E: viewer, versions, add/resolve annotation,
+// 9. ArtifactsPane & internal/artifacts E2E: viewer, versions, add/resolve annotation,
 // export to file, SendArtifactFeedback back into linked AgentSessionPane.
 func TestKettuE2E_ArtifactsViewerAnnotationsExportAndFeedback(t *testing.T) {
 	testStore(t)

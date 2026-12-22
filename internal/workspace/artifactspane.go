@@ -570,3 +570,30 @@ func renderArtifactsDrawer(c *ui.Context, w *Workspace, u ui.Theme) {
 		})
 	})
 }
+
+func renderDiffLines(c *ui.Context, u *ui.Theme, diff string) {
+	lines := strings.Split(strings.ReplaceAll(diff, "\r\n", "\n"), "\n")
+	ui.Column(c).FillWidth().Gap(1).Children(func() {
+		for _, line := range lines {
+			bg := ui.Transparent
+			fg := u.Text
+			switch {
+			case strings.HasPrefix(line, "+++") || strings.HasPrefix(line, "---") || strings.HasPrefix(line, "diff ") || strings.HasPrefix(line, "index "):
+				fg = u.TextMuted
+			case strings.HasPrefix(line, "@@"):
+				fg = theme.BadgeTeal(u)
+				bg = theme.BadgeTeal(u).Alpha(0.08)
+			case strings.HasPrefix(line, "+"):
+				bg = theme.DiffAddBg(u)
+				fg = theme.DiffAddFg(u)
+			case strings.HasPrefix(line, "-"):
+				bg = theme.DiffDelBg(u)
+				fg = theme.DiffDelFg(u)
+			}
+			ui.Row(c).FillWidth().Padding(1, 8).Background(bg).Children(func() {
+				ui.Text(c, line).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+					TextColor(fg).SingleLine()
+			})
+		}
+	})
+}

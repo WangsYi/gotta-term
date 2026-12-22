@@ -203,7 +203,7 @@ func TestDaemonAndAgentSettingsRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	initV := s.Values()
-	if !initV.DaemonEnabled || initV.DaemonAutoResume || !initV.RemoteDaemonAutoDeploy || initV.DefaultAgent != "" || initV.AgentExposeSwarmMCP || !initV.AgentExposeUIMCP {
+	if !initV.DaemonEnabled || initV.DaemonAutoResume || !initV.RemoteDaemonAutoDeploy || initV.DefaultAgent != "" || !initV.AgentExposeUIMCP {
 		t.Fatalf("unexpected fresh daemon/agent defaults: %+v", initV)
 	}
 	s.Set(func(v *Values) {
@@ -211,7 +211,6 @@ func TestDaemonAndAgentSettingsRoundTrip(t *testing.T) {
 		v.DaemonAutoResume = true
 		v.RemoteDaemonAutoDeploy = false
 		v.DefaultAgent = "codex"
-		v.AgentExposeSwarmMCP = true
 		v.AgentExposeUIMCP = false
 	})
 	s2 := &Store{subs: map[int]func(Values){}}
@@ -219,7 +218,7 @@ func TestDaemonAndAgentSettingsRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 	got := s2.Values()
-	if got.DaemonEnabled || !got.DaemonAutoResume || got.RemoteDaemonAutoDeploy || got.DefaultAgent != "codex" || !got.AgentExposeSwarmMCP || got.AgentExposeUIMCP {
+	if got.DaemonEnabled || !got.DaemonAutoResume || got.RemoteDaemonAutoDeploy || got.DefaultAgent != "codex" || got.AgentExposeUIMCP {
 		t.Fatalf("roundtrip mismatch: %+v", got)
 	}
 }

@@ -55,7 +55,6 @@ var settingToggles = []settingToggle{
 	{"Persistent background daemon", "agents daemon persistent background", func(v *settings.Values) bool { return v.DaemonEnabled }, func(v *settings.Values, b bool) { v.DaemonEnabled = b }},
 	{"Auto-resume daemon sessions", "agents daemon auto resume", func(v *settings.Values) bool { return v.DaemonAutoResume }, func(v *settings.Values, b bool) { v.DaemonAutoResume = b }},
 	{"Auto-deploy remote daemon", "agents daemon remote ssh deploy", func(v *settings.Values) bool { return v.RemoteDaemonAutoDeploy }, func(v *settings.Values, b bool) { v.RemoteDaemonAutoDeploy = b }},
-	{"Expose Swarm MCP tools", "agents mcp swarm gotta-hub", func(v *settings.Values) bool { return v.AgentExposeSwarmMCP }, func(v *settings.Values, b bool) { v.AgentExposeSwarmMCP = b }},
 	{"Expose AG-UI MCP tools", "agents mcp agui widget gotta-ui", func(v *settings.Values) bool { return v.AgentExposeUIMCP }, func(v *settings.Values, b bool) { v.AgentExposeUIMCP = b }},
 	{"Explorer hidden files", "editor project explorer hidden files", func(v *settings.Values) bool { return v.EditorShowHiddenFiles }, func(v *settings.Values, b bool) { v.EditorShowHiddenFiles = b }},
 	{"Explorer file sizes", "editor project explorer file sizes", func(v *settings.Values) bool { return v.EditorShowFileSizes }, func(v *settings.Values, b bool) { v.EditorShowFileSizes = b }},
@@ -595,7 +594,6 @@ func (s *SettingsPane) resetCurrentPage() {
 		case "Agents":
 			v.DefaultAgent = def.DefaultAgent
 			v.AgentWorkingSendMode = def.AgentWorkingSendMode
-			v.AgentExposeSwarmMCP = def.AgentExposeSwarmMCP
 			v.AgentExposeUIMCP = def.AgentExposeUIMCP
 			v.DaemonEnabled = def.DaemonEnabled
 			v.DaemonAutoResume = def.DaemonAutoResume
@@ -1099,7 +1097,7 @@ func (s *SettingsPane) terminalWidgets(v settings.Values) []widget {
 func (s *SettingsPane) agentsWidgets(v settings.Values) []widget {
 	return []widget{
 		{
-			terms:  "agents default agent working send queue steer mcp swarm gotta-hub gotta-ui agui widget 代理 默认 集群 交互卡片",
+			terms:  "agents default agent working send queue steer mcp gotta-ui agui widget 代理 默认 交互卡片",
 			header: i18n.T("gotta.settings.cat_runtime"),
 			render: func(c *ui.Context) {
 				t := c.Theme()
@@ -1139,9 +1137,6 @@ func (s *SettingsPane) agentsWidgets(v settings.Values) []widget {
 						settings.Current().Set(func(vv *settings.Values) { vv.AgentWorkingSendMode = mode })
 					})
 				})
-				rowDivider(c, t)
-				s.switchRow(c, t, i18n.T("gotta.features.agent_expose_swarm_mcp"), i18n.T("gotta.settings.swarm_mcp_desc"), v.AgentExposeSwarmMCP, false,
-					func(vv *settings.Values, b bool) { vv.AgentExposeSwarmMCP = b })
 				rowDivider(c, t)
 				s.switchRow(c, t, i18n.T("gotta.features.agent_expose_ui_mcp"), i18n.T("gotta.settings.ui_mcp_desc"), v.AgentExposeUIMCP, false,
 					func(vv *settings.Values, b bool) { vv.AgentExposeUIMCP = b })

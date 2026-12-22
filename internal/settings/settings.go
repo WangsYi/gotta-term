@@ -115,12 +115,6 @@ type Values struct {
 	// agent is already working: "queue" (default, wait and send next) or "steer"
 	// (send immediately / steer when supported by the agent, else queue).
 	AgentWorkingSendMode string `key:"agent.working_send_mode"`
-	// AgentExposeSwarmMCP controls whether regular structured chats and workflow
-	// nodes receive Gotta's built-in loopback MCP server ("gotta-hub", which
-	// exposes Swarm orchestration tools). Defaults to false so solo chats avoid
-	// extra tool-schema tokens and unintended swarm_spawn calls; Swarm rooms
-	// always inject gotta-hub regardless of this setting.
-	AgentExposeSwarmMCP bool `key:"agent.expose_swarm_mcp"`
 	// AgentExposeUIMCP controls whether local structured sessions receive the
 	// lightweight per-session gotta-ui MCP bridge (ui_render_widget, ui_ask_form,
 	// ui_patch_state). Defaults to true so local CLIs can render native AG-UI cards.
@@ -451,7 +445,6 @@ func applyParsed(v *Values, m map[string]string) {
 	b("daemon.remote_auto_deploy", &v.RemoteDaemonAutoDeploy)
 	s("agent.default", &v.DefaultAgent)
 	s("agent.working_send_mode", &v.AgentWorkingSendMode)
-	b("agent.expose_swarm_mcp", &v.AgentExposeSwarmMCP)
 	b("agent.expose_ui_mcp", &v.AgentExposeUIMCP)
 	b("notifications.enabled", &v.Notifications.Enabled)
 	b("notifications.on_approval", &v.Notifications.OnApproval)
@@ -581,7 +574,7 @@ func (s *Store) marshal() string {
 	w("", "enabled", strconv.FormatBool(v.DaemonEnabled))
 	w("", "auto_resume", strconv.FormatBool(v.DaemonAutoResume))
 	w("", "remote_auto_deploy", strconv.FormatBool(v.RemoteDaemonAutoDeploy))
-	if v.DefaultAgent != "" || v.AgentWorkingSendMode != "" || v.AgentExposeSwarmMCP || !v.AgentExposeUIMCP {
+	if v.DefaultAgent != "" || v.AgentWorkingSendMode != "" || !v.AgentExposeUIMCP {
 		b.WriteString("\n[agent]\n")
 		if v.DefaultAgent != "" {
 			w("", "default", q(v.DefaultAgent))
@@ -589,7 +582,6 @@ func (s *Store) marshal() string {
 		if v.AgentWorkingSendMode != "" {
 			w("", "working_send_mode", q(v.AgentWorkingSendMode))
 		}
-		w("", "expose_swarm_mcp", strconv.FormatBool(v.AgentExposeSwarmMCP))
 		w("", "expose_ui_mcp", strconv.FormatBool(v.AgentExposeUIMCP))
 	}
 	b.WriteString("\n[notifications]\n")

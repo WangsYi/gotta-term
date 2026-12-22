@@ -207,18 +207,14 @@ func (w *Workspace) outlineQuickActions(c *ui.Context, u *ui.Theme) {
 	})
 }
 
-// sidebarToolsStrip tucks secondary hubs (Swarm, MCP, Workflows, Artifacts)
-// into a quiet single-row 4-icon strip above the sidebar footer.
+// sidebarToolsStrip tucks secondary hubs (MCP, Artifacts)
+// into a quiet single-row strip above the sidebar footer.
 func (w *Workspace) sidebarToolsStrip(c *ui.Context, u *ui.Theme) {
 	at := w.ActiveTab()
-	isSwarm := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*SwarmPane); return ok }()
 	isMCP := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*MCPHubPane); return ok }()
-	isWorkflows := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*WorkflowPane); return ok }()
 	isArtifacts := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*ArtifactsPane); return ok }()
 
-	swarmWorkers := w.ensureSwarmMgr().ActiveWorkerCount()
 	mcpCnt := len(w.ensureMCPHub().Tools()) + len(w.ensureMCPStore().List())
-	wfCnt := len(w.Workflows().ListWorkflows())
 	artCnt := len(w.Artifacts().List(""))
 
 	toolBtn := func(ic *ui.SVG, label string, active bool, count int, live bool, onClick func()) {
@@ -251,14 +247,8 @@ func (w *Workspace) sidebarToolsStrip(c *ui.Context, u *ui.Theme) {
 	ui.Box(c).Height(1).FillWidth().Shrink(0).Background(theme.ChromeDivider(u))
 	ui.Row(c).Height(34).FillWidth().Shrink(0).Padding(0, 6).Gap(2).
 		AlignItems(ui.Center).Background(theme.SidebarBg(u)).Children(func() {
-		toolBtn(icons.GitBranch, i18n.T("gotta.inspector.swarm"), isSwarm, swarmWorkers, swarmWorkers > 0, func() {
-			w.OpenSwarmPage()
-		})
 		toolBtn(icons.Globe, i18n.T("gotta.mcp.title"), isMCP, mcpCnt, false, func() {
 			w.OpenMCPHubPage()
-		})
-		toolBtn(icons.Refresh, i18n.T("gotta.sidebar.workflows"), isWorkflows, wfCnt, false, func() {
-			w.OpenWorkflowsPage()
 		})
 		toolBtn(icons.File, i18n.T("gotta.sidebar.artifacts"), isArtifacts, artCnt, false, func() {
 			w.OpenArtifactsPage()

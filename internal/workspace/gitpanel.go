@@ -269,12 +269,6 @@ func (w *Workspace) gitTarget() *gitTarget {
 			targetID = n.TargetID
 		}
 		return w.gitTargetForEnv(targetID, p.CWD())
-	case *SwarmPane:
-		if mgr := w.swarmMgr; mgr != nil {
-			if cur := p.currentSwarm(mgr.ListSnapshots()); cur != nil && cur.RepoDir != "" {
-				return w.gitTargetForEnv(cur.TargetID, cur.RepoDir)
-			}
-		}
 	}
 	return nil
 }

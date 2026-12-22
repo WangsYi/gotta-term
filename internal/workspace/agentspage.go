@@ -151,17 +151,6 @@ func (w *Workspace) focusedEnvAndCwd() (targetID, cwd string) {
 			if cwd == "" && n.DaemonCwd != "" {
 				cwd = strings.TrimSpace(n.DaemonCwd)
 			}
-		case *SwarmPane:
-			if w.swarmMgr != nil {
-				if cur := p.currentSwarm(w.swarmMgr.ListSnapshots()); cur != nil {
-					if cur.RepoDir != "" {
-						cwd = strings.TrimSpace(cur.RepoDir)
-					}
-					if cur.TargetID != "" {
-						targetID = cur.TargetID
-					}
-				}
-			}
 		case *editorpane.Pane:
 			if act := p.Active(); act != nil && act.Path != "" {
 				fs := act.FS

@@ -842,7 +842,6 @@ func (p *AgentSessionPane) renderEmptyState(c *ui.Context, u *ui.Theme, snap age
 			}{
 				{i18n.T("gotta.composer.cmd_resume"), "/resume"},
 				{i18n.T("gotta.composer.model"), "/model"},
-				{i18n.T("gotta.composer.cmd_swarm"), "/swarm"},
 			}
 			for _, ch := range chips {
 				ch := ch
@@ -3982,7 +3981,6 @@ func (p *AgentSessionPane) allSlashCommands(snap agentproto.Snapshot) []agentpro
 	cmds = append(cmds,
 		agentproto.SlashCommand{Name: "fork", Description: i18n.T("gotta.agent.fork")},
 		agentproto.SlashCommand{Name: "handoff", Description: i18n.T("gotta.agent.handoff")},
-		agentproto.SlashCommand{Name: "swarm", Description: i18n.T("gotta.composer.cmd_swarm")},
 		agentproto.SlashCommand{Name: "cli", Description: i18n.T("gotta.composer.cmd_cli")},
 	)
 	if caps.Permission != agentproto.PermissionNone {
@@ -4183,11 +4181,6 @@ func (p *AgentSessionPane) tryHostSlash(name string, args []string) bool {
 			snap = p.Sess.Snapshot()
 		}
 		p.openModelPicker(snap)
-		return true
-	case "swarm":
-		if p.W != nil {
-			p.W.OpenSwarmPage()
-		}
 		return true
 	case "agent":
 		if len(args) > 0 {
@@ -5263,9 +5256,8 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 		}
 	}
 
-	exposeHub := settings.Current().Values().AgentExposeSwarmMCP
 	exposeUI := targetID == "local" && settings.Current().Values().AgentExposeUIMCP
-	mcpServers, claudeCfg, extraEnv := w.sessionMCPConfig(preset.ID, targetID, strings.TrimSpace(req.Cwd), exposeHub)
+	mcpServers, claudeCfg, extraEnv := w.sessionMCPConfig(preset.ID, targetID, strings.TrimSpace(req.Cwd))
 	var uiBridge *sessionUIBridge
 	if exposeUI {
 		if hub := w.ensureMCPHub(); hub != nil {
@@ -5279,7 +5271,7 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 						mcphub.CleanupClaudeMCPConfig(claudeCfg)
 						claudeCfg = ""
 					}
-					if cfg, err := hub.WriteClaudeMCPConfigWithExtra(preset.ID, strings.TrimSpace(req.Cwd), exposeHub, map[string]any{"gotta-ui": extraEntry}); err == nil {
+					if cfg, err := hub.WriteClaudeMCPConfigWithExtra(preset.ID, strings.TrimSpace(req.Cwd), false, map[string]any{"gotta-ui": extraEntry}); err == nil {
 						claudeCfg = cfg
 					}
 				}

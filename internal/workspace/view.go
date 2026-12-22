@@ -826,7 +826,7 @@ func (w *Workspace) topTabPill(c *ui.Context, th *theme.Theme, i int, width floa
 	} else if pillW < 40 {
 		pillW = 40
 	}
-	el := ui.Row(c).Height(28).Margin(0, 1).Padding(0, 8, 0, 9).Gap(6).Radius(6).
+	el := ui.Row(c).Height(28).Margin(0, 1).Radius(6).
 		AlignItems(ui.Center).Cursor(ui.CursorPointer).Clip()
 	if !tab.entered {
 		el.Jump("in", 0.35)
@@ -854,77 +854,84 @@ func (w *Workspace) topTabPill(c *ui.Context, th *theme.Theme, i int, width floa
 	showClose := active || hov
 
 	el.Children(func() {
+		if active {
+			ui.Box(c).Key("tab-active-plate").Absolute().Top(0).Bottom(0).Left(0).Right(0).Radius(6).
+				PassThrough().Background(theme.PillActive(t)).Border(1, theme.PillActiveBorder(t)).
+				Transition(matchPlate(tabActiveMatchKey{}))
+		} else {
+			ui.Box(c).Key("tab-active-plate").Size(0, 0)
+		}
 		if tab.Pinned {
-			if tab.Color != "" {
-				ui.Box(c).Size(8, 8).Radius(4).Background(w.colorFor(tab.Color))
-			} else if title := tab.Title(); title != "" {
-				ui.Text(c, string([]rune(title)[0])).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(t.TextMuted)
-			}
+			ui.Row(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).
+				Justify(ui.Center).AlignItems(ui.Center).PassThrough().Children(func() {
+				if tab.Color != "" {
+					ui.Box(c).Size(8, 8).Radius(4).Background(w.colorFor(tab.Color))
+				} else if title := tab.Title(); title != "" {
+					ui.Text(c, string([]rune(title)[0])).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(t.TextMuted)
+				}
+			})
 			return
 		}
-		if tab.Color != "" {
-			ui.Box(c).Size(8, 8).Radius(4).Background(w.colorFor(tab.Color))
-		} else {
-			ic := icons.Terminal
-			icCol := t.TextMuted
-			if active {
-				icCol = t.Accent
-			}
-			if tab.Focused != nil {
-				switch lp := tab.Focused.Leaf.(type) {
-				case *AgentSessionPane:
-					ic = icons.ForAgent(lp.AgentID)
-					icCol = agentBrandColor(t, lp.AgentID)
-				case *SwarmPane:
-					ic = icons.ListTree
+		ui.Row(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).
+			Padding(0, 8, 0, 9).Gap(6).AlignItems(ui.Center).PassThrough().Children(func() {
+			if tab.Color != "" {
+				ui.Box(c).Size(8, 8).Radius(4).Background(w.colorFor(tab.Color))
+			} else {
+				ic := icons.Terminal
+				icCol := t.TextMuted
+				if active {
 					icCol = t.Accent
-				case *MCPHubPane:
-					ic = icons.Globe
-					icCol = theme.BadgeTeal(t)
-				case *WorkflowPane:
-					ic = icons.GitBranch
-					icCol = t.Accent
-				case *ArtifactsPane:
-					ic = icons.File
-					icCol = theme.BadgeTeal(t)
-				case *NewSessionPane:
-					ic = icons.Plus
-				case *OverviewPane:
-					ic = icons.ListTree
-				case *editorpane.Pane:
-					ic = icons.File
-				case *SettingsPane:
-					ic = icons.Settings
-				case *AgentsPane:
-					ic = icons.Monitor
 				}
+				if tab.Focused != nil {
+					switch lp := tab.Focused.Leaf.(type) {
+					case *AgentSessionPane:
+						ic = icons.ForAgent(lp.AgentID)
+						icCol = agentBrandColor(t, lp.AgentID)
+					case *MCPHubPane:
+						ic = icons.Globe
+						icCol = theme.BadgeTeal(t)
+					case *ArtifactsPane:
+						ic = icons.File
+						icCol = theme.BadgeTeal(t)
+					case *NewSessionPane:
+						ic = icons.Plus
+					case *OverviewPane:
+						ic = icons.ListTree
+					case *editorpane.Pane:
+						ic = icons.File
+					case *SettingsPane:
+						ic = icons.Settings
+					case *AgentsPane:
+						ic = icons.Monitor
+					}
+				}
+				ui.Icon(c, ic).Size(13, 13).TextColor(icCol)
 			}
-			ui.Icon(c, ic).Size(13, 13).TextColor(icCol)
-		}
 
-		mw := wAnim - 46
-		if mw < 30 {
-			mw = 30
-		}
-		titleCol := t.TextMuted
-		weight := 500
-		if active {
-			titleCol = t.Text
-			weight = 600
-		}
-		label := tab.Title()
-		if tab.editing && tab.editBuf != "" {
-			label = tab.editBuf
-		}
-		ui.Text(c, label).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(weight).
-			TextColor(titleCol).SingleLine().Ellipsis("…").MaxWidth(mw)
-		ui.Spacer(c)
+			mw := wAnim - 46
+			if mw < 30 {
+				mw = 30
+			}
+			titleCol := t.TextMuted
+			weight := 500
+			if active {
+				titleCol = t.Text
+				weight = 600
+			}
+			label := tab.Title()
+			if tab.editing && tab.editBuf != "" {
+				label = tab.editBuf
+			}
+			ui.Text(c, label).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(weight).
+				TextColor(titleCol).SingleLine().Ellipsis("…").MaxWidth(mw)
+			ui.Spacer(c)
 
-		dotAlpha := float32(0)
-		if tab.Unread && !active && !showClose {
-			dotAlpha = 1
-		}
-		ui.Box(c).Key("tab-unread").Size(6, 6).Radius(3).Background(t.Accent).Opacity(dotAlpha).Shrink(0)
+			dotAlpha := float32(0)
+			if tab.Unread && !active && !showClose {
+				dotAlpha = 1
+			}
+			ui.Box(c).Key("tab-unread").Size(6, 6).Radius(3).Background(t.Accent).Opacity(dotAlpha).Shrink(0)
+		})
 
 		closeAlpha := float32(0)
 		if showClose {
@@ -1073,15 +1080,9 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 				case *AgentSessionPane:
 					ic = icons.ForAgent(lp.AgentID)
 					icCol = agentBrandColor(t, lp.AgentID)
-				case *SwarmPane:
-					ic = icons.ListTree
-					icCol = t.Accent
 				case *MCPHubPane:
 					ic = icons.Globe
 					icCol = theme.BadgeTeal(t)
-				case *WorkflowPane:
-					ic = icons.GitBranch
-					icCol = t.Accent
 				case *ArtifactsPane:
 					ic = icons.File
 					icCol = theme.BadgeTeal(t)

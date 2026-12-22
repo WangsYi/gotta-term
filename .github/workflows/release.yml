@@ -187,9 +187,9 @@ jobs:
 
           ### 特性与说明
           - 基于 Go、MyGo 原生 UI 与内置 Windows Terminal ConPTY（\`conpty.dll\` / \`OpenConsole.exe\`）及 \`libghostty-vt\` 构建的 Windows 10/11 原生终端。
-          - **结构化多代理工作台**：统一接入 ACP / Pi RPC / Claude Stream-JSON / Codex RPC，内置 Swarm 多代理集群、DAG 工作流、Artifacts 产物与 MCP 服务中心。
+          - **结构化多代理工作台**：统一接入 ACP / Pi RPC / Claude Stream-JSON / Codex RPC，内置 Artifacts 产物与 MCP 服务中心；支持项目-会话层级侧栏（可选按机器分组）、悬浮毛玻璃设置弹窗与平滑过渡动画。
           - **AG-UI 原生交互卡片与共享状态**：内置按会话 \`gotta-ui\` MCP 桥接（默认开启），支持 8 类原生 MyGo 组件、阻塞式交互表单、可编辑 HITL 命令审批，以及右侧独立 \`状态\`（RFC 6902 Patch 双向同步）抽屉。
-          - **Token 与缓存优化**：普通单聊默认不注入 \`gotta-hub\` 集群 MCP（可按需切换为 \`仅集群\` / \`全部对话\`）；补齐 \`agy\` 原始 CLI 的 \`--resume\` / \`--continue\`；Workflow 同代理串行节点复用 Session。
+          - **代理环境与 Token 优化**：支持本机 / WSL / SSH 代理安装方式识别、最新版本检测（npm 优先规避 GitHub 限流）与一键升级，过滤 POSIX shell 内建命令误报；补齐 \`agy\` 原始 CLI 的 \`--resume\` / \`--continue\`。
           - 兼顾结构化命令块与全屏 TUI / 备用屏体验，内置编码 Agent 检测规则及 OSC 7501 状态协议。
           - **内置自动更新**：设置 → 关于页内置 **Stable / Beta** 双渠道切换、ETag 缓存、Atom 降级、断点续传、可选 HTTPS 镜像、下载就绪后手动重启安装，并基于 \`SHA256SUMS.txt\` 强制校验。
           - 窗格顶部中央悬停才显示的无遮挡控制条、可自定义分屏分割线（\`[appearance.panes]\`），以及联动本地 / WSL / 复用 SSH·SSHFS 的文件浏览器（\`Alt+1\`）、代码编辑器与 Git 面板（\`Alt+2\`）。
@@ -208,9 +208,9 @@ jobs:
 
           ### Highlights (English)
           - Native Windows 10/11 ConPTY terminal built in Go on MyGo (\`libghostty-vt\`, bundled \`conpty.dll\` & \`OpenConsole.exe\`).
-          - **Structured agent workbench**: Unified ACP / Pi RPC / Claude Stream-JSON / Codex RPC sessions, Multi-Agent Swarm, DAG Workflows, Artifacts, and MCP Hub.
+          - **Structured agent workbench**: Unified ACP / Pi RPC / Claude Stream-JSON / Codex RPC sessions, Artifacts, and MCP Hub; Project-Session sidebar (optional machine grouping), floating blurred Settings modal, and smooth transitions.
           - **AG-UI native Generative UI & Shared State**: Per-session \`gotta-ui\` MCP bridge (enabled by default) powering 8 native MyGo widget primitives, blocking interactive forms, Editable HITL command approvals, and an independent right-side \`State\` drawer with RFC 6902 patch sync.
-          - **Token & cache efficiency**: Opt-in \`gotta-hub\` Swarm MCP for solo chats (\`Swarm only\` / \`All chats\` toggle), \`agy\` raw-CLI \`--resume\` / \`--continue\` flags, and per-run same-agent session reuse in Workflows.
+          - **Agent tooling & token efficiency**: Local / WSL / SSH install-method detection, latest-version checks (npm-first to avoid GitHub rate limits), one-click upgrades, POSIX shell builtin filtering, and \`agy\` raw-CLI \`--resume\` / \`--continue\` flags.
           - Structured command blocks alongside full-screen TUI & alt-screen compatibility, plus coding-agent rules and OSC 7501 detection.
           - **Built-in auto-updater**: Settings → About inline **Stable / Beta** channels, ETag caching, Atom fallback, resumable Range downloads, optional HTTPS mirror, download-then-restart staging, and mandatory \`SHA256SUMS.txt\` verification.
           - Unobtrusive hover-only pane controls, customizable split dividers (\`[appearance.panes]\`), Explorer (\`Alt+1\`), Code Editor, and Git panel (\`Alt+2\`) over Local, WSL, and multiplexed SSH/SSHFS.

@@ -3,6 +3,7 @@ package workspace
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -67,6 +68,113 @@ func (w *Workspace) OpenOverviewPage() {
 	if w.invalidate != nil {
 		w.invalidate()
 	}
+}
+
+// OpenOverviewRichDemo populates Overview with realistic blocked, working,
+// done, and error demo sessions so Needs You inbox states are visible.
+func (w *Workspace) OpenOverviewRichDemo() {
+	cwd := w.FocusedCWD()
+	if cwd == "" {
+		cwd = "."
+	}
+	now := time.Now()
+	demos := []struct {
+		label string
+		snap  agentproto.Snapshot
+	}{
+		{
+			label: "Claude · Auth Refactor",
+			snap: agentproto.Snapshot{
+				AgentID:   "claude",
+				AgentName: "Claude Code",
+				Protocol:  "claude-stream",
+				TargetID:  "local",
+				Cwd:       cwd,
+				SessionID: "demo-ov-blocked",
+				State:     agentproto.StateBlocked,
+				Activity:  "Waiting approval: patch auth middleware",
+				Entries: []agentproto.Entry{
+					{
+						ID:          "ov-ap-1",
+						Kind:        agentproto.EntryApproval,
+						Timestamp:   now.Add(-12 * time.Second),
+						ApprovalID:  "ov-perm-1",
+						ToolName:    "edit_file",
+						Text:        "Update internal/auth/token.go to validate issuer claims?",
+						RiskLevel:   agentproto.RiskHigh,
+						Destructive: false,
+						Command:     "edit internal/auth/token.go",
+						DiffText:    "--- a/internal/auth/token.go\n+++ b/internal/auth/token.go\n@@ -42,3 +42,6 @@\n func Validate(tok string) error {\n+    if err := checkIssuer(tok); err != nil {\n+        return err\n+    }\n     return checkExpiry(tok)\n }",
+						Options: []agentproto.ApprovalOption{
+							{ID: "allow_once", Label: "Allow once", Kind: "allow_once"},
+							{ID: "allow_always", Label: "Always allow", Kind: "allow_always"},
+							{ID: "reject", Label: "Reject", Kind: "reject"},
+						},
+					},
+				},
+				PendingApproval: &agentproto.Entry{
+					ID:         "ov-ap-1",
+					Kind:       agentproto.EntryApproval,
+					ApprovalID: "ov-perm-1",
+					ToolName:   "edit_file",
+					Text:       "Update internal/auth/token.go to validate issuer claims?",
+					RiskLevel:  agentproto.RiskHigh,
+				},
+			},
+		},
+		{
+			label: "Codex · Test Suite",
+			snap: agentproto.Snapshot{
+				AgentID:   "codex",
+				AgentName: "Codex",
+				Protocol:  "codex-rpc",
+				TargetID:  "local",
+				Cwd:       cwd,
+				SessionID: "demo-ov-working",
+				State:     agentproto.StateWorking,
+				Activity:  "Running integration tests for session reconnect",
+			},
+		},
+		{
+			label: "Gemini · Docs Sync",
+			snap: agentproto.Snapshot{
+				AgentID:   "gemini",
+				AgentName: "Gemini CLI",
+				Protocol:  "acp",
+				TargetID:  "local",
+				Cwd:       cwd,
+				SessionID: "demo-ov-done",
+				State:     agentproto.StateDone,
+				Activity:  "Updated architecture notes and verified links",
+			},
+		},
+		{
+			label: "Pi · Lint Fix",
+			snap: agentproto.Snapshot{
+				AgentID:   "pi",
+				AgentName: "Pi",
+				Protocol:  "pi-rpc",
+				TargetID:  "local",
+				Cwd:       cwd,
+				SessionID: "demo-ov-error",
+				State:     agentproto.StateError,
+				Activity:  "Build failed: undefined symbol in parser.go",
+				Err:       "exit status 1: undefined: parseHeader",
+			},
+		},
+	}
+	for _, d := range demos {
+		sess := agentproto.NewDemoSession(d.snap)
+		pane := NewAgentSessionPane(w, sess, LaunchAgentRequest{
+			TargetID: d.snap.TargetID,
+			AgentID:  d.snap.AgentID,
+			Cwd:      d.snap.Cwd,
+			Label:    d.label,
+		})
+		w.pushTabIn(pane, d.label, w.curSpaceKey())
+	}
+	w.OpenOverviewPage()
+	w.changed()
 }
 
 func overviewMatch(q string, parts ...string) bool {

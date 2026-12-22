@@ -6,7 +6,6 @@ package workspace
 
 import (
 	"context"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,7 +18,6 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
-	"gotta/internal/agentcli"
 	"gotta/internal/agentproto"
 	"gotta/internal/agentrules"
 	"gotta/internal/artifacts"
@@ -29,13 +27,10 @@ import (
 	"gotta/internal/i18n"
 	"gotta/internal/mcphub"
 	"gotta/internal/session"
-	"gotta/internal/settings"
 	"gotta/internal/sshconfig"
 	"gotta/internal/sshconn"
-	"gotta/internal/swarm"
 	"gotta/internal/termview"
 	"gotta/internal/vfs"
-	"gotta/internal/workflow"
 )
 
 // PaneContent is what a leaf of the split tree holds.
@@ -259,16 +254,12 @@ type Workspace struct {
 	navCursor   int
 	navSuppress bool
 
-	// Built-in Loopback MCP Hub & Multi-Agent Swarm orchestrator.
+	// Built-in Loopback MCP Hub & Artifacts store.
 	mcpMu         sync.Mutex
 	mcpStore      *mcphub.Store
 	mcpHub        *mcphub.Server
-	swarmMgr      *swarm.Manager
 	artifacts     *artifacts.Store
 	artifactsOnce sync.Once
-	workflows     *workflow.Manager
-	workflowsOnce sync.Once
-	workflowPool  *workflowSessionPool
 
 	// AG-UI Shared State right inspector tab view state.
 	stateViewMode string
@@ -940,24 +931,14 @@ func (w *Workspace) ActivateLast() {
 	}
 }
 
-// CloseSources closes pooled SSH clients, Loopback MCP hub, Swarm workers, and Workflow scheduler/runs when the window closes.
+// CloseSources closes pooled SSH clients and Loopback MCP hub when the window closes.
 func (w *Workspace) CloseSources() {
 	if w.sshPool != nil {
 		w.sshPool.CloseAll()
 	}
-	if w.workflows != nil {
-		w.workflows.Close()
-	}
-	if w.workflowPool != nil {
-		w.workflowPool.CloseAll()
-	}
 	w.mcpMu.Lock()
-	sw := w.swarmMgr
 	hub := w.mcpHub
 	w.mcpMu.Unlock()
-	if sw != nil {
-		sw.Close()
-	}
 	if hub != nil {
 		_ = hub.Close()
 	}
@@ -987,58 +968,13 @@ func (w *Workspace) ensureMCPHubLocked() *mcphub.Server {
 		srv := mcphub.NewServer(w.ensureMCPStoreLocked())
 		_ = srv.Start()
 		w.mcpHub = srv
-		if w.swarmMgr != nil {
-			w.swarmMgr.RegisterMCPTools(srv)
-		}
 	}
 	return w.mcpHub
 }
 
-func (w *Workspace) ensureSwarmMgr() *swarm.Manager {
-	w.mcpMu.Lock()
-	if w.swarmMgr != nil {
-		mgr := w.swarmMgr
-		w.mcpMu.Unlock()
-		return mgr
-	}
-	hub := w.ensureMCPHubLocked()
-	mgr := swarm.NewManager(hub)
-	mgr.SetStorePath(swarm.DefaultStorePath())
-	_ = mgr.Load()
-	mgr.RegisterMCPTools(hub)
-	mgr.OnChange(func() { w.post(func() { w.changed() }) })
-	w.swarmMgr = mgr
-	w.mcpMu.Unlock()
-	go func() {
-		seen := map[string]bool{}
-		for _, sn := range mgr.ListSnapshots() {
-			if sn.RepoDir != "" && !seen[sn.RepoDir] {
-				seen[sn.RepoDir] = true
-				_ = mgr.CleanupStaleWorktrees(sn.RepoDir)
-			}
-		}
-	}()
-	return mgr
-}
-
-// sessionMCPConfig resolves MCP servers, Claude config file path, and env vars
-// for one structured agent session. When includeHub is false (the default for
-// regular chats and workflow nodes), gotta-hub is NOT injected and the loopback
-// HTTP listener / Swarm manager are NOT eagerly started.
-func (w *Workspace) sessionMCPConfig(agentID, targetID, cwd string, includeHub bool) (mcpServers []map[string]any, claudeCfg string, extraEnv []string) {
-	if targetID == "local" && includeHub {
-		hub := w.ensureMCPHub()
-		w.ensureSwarmMgr()
-		if hub != nil {
-			mcpServers = hub.ACPMCPServersForWithHub(agentID, cwd, true)
-			if cfg, err := hub.WriteClaudeMCPConfigForWithHub(agentID, cwd, true); err == nil {
-				claudeCfg = cfg
-			}
-			extraEnv = hub.EnvVars()
-		}
-		return mcpServers, claudeCfg, extraEnv
-	}
-
+// sessionMCPConfig resolves external MCP servers and Claude config file path
+// for one structured agent session.
+func (w *Workspace) sessionMCPConfig(agentID, targetID, cwd string) (mcpServers []map[string]any, claudeCfg string, extraEnv []string) {
 	w.mcpMu.Lock()
 	srv := w.mcpHub
 	if srv == nil {
@@ -1243,87 +1179,6 @@ func (w *Workspace) Artifacts() *artifacts.Store {
 		w.artifacts = st
 	})
 	return w.artifacts
-}
-
-// Workflows returns the lazily initialized persistent workflow manager.
-func (w *Workspace) Workflows() *workflow.Manager {
-	w.workflowsOnce.Do(func() {
-		path := ""
-		if dir, err := config.Dir(); err == nil && dir != "" {
-			path = filepath.Join(dir, "workflows.json")
-		}
-		mgr := workflow.NewManager(path)
-		if path != "" {
-			_ = mgr.Load()
-		}
-		pool := newWorkflowSessionPool(func(ctx context.Context, agentID, projectDir string) (*agentproto.Session, string, error) {
-			id := strings.ToLower(strings.TrimSpace(agentID))
-			if id == "" {
-				id = "claude"
-			}
-			preset, ok := agentcli.FindPreset(id)
-			if !ok || !preset.SupportsStructured() {
-				return nil, "", fmt.Errorf("agent %q does not support structured workflow execution", id)
-			}
-			det, _ := agentcli.ResolvePreset(preset.ID)
-			if !det.Installed {
-				return nil, "", fmt.Errorf("%s not installed", preset.Name)
-			}
-			cwd := strings.TrimSpace(projectDir)
-			if cwd == "" {
-				cwd = "."
-			}
-			exposeHub := settings.Current().Values().AgentExposeSwarmMCP
-			mcpServers, claudeCfg, extraEnv := w.sessionMCPConfig(preset.ID, "local", cwd, exposeHub)
-
-			sess, err := agentproto.NewSession(ctx, agentproto.SessionOpts{
-				Agent:           preset,
-				BinaryPath:      det.Path,
-				TargetID:        "local",
-				Cwd:             cwd,
-				Yolo:            true,
-				MCPServers:      mcpServers,
-				ClaudeMCPConfig: claudeCfg,
-				ExtraEnv:        extraEnv,
-			})
-			if err != nil {
-				mcphub.CleanupClaudeMCPConfig(claudeCfg)
-				return nil, "", err
-			}
-			return sess, claudeCfg, nil
-		})
-		mgr.OnRunEnd(pool.CloseRun)
-		mgr.SetAgentRunner(func(ctx context.Context, projectDir, agentID, prompt string) (string, error) {
-			return pool.RunNode(ctx, workflow.RunIDFromContext(ctx), agentID, projectDir, prompt)
-		})
-		mgr.OnChange(func() { w.post(func() { w.changed() }) })
-		mgr.StartScheduler(15 * time.Second)
-		w.workflowPool = pool
-		w.workflows = mgr
-	})
-	return w.workflows
-}
-
-// OpenWorkflowsPage opens or focuses the singleton Workflows page tab.
-func (w *Workspace) OpenWorkflowsPage() {
-	w.Workflows()
-	for i, t := range w.Tabs {
-		if t == nil {
-			continue
-		}
-		for _, n := range t.Leaves() {
-			if _, ok := n.Leaf.(*WorkflowPane); ok {
-				t.Focused = n
-				w.Activate(i)
-				return
-			}
-		}
-	}
-	wp := newWorkflowPane(w)
-	t := NewTabWith(wp)
-	t.Space = w.spaceForTab(w.curSpaceKey(), t)
-	w.Tabs = append(w.Tabs, t)
-	w.Activate(len(w.Tabs) - 1)
 }
 
 // OpenArtifactsPage opens or focuses the singleton Artifacts page tab.
@@ -1790,10 +1645,9 @@ func (t *Tab) Split(w *Workspace, dir int, second bool) error {
 const (
 	rightFiles = 0
 	rightGit   = 1
-	rightSwarm = 2
 )
 
-// ToggleRightDrawer opens or collapses the right inspector drawer (Files | Git | Swarm).
+// ToggleRightDrawer opens or collapses the right inspector drawer (Files | Git | Artifacts | State | Info).
 func (w *Workspace) ToggleRightDrawer() {
 	w.rightOpen = !w.rightOpen
 	w.changed()
@@ -1809,13 +1663,6 @@ func (w *Workspace) OpenFilesDrawer() {
 // OpenGitDrawer opens the right inspector drawer on the Git tab.
 func (w *Workspace) OpenGitDrawer() {
 	w.rightPage = rightGit
-	w.rightOpen = true
-	w.changed()
-}
-
-// OpenSwarmDrawer opens the right inspector drawer on the live Swarm tab.
-func (w *Workspace) OpenSwarmDrawer() {
-	w.rightPage = rightSwarm
 	w.rightOpen = true
 	w.changed()
 }

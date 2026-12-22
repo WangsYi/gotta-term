@@ -294,22 +294,16 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 				ap.OpenAttachDemoForScene()
 			}
 		}
-	case a == "swarm-demo":
-		ws.OpenSwarmDemo()
 	case a == "mcp-hub":
 		ws.OpenMCPHubPage()
 	case a == "mcp-demo":
 		ws.OpenMCPDemo()
-	case a == "workflow-demo":
-		ws.OpenWorkflowDemo()
 	case a == "artifacts-demo":
 		ws.OpenArtifactsDemo()
 	case a == "agentshub" || a == "agents-hub":
 		ws.OpenAgentsPage("")
 	case a == "inspector:artifacts":
 		ws.OpenArtifactsDrawer()
-	case a == "inspector:swarm":
-		ws.OpenSwarmDrawer()
 	case a == "inspector:info":
 		ws.OpenInfoDrawer()
 	case a == "right-files" || a == "rightopen":

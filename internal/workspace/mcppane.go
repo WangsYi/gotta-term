@@ -103,7 +103,7 @@ func (m *MCPHubPane) clearBanners() {
 
 // OpenMCPHubPage opens or focuses the singleton MCP Hub management tab.
 func (w *Workspace) OpenMCPHubPage() {
-	w.ensureSwarmMgr()
+	w.ensureMCPHub()
 	for i, t := range w.Tabs {
 		if t == nil {
 			continue
@@ -150,7 +150,6 @@ func (w *Workspace) OpenMCPDemo() {
 		Source:      "gotta",
 	})
 	w.OpenMCPHubPage()
-	// Fire a real loopback MCP tool call off the UI thread so Live Calls & Logs populate cleanly.
 	url := hub.URL()
 	tok := hub.Token()
 	if url != "" {
@@ -158,11 +157,7 @@ func (w *Workspace) OpenMCPDemo() {
 			body, _ := json.Marshal(map[string]any{
 				"jsonrpc": "2.0",
 				"id":      1,
-				"method":  "tools/call",
-				"params": map[string]any{
-					"name":      "swarm_status",
-					"arguments": map[string]any{},
-				},
+				"method":  "tools/list",
 			})
 			req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, url, bytes.NewReader(body))
 			if err != nil {
@@ -463,7 +458,6 @@ func (m *MCPHubPane) renderTabPill(c *ui.Context, u *ui.Theme, id, label string)
 func (m *MCPHubPane) View(c *ui.Context) ui.Element {
 	u := c.Theme()
 	hub := m.W.ensureMCPHub()
-	m.W.ensureSwarmMgr()
 	tools := hub.Tools()
 	servers := m.W.ensureMCPStore().List()
 
@@ -561,33 +555,6 @@ func (m *MCPHubPane) View(c *ui.Context) ui.Element {
 							}
 						}).Children(func() {
 							ui.Text(c, uiLbl).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(uiFg).SingleLine()
-						})
-						exposeHub := settings.Current().Values().AgentExposeSwarmMCP
-						scopeLbl := i18n.T("gotta.mcp.hub_scope_swarm")
-						scopeBg := theme.InputBg(u)
-						scopeBd := theme.CardBorder(u)
-						scopeFg := u.TextMuted
-						if exposeHub {
-							scopeLbl = i18n.T("gotta.mcp.hub_scope_all")
-							scopeBg = theme.BadgeTeal(u).Alpha(0.14)
-							scopeBd = theme.BadgeTeal(u).Alpha(0.35)
-							scopeFg = theme.BadgeTeal(u)
-						}
-						scopeBtn := ui.Row(c).Height(22).Padding(0, 8).Radius(5).
-							Background(scopeBg).Border(1, scopeBd).
-							AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
-							Tooltip(i18n.T("gotta.mcp.hub_scope_tip"))
-						if scopeBtn.Hovered() {
-							scopeBtn = scopeBtn.Background(theme.PillHover(u))
-						}
-						scopeBtn.OnClick(func() {
-							next := !settings.Current().Values().AgentExposeSwarmMCP
-							settings.Current().Set(func(vv *settings.Values) { vv.AgentExposeSwarmMCP = next })
-							if m.W != nil {
-								m.W.changed()
-							}
-						}).Children(func() {
-							ui.Text(c, scopeLbl).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(scopeFg).SingleLine()
 						})
 						ui.Row(c).Padding(2, 7).Radius(5).Background(theme.BadgeTeal(u).Alpha(0.14)).Shrink(0).Children(func() {
 							ui.Text(c, fmt.Sprintf("%d", len(tools))).FontSize(fonts.Scale(fonts.SizeBadge)).

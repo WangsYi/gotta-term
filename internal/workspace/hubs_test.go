@@ -10,58 +10,6 @@ import (
 	"gotta/internal/mcphub"
 )
 
-func TestSwarmPaneAndRightInspectorDrawer(t *testing.T) {
-	testStore(t)
-	w := newWS(t)
-	defer w.CloseSources()
-
-	w.OpenSwarmDemo()
-	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
-	tt.Frame()
-
-	for _, want := range []string{
-		i18n.T("gotta.swarm.title"),
-		"@architect",
-		"@backend",
-		"@verifier",
-		"backend",
-		i18n.T("gotta.swarm.diff"),
-		i18n.T("gotta.swarm.merge"),
-		i18n.T("gotta.swarm.cleanup"),
-		i18n.T("gotta.swarm.delete"),
-		i18n.T("gotta.swarm.board"),
-	} {
-		if !tt.HasText(want) {
-			t.Fatalf("SwarmPane missing %q: %v", want, tt.Texts())
-		}
-	}
-	if got := shortSwarmBranch("sw-1", "gotta/swarm-sw-1-backend"); got != "backend" {
-		t.Fatalf("shortSwarmBranch = %q, want %q", got, "backend")
-	}
-
-	at := w.ActiveTab()
-	sp, ok := at.Focused.Leaf.(*SwarmPane)
-	if !ok {
-		t.Fatalf("expected *SwarmPane, got %T", at.Focused.Leaf)
-	}
-	sp.postInput = "ping @backend check status"
-	sp.postBoardSubmit(sp.activeID)
-	tt.Frame()
-	if !tt.HasText("ping @backend check status") {
-		t.Fatalf("posted board message missing from UI: %v", tt.Texts())
-	}
-
-	// Open right inspector drawer directly to the new Swarm tab.
-	w.OpenSwarmDrawer()
-	tt.Advance(250 * time.Millisecond)
-	if !w.rightOpen || w.rightPage != rightSwarm {
-		t.Fatalf("OpenSwarmDrawer: open=%v page=%d", w.rightOpen, w.rightPage)
-	}
-	if !tt.HasText(i18n.T("gotta.inspector.files")) || !tt.HasText(i18n.T("gotta.inspector.git")) || !tt.HasText(i18n.T("gotta.inspector.swarm")) {
-		t.Fatalf("right drawer missing Files/Git/Swarm tabs: %v", tt.Texts())
-	}
-}
-
 func TestMCPHubPaneLoopbackAndExternalServers(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
@@ -80,9 +28,6 @@ func TestMCPHubPaneLoopbackAndExternalServers(t *testing.T) {
 		i18n.T("gotta.mcp.tab_logs"),
 		i18n.T("gotta.mcp.tab_settings"),
 		i18n.T("gotta.mcp.presets"),
-		"swarm_create",
-		"swarm_spawn",
-		"swarm_post",
 	} {
 		if !tt.HasText(want) {
 			t.Fatalf("MCPHubPane missing %q: %v", want, tt.Texts())
@@ -110,20 +55,14 @@ func TestMCPHubPaneLoopbackAndExternalServers(t *testing.T) {
 	}
 }
 
-func TestWorkflowAndArtifactsPanes(t *testing.T) {
+func TestArtifactsPaneAndDrawer(t *testing.T) {
 	testStore(t)
 	t.Setenv("GOTTA_CONFIG_DIR", t.TempDir())
 	w := newWS(t)
 	defer w.CloseSources()
 
-	w.OpenWorkflowDemo()
-	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
-	tt.Frame()
-	if !tt.HasText(i18n.T("gotta.workflow.title")) || !tt.HasText(i18n.T("gotta.workflow.run")) {
-		t.Fatalf("WorkflowPane missing title/run: %v", tt.Texts())
-	}
-
 	w.OpenArtifactsDemo()
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
 	tt.Frame()
 	for _, want := range []string{
 		i18n.T("gotta.artifact.title"),

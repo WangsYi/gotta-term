@@ -43,7 +43,7 @@ func (w *Workspace) OpenInfoDrawer() {
 }
 
 // rightInspector renders Delta's flush right workbench drawer hosting Files,
-// Git source control, Artifacts, live Swarm status, and active session Info
+// Git source control, Artifacts, Shared State, and active session Info
 // cleanly on a single unified surface with a hairline divider.
 func (w *Workspace) rightInspector(c *ui.Context, u *ui.Theme) {
 	if w.git != nil && w.rightPage != rightGit {
@@ -59,8 +59,6 @@ func (w *Workspace) rightInspector(c *ui.Context, u *ui.Theme) {
 				w.gitView(c, u)
 			case rightArtifacts:
 				renderArtifactsDrawer(c, w, *u)
-			case rightSwarm:
-				w.renderSwarmDrawer(c, u)
 			case rightState:
 				w.renderStateDrawer(c, u)
 			case rightInfo:
@@ -77,7 +75,6 @@ func (w *Workspace) rightInspectorHeader(c *ui.Context, u *ui.Theme) {
 	if g := w.git; g != nil && g.st != nil {
 		gitCount = len(g.st.Changes)
 	}
-	swarmCnt := w.ensureSwarmMgr().ActiveWorkerCount()
 	stateBadge := 0
 	if ap := w.focusedAgentPane(); ap != nil && ap.Sess != nil {
 		snap := ap.Sess.Snapshot()
@@ -98,7 +95,6 @@ func (w *Workspace) rightInspectorHeader(c *ui.Context, u *ui.Theme) {
 		ui.Box(c).Width(1).Height(14).Background(theme.ChromeDivider(u)).Shrink(0)
 		ui.Row(c).Height(paneHeaderHeight).Gap(1).AlignItems(ui.Center).Shrink(0).Children(func() {
 			w.inspectorIconTab(c, u, icons.Bookmark, i18n.T("gotta.inspector.tab_artifacts"), rightArtifacts, 0)
-			w.inspectorIconTab(c, u, icons.ListTree, i18n.T("gotta.inspector.swarm"), rightSwarm, swarmCnt)
 			w.inspectorIconTab(c, u, icons.Brain, i18n.T("gotta.inspector.tab_state"), rightState, stateBadge)
 			w.inspectorIconTab(c, u, icons.Monitor, i18n.T("gotta.inspector.tab_info"), rightInfo, 0)
 		})

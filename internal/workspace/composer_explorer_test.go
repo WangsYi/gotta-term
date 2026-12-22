@@ -11,14 +11,13 @@ import (
 	"gotta/internal/vfs"
 )
 
-func TestExplorerAutoFollowsAgentNewSessionAndSwarm(t *testing.T) {
+func TestExplorerAutoFollowsAgentAndNewSession(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
 	defer w.CloseSources()
 
 	dirA := t.TempDir()
 	dirB := t.TempDir()
-	dirC := t.TempDir()
 
 	w.OpenFilesDrawer()
 	e := w.explorerFor()
@@ -52,18 +51,6 @@ func TestExplorerAutoFollowsAgentNewSessionAndSwarm(t *testing.T) {
 	tt.Frame()
 	if e.root != vfs.Local.Clean(dirB) {
 		t.Fatalf("explorer did not follow NewSessionPane dirB: got %q, want %q", e.root, vfs.Local.Clean(dirB))
-	}
-
-	// 3. Focus a SwarmPane rooted at dirC -> explorer follows dirC
-	mgr := w.ensureSwarmMgr()
-	sn := mgr.CreateSwarm("Verify dirC", dirC, "local", false)
-	w.OpenSwarmPage()
-	if sp, ok := w.ActiveTab().Focused.Leaf.(*SwarmPane); ok {
-		sp.activeID = sn.ID
-	}
-	tt.Frame()
-	if e.root != vfs.Local.Clean(dirC) {
-		t.Fatalf("explorer did not follow SwarmPane dirC: got %q, want %q", e.root, vfs.Local.Clean(dirC))
 	}
 }
 

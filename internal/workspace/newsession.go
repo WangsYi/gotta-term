@@ -17,7 +17,6 @@ import (
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
 	"gotta/internal/settings"
-	"gotta/internal/swarm"
 	"gotta/internal/theme"
 	"gotta/internal/vfs"
 )
@@ -840,7 +839,7 @@ func (ns *NewSessionPane) submitLaunchWithOpts(sel envTarget, agentID, resumeID 
 		}
 		stamp := fmt.Sprintf("ns-%d", time.Now().UnixNano()%1_000_000)
 		go func() {
-			wtPath, _, err := swarm.CreateWorktree(repoDir, stamp, workerName)
+			wtPath, _, err := createWorktree(repoDir, stamp, workerName)
 			ns.W.post(func() {
 				ns.launching = false
 				if err != nil {

@@ -672,16 +672,8 @@ func paletteItems(w *Workspace) []paletteItem {
 			run: func(w *Workspace) { w.paletteOpen = false; w.OpenOverviewPage() },
 		},
 		paletteItem{
-			ID: "workspace:swarm", Title: i18n.T("gotta.palette.open_swarm"),
-			run: func(w *Workspace) { w.paletteOpen = false; w.OpenSwarmPage() },
-		},
-		paletteItem{
 			ID: "workspace:mcp", Title: i18n.T("gotta.palette.open_mcp"),
 			run: func(w *Workspace) { w.paletteOpen = false; w.OpenMCPHubPage() },
-		},
-		paletteItem{
-			ID: "workspace:workflows", Title: i18n.T("gotta.palette.open_workflows"),
-			run: func(w *Workspace) { w.paletteOpen = false; w.OpenWorkflowsPage() },
 		},
 		paletteItem{
 			ID: "workspace:artifacts", Title: i18n.T("gotta.palette.open_artifacts"),

@@ -435,16 +435,7 @@ func TestChallengerR2GitDrawerRestoreReposLocateExplorerInspector(t *testing.T) 
 	tt.Advance(300 * time.Millisecond)
 
 	g := w.gitPanelFor()
-	// 2. Switching to SwarmPane / editorpane.Pane / AgentSessionPane updates gitTarget() cleanly.
-	mgr := w.ensureSwarmMgr()
-	sn := mgr.CreateSwarm("sw", repoB, "local", false)
-	sp := NewSwarmPane(w)
-	sp.activeID = sn.ID
-	w.pushTabIn(sp, "Swarm", w.curSpaceKey())
-	if tgt := w.gitTarget(); tgt == nil || !strings.EqualFold(filepath.Clean(tgt.dir), filepath.Clean(repoB)) {
-		t.Fatalf("SwarmPane gitTarget = %+v, want %q", tgt, repoB)
-	}
-
+	// 2. Switching to editorpane.Pane / AgentSessionPane updates gitTarget() cleanly.
 	ep := editorpane.New(theme.Dark)
 	if err := ep.OpenFile(fileA, 1, 1); err != nil {
 		t.Fatal(err)

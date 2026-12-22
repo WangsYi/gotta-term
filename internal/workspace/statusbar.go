@@ -136,12 +136,6 @@ func (w *Workspace) statusEnv(u *ui.Theme) (label string, col ui.Color, path str
 				targetID = strings.TrimSpace(p.Sess.Snapshot().TargetID)
 			}
 			return statusEnvForTarget(u, targetID, p.CWD())
-		case *SwarmPane:
-			if w.swarmMgr != nil {
-				if cur := p.currentSwarm(w.swarmMgr.ListSnapshots()); cur != nil {
-					return statusEnvForTarget(u, cur.TargetID, cur.RepoDir)
-				}
-			}
 		case *NewSessionPane:
 			return statusEnvForTarget(u, p.TargetID, p.Cwd)
 		case *AgentsPane:

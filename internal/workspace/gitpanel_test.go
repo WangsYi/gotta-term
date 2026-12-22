@@ -518,7 +518,6 @@ func TestInspectorTabsAndInfoDrawer(t *testing.T) {
 		"gotta.inspector.files",
 		"gotta.inspector.git",
 		"gotta.inspector.tab_artifacts",
-		"gotta.inspector.swarm",
 		"gotta.inspector.tab_info",
 		"gotta.inspector.info_agent",
 		"gotta.inspector.info_protocol",
@@ -720,14 +719,13 @@ func TestGitPanelNotRepoPinnedFollowFocusedPaneCTA(t *testing.T) {
 	}
 }
 
-// Verifies focusedEnvAndCwd across AgentSessionPane, SwarmPane, editorpane.Pane,
+// Verifies focusedEnvAndCwd across AgentSessionPane, editorpane.Pane,
 // DaemonCwd fallback, and that suggestedCwdForTarget prefers w.projects and
 // saved non-utility tab CWDs over os.UserHomeDir.
 func TestFocusedEnvAndCwdAndSuggestedCwdPrefersProjectsOverHome(t *testing.T) {
 	testStore(t)
 	projDir := t.TempDir()
 	agentDir := t.TempDir()
-	swarmDir := t.TempDir()
 	editorDir := t.TempDir()
 	daemonDir := t.TempDir()
 
@@ -756,18 +754,7 @@ func TestFocusedEnvAndCwdAndSuggestedCwdPrefersProjectsOverHome(t *testing.T) {
 		t.Fatalf("AgentSessionPane: got (%q, %q), want (local, %q)", tgt, cwd, agentDir)
 	}
 
-	// 3. SwarmPane -> reports active swarm RepoDir.
-	mgr := w.ensureSwarmMgr()
-	sn := mgr.CreateSwarm("test swarm", swarmDir, "local", false)
-	sp := NewSwarmPane(w)
-	sp.activeID = sn.ID
-	w.pushTabIn(sp, "Swarm", w.curSpaceKey())
-	tgt, cwd = w.focusedEnvAndCwd()
-	if tgt != "local" || !strings.EqualFold(filepath.Clean(cwd), filepath.Clean(swarmDir)) {
-		t.Fatalf("SwarmPane: got (%q, %q), want (local, %q)", tgt, cwd, swarmDir)
-	}
-
-	// 4. editorpane.Pane -> reports filepath.Dir(Active().Path).
+	// 3. editorpane.Pane -> reports filepath.Dir(Active().Path).
 	filePath := filepath.Join(editorDir, "main.go")
 	if err := os.WriteFile(filePath, []byte("package main\n"), 0o644); err != nil {
 		t.Fatal(err)
