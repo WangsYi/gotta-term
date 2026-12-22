@@ -26,6 +26,26 @@ func TestPosixProbeScriptIncludesLoginShellAndToolDirs(t *testing.T) {
 			t.Fatalf("PosixProbeScript missing %q", want)
 		}
 	}
+	if !strings.Contains(s, `case "$_c" in /*)`) {
+		t.Fatalf("PosixProbeScript must reject shell builtins/non-paths: %s", s)
+	}
+}
+
+func TestParsePosixProbeOutputRejectsShellBuiltins(t *testing.T) {
+	raw := strings.Join([]string{
+		"META\t/home/wangs\tLinux\taarch64",
+		"AGENT\tcontinue\tcontinue\tnone\t\tcontinue\t",
+		"AGENT\tqoder\t/home/wangs/.local/bin/qodercli\tnone\t1.2.2\t/home/wangs/.local/bin/qodercli\t",
+	}, "\n")
+	res := ParsePosixProbeOutput(raw)
+	for _, a := range res.Agents {
+		if a.Preset.ID == "continue" && a.Installed {
+			t.Fatalf("shell builtin 'continue' must not be marked installed: %+v", a)
+		}
+		if a.Preset.ID == "qoder" && (!a.Installed || a.Path != "/home/wangs/.local/bin/qodercli") {
+			t.Fatalf("real qoder binary should be detected: %+v", a)
+		}
+	}
 }
 
 func TestParsePosixProbeOutput(t *testing.T) {

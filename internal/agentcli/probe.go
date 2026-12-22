@@ -165,7 +165,7 @@ func PosixProbeScript() string {
 		if len(p.Binaries) == 0 || p.Binaries[0] == "" {
 			continue
 		}
-		b.WriteString(`p=""; for _b in ` + strings.Join(p.Binaries, " ") + `; do p=$(command -v "$_b" 2>/dev/null || true); [ -n "$p" ] && break; done; `)
+		b.WriteString(`p=""; for _b in ` + strings.Join(p.Binaries, " ") + `; do _c=$(command -v "$_b" 2>/dev/null || true); case "$_c" in /*) if [ -x "$_c" ] && [ ! -d "$_c" ]; then p="$_c"; break; fi;; esac; done; `)
 		skillExpr := `sk="none"`
 		if p.SkillRelPath != "" {
 			sf := `"$HOME/` + p.SkillRelPath + `"`
@@ -218,6 +218,9 @@ func ParsePosixProbeOutput(raw string) EnvProbeResult {
 					continue
 				}
 				binPath := strings.TrimSpace(cols[2])
+				if !strings.HasPrefix(binPath, "/") {
+					binPath = ""
+				}
 				sk := strings.TrimSpace(cols[3])
 				ver := ParseVersionOutput(cols[4])
 				res.Agents[idx].Installed = binPath != ""
