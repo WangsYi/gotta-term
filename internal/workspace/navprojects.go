@@ -333,7 +333,7 @@ func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 			})
 			if pinOpen {
 				for _, s := range pinned {
-					w.navProjectSessionRow(c, u, s, 8)
+					w.navProjectSessionRow(c, u, s, 20)
 				}
 			}
 		})
@@ -487,7 +487,7 @@ func (w *Workspace) navMachineGroup(c *ui.Context, u *ui.Theme, mg machineProjec
 
 	if open {
 		for _, p := range mg.projects {
-			w.navProjectRow(c, u, p, 12, false)
+			w.navProjectRow(c, u, p, 18, false)
 		}
 	}
 }
@@ -603,7 +603,9 @@ func (w *Workspace) navProjectRow(c *ui.Context, u *ui.Theme, p sidebarProject, 
 	})
 
 	if open {
-		sessIndent := indent + 12
+		// Step past the project's chevron (9) + gap (6) + folder (14) so child
+		// session icons sit visibly indented beneath the project name.
+		sessIndent := indent + 30
 		for _, s := range p.sessions {
 			w.navProjectSessionRow(c, u, s, sessIndent)
 		}
