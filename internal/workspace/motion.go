@@ -16,16 +16,16 @@ var (
 
 	animPress  = ui.Animation{Duration: 120 * time.Millisecond, Ease: ternEaseOut}
 	animHover  = ui.Animation{Duration: 160 * time.Millisecond, Ease: ternEase}
-	animPop    = ui.Animation{Duration: 180 * time.Millisecond, Ease: ternEaseOut}
-	animModal  = ui.Animation{Duration: 260 * time.Millisecond, Ease: ternEaseOut}
-	animDrawer = ui.Animation{Duration: 300 * time.Millisecond, Ease: ternEaseDrawer}
+	animPop    = ui.Animation{Duration: 160 * time.Millisecond, Ease: ternEaseOut}
+	animModal  = ui.Animation{Duration: 240 * time.Millisecond, Ease: ternEaseOut}
+	animDrawer = ui.Animation{Duration: 320 * time.Millisecond, Ease: ternEaseDrawer}
 
 	// Critically-damped snappy spring for sliding shared-element active plates
-	// (tabs, sidebar nav, segmented toggles, rails, command palette selection).
+	// aligned with Sunbeam's 220ms indicator rhythm.
 	springSlide = ui.Animation{
 		Spring: ui.SpringOptions{
-			Duration: 260 * time.Millisecond,
-			Bounce:   0.08,
+			Duration: 220 * time.Millisecond,
+			Bounce:   0.06,
 		},
 	}
 )

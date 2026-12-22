@@ -16,10 +16,10 @@ import (
 // All built-in ANSI palettes, named after the
 // community themes they follow (Solarized, Gruvbox, Dracula).
 var (
-	darkNormal    = ansi("#616161", "#FF8272", "#B4FA72", "#FEFDC2", "#A5D5FE", "#FF8FFD", "#D0D1FE", "#F1F1F1")
-	darkBright    = ansi("#8E8E8E", "#FFC4BD", "#D6FCB9", "#FEFDD5", "#C1E3FE", "#FFB1FE", "#E5E6FE", "#FEFFFF")
-	lightNormal   = ansi("#212121", "#C30771", "#10A778", "#A89C14", "#008EC4", "#523C79", "#20A5BA", "#E0E0E0")
-	lightBright   = ansi("#212121", "#FB007A", "#5FD7AF", "#F3E430", "#20BBFC", "#6855DE", "#4FB8CC", "#F1F1F1")
+	darkNormal    = ansi("#38322E", "#F26344", "#38C172", "#FFCC00", "#6B92FF", "#D494E8", "#7EC4B6", "#DFDAD3")
+	darkBright    = ansi("#988F86", "#FF866A", "#63D693", "#FFDA47", "#94B2FF", "#E6B8F5", "#A5DAD0", "#FAF8F5")
+	lightNormal   = ansi("#14110F", "#C43215", "#157A47", "#8A6700", "#254EDB", "#7A3E9D", "#1D6F66", "#DFDAD3")
+	lightBright   = ansi("#6C6660", "#E03F1F", "#1F9E5E", "#B38600", "#335DDB", "#9352B8", "#2B8A80", "#FAF8F5")
 	solDarkNormal = ansi("#073642", "#DC322F", "#859900", "#B58900", "#268BD2", "#D33682", "#2AA198", "#EEE8D5")
 	solDarkBright = ansi("#002B36", "#CB4B16", "#586E75", "#657B83", "#839496", "#6C71C4", "#93A1A1", "#FDF6E3")
 	solLtNormal   = ansi("#073642", "#DC322F", "#859900", "#B58900", "#268BD2", "#D33682", "#2AA198", "#EEE8D5")
@@ -40,8 +40,9 @@ var (
 
 // Builtins is every bundled theme, in picker order.
 var Builtins = []*ThemeDef{
-	{Name: "Dark", DarkDetails: true, Background: solid(ui.Hex("#1B1E25")), Foreground: ui.Hex("#E2E8F0"), Accent: solid(ui.Hex("#5B9CF6")), Normal: darkNormal, Bright: darkBright},
-	{Name: "Light", Background: solid(ui.Hex("#ffffff")), Foreground: ui.RGBA(17, 17, 17, 1), Accent: solid(ui.Hex("#2563EB")), Normal: lightNormal, Bright: lightBright},
+	// Default Dark & Light themes follow AstraFoundry Sunbeam (warm ink + signature yellow).
+	{Name: "Dark", DarkDetails: true, Background: solid(ui.Hex("#110F0D")), Foreground: ui.Hex("#FAF8F5"), Accent: solid(ui.Hex("#FFCC00")), Normal: darkNormal, Bright: darkBright},
+	{Name: "Light", Background: solid(ui.Hex("#FAF8F5")), Foreground: ui.Hex("#14110F"), Accent: solid(ui.Hex("#8A6700")), Normal: lightNormal, Bright: lightBright},
 	{Name: "Tern", DarkDetails: true, Background: solid(ui.Hex("#141518")), Foreground: ui.Hex("#EDEDED"), Accent: solid(ui.Hex("#44CFFF")), Normal: ansi("#4F4F56", "#FF6B6B", "#4ADE80", "#FACC15", "#60A5FA", "#A86AF4", "#44CFFF", "#D4D4D8"), Bright: ansi("#75757D", "#FF8E8E", "#6FE79A", "#FDE047", "#93C5FD", "#C9A4FF", "#75DEFF", "#FFFFFF")},
 	{Name: "Dracula", DarkDetails: true, Background: solid(ui.Hex("#282A36")), Foreground: ui.Hex("#F8F8F2"), Accent: solid(ui.Hex("#FF79C6")), Normal: draculaNormal, Bright: draculaBright},
 	{Name: "Solarized Light", Background: solid(ui.Hex("#FDF6E3")), Foreground: ui.Hex("#586E75"), Accent: solid(ui.Hex("#66B5A9")), Normal: solLtNormal, Bright: solLtBright},

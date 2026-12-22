@@ -115,6 +115,8 @@ func TestSemanticPaletteContrast(t *testing.T) {
 				{"SyntaxNumber on bg", SyntaxNumber(u), u.Background, 4.5},
 				{"SyntaxType on bg", SyntaxType(u), u.Background, 4.5},
 				{"SyntaxFunc on bg", SyntaxFunc(u), u.Background, 4.5},
+				{"Accent on bg", u.Accent, u.Background, 4.5},
+				{"AccentText on Accent", u.AccentText, u.Accent, 4.5},
 			}
 			for _, p := range pairs {
 				cr := contrastRatio(p.fg, p.bg)
@@ -151,9 +153,19 @@ func TestBuiltinValues(t *testing.T) {
 	if d.Normal[1] != ui.Hex("#FF5555") || d.Bright[0] != ui.Hex("#555555") {
 		t.Fatalf("dracula ansi off")
 	}
+	dk := Find("Dark")
+	if dk == nil || !dk.DarkDetails || dk.Background.From != ui.Hex("#110F0D") || dk.Accent.From != ui.Hex("#FFCC00") {
+		t.Fatalf("sunbeam dark theme off: %+v", dk)
+	}
+	if dk.Resolve().UI().AccentText != ui.Hex("#14110F") {
+		t.Fatalf("sunbeam dark AccentText = %s, want #14110f", HexOf(dk.Resolve().UI().AccentText))
+	}
 	l := Find("Light")
-	if l == nil || l.DarkDetails || l.Background.From != ui.Hex("#ffffff") {
-		t.Fatalf("light theme off")
+	if l == nil || l.DarkDetails || l.Background.From != ui.Hex("#FAF8F5") || l.Accent.From != ui.Hex("#8A6700") {
+		t.Fatalf("sunbeam light theme off: %+v", l)
+	}
+	if l.Resolve().UI().AccentText != ui.Hex("#FFFFFF") {
+		t.Fatalf("sunbeam light AccentText = %s, want #ffffff", HexOf(l.Resolve().UI().AccentText))
 	}
 	cw := Find("Cyber Wave")
 	if cw == nil || !cw.Background.IsGradient || cw.Background.Horizontal {

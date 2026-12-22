@@ -126,244 +126,236 @@ func ChromeDivider(u *ui.Theme) ui.Color {
 	return blend(ui.Hex("#000000"), 0.08, u.Background)
 }
 
-// Canvas returns the outer frame backdrop behind Delta-style flush surfaces.
+// Canvas returns the outer frame backdrop behind flush surfaces.
 func Canvas(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.Hex("#16171B")
+		return ui.Hex("#110F0D")
 	}
-	if u.Dark {
-		return u.Background
-	}
-	return ui.Hex("#FFFFFF")
+	return u.Background
 }
 
-// ChromeBg returns the quiet top context / tab strip surface matching Delta's
-// calm obsidian header chrome.
+// ChromeBg returns the quiet top context / tab strip surface following
+// Sunbeam's warm flat chrome.
 func ChromeBg(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.Hex("#141519")
+		return ui.Hex("#0D0B09")
 	}
 	if u.Dark {
-		return blend(ui.Hex("#000000"), 0.22, u.Background)
+		return blend(ui.Hex("#000000"), 0.28, u.Background)
 	}
-	return blend(ui.Hex("#000000"), 0.025, ui.Hex("#FFFFFF"))
+	return blend(u.Text, 0.025, u.Background)
 }
 
-// SidebarBg returns the Delta-inspired recessed left sidebar backdrop (#121316
-// range on dark, #F4F5F7 on light).
+// SidebarBg returns the recessed left sidebar backdrop (#090807 range on
+// Sunbeam dark, #F2EFEA warm paper on Sunbeam light).
 func SidebarBg(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.Hex("#121316")
+		return ui.Hex("#090706")
 	}
 	if u.Dark {
-		return blend(ui.Hex("#000000"), 0.34, u.Background)
+		return blend(ui.Hex("#000000"), 0.45, u.Background)
 	}
-	return blend(ui.Hex("#000000"), 0.04, ui.Hex("#FFFFFF"))
+	return blend(u.Text, 0.035, u.Background)
 }
 
 // PaneCardBg returns the primary reading/working canvas surface.
 func PaneCardBg(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.Hex("#18191D")
+		return ui.Hex("#110F0D")
 	}
-	if u.Dark {
-		return u.Background
-	}
-	return ui.Hex("#FFFFFF")
+	return u.Background
 }
 
 // PaneCardBorder returns the crisp 1px edge framing elevated pane cards and
 // the right workbench card.
 func PaneCardBorder(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.RGBA(255, 255, 255, 0.08)
+		return ui.RGBA(255, 255, 255, 0.09)
 	}
 	if u.Dark {
-		return blend(u.Text, 0.085, u.Background)
+		return blend(u.Text, 0.11, u.Background)
 	}
-	return blend(ui.Hex("#000000"), 0.09, u.Background)
+	return blend(u.Text, 0.10, u.Background)
 }
 
-// ComposerBg returns the slightly lifted rounded surface for Kettu's inline
-// New Session composer box.
+// ComposerBg returns the lifted rounded surface for inline composer and
+// content cards (Sunbeam --art-cell dark / --card white light).
 func ComposerBg(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.Hex("#202024")
+		return ui.Hex("#181514")
 	}
 	if u.Dark {
-		return blend(u.Text, 0.032, u.Background)
+		return blend(u.Text, 0.04, u.Background)
 	}
-	return blend(ui.Hex("#000000"), 0.018, ui.Hex("#FFFFFF"))
+	return ui.Hex("#FFFFFF")
 }
 
-// ComposerBorder returns the border framing the New Session composer box.
+// ComposerBorder returns the warm 1px border framing composer boxes.
 func ComposerBorder(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.RGBA(255, 255, 255, 0.12)
+		return ui.Hex("#322D29")
 	}
 	if u.Dark {
-		return blend(u.Text, 0.12, u.Background)
+		return blend(u.Text, 0.13, u.Background)
 	}
-	return blend(ui.Hex("#000000"), 0.11, u.Background)
+	return blend(u.Text, 0.12, u.Background)
 }
 
-// DrawerBg returns the right inspector drawer backdrop (Files & Git) so it
-// sits cleanly between sidebar chrome and active editor/terminal canvas.
+// DrawerBg returns the right inspector drawer backdrop (Files & Git).
 func DrawerBg(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.Hex("#181A22")
+		return ui.Hex("#0E0C0B")
 	}
 	if u.Dark {
-		return blend(ui.Hex("#000000"), 0.16, u.Background)
+		return blend(ui.Hex("#000000"), 0.20, u.Background)
 	}
-	return blend(ui.Hex("#000000"), 0.025, u.Background)
+	return blend(u.Text, 0.025, u.Background)
 }
 
-// PaneHeaderBg returns the Rex-style 28px per-pane header strip background,
-// gently highlighting the currently focused pane in split layouts.
+// PaneHeaderBg returns a pane header strip background, gently highlighting
+// the currently focused pane in split layouts.
 func PaneHeaderBg(u *ui.Theme, focused bool) ui.Color {
 	if u == nil {
 		if focused {
-			return ui.Hex("#1E212B")
+			return ui.Hex("#1E1A17")
 		}
-		return ui.Hex("#161820")
+		return ui.Hex("#141210")
 	}
 	if u.Dark {
 		if focused {
-			return blend(u.Text, 0.035, u.Background)
+			return blend(u.Text, 0.04, u.Background)
 		}
-		return blend(ui.Hex("#000000"), 0.18, u.Background)
+		return blend(ui.Hex("#000000"), 0.20, u.Background)
 	}
 	if focused {
-		return u.Background
+		return ui.Hex("#FFFFFF")
 	}
-	return blend(ui.Hex("#000000"), 0.03, u.Background)
+	return blend(u.Text, 0.03, u.Background)
 }
 
-// CardBorder returns a crisp 1px rim framing dialogs, menus, and recessed
-// controls without heavy wireframe contrast.
+// CardBorder returns a crisp warm 1px rim framing dialogs, menus, and
+// recessed controls.
 func CardBorder(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.Hex("#272B36")
+		return ui.Hex("#322D29")
 	}
 	if u.Dark {
-		return blend(u.Text, 0.09, u.Background)
+		return blend(u.Text, 0.11, u.Background)
 	}
-	return blend(ui.Hex("#000000"), 0.11, u.Background)
+	return blend(u.Text, 0.11, u.Background)
 }
 
-// TrayBg returns the subtly recessed capsule background behind segmented
-// switcher controls.
+// TrayBg returns the subtly recessed well behind segmented switcher controls.
 func TrayBg(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.Hex("#15171D")
+		return ui.Hex("#181514")
 	}
 	if u.Dark {
-		return blend(ui.Hex("#000000"), 0.24, u.Background)
+		return blend(u.Text, 0.06, u.Background)
 	}
-	return blend(ui.Hex("#000000"), 0.055, u.Background)
+	return blend(u.Text, 0.055, u.Background)
 }
 
 // TrayChip returns the lifted neutral chip surface for the active item inside
-// a segmented capsule tray.
+// a segmented capsule tray (Sunbeam --flat-thumb).
 func TrayChip(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.Hex("#2B303C")
+		return ui.Hex("#413D3A")
 	}
 	if u.Dark {
-		return blend(u.Text, 0.09, u.Background)
+		return blend(u.Text, 0.16, u.Background)
 	}
-	return u.Background
+	return ui.Hex("#FFFFFF")
 }
 
-// PillActive returns the velvety accent-tinted surface for active pill tabs
+// PillActive returns Sunbeam's warm accent-tinted surface for active pill tabs
 // and selected rows.
 func PillActive(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.Hex("#223045")
+		return ui.Hex("#382D0A")
 	}
 	if u.Dark {
-		return blend(u.Accent, 0.15, u.Background)
+		return blend(u.Accent, 0.16, u.Background)
 	}
-	return blend(u.Accent, 0.10, u.Background)
+	return blend(u.Accent, 0.13, u.Background)
 }
 
 // PillActiveBorder returns a soft subtle edge for active pills where a crisp
-// outline is desired (e.g. segmented controls).
+// outline is desired (e.g. top tabs and segmented controls).
 func PillActiveBorder(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.Hex("#2D405C")
+		return ui.Hex("#5E4B0A")
 	}
-	return blend(u.Accent, 0.24, u.Background)
+	return blend(u.Accent, 0.28, u.Background)
 }
 
 // PillHover returns a gentle theme-aware hover wash for icon buttons, inactive
 // pill tabs, and list rows.
 func PillHover(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.Hex("#232730")
+		return ui.Hex("#24201C")
 	}
 	if u.Dark {
-		return blend(u.Text, 0.055, u.Background)
+		return blend(u.Text, 0.07, u.Background)
 	}
-	return blend(ui.Hex("#000000"), 0.045, u.Background)
+	return blend(u.Text, 0.045, u.Background)
 }
 
-// Semantic agent/process status colors tuned for editorial legibility on both
-// dark and light surfaces (≥4.5:1 contrast against the base background).
+// Semantic agent/process status colors harmonized with Sunbeam's warm ink and
+// verified for ≥4.5:1 WCAG AA contrast on both dark and light surfaces.
 func StatusWorking(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#2563EB")
+		return ui.Hex("#254EDB")
 	}
-	return ui.Hex("#4D9BF5")
+	return ui.Hex("#6B92FF")
 }
 
 func StatusBlocked(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#B45309")
+		return ui.Hex("#9A5800")
 	}
-	return ui.Hex("#F07C2E")
+	return ui.Hex("#F5A623")
 }
 
 func StatusDone(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#15803D")
+		return ui.Hex("#157A47")
 	}
-	return ui.Hex("#3CC47C")
+	return ui.Hex("#38C172")
 }
 
 func StatusError(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#DC2626")
+		return ui.Hex("#C43215")
 	}
-	return ui.Hex("#F87171")
+	return ui.Hex("#F26344")
 }
 
 func StatusIdle(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#64748B")
+		return ui.Hex("#6C6660")
 	}
-	return ui.Hex("#94A3B8")
+	return ui.Hex("#9E958C")
 }
 
-// InputBg returns the recessed fill for search and inline text inputs.
+// InputBg returns the warm recessed fill for search and inline text inputs.
 func InputBg(u *ui.Theme) ui.Color {
 	if u == nil {
-		return ui.Hex("#15171D")
+		return ui.Hex("#181514")
 	}
 	if u.Dark {
-		return blend(ui.Hex("#000000"), 0.22, u.Background)
+		return blend(ui.Hex("#000000"), 0.25, u.Background)
 	}
-	return blend(ui.Hex("#000000"), 0.035, u.Background)
+	return blend(u.Text, 0.04, u.Background)
 }
 
-// BadgeTeal returns the refined teal badge fill/tint used for remote/SSH host,
-// workspace, and protocol (e.g. ACP) chips.
+// BadgeTeal returns the refined warm-teal badge fill/tint used for protocols
+// and secondary technical markers.
 func BadgeTeal(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#0F766E")
+		return ui.Hex("#1D6F66")
 	}
-	return ui.Hex("#6EC2BF")
+	return ui.Hex("#7EC4B6")
 }
 
 // BadgeTealText returns the high-contrast foreground color paired with a solid
@@ -372,7 +364,7 @@ func BadgeTealText(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
 		return ui.Hex("#FFFFFF")
 	}
-	return ui.Hex("#0D2426")
+	return ui.Hex("#111F1D")
 }
 
 // Semantic diff hunk colors for inline and split diffs.
@@ -436,145 +428,146 @@ func RiskCautionFg(u *ui.Theme) ui.Color {
 // Semantic diagram palette for rendered flowcharts and architecture views.
 func DiagramBg(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#F8FAFC")
+		return ui.Hex("#F5F3EF")
 	}
-	return ui.Hex("#14171E")
+	return ui.Hex("#181514")
 }
 
 func DiagramBorder(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#CBD5E1")
+		return ui.Hex("#DFDAD3")
 	}
-	return ui.Hex("#2E3442")
+	return ui.Hex("#38322E")
 }
 
 func DiagramNodeBg(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
 		return ui.Hex("#FFFFFF")
 	}
-	return ui.Hex("#222631")
+	return ui.Hex("#221E1B")
 }
 
 func DiagramNodeBorder(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#94A3B8")
+		return ui.Hex("#B8B0A4")
 	}
-	return ui.Hex("#475569")
+	return ui.Hex("#534C46")
 }
 
 func DiagramText(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#0F172A")
+		return ui.Hex("#14110F")
 	}
-	return ui.Hex("#E2E8F0")
+	return ui.Hex("#FAF8F5")
 }
 
 func DiagramSubtext(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#475569")
+		return ui.Hex("#6C6660")
 	}
-	return ui.Hex("#94A3B8")
+	return ui.Hex("#C0B9AF")
 }
 
 func DiagramLine(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#64748B")
+		return ui.Hex("#6C6660")
 	}
-	return ui.Hex("#7C8AA0")
+	return ui.Hex("#988F86")
 }
 
 // Semantic git file-status colors.
 func GitAdded(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#15803D")
+		return ui.Hex("#157A47")
 	}
-	return ui.Hex("#4ADE80")
+	return ui.Hex("#38C172")
 }
 
 func GitModified(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#B45309")
+		return ui.Hex("#8A6700")
 	}
-	return ui.Hex("#FBBF24")
+	return ui.Hex("#FFCC00")
 }
 
 func GitDeleted(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#DC2626")
+		return ui.Hex("#C43215")
 	}
-	return ui.Hex("#F87171")
+	return ui.Hex("#F26344")
 }
 
 func GitRenamed(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#1D4ED8")
+		return ui.Hex("#254EDB")
 	}
-	return ui.Hex("#60A5FA")
+	return ui.Hex("#6B92FF")
 }
 
 func GitUntracked(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#64748B")
+		return ui.Hex("#6C6660")
 	}
-	return ui.Hex("#94A3B8")
+	return ui.Hex("#9E958C")
 }
 
-// HostBadgeBg and HostBadgeFg style remote/host chips with crisp contrast.
+// HostBadgeBg and HostBadgeFg style remote/host chips in Sunbeam's warm
+// accent pair with crisp contrast.
 func HostBadgeBg(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#E0F2FE")
+		return ui.Hex("#FFF3C2")
 	}
-	return ui.Hex("#1C2A3B")
+	return ui.Hex("#382D0A")
 }
 
 func HostBadgeFg(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#0369A1")
+		return ui.Hex("#7A5B00")
 	}
-	return ui.Hex("#7DD3FC")
+	return ui.Hex("#FFDA47")
 }
 
 // Semantic syntax-highlighting tokens for lightweight code blocks and previews.
 func SyntaxKeyword(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#7C3AED")
+		return ui.Hex("#7A3E9D")
 	}
-	return ui.Hex("#C084FC")
+	return ui.Hex("#D494E8")
 }
 
 func SyntaxString(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#15803D")
+		return ui.Hex("#157A47")
 	}
-	return ui.Hex("#86EFAC")
+	return ui.Hex("#63D693")
 }
 
 func SyntaxComment(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#64748B")
+		return ui.Hex("#6C6660")
 	}
-	return ui.Hex("#94A3B8")
+	return ui.Hex("#9E958C")
 }
 
 func SyntaxNumber(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#B45309")
+		return ui.Hex("#8A6700")
 	}
-	return ui.Hex("#FDBA74")
+	return ui.Hex("#FFDA47")
 }
 
 func SyntaxType(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#0F766E")
+		return ui.Hex("#1D6F66")
 	}
-	return ui.Hex("#5EEAD4")
+	return ui.Hex("#7EC4B6")
 }
 
 func SyntaxFunc(u *ui.Theme) ui.Color {
 	if u != nil && !u.Dark {
-		return ui.Hex("#1D4ED8")
+		return ui.Hex("#254EDB")
 	}
-	return ui.Hex("#93C5FD")
+	return ui.Hex("#94B2FF")
 }
 
 // HexOf returns c as "#rrggbb", or "#rrggbbaa" when it is not opaque.
@@ -600,10 +593,20 @@ func (t *Theme) Terminal() *terminal.Theme {
 	return &terminal.Theme{
 		Foreground: t.Foreground,
 		Background: t.Background,
-		Cursor:     t.Foreground,
-		Selection:  ui.RGBA(118, 167, 250, 0.4),
+		Cursor:     t.Accent,
+		Selection:  t.Accent.Alpha(0.32),
 		Palette:    t.Palette(),
 	}
+}
+
+func accentTextFor(accent ui.Color) ui.Color {
+	// Bright accents (e.g. Sunbeam Yellow #FFCC00) need dark warm ink (#14110F)
+	// for WCAG AA readability; darker accents keep white foreground text.
+	luma := 0.2126*float64(accent.R) + 0.7152*float64(accent.G) + 0.0722*float64(accent.B)
+	if luma > 155 {
+		return ui.Hex("#14110F")
+	}
+	return ui.Hex("#FFFFFF")
 }
 
 // UI returns a MyGo ui.Theme (dark or light base) with the theme's colors.
@@ -617,13 +620,17 @@ func (t *Theme) UI() *ui.Theme {
 	u.Background = t.Background
 	u.Text = t.Foreground
 	u.Accent = t.Accent
-	u.AccentText = ui.Hex("#ffffff")
+	u.AccentHover = blend(t.Foreground, 0.12, t.Accent)
+	u.AccentPressed = blend(t.Foreground, 0.20, t.Accent)
+	u.AccentText = accentTextFor(t.Accent)
+	u.Focus = t.Accent
+	u.Selection = t.Accent.Alpha(0.32)
 	if t.Dark {
-		u.Surface = blend(t.Foreground, 0.035, t.Background)
+		u.Surface = blend(t.Foreground, 0.065, t.Background)
 	} else {
-		u.Surface = blend(ui.Hex("#000000"), 0.025, t.Background)
+		u.Surface = ui.Hex("#FFFFFF")
 	}
-	u.SurfaceHover = t.Surface.Alpha(0.85)
+	u.SurfaceHover = blend(t.Foreground, 0.04, u.Surface)
 	u.Border = t.Border
 	u.TextMuted = t.Muted
 	u.Danger = t.Error
