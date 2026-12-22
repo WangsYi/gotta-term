@@ -456,8 +456,9 @@ func TestExplorerFollowSkipsSettings(t *testing.T) {
 	if e.root != vfs.Local.Clean(dir) {
 		t.Fatalf("settings moved the root to %q", e.root)
 	}
-	// Back on a local terminal pane, follow resumes: the root leaves
+	// Back on a local terminal pane (modal closed), follow resumes: the root leaves
 	// the temp mount for the pane's cwd git root.
+	w.CloseSettings()
 	w.Activate(0)
 	w.followFocusedPane(e)
 	if e.root == vfs.Local.Clean(dir) {

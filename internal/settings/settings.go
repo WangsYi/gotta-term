@@ -91,11 +91,12 @@ type Values struct {
 	// ExplorerFollowPinned pins the project explorer to its current root
 	// instead of following the focused project; off (default) means auto-follow.
 	ExplorerFollowPinned bool `key:"explorer.follow_pinned"`
-	// ExplorerAutoSync legacy key retained for schema compatibility.
-	ExplorerAutoSync bool `key:"explorer.auto_sync"`
 	// GitFollowPinned pins the git panel to its current repo instead
 	// of following the focused pane; off (default) means auto-follow.
 	GitFollowPinned bool `key:"git.follow_pinned"`
+	// SidebarGroupByMachine groups sidebar projects under machine headers
+	// (Local / WSL / SSH); off (default) shows a flat Project -> Session list.
+	SidebarGroupByMachine bool `key:"sidebar.group_by_machine"`
 	// Mux* gate the outline's multiplexer probes and jump integration —
 	// each off kind is skipped entirely (no exec, no rows).
 	MuxTmux   bool `key:"mux.tmux"`
@@ -241,6 +242,13 @@ func (s *Store) Set(fn func(*Values)) {
 	v := s.v
 	s.mu.Unlock()
 	s.notify(v)
+}
+
+// File returns the path to the backing settings.toml file (empty if uninitialized).
+func (s *Store) File() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.file
 }
 
 // Stop ends the file watcher (tests; the process store never stops).
@@ -434,8 +442,8 @@ func applyParsed(v *Values, m map[string]string) {
 	b("code.editor.soft_wrap", &v.EditorSoftWrap)
 	b("code.editor.line_numbers", &v.EditorLineNumbers)
 	b("explorer.follow_pinned", &v.ExplorerFollowPinned)
-	b("explorer.auto_sync", &v.ExplorerAutoSync)
 	b("git.follow_pinned", &v.GitFollowPinned)
+	b("sidebar.group_by_machine", &v.SidebarGroupByMachine)
 	b("mux.tmux", &v.MuxTmux)
 	b("mux.zellij", &v.MuxZellij)
 	b("daemon.enabled", &v.DaemonEnabled)
@@ -560,9 +568,12 @@ func (s *Store) marshal() string {
 	w("", "line_numbers", strconv.FormatBool(v.EditorLineNumbers))
 	b.WriteString("\n[explorer]\n")
 	w("", "follow_pinned", strconv.FormatBool(v.ExplorerFollowPinned))
-	w("", "auto_sync", strconv.FormatBool(v.ExplorerAutoSync))
 	b.WriteString("\n[git]\n")
 	w("", "follow_pinned", strconv.FormatBool(v.GitFollowPinned))
+	if v.SidebarGroupByMachine {
+		b.WriteString("\n[sidebar]\n")
+		w("", "group_by_machine", strconv.FormatBool(v.SidebarGroupByMachine))
+	}
 	b.WriteString("\n[mux]\n")
 	w("", "tmux", strconv.FormatBool(v.MuxTmux))
 	w("", "zellij", strconv.FormatBool(v.MuxZellij))

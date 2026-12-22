@@ -1,6 +1,7 @@
 package workspace
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -312,7 +313,7 @@ func TestNewSessionRemoteTargetCwdAndFolderBrowser(t *testing.T) {
 		// Still proceed with synthetic SSH target so unit test stays hermetic even without ~/.ssh/config entry.
 		sel = envTarget{ID: "ssh:dgx-head", Kind: agentcli.EnvSSH, Name: "dgx-head", Probed: true, Probe: dm.envProbes["ssh:dgx-head"]}
 	}
-	ns.openRemoteFolderBrowser(sel)
+	ns.openDirPicker(sel)
 	waitFor(t, tt, func() bool {
 		w.drainWork()
 		return !ns.browseLoading && tt.HasText("llm") && tt.HasText("work")
@@ -458,5 +459,166 @@ func TestNewSessionUsesRealCachedModelsPerTarget(t *testing.T) {
 	tt.Frame()
 	if ns.Model != "vllm/qwen3-coder-480b" {
 		t.Fatalf("ns.Model = %q, want vllm/qwen3-coder-480b", ns.Model)
+	}
+}
+
+func TestValidateNewDirName(t *testing.T) {
+	valid := []struct {
+		in   string
+		want string
+	}{
+		{"new-app", "new-app"},
+		{"  my_proj  ", "my_proj"},
+		{"team/sub-app", "team/sub-app"},
+		{"trailing/", "trailing"},
+	}
+	for _, tc := range valid {
+		got, errMsg := validateNewDirName(tc.in)
+		if errMsg != "" || got != tc.want {
+			t.Fatalf("validateNewDirName(%q) = (%q, %q), want (%q, \"\")", tc.in, got, errMsg, tc.want)
+		}
+	}
+	invalid := []string{"", "   ", ".", "..", "a/../b", "/abs/path", "~/home", `a\b`, "a//b", "/"}
+	for _, raw := range invalid {
+		if got, errMsg := validateNewDirName(raw); errMsg == "" {
+			t.Fatalf("validateNewDirName(%q) unexpectedly succeeded with %q", raw, got)
+		}
+	}
+}
+
+func TestDirBreadcrumbs(t *testing.T) {
+	posix := dirBreadcrumbs("/home/wangs/workspace", agentcli.EnvSSH)
+	if len(posix) != 4 || posix[0].label != "/" || posix[1].path != "/home" || posix[3].path != "/home/wangs/workspace" {
+		t.Fatalf("unexpected posix breadcrumbs: %+v", posix)
+	}
+	deep := dirBreadcrumbs("/a/b/c/d/e/f", agentcli.EnvSSH)
+	if len(deep) != 6 || deep[0].label != "/" || deep[1].label != "…" || deep[1].clickable || deep[5].label != "f" {
+		t.Fatalf("unexpected collapsed breadcrumbs: %+v", deep)
+	}
+	win := dirBreadcrumbs(`E:\work\warp-go`, agentcli.EnvLocal)
+	if len(win) != 3 || win[0].label != `E:\` || win[1].path != `E:\work` || win[2].path != `E:\work\warp-go` {
+		t.Fatalf("unexpected windows breadcrumbs: %+v", win)
+	}
+}
+
+func TestNewSessionUnifiedDirPickerFlow(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	defer w.CloseSources()
+
+	dm := w.daemonMgrFor()
+	dm.envProbes["ssh:dgx-head"] = agentcli.EnvProbeResult{
+		TargetID: "ssh:dgx-head",
+		Kind:     agentcli.EnvSSH,
+		HomeDir:  "/home/wangs",
+		OS:       "Linux",
+		Arch:     "x86_64",
+		ProbedAt: time.Now(),
+	}
+
+	w.OpenNewSession("ssh:dgx-head", "/home/wangs/workspace/sub")
+	tb := w.ActiveTab()
+	if tb == nil || tb.Focused == nil {
+		t.Fatal("missing NewSession tab")
+	}
+	ns, ok := tb.Focused.Leaf.(*NewSessionPane)
+	if !ok {
+		t.Fatalf("expected *NewSessionPane, got %T", tb.Focused.Leaf)
+	}
+
+	known := map[string][]string{
+		"/home/wangs":               {"workspace"},
+		"/home/wangs/workspace":     {"hg", "llm"},
+		"/home/wangs/workspace/sub": {"deep"},
+	}
+	var created []string
+	var failNext bool
+	ns.browseReadDir = func(targetID, dir string) (string, []string, error) {
+		return dir, known[dir], nil
+	}
+	ns.browseMkdir = func(targetID, fullPath string) error {
+		if failNext {
+			failNext = false
+			return errors.New("permission denied")
+		}
+		created = append(created, fullPath)
+		known[fullPath] = nil
+		return nil
+	}
+
+	sel := envTarget{ID: "ssh:dgx-head", Kind: agentcli.EnvSSH, Name: "dgx-head", Probed: true, Probe: dm.envProbes["ssh:dgx-head"]}
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 860)
+	tt.Frame()
+
+	ns.openDirPicker(sel)
+	waitFor(t, tt, func() bool {
+		w.drainWork()
+		return !ns.browseLoading && tt.HasText("deep")
+	}, "unified picker did not load deep")
+
+	// Breadcrumb jump: click "workspace" directly from /home/wangs/workspace/sub.
+	if err := tt.Click("workspace"); err != nil {
+		t.Fatalf("click breadcrumb 'workspace': %v", err)
+	}
+	waitFor(t, tt, func() bool {
+		w.drainWork()
+		return !ns.browseLoading && ns.browseDir == "/home/wangs/workspace" && tt.HasText("hg") && tt.HasText("llm")
+	}, "breadcrumb jump did not load /home/wangs/workspace")
+
+	// Live filter narrows subfolder list.
+	ns.dirQuery = "hg"
+	tt.Frame()
+	if !tt.HasText("hg") || tt.HasText("llm") {
+		t.Fatalf("expected filter 'hg' to hide 'llm': texts=%v", tt.Texts())
+	}
+
+	// closeOrBack clears dirQuery first while keeping picker open.
+	ns.closeOrBack()
+	tt.Frame()
+	if ns.dirQuery != "" || !ns.browsingDir {
+		t.Fatalf("closeOrBack should clear dirQuery only: dirQuery=%q browsingDir=%v", ns.dirQuery, ns.browsingDir)
+	}
+
+	// Validation error on invalid relative path.
+	ns.dirQuery = "../escape"
+	ns.submitDirOmnibox(sel)
+	tt.Frame()
+	if !ns.browsingDir || ns.dirErr != i18n.T("gotta.newsession.browse_mkdir_invalid") {
+		t.Fatalf("expected invalid error, got browsingDir=%v err=%q", ns.browsingDir, ns.dirErr)
+	}
+
+	// Remote mkdir failure keeps picker open and surfaces error.
+	failNext = true
+	ns.dirQuery = "blocked-dir"
+	ns.submitDirOmnibox(sel)
+	waitFor(t, tt, func() bool {
+		w.drainWork()
+		return !ns.browseBusy && ns.dirErr == "permission denied"
+	}, "expected permission denied error on mkdir failure")
+	if !ns.browsingDir || !tt.HasText("permission denied") {
+		t.Fatalf("expected picker open with error, browsingDir=%v texts=%v", ns.browsingDir, tt.Texts())
+	}
+
+	// Pasting an absolute path offers Use and Browse actions.
+	ns.dirQuery = "/opt/data"
+	tt.Frame()
+	if !tt.HasText(i18n.T("gotta.newsession.browse_use_path", "/opt/data")) ||
+		!tt.HasText(i18n.T("gotta.newsession.browse_open_path", "/opt/data")) {
+		t.Fatalf("expected absolute path actions in omnibox: %v", tt.Texts())
+	}
+
+	// 1-step Create & Select for a new subfolder name closes picker immediately.
+	ns.dirQuery = "new-app"
+	tt.Frame()
+	createLbl := i18n.T("gotta.newsession.browse_create_use", "new-app")
+	if err := tt.Click(createLbl); err != nil {
+		t.Fatalf("click %q: %v (texts=%v)", createLbl, err, tt.Texts())
+	}
+	waitFor(t, tt, func() bool {
+		w.drainWork()
+		return !ns.browseBusy && !ns.browsingDir && ns.Cwd == "/home/wangs/workspace/new-app"
+	}, "expected 1-step create & select to close picker and update Cwd")
+	if len(created) != 1 || created[0] != "/home/wangs/workspace/new-app" {
+		t.Fatalf("created = %v, want [/home/wangs/workspace/new-app]", created)
 	}
 }

@@ -42,6 +42,7 @@ var (
 var Builtins = []*ThemeDef{
 	{Name: "Dark", DarkDetails: true, Background: solid(ui.Hex("#1B1E25")), Foreground: ui.Hex("#E2E8F0"), Accent: solid(ui.Hex("#5B9CF6")), Normal: darkNormal, Bright: darkBright},
 	{Name: "Light", Background: solid(ui.Hex("#ffffff")), Foreground: ui.RGBA(17, 17, 17, 1), Accent: solid(ui.Hex("#2563EB")), Normal: lightNormal, Bright: lightBright},
+	{Name: "Tern", DarkDetails: true, Background: solid(ui.Hex("#141518")), Foreground: ui.Hex("#EDEDED"), Accent: solid(ui.Hex("#44CFFF")), Normal: ansi("#4F4F56", "#FF6B6B", "#4ADE80", "#FACC15", "#60A5FA", "#A86AF4", "#44CFFF", "#D4D4D8"), Bright: ansi("#75757D", "#FF8E8E", "#6FE79A", "#FDE047", "#93C5FD", "#C9A4FF", "#75DEFF", "#FFFFFF")},
 	{Name: "Dracula", DarkDetails: true, Background: solid(ui.Hex("#282A36")), Foreground: ui.Hex("#F8F8F2"), Accent: solid(ui.Hex("#FF79C6")), Normal: draculaNormal, Bright: draculaBright},
 	{Name: "Solarized Light", Background: solid(ui.Hex("#FDF6E3")), Foreground: ui.Hex("#586E75"), Accent: solid(ui.Hex("#66B5A9")), Normal: solLtNormal, Bright: solLtBright},
 	{Name: "Solarized Dark", DarkDetails: true, Background: solid(ui.Hex("#002B36")), Foreground: ui.Hex("#F8F8F2"), Accent: solid(ui.Hex("#CB4B16")), Normal: solDarkNormal, Bright: solDarkBright},

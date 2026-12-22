@@ -8,9 +8,11 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"gotta/internal/agentcli"
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
+	"gotta/internal/settings"
 	"gotta/internal/theme"
 )
 
@@ -142,10 +144,163 @@ func pillRowActiveBg(u *ui.Theme) ui.Color {
 	return theme.PillActive(u)
 }
 
-// navProjectsTree renders Kettu's Pinned + Project-First sidebar hierarchy
-// inside navAgentsSplit's top pane.
+type machineProjectGroup struct {
+	targetID string
+	label    string
+	projects []sidebarProject
+	active   bool
+}
+
+func machineDisplayLabel(targetID string) string {
+	switch {
+	case targetID == "" || targetID == "local":
+		return i18n.T("gotta.sidebar.machine_local")
+	case strings.HasPrefix(targetID, "wsl:"):
+		return "WSL:" + strings.TrimPrefix(targetID, "wsl:")
+	case strings.HasPrefix(targetID, "ssh:"):
+		return "@" + strings.TrimPrefix(targetID, "ssh:")
+	default:
+		return targetID
+	}
+}
+
+func machineIcon(targetID string) *ui.SVG {
+	switch {
+	case strings.HasPrefix(targetID, "wsl:"):
+		return icons.Terminal
+	case strings.HasPrefix(targetID, "ssh:"):
+		return icons.Globe
+	default:
+		return icons.Monitor
+	}
+}
+
+func machineSortRank(targetID string) int {
+	switch {
+	case targetID == "" || targetID == "local":
+		return 0
+	case strings.HasPrefix(targetID, "wsl:"):
+		return 1
+	case strings.HasPrefix(targetID, "ssh:"):
+		return 2
+	default:
+		return 3
+	}
+}
+
+func (w *Workspace) groupProjectsByMachine(projects []sidebarProject) []machineProjectGroup {
+	byTarget := map[string]*machineProjectGroup{}
+	var order []string
+	var activeTarget, activeDir string
+	hasActive := false
+	if at := w.ActiveTab(); at != nil && !isUtilityTab(at) && at.Focused != nil {
+		activeTarget, activeDir = w.leafTargetAndDir(at.Focused)
+		hasActive = true
+	}
+	for _, p := range projects {
+		tid := p.targetID
+		if tid == "" {
+			tid = "local"
+		}
+		g, ok := byTarget[tid]
+		if !ok {
+			g = &machineProjectGroup{targetID: tid, label: machineDisplayLabel(tid)}
+			byTarget[tid] = g
+			order = append(order, tid)
+		}
+		g.projects = append(g.projects, p)
+		if hasActive && w.sameProject(activeTarget, activeDir, p.targetID, p.dir) {
+			g.active = true
+		}
+	}
+	// Deterministic order: Local -> WSL -> SSH, alphabetical within each tier.
+	for i := 0; i < len(order); i++ {
+		for j := i + 1; j < len(order); j++ {
+			a, b := order[i], order[j]
+			ra, rb := machineSortRank(a), machineSortRank(b)
+			if rb < ra || (ra == rb && strings.ToLower(b) < strings.ToLower(a)) {
+				order[i], order[j] = order[j], order[i]
+			}
+		}
+	}
+	out := make([]machineProjectGroup, 0, len(order))
+	for _, k := range order {
+		out = append(out, *byTarget[k])
+	}
+	return out
+}
+
+func (w *Workspace) projectQuickAgents(targetID string) []agentcli.Preset {
+	var out []agentcli.Preset
+	seen := map[string]bool{}
+	if dm := w.daemon; dm != nil {
+		if probe, ok := dm.envProbes[targetID]; ok {
+			for _, ag := range probe.Agents {
+				if ag.Installed && !seen[ag.Preset.ID] {
+					seen[ag.Preset.ID] = true
+					out = append(out, ag.Preset)
+				}
+			}
+		}
+	}
+	if len(out) == 0 {
+		for _, id := range []string{"claude", "codex", "pi", "opencode", "agy", "gemini"} {
+			if p, ok := agentcli.FindPreset(id); ok && !seen[p.ID] {
+				seen[p.ID] = true
+				out = append(out, p)
+			}
+		}
+	}
+	return out
+}
+
+func (w *Workspace) openProjectSessionMenu(m *ui.Menu, targetID, dir string) {
+	if m.Item(i18n.T("gotta.sidebar.new_shell")).Chosen() {
+		w.LaunchAgent(LaunchAgentRequest{
+			TargetID:  targetID,
+			AgentID:   "",
+			Cwd:       dir,
+			Placement: "tab",
+		})
+	}
+	agents := w.projectQuickAgents(targetID)
+	if len(agents) > 0 {
+		m.Separator()
+		limit := min(len(agents), 8)
+		for _, pre := range agents[:limit] {
+			pre := pre
+			if m.Item(pre.Name).Chosen() {
+				w.LaunchAgent(LaunchAgentRequest{
+					TargetID:  targetID,
+					AgentID:   pre.ID,
+					Cwd:       dir,
+					Label:     pre.Name,
+					Placement: "tab",
+				})
+			}
+		}
+	}
+	m.Separator()
+	if m.Item(i18n.T("gotta.sidebar.new_custom")).Chosen() {
+		w.OpenNewSession(targetID, dir)
+	}
+	if dir != "" && dir != "." {
+		m.Separator()
+		if m.Item(i18n.T("gotta.sidebar.open_in_files")).Chosen() {
+			w.OpenProjectInExplorer(targetID, dir)
+		}
+		if m.Item(i18n.T("gotta.sidebar.open_in_git")).Chosen() {
+			w.OpenProjectInGit(targetID, dir)
+		}
+	}
+}
+
+// navProjectsTree renders the sidebar's Projects section in either:
+//   - Flat mode (default): Project → Session (inline machine badge on remote projects)
+//   - Grouped mode: Machine → Project → Session
 func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 	pinned, projects := w.sidebarProjects(w.outlineQ())
+	grouped := settings.Current().Values().SidebarGroupByMachine
 	tint := u.TextMuted
 
 	// Pinned sessions section
@@ -211,6 +366,26 @@ func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 						ui.Text(c, fmt.Sprintf("%d", len(projects))).FontSize(fonts.Scale(fonts.SizeBadge)).
 							TextColor(u.TextMuted.Alpha(0.75)).SingleLine().Shrink(0)
 					}
+					grpTip := i18n.T("gotta.sidebar.group_by_machine")
+					grpCol := u.TextMuted.Alpha(0.78)
+					grpBtn := ui.Row(c).Size(22, 22).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+						Cursor(ui.CursorPointer).Shrink(0)
+					if grouped {
+						grpTip = i18n.T("gotta.sidebar.flat_projects")
+						grpBtn = grpBtn.Background(theme.PillActive(u))
+						grpCol = u.Accent
+					} else if grpBtn.Hovered() {
+						grpBtn = grpBtn.Background(theme.PillHover(u))
+						grpCol = u.Text
+					}
+					grpBtn.Tooltip(grpTip).Label(grpTip).OnClick(func() {
+						settings.Current().Set(func(v *settings.Values) {
+							v.SidebarGroupByMachine = !v.SidebarGroupByMachine
+						})
+						w.changed()
+					}).Children(func() {
+						ui.Icon(c, icons.Monitor).Size(12, 12).TextColor(grpCol)
+					})
 					addBtn := ui.Row(c).Size(22, 22).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
 						Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.sidebar.add_project"))
 					if addBtn.Hovered() {
@@ -245,31 +420,102 @@ func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 		if projSectOpen {
 			if len(projects) == 0 {
 				w.outlineHint(c, u, i18n.T("gotta.sidebar.no_projects"))
+			} else if grouped {
+				for _, mg := range w.groupProjectsByMachine(projects) {
+					w.navMachineGroup(c, u, mg)
+				}
 			} else {
 				for _, p := range projects {
-					w.navProjectGroup(c, u, p)
+					w.navProjectRow(c, u, p, 4, true)
 				}
 			}
 		}
 	})
 }
 
-func (w *Workspace) navProjectGroup(c *ui.Context, u *ui.Theme, p sidebarProject) {
+func (w *Workspace) navMachineGroup(c *ui.Context, u *ui.Theme, mg machineProjectGroup) {
+	mk := "machgroup:" + mg.targetID
+	open := w.foldOpen(mk, true)
+	mIcon := machineIcon(mg.targetID)
+
+	ui.Box(c).FillWidth().Radius(6).Clip().Children(func() {
+		navRow(c, navRowSpec{
+			height: 24,
+			indent: 4,
+			bg: func(st navRowState) ui.Color {
+				if st.hover {
+					return theme.PillHover(u)
+				}
+				return ui.Transparent
+			},
+			click: func() { w.toggleOutlineFold(mk, true) },
+			build: func(st navRowState) {
+				chev := icons.ChevEnd
+				if open {
+					chev = icons.ChevDown
+				}
+				ui.Icon(c, chev).Size(8, 8).TextColor(u.TextMuted.Alpha(0.55)).Shrink(0)
+				icCol := u.TextMuted.Alpha(0.8)
+				lblCol := u.TextMuted
+				if mg.active {
+					icCol = u.Accent
+					lblCol = u.Text.Alpha(0.92)
+				}
+				ui.Icon(c, mIcon).Size(12, 12).TextColor(icCol).Shrink(0)
+				ui.Text(c, mg.label).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).
+					TextColor(lblCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(36)
+				ui.Text(c, fmt.Sprintf("%d", len(mg.projects))).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+					TextColor(u.TextMuted.Alpha(0.7)).SingleLine().Shrink(0)
+				plusCol := u.TextMuted.Alpha(0.0)
+				if st.hover {
+					plusCol = u.TextMuted
+				}
+				pb := ui.Row(c).Size(18, 18).Radius(4).Justify(ui.Center).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.sidebar.new_in_machine", mg.label))
+				if pb.Hovered() {
+					pb = pb.Background(theme.PillHover(u))
+					plusCol = u.Accent
+				}
+				pb.OnClick(func() {
+					w.OpenNewSession(mg.targetID, "")
+				}).Children(func() {
+					ui.Icon(c, icons.Plus).Size(11, 11).TextColor(plusCol)
+				})
+			},
+		})
+	})
+
+	if open {
+		for _, p := range mg.projects {
+			w.navProjectRow(c, u, p, 12, false)
+		}
+	}
+}
+
+func (w *Workspace) navProjectRow(c *ui.Context, u *ui.Theme, p sidebarProject, indent float32, showMachineBadge bool) {
 	fk := projectFoldKey(p)
 	open := w.foldOpen(fk, true)
-	activeProject := false
+	activeProj := false
 	if at := w.ActiveTab(); at != nil && !isUtilityTab(at) && at.Focused != nil {
 		ft, fd := w.leafTargetAndDir(at.Focused)
 		if w.sameProject(ft, fd, p.targetID, p.dir) {
-			activeProject = true
+			activeProj = true
 		}
+	}
+	mLabel := ""
+	if showMachineBadge && p.targetID != "" && p.targetID != "local" {
+		mLabel = machineDisplayLabel(p.targetID)
+	}
+	tip := p.dir
+	if mLabel != "" {
+		tip = mLabel + " · " + p.dir
 	}
 
 	ui.Box(c).FillWidth().Radius(7).Clip().Children(func() {
 		navRow(c, navRowSpec{
-			height: 30,
-			indent: 6,
-			tip:    p.dir,
+			height: 28,
+			indent: indent,
+			tip:    tip,
 			bg: func(st navRowState) ui.Color {
 				if st.hover {
 					return theme.PillHover(u)
@@ -278,22 +524,7 @@ func (w *Workspace) navProjectGroup(c *ui.Context, u *ui.Theme, p sidebarProject
 			},
 			click: func() { w.toggleOutlineFold(fk, true) },
 			menu: func(m *ui.Menu) {
-				if m.Item(i18n.T("gotta.sidebar.new_in_project")).Chosen() {
-					w.OpenNewSession(p.targetID, p.dir)
-				}
-				if m.Item(i18n.T("gotta.sidebar.shell_in_project")).Chosen() {
-					w.LaunchAgent(LaunchAgentRequest{
-						TargetID:  p.targetID,
-						AgentID:   "",
-						Cwd:       p.dir,
-						Placement: "tab",
-					})
-				}
-				if p.dir != "" && p.dir != "." {
-					if m.Item(i18n.T("gotta.sidebar.open_in_files")).Chosen() {
-						w.OpenProjectInExplorer(p.targetID, p.dir)
-					}
-				}
+				w.openProjectSessionMenu(m, p.targetID, p.dir)
 				if p.explicit {
 					m.Separator()
 					if m.Item(i18n.T("gotta.sidebar.remove_project")).Chosen() {
@@ -307,31 +538,63 @@ func (w *Workspace) navProjectGroup(c *ui.Context, u *ui.Theme, p sidebarProject
 					chev = icons.ChevDown
 				}
 				ui.Icon(c, chev).Size(9, 9).TextColor(u.TextMuted.Alpha(0.55)).Shrink(0)
-				folderCol := theme.StatusWorking(u).Alpha(0.82)
-				if activeProject {
+				folderCol := theme.StatusWorking(u).Alpha(0.78)
+				if activeProj {
 					folderCol = theme.StatusWorking(u)
 				}
 				ui.Icon(c, icons.ProjectFolder).Size(14, 14).TextColor(folderCol).Shrink(0)
-				nameCol := u.Text.Alpha(0.88)
-				if activeProject {
+				nameCol := u.Text.Alpha(0.90)
+				if activeProj {
 					nameCol = u.Text
 				}
 				ui.Text(c, p.name).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
-					TextColor(nameCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(40)
-				renderEnvBadge(c, u, p.envLabel)
-
-				plusCol := u.TextMuted.Alpha(0.45)
-				if st.hover {
-					plusCol = u.Text
+					TextColor(nameCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(44)
+				if mLabel != "" {
+					renderEnvBadge(c, u, mLabel)
+				} else {
+					ui.Box(c).Size(0, 0)
 				}
-				pb := ui.Row(c).Size(20, 20).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
+
+				// Compact paired tools: Files, Git, and + (Terminal / Agents quick-launch)
+				actAlpha := float32(0.0)
+				if st.hover || activeProj {
+					actAlpha = 0.78
+				}
+				miniTool := func(ic *ui.SVG, tip string, onClick func()) {
+					b := ui.Row(c).Size(18, 18).Radius(4).Justify(ui.Center).AlignItems(ui.Center).
+						Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip)
+					fg := u.TextMuted.Alpha(actAlpha)
+					if b.Hovered() {
+						b = b.Background(theme.PillHover(u))
+						fg = u.Accent
+					}
+					b.OnClick(onClick).Children(func() {
+						ui.Icon(c, ic).Size(11, 11).TextColor(fg)
+					})
+				}
+				if p.dir != "" && p.dir != "." {
+					miniTool(icons.FolderOpen, i18n.T("gotta.sidebar.open_in_files"), func() {
+						w.OpenProjectInExplorer(p.targetID, p.dir)
+					})
+					miniTool(icons.GitBranch, i18n.T("gotta.sidebar.open_in_git"), func() {
+						w.OpenProjectInGit(p.targetID, p.dir)
+					})
+				} else {
+					ui.Box(c).Size(0, 0)
+					ui.Box(c).Size(0, 0)
+				}
+				pb := ui.Row(c).Size(18, 18).Radius(4).Justify(ui.Center).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.sidebar.new_in_project"))
+				plusCol := u.TextMuted.Alpha(0.42)
+				if st.hover || activeProj {
+					plusCol = u.TextMuted
+				}
 				if pb.Hovered() {
 					pb = pb.Background(theme.PillHover(u))
 					plusCol = u.Accent
 				}
-				pb.OnClick(func() {
-					w.OpenNewSession(p.targetID, p.dir)
+				pb.PopoverMenuButton(func(m *ui.Menu) {
+					w.openProjectSessionMenu(m, p.targetID, p.dir)
 				}).Children(func() {
 					ui.Icon(c, icons.Plus).Size(11, 11).TextColor(plusCol)
 				})
@@ -340,11 +603,12 @@ func (w *Workspace) navProjectGroup(c *ui.Context, u *ui.Theme, p sidebarProject
 	})
 
 	if open {
+		sessIndent := indent + 12
 		for _, s := range p.sessions {
-			w.navProjectSessionRow(c, u, s, 16)
+			w.navProjectSessionRow(c, u, s, sessIndent)
 		}
 		for _, bg := range p.background {
-			w.navProjectBackgroundRow(c, u, bg, 16)
+			w.navProjectBackgroundRow(c, u, bg, sessIndent)
 		}
 	}
 }

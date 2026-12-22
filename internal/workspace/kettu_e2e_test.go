@@ -908,23 +908,19 @@ func TestKettuE2E_SettingsThemeI18nKeysAndFonts(t *testing.T) {
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 2000)
 	tt.Frame()
 
-	// 1. Toggle AgentWorkingSendMode via real ui.Select in Features page.
-	steerLbl := i18n.T("gotta.features.agent_working_steer")
-	queueLbl := i18n.T("gotta.features.agent_working_queue")
-	curLbl, targetLbl, wantMode := queueLbl, steerLbl, "steer"
+	// 1. Toggle AgentWorkingSendMode via Tern segmented control in Agents page.
+	steerLbl := i18n.T("gotta.settings.send_steer_short")
+	queueLbl := i18n.T("gotta.settings.send_queue_short")
+	targetLbl, wantMode := steerLbl, "steer"
 	if strings.EqualFold(settings.Current().Values().AgentWorkingSendMode, "steer") {
-		curLbl, targetLbl, wantMode = steerLbl, queueLbl, "queue"
+		targetLbl, wantMode = queueLbl, "queue"
 	}
-	if err := tt.Click(curLbl); err != nil {
-		t.Fatalf("open AgentWorkingSendMode select (%q): %v", curLbl, err)
-	}
-	tt.Frame()
 	if err := tt.Click(targetLbl); err != nil {
-		t.Fatalf("select %q in popover: %v", targetLbl, err)
+		t.Fatalf("click AgentWorkingSendMode segment (%q): %v", targetLbl, err)
 	}
 	tt.Frame()
 	if !strings.EqualFold(settings.Current().Values().AgentWorkingSendMode, wantMode) {
-		t.Fatalf("expected AgentWorkingSendMode=%q after UI select, got %q", wantMode, settings.Current().Values().AgentWorkingSendMode)
+		t.Fatalf("expected AgentWorkingSendMode=%q after UI segment click, got %q", wantMode, settings.Current().Values().AgentWorkingSendMode)
 	}
 
 	// 2. Open Appearance page: click Light theme card, increment font size via '+' button, toggle language Select.
@@ -938,19 +934,18 @@ func TestKettuE2E_SettingsThemeI18nKeysAndFonts(t *testing.T) {
 		t.Fatalf("expected active theme %q after clicking Light card, got %q", theme.Light.Name, w.CurrentTheme().Name)
 	}
 
-	// Click '+' next to Font size (px) row.
+	// Scroll modal down so Typography & Scale (Font size) and Language & Region are visible inside the 790px floating modal.
+	tt.Scroll(750, 1000, 0, 560)
+	tt.Frame()
+
+	// Click '+' next to Font size (px) row (NumberInput Width(110) sits at Gap(16) after label).
 	origFont := settings.Current().Values().FontSize
 	fsLbl, ok := tt.Find(i18n.T("settings.appearance.text.font_size"))
 	if !ok {
 		t.Fatalf("missing font_size label in Appearance page")
 	}
-	plusRect, ok := tt.Find("+")
-	if !ok {
-		t.Fatalf("missing '+' button in Appearance page")
-	}
-	// Click '+' aligned on the Font size (px) row if multiple '+' exist; scan near fsLbl.Y.
 	clickedFontPlus := false
-	for _, x := range []float32{fsLbl.X + fsLbl.W + 175, fsLbl.X + fsLbl.W + 190, fsLbl.X + fsLbl.W + 205} {
+	for _, x := range []float32{fsLbl.X + fsLbl.W + 110, fsLbl.X + fsLbl.W + 102, fsLbl.X + fsLbl.W + 118} {
 		tt.ClickAt(x, fsLbl.Y+fsLbl.H/2)
 		tt.Frame()
 		if settings.Current().Values().FontSize > origFont {
@@ -959,16 +954,18 @@ func TestKettuE2E_SettingsThemeI18nKeysAndFonts(t *testing.T) {
 		}
 	}
 	if !clickedFontPlus {
-		// Fallback to clicking the '+' rect directly if row alignment differs.
-		_ = plusRect
-		if err := tt.Click("+"); err != nil {
-			t.Fatalf("click font size '+' button: %v", err)
+		if err := tt.Click("Increase"); err != nil {
+			t.Fatalf("click font size Increase button: %v", err)
 		}
 		tt.Frame()
-		if settings.Current().Values().FontSize == origFont && settings.Current().Values().LineHeight == 1.3 {
-			t.Fatalf("expected NumberInput '+' click to change font/line metric")
+		if settings.Current().Values().FontSize <= origFont {
+			t.Fatalf("expected NumberInput Increase click to bump FontSize > %v, got %v", origFont, settings.Current().Values().FontSize)
 		}
 	}
+
+	// Scroll to bottom of modal for Display language row.
+	tt.Scroll(750, 1000, 0, 1200)
+	tt.Frame()
 
 	// Toggle language via Display language ui.Select (click select right of Display language label so we never hit SyncWithOS).
 	langLbl, ok := tt.Find(i18n.T("settings.appearance.language.display"))

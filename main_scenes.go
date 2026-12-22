@@ -197,6 +197,13 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		ws.OpenNewSession("", "")
 	case strings.HasPrefix(a, "newsession:"):
 		ws.OpenNewSession(strings.TrimPrefix(a, "newsession:"), "")
+	case a == "newsession-mkdir-demo":
+		ws.OpenNewSession("ssh:dgx-head", "/home/wangs/workspace")
+		if tb := ws.ActiveTab(); tb != nil && tb.Focused != nil {
+			if ns, ok := tb.Focused.Leaf.(*workspace.NewSessionPane); ok {
+				ns.OpenDirPickerForScene("/home/wangs/workspace", []string{"hg", "llm", "warp-go"}, "my-app")
+			}
+		}
 	case a == "overview":
 		ws.OpenOverviewPage()
 	case a == "overview-rich":

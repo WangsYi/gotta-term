@@ -135,3 +135,86 @@ func TestSettingsThemeGridRendersAdeberryFullWidth(t *testing.T) {
 		t.Fatalf("Adeberry label squeezed to width %.1f (sliver regression)", b.W)
 	}
 }
+
+func TestSettingsRefactorPagesAndBufferSync(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+
+	// Legacy "Features" resolves to "Agents".
+	if got := canonicalSettingPage("Features"); got != "Agents" {
+		t.Fatalf("canonicalSettingPage(Features) = %q, want Agents", got)
+	}
+	if len(settingPages) != 7 {
+		t.Fatalf("settingPages = %v, want 7 pages", settingPages)
+	}
+
+	// All 7 pages render cleanly without panic.
+	w.OpenSettingsPage("Appearance")
+	sp := w.ActiveSettingsPane()
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 2000)
+	for _, pg := range settingPages {
+		sp.Page = pg
+		tt.Frame()
+		if !tt.HasText(pageLabel(pg)) {
+			t.Fatalf("page %q missing heading %q", pg, pageLabel(pg))
+		}
+	}
+
+	// Buffer sync picks up external settings mutations cleanly.
+	settings.Current().Set(func(v *settings.Values) {
+		v.FontSize = 18
+		v.UpdateMirror = "https://mirror.example"
+		v.DefaultAgent = "codex"
+	})
+	sp.Page = "Appearance"
+	tt.Frame()
+	if sp.fontBuf != 18 || sp.mirrorBuf != "https://mirror.example" {
+		t.Fatalf("buffers not synced: fontBuf=%v mirrorBuf=%q", sp.fontBuf, sp.mirrorBuf)
+	}
+
+	// Terminal page no longer duplicates update controls; About owns them.
+	sp.Page = "Terminal"
+	tt.Frame()
+	if tt.HasText(i18n.T("gotta.update.auto_check")) {
+		t.Fatal("Terminal page must not duplicate AutoCheckUpdates control")
+	}
+	sp.Page = "About"
+	tt.Frame()
+	if !tt.HasText(i18n.T("gotta.update.auto_check")) {
+		t.Fatal("About page missing AutoCheckUpdates control")
+	}
+
+	// Expanded keyName coverage.
+	for k, want := range map[ui.Key]string{
+		ui.KeySpace:     "Space",
+		ui.KeyBackspace: "Backspace",
+		ui.KeyDelete:    "Delete",
+		ui.KeyHome:      "Home",
+		ui.KeyEnd:       "End",
+		ui.KeyF5:        "F5",
+		ui.KeySlash:     "/",
+		ui.KeySemicolon: ";",
+		ui.KeyQuote:     "'",
+		ui.KeyBackslash: `\`,
+		ui.KeyBackquote: "`",
+	} {
+		if got := keyName(k); got != want {
+			t.Fatalf("keyName(%v) = %q, want %q", k, got, want)
+		}
+	}
+
+	// Scroll modal down and verify Display language select opens on click.
+	sp.Page = "Appearance"
+	tt.Frame()
+	tt.Scroll(750, 1000, 0, 1800)
+	tt.Frame()
+	langLbl, ok := tt.Find(i18n.T("settings.appearance.language.display"))
+	if !ok {
+		t.Fatal("missing Display language label")
+	}
+	tt.ClickAt(langLbl.X+langLbl.W+60, langLbl.Y+langLbl.H/2)
+	tt.Frame()
+	if !tt.HasText("简体中文") {
+		t.Fatalf("expected Display language popover to show 简体中文: %v", tt.Texts())
+	}
+}

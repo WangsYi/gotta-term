@@ -329,6 +329,9 @@ func (w *Workspace) followFocusedPane(e *explorer) {
 }
 
 func (w *Workspace) followFocusedPaneMode(e *explorer, jump bool) {
+	if w.settingsOpen {
+		return
+	}
 	if t := w.ActiveTab(); t != nil && t.Focused != nil && t.Focused.Leaf != nil {
 		n := t.Focused
 		switch lp := n.Leaf.(type) {
@@ -440,6 +443,42 @@ func (w *Workspace) OpenProjectInExplorer(targetID, dir string) {
 	w.rightOpen = true
 	e.lastReveal = ""
 	w.followTargetAndDir(e, targetID, dir, true)
+	w.changed()
+}
+
+// OpenProjectInGit opens the right Git inspector drawer bound to the given
+// environment target and directory (Local, WSL, or SSH).
+func (w *Workspace) OpenProjectInGit(targetID, dir string) {
+	w.rightPage = rightGit
+	w.rightOpen = true
+	g := w.gitPanelFor()
+	if g == nil {
+		return
+	}
+	targetID = strings.TrimSpace(targetID)
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		dir = w.knownHomeForTarget(targetID)
+	}
+	var gt *gitTarget
+	switch {
+	case strings.HasPrefix(targetID, "ssh:"):
+		host := strings.TrimPrefix(targetID, "ssh:")
+		gt = &gitTarget{kind: "ssh", host: host, dir: dir, sh: w.sshFSFor(host, nil, nil)}
+	case strings.HasPrefix(targetID, "wsl:"):
+		distro := strings.TrimPrefix(targetID, "wsl:")
+		if dir == "" {
+			dir = "/"
+		}
+		gt = &gitTarget{kind: "wsl", distro: distro, dir: dir}
+	default:
+		if dir != "" {
+			gt = &gitTarget{kind: "local", dir: dir}
+		}
+	}
+	if gt != nil {
+		g.bind(gt)
+	}
 	w.changed()
 }
 

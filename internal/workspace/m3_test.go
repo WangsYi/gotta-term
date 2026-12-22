@@ -98,65 +98,53 @@ func TestPaletteRun(t *testing.T) {
 	}
 }
 
-// Settings open as a leaf and the tab title is Settings.
+// Settings open as a floating modal overlay (Tern-style) without adding a tab.
 func TestSettingsLeaf(t *testing.T) {
 	testStore(t)
 	w := realWS(t)
 	w.OpenSettingsPage("Appearance")
-	if len(w.Tabs) != 2 || w.Tabs[1].Title() != "Settings" {
-		t.Fatalf("tabs=%d titles=%q,%q", len(w.Tabs), w.Tabs[0].Title(), w.Tabs[1].Title())
+	if len(w.Tabs) != 1 || !w.settingsOpen {
+		t.Fatalf("tabs=%d settingsOpen=%v, want 1 tab and open modal", len(w.Tabs), w.settingsOpen)
 	}
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
 	tt.Frame()
 	if _, ok := tt.Find("Appearance"); !ok {
-		t.Fatal("Appearance page not rendered")
+		t.Fatal("Appearance page not rendered in modal")
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+	if w.settingsOpen {
+		t.Fatal("Escape should close the floating Settings modal")
 	}
 }
 
-// Opening Settings multiple times reuses the single existing Settings pane,
-// switching its active page and focusing it across spaces/splits.
+// Opening Settings multiple times reuses the single floating modal pane,
+// switching its active page without creating tabs.
 func TestOpenSettingsPageReusesSinglePane(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
 	w.OpenSettingsPage("Appearance")
-	if len(w.Tabs) != 2 || w.Active != 1 {
-		t.Fatalf("first open: tabs=%d active=%d", len(w.Tabs), w.Active)
+	if len(w.Tabs) != 1 || !w.settingsOpen {
+		t.Fatalf("first open: tabs=%d settingsOpen=%v", len(w.Tabs), w.settingsOpen)
 	}
-	settingsTab := w.Tabs[1]
+	first := w.ActiveSettingsPane()
+	if first == nil || first.Page != "Appearance" {
+		t.Fatalf("first settings pane = %+v, want Appearance", first)
+	}
 
-	// Switch back to the terminal tab and open another settings page.
-	w.Activate(0)
+	w.CloseSettings()
 	w.OpenSettingsPage("Keyboard shortcuts")
-	if len(w.Tabs) != 2 {
-		t.Fatalf("second open created duplicate settings tab: tabs=%d", len(w.Tabs))
-	}
-	if w.Active != 1 || w.Tabs[1] != settingsTab {
-		t.Fatalf("second open active=%d, want 1 (same tab)", w.Active)
+	if len(w.Tabs) != 1 {
+		t.Fatalf("second open created tab: tabs=%d", len(w.Tabs))
 	}
 	sp := w.ActiveSettingsPane()
-	if sp == nil || sp.Page != "Keyboard shortcuts" {
-		t.Fatalf("active settings pane = %+v, want page Keyboard shortcuts", sp)
+	if sp != first || sp.Page != "Keyboard shortcuts" {
+		t.Fatalf("reused settings pane = %p/%q, want %p/Keyboard shortcuts", sp, sp.Page, first)
 	}
-
-	// Even when the Settings leaf sits inside an unfocused split or another space,
-	// OpenSettingsPage focuses and updates it instead of adding a new tab.
-	settingsTab.Space = spaceKey("", "work")
-	w.addOwnSpace("", "work")
-	w.useSpace(spaceKey("", localSpaceID))
-	otherLeaf := &PaneNode{Leaf: &fakePane{title: "helper"}}
-	settingsNode := settingsTab.Focused
-	settingsTab.Root = &PaneNode{Dir: DirH, Percent: 50, Ch: [2]*PaneNode{otherLeaf, settingsNode}}
-	settingsTab.Focused = otherLeaf
 
 	w.OpenSettingsPage("Editor")
-	if len(w.Tabs) != 2 {
-		t.Fatalf("split/cross-space open created duplicate settings tab: tabs=%d", len(w.Tabs))
-	}
-	if w.Active != 1 || settingsTab.Focused != settingsNode {
-		t.Fatalf("did not focus existing settings split leaf: active=%d focused=%p want %p", w.Active, settingsTab.Focused, settingsNode)
-	}
-	if sp.Page != "Editor" {
-		t.Fatalf("settings page = %q, want Editor", sp.Page)
+	if len(w.Tabs) != 1 || sp.Page != "Editor" {
+		t.Fatalf("third open: tabs=%d page=%q, want 1/Editor", len(w.Tabs), sp.Page)
 	}
 }
 

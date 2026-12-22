@@ -60,11 +60,11 @@ func TestPaneHeaderRendersLabelAndOmitsSettings(t *testing.T) {
 		t.Fatalf("pane header missing host badge @prod: %v", tt.Texts())
 	}
 
-	// Settings pane omits the per-pane terminal/editor header controls.
+	// Settings opens as a floating modal overlay without replacing or adding tabs.
 	w.OpenSettingsPage("Appearance")
 	tt.Frame()
-	if tt.HasText(i18n.T("gotta.pane.drag")) {
-		t.Fatalf("settings pane should omit pane header drag grip: %v", tt.Texts())
+	if !w.settingsOpen || len(w.Tabs) != 1 {
+		t.Fatalf("expected floating settings modal over 1 tab, got open=%v tabs=%d", w.settingsOpen, len(w.Tabs))
 	}
 }
 

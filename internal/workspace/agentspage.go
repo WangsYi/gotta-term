@@ -517,13 +517,7 @@ func (a *AgentsPane) envRailRow(c *ui.Context, u *ui.Theme, tgt envTarget, activ
 	active := activeID == tgt.ID
 	row := ui.Row(c).FillWidth().Height(32).Padding(0, 8).Gap(8).Radius(7).
 		AlignItems(ui.Center).Cursor(ui.CursorPointer)
-	if active {
-		if u.Dark {
-			row = row.Background(theme.PillActive(u))
-		} else {
-			row = row.Background(u.Background).Border(1, theme.CardBorder(u))
-		}
-	} else if row.Hovered() {
+	if !active && row.Hovered() {
 		row = row.Background(theme.PillHover(u))
 	}
 	dotCol := u.TextMuted.Alpha(0.5)
@@ -549,24 +543,38 @@ func (a *AgentsPane) envRailRow(c *ui.Context, u *ui.Theme, tgt envTarget, activ
 	row.OnClick(func() {
 		a.selectTarget(tgt.ID)
 	}).Children(func() {
-		icCol := u.TextMuted
 		if active {
-			icCol = u.Accent
+			plate := ui.Box(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).Radius(7).PassThrough()
+			if u.Dark {
+				plate = plate.Background(theme.PillActive(u))
+			} else {
+				plate = plate.Background(u.Background).Border(1, theme.CardBorder(u))
+			}
+			plate.Transition(matchPlate(envRailMatchKey{}))
+		} else {
+			ui.Box(c).Size(0, 0)
 		}
-		ui.Icon(c, ic).Size(13, 13).TextColor(icCol).Shrink(0)
-		nameCol := u.TextMuted
-		wt := 500
-		if active {
-			nameCol = u.Text
-			wt = 600
-		}
-		ui.Text(c, tgt.Name).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(wt).
-			TextColor(nameCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(48)
-		ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
-		if tgt.Probed {
-			ui.Text(c, fmt.Sprintf("%d/%d", installed, len(agentcli.Catalog()))).
-				FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine().Shrink(0)
-		}
+		ui.Row(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).Padding(0, 8).Gap(8).
+			AlignItems(ui.Center).PassThrough().Children(func() {
+			icCol := u.TextMuted
+			if active {
+				icCol = u.Accent
+			}
+			ui.Icon(c, ic).Size(13, 13).TextColor(icCol).Shrink(0)
+			nameCol := u.TextMuted
+			wt := 500
+			if active {
+				nameCol = u.Text
+				wt = 600
+			}
+			ui.Text(c, tgt.Name).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(wt).
+				TextColor(nameCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(48)
+			ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
+			if tgt.Probed {
+				ui.Text(c, fmt.Sprintf("%d/%d", installed, len(agentcli.Catalog()))).
+					FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine().Shrink(0)
+			}
+		})
 	})
 }
 

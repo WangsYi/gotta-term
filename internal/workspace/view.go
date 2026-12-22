@@ -68,8 +68,8 @@ const (
 // little slower. All of them are paint-only or a narrow layout anim —
 // no springs, so nothing keeps running once settled.
 var (
-	easeIn    = ui.Animation{Duration: 140 * time.Millisecond}
-	easeTheme = ui.Animation{Duration: 250 * time.Millisecond}
+	easeIn    = ui.Animation{Duration: 180 * time.Millisecond, Ease: ternEaseOut}
+	easeTheme = ui.Animation{Duration: 260 * time.Millisecond, Ease: ternEase}
 )
 
 // TabColors are Warp's TAB_COLOR_OPTIONS (ui_components/color_dot.rs) —
@@ -119,6 +119,11 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 	w.shortcuts(c)
 	if w.paletteOpen {
 		w.paletteKeys(c)
+	}
+	if w.settingsOpen && (w.settingsPane == nil || w.settingsPane.capturing == "") {
+		c.OnWindowShortcut(0, ui.KeyEscape, func() {
+			w.CloseSettings()
+		})
 	} else if ap := w.focusedAgentPane(); ap != nil {
 		ap.paneKeys(c)
 	}
@@ -157,6 +162,9 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 		})
 		if w.paletteOpen {
 			Palette(c, w, th)
+		}
+		if w.settingsOpen && w.settingsPane != nil {
+			w.settingsOverlay(c, th)
 		}
 		w.confirmDialog(c)
 		w.sshDialog(c)
@@ -245,8 +253,12 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 	return root
 }
 
-// ActiveSettingsPane returns the settings leaf in the active tab, if any.
+// ActiveSettingsPane returns the open floating Settings modal pane, or the
+// settings leaf in the active tab if any.
 func (w *Workspace) ActiveSettingsPane() *SettingsPane {
+	if w.settingsOpen && w.settingsPane != nil {
+		return w.settingsPane
+	}
 	t := w.ActiveTab()
 	if t == nil || t.Focused == nil {
 		return nil
@@ -372,7 +384,7 @@ func (w *Workspace) sideSplit(c *ui.Context, th *theme.Theme) {
 	if w.explorerOpen {
 		target = 1
 	}
-	frac := row.AnimateTo("sw", target, ui.Animation{Duration: 200 * time.Millisecond})
+	frac := row.AnimateTo("sw", target, animDrawer)
 	e.frac = frac
 	if !w.explorerOpen && frac <= 0.01 {
 		e.seen = false
@@ -419,7 +431,7 @@ func (w *Workspace) bodySplit(c *ui.Context, th *theme.Theme) {
 	if w.rightOpen {
 		target = 1
 	}
-	frac := row.AnimateTo("rw", target, ui.Animation{Duration: 180 * time.Millisecond})
+	frac := row.AnimateTo("rw", target, animDrawer)
 	w.rightFrac = frac
 	if !w.rightOpen && frac <= 0.01 {
 		w.rightSeen = false
@@ -939,7 +951,7 @@ func (w *Workspace) topTabPill(c *ui.Context, th *theme.Theme, i int, width floa
 	})
 
 	if active {
-		el = el.Background(theme.PillActive(t)).Border(1, theme.CardBorder(t))
+		el = el.Background(ui.Transparent).Border(1, ui.Transparent)
 	} else {
 		bg := ui.Transparent
 		if hov {
@@ -1000,7 +1012,7 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 	if pillW < 28 {
 		pillW = 28
 	}
-	el := ui.Row(c).Height(28).Margin(0, 2).Padding(0, 8, 0, 10).Gap(6).Radius(7).AlignItems(ui.Center).Clip()
+	el := ui.Row(c).Height(28).Margin(0, 2).Radius(7).AlignItems(ui.Center).Clip()
 	if !tab.entered {
 		el.Jump("in", 0.35)
 		el.Jump("w", pillW)
@@ -1023,14 +1035,30 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 	}
 	hov := el.Hovered()
 	el.Children(func() {
+		if active {
+			ui.Box(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).Radius(7).
+				PassThrough().Background(theme.PillActive(t)).Border(1, theme.CardBorder(t)).
+				Transition(matchPlate(tabActiveMatchKey{}))
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
 		if tab.Pinned && !tab.editing {
-			if tab.Color != "" {
-				ui.Box(c).Size(8, 8).Radius(4).Background(w.colorFor(tab.Color))
-			} else if title := tab.Title(); title != "" {
-				ui.Text(c, string([]rune(title)[0])).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(t.TextMuted)
-			}
+			ui.Row(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).
+				Justify(ui.Center).AlignItems(ui.Center).PassThrough().Children(func() {
+				if tab.Color != "" {
+					ui.Box(c).Size(8, 8).Radius(4).Background(w.colorFor(tab.Color))
+				} else if title := tab.Title(); title != "" {
+					ui.Text(c, string([]rune(title)[0])).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(t.TextMuted)
+				}
+			})
 			return
 		}
+		content := ui.Row(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).
+			Padding(0, 8, 0, 10).Gap(6).AlignItems(ui.Center)
+		if !tab.editing {
+			content = content.PassThrough()
+		}
+		content.Children(func() {
 		if tab.Color != "" {
 			ui.Box(c).Size(8, 8).Radius(4).Background(w.colorFor(tab.Color))
 		}
@@ -1113,6 +1141,7 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 			ui.Text(c, tab.Title()).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(weight).TextColor(titleColor).SingleLine().Ellipsis("…").MaxWidth(mw)
 		}
 		ui.Spacer(c)
+		})
 		// The close x shows on the active or hovered tab as a subtle pill chip.
 		if (active || hov) && !tab.editing {
 			x := ui.Row(c).Absolute().Top(4).Bottom(4).Right(4).Width(22).Radius(5).Justify(ui.Center).AlignItems(ui.Center)
@@ -1132,7 +1161,7 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 		}
 	})
 	if active {
-		el = el.Background(theme.PillActive(t)).Border(1, theme.CardBorder(t))
+		el = el.Background(ui.Transparent).Border(1, ui.Transparent)
 	} else {
 		bg := ui.Transparent
 		if hov {

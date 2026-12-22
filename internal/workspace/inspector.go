@@ -87,17 +87,20 @@ func (w *Workspace) rightInspectorHeader(c *ui.Context, u *ui.Theme) {
 			stateBadge = len(snap.SharedState)
 		}
 	}
-	ui.Row(c).Height(paneHeaderHeight).FillWidth().Padding(0, 4, 0, 4).Gap(2).AlignItems(ui.Center).Children(func() {
-		// Compact active-label tab strip: active tab shows icon+label, inactive tabs
-		// show crisp icons with tooltips and live badges so all 6 tabs always fit
-		// cleanly with zero clipping even at narrow 907 DIP window widths.
-		ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(paneHeaderHeight).Gap(1).AlignItems(ui.Center).Children(func() {
-			w.inspectorTab(c, u, icons.FolderOpen, i18n.T("gotta.inspector.files"), rightFiles, 0)
-			w.inspectorTab(c, u, icons.GitBranch, i18n.T("gotta.inspector.git"), rightGit, gitCount)
-			w.inspectorTab(c, u, icons.Bookmark, i18n.T("gotta.inspector.tab_artifacts"), rightArtifacts, 0)
-			w.inspectorTab(c, u, icons.ListTree, i18n.T("gotta.inspector.swarm"), rightSwarm, swarmCnt)
-			w.inspectorTab(c, u, icons.Brain, i18n.T("gotta.inspector.tab_state"), rightState, stateBadge)
-			w.inspectorTab(c, u, icons.Monitor, i18n.T("gotta.inspector.tab_info"), rightInfo, 0)
+	ui.Row(c).Height(paneHeaderHeight).FillWidth().Padding(0, 6, 0, 6).Gap(4).AlignItems(ui.Center).Children(func() {
+		// Primary project companion tabs (Files & Git) stay prominently labeled;
+		// niche inspector views tuck quietly to the right behind a hairline divider.
+		ui.Row(c).Height(paneHeaderHeight).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
+			w.inspectorPrimaryTab(c, u, icons.FolderOpen, i18n.T("gotta.inspector.files"), rightFiles, 0)
+			w.inspectorPrimaryTab(c, u, icons.GitBranch, i18n.T("gotta.inspector.git"), rightGit, gitCount)
+		})
+		ui.Spacer(c)
+		ui.Box(c).Width(1).Height(14).Background(theme.ChromeDivider(u)).Shrink(0)
+		ui.Row(c).Height(paneHeaderHeight).Gap(1).AlignItems(ui.Center).Shrink(0).Children(func() {
+			w.inspectorIconTab(c, u, icons.Bookmark, i18n.T("gotta.inspector.tab_artifacts"), rightArtifacts, 0)
+			w.inspectorIconTab(c, u, icons.ListTree, i18n.T("gotta.inspector.swarm"), rightSwarm, swarmCnt)
+			w.inspectorIconTab(c, u, icons.Brain, i18n.T("gotta.inspector.tab_state"), rightState, stateBadge)
+			w.inspectorIconTab(c, u, icons.Monitor, i18n.T("gotta.inspector.tab_info"), rightInfo, 0)
 		})
 		closeBtn := ui.Row(c).Size(20, 20).Radius(5).Justify(ui.Center).AlignItems(ui.Center).Shrink(0).
 			Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.explorer.collapse")).Label(i18n.T("gotta.explorer.collapse"))
@@ -115,20 +118,17 @@ func (w *Workspace) rightInspectorHeader(c *ui.Context, u *ui.Theme) {
 	})
 }
 
-func (w *Workspace) inspectorTab(c *ui.Context, u *ui.Theme, icon *ui.SVG, label string, page int, badge int) {
+func (w *Workspace) inspectorPrimaryTab(c *ui.Context, u *ui.Theme, icon *ui.SVG, label string, page int, badge int) {
 	active := w.rightPage == page
 	col := u.TextMuted
 	weight := 500
-	padH := float32(4)
 	if active {
 		col = u.Text
 		weight = 600
-		padH = 6
 	}
-	btn := ui.Column(c).Height(paneHeaderHeight).Padding(0, padH).Justify(ui.Center).
+	btn := ui.Column(c).Height(paneHeaderHeight).Padding(0, 7).Justify(ui.Center).
 		Cursor(ui.CursorPointer).Shrink(0).Tooltip(label).Label(label)
-	hov := btn.Hovered()
-	if !active && hov {
+	if !active && btn.Hovered() {
 		col = u.Text
 	}
 	btn.OnClick(func() {
@@ -136,22 +136,21 @@ func (w *Workspace) inspectorTab(c *ui.Context, u *ui.Theme, icon *ui.SVG, label
 		w.rightOpen = true
 		w.changed()
 	}).Children(func() {
-		ui.Row(c).Grow(1).Gap(3).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Grow(1).Gap(4).AlignItems(ui.Center).Children(func() {
 			icCol := col
 			if active {
 				icCol = u.Accent
 			}
-			ui.Icon(c, icon).Size(13, 13).TextColor(icCol).Shrink(0)
-			if active {
-				ui.Text(c, label).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(weight).
-					TextColor(col).SingleLine().Shrink(0)
-				if badge > 0 {
-					ui.Row(c).Padding(0, 4).Radius(7).Background(theme.PillActive(u)).Shrink(0).Children(func() {
-						ui.Text(c, fmt.Sprintf("%d", badge)).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(u.Accent).SingleLine()
-					})
-				}
-			} else if badge > 0 {
-				ui.Box(c).Absolute().Top(8).Right(2).Size(5, 5).Radius(3).Background(u.Accent)
+			ui.Icon(c, icon).Size(12, 12).TextColor(icCol).Shrink(0)
+			ui.Text(c, label).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(weight).
+				TextColor(col).SingleLine().Shrink(0)
+			if badge > 0 {
+				ui.Row(c).Padding(0, 4).Radius(7).Background(theme.PillActive(u)).Shrink(0).Children(func() {
+					ui.Text(c, fmt.Sprintf("%d", badge)).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+						FontWeight(600).TextColor(u.Accent).SingleLine()
+				})
+			} else {
+				ui.Box(c).Size(0, 0)
 			}
 		})
 		lineCol := ui.Transparent
@@ -159,6 +158,32 @@ func (w *Workspace) inspectorTab(c *ui.Context, u *ui.Theme, icon *ui.SVG, label
 			lineCol = u.Accent
 		}
 		ui.Box(c).FillWidth().Height(2).Background(lineCol)
+	})
+}
+
+func (w *Workspace) inspectorIconTab(c *ui.Context, u *ui.Theme, icon *ui.SVG, label string, page int, badge int) {
+	active := w.rightPage == page
+	btn := ui.Row(c).Size(22, 22).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
+		Cursor(ui.CursorPointer).Shrink(0).Tooltip(label).Label(label)
+	icCol := u.TextMuted
+	if active {
+		btn = btn.Background(theme.PillActive(u))
+		icCol = u.Accent
+	} else if btn.Hovered() {
+		btn = btn.Background(theme.PillHover(u))
+		icCol = u.Text
+	}
+	btn.OnClick(func() {
+		w.rightPage = page
+		w.rightOpen = true
+		w.changed()
+	}).Children(func() {
+		ui.Icon(c, icon).Size(12, 12).TextColor(icCol).Shrink(0)
+		if badge > 0 {
+			ui.Box(c).Absolute().Top(2).Right(2).Size(5, 5).Radius(3).Background(u.Accent)
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
 	})
 }
 

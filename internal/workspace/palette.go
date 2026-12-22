@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/fonts"
@@ -73,25 +74,34 @@ func Palette(c *ui.Context, w *Workspace, th *theme.Theme) {
 		st.idx = 0
 	}
 	ui.Overlay(c, func() {
-		ui.Box(c).Fill().Background(ui.RGBA(0, 0, 0, 0.32)).HandleInput(func(ev ui.InputEvent) bool {
-			if ev.Kind == ui.InputPointerDown {
-				w.ClosePalette()
-				return true
-			}
-			return false
-		}).Children(func() {
-			ui.Row(c).Fill().AlignItems(ui.Start).Justify(ui.Center).Children(func() {
-				col := ui.Column(c).Width(660).MaxHeight(500).Margin(72, 0, 0, 0)
+		// Layer 1 (in-flow): blur ONLY the window contents beneath the overlay.
+		ui.Box(c).Fill().Material(glass.Blur{Radius: 2.5}).Children(func() {
+			// Layer 2 (Absolute #1): dim scrim + click-outside-to-close.
+			ui.Box(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).
+				Background(ui.RGBA(0, 0, 0, 0.36)).
+				HandleInput(func(ev ui.InputEvent) bool {
+					if ev.Kind == ui.InputPointerDown {
+						w.ClosePalette()
+						return true
+					}
+					return false
+				})
+			// Layer 3 (Absolute #2): sharp unblurred palette card centered above scrim.
+			ui.Row(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).
+				AlignItems(ui.Start).Justify(ui.Center).PassThrough().Children(func() {
+				col := ui.Column(c).Width(640).MaxHeight(500).Margin(72, 0, 0, 0)
 				if !st.entered {
-					col.Jump("in", 0.35)
+					col.Jump("in", 0)
 					st.entered = true
 				}
-				v := col.AnimateTo("in", 1, easeIn)
-				col = col.Opacity(v).Scale(0.97+0.03*v, 0.97+0.03*v).
+				v := col.AnimateTo("in", 1, animModal)
+				col = col.Opacity(0.25+0.75*v).
+					Translate(0, -8*(1-v)).
+					Scale(0.975+0.025*v, 0.975+0.025*v).
 					TransformOrigin(0.5, 0).
 					Background(col.AnimateColor("bg", t.Surface, easeTheme)).
-					Radius(10).Border(1, theme.CardBorder(t)).
-					Shadow(0, 16, 40, 0, ui.RGBA(0, 0, 0, 0.48)).Clip()
+					Radius(16).Border(1, theme.CardBorder(t)).
+					Shadow(0, 20, 48, 0, ui.RGBA(0, 0, 0, 0.52)).Clip()
 				col.HandleInput(func(ev ui.InputEvent) bool {
 					return ev.Kind == ui.InputPointerDown
 				}).Children(func() {
@@ -165,71 +175,84 @@ func Palette(c *ui.Context, w *Workspace, th *theme.Theme) {
 							ui.Text(c, i18n.T("gotta.find.no_results")).TextColor(t.TextMuted).FontSize(fonts.Scale(fonts.SizeItem))
 						})
 					}
-					ui.Scroll(c).TrackScroll(&st.scroll).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
-						ui.Column(c).FillWidth().Padding(6, 8, 10, 8).Gap(2).Children(func() {
-							lastSec := ""
-							for i, it := range items {
-								if it.Section != "" && it.Section != lastSec {
-									lastSec = it.Section
-									ui.Row(c).Padding(6, 10, 2, 10).Children(func() {
-										ui.Text(c, it.Section).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
-											TextColor(t.TextMuted).SingleLine()
-									})
-								}
-								row := ui.Row(c).Height(34).FillWidth().Padding(0, 10).Gap(8).AlignItems(ui.Center).Radius(7)
-								if i == st.idx {
-									row = row.Background(theme.PillActive(t))
-								} else if row.Hovered() {
-									row = row.Background(theme.PillHover(t))
-								}
-								row.Children(func() {
-									switch {
-									case it.Kind == "file" || strings.HasPrefix(it.ID, "file:"):
-										if svg, colored := icons.ForFile(it.Title, false, false); svg != nil {
-											if colored {
-												ui.Image(c, svg).Width(15).Height(15)
-											} else {
-												ui.Icon(c, svg).Width(15).TextColor(t.TextMuted)
-											}
-										}
-									case it.Kind == "agent":
-										dotCol, ok := semanticStatusColor(t, it.Status)
-										if !ok {
-											dotCol = t.Accent
-										}
-										ui.Box(c).Size(7, 7).Radius(4).Background(dotCol).Shrink(0)
-									case it.Kind == "workspace":
-										ui.Icon(c, icons.Terminal).Size(13, 13).TextColor(t.TextMuted)
-									case it.Swatch != nil:
-										ui.Box(c).Size(12, 12).Radius(3).Background(it.Swatch.Background.From).Border(1, theme.CardBorder(t)).Shrink(0)
-									default:
-										ui.Icon(c, icons.Chevron).Size(12, 12).TextColor(t.TextMuted.Alpha(0.7))
-									}
-									ui.Text(c, it.Title).FontSize(fonts.Scale(fonts.SizeBody)).TextColor(t.Text).
-										SingleLine().Ellipsis("…").Grow(1).MinWidth(48)
-									if it.Hint != "" {
-										pillBg := theme.PillHover(t)
-										pillFg := t.TextMuted
-										if dotCol, ok := semanticStatusColor(t, it.Status); ok && it.Kind == "agent" {
-											pillBg = dotCol.Alpha(0.14)
-											pillFg = dotCol
-										}
-										ui.Row(c).Padding(2, 6).Radius(5).Background(pillBg).Shrink(0).Children(func() {
-											ui.Text(c, it.Hint).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).
-												TextColor(pillFg).SingleLine()
+					ui.Box(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
+						ui.Scroll(c).TrackScroll(&st.scroll).Fill().Children(func() {
+							ui.Column(c).FillWidth().Padding(6, 8, 20, 8).Gap(2).Children(func() {
+								lastSec := ""
+								for i, it := range items {
+									if it.Section != "" && it.Section != lastSec {
+										lastSec = it.Section
+										ui.Row(c).Padding(6, 10, 2, 10).Children(func() {
+											ui.Text(c, it.Section).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+												TextColor(t.TextMuted).SingleLine()
 										})
 									}
-								})
-								it2 := it
-								row.Cursor(ui.CursorPointer).HandleInput(func(ev ui.InputEvent) bool {
-									if ev.Kind == ui.InputPointerDown {
-										it2.run(w)
-										return true
+									sel := i == st.idx
+									row := ui.Row(c).Height(36).FillWidth().Padding(0, 10).Gap(10).AlignItems(ui.Center).Radius(8)
+									if !sel && row.Hovered() {
+										row = row.Background(theme.PillHover(t))
 									}
-									return false
-								})
-							}
+									row.Children(func() {
+										if sel {
+											ui.Box(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).Radius(8).
+												PassThrough().Background(theme.PillActive(t)).
+												Transition(matchPlate(palSelMatchKey{}))
+										} else {
+											ui.Box(c).Size(0, 0)
+										}
+										ui.Row(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).
+											Padding(0, 10).Gap(10).AlignItems(ui.Center).PassThrough().Children(func() {
+											switch {
+											case it.Kind == "file" || strings.HasPrefix(it.ID, "file:"):
+												if svg, colored := icons.ForFile(it.Title, false, false); svg != nil {
+													if colored {
+														ui.Image(c, svg).Width(15).Height(15)
+													} else {
+														ui.Icon(c, svg).Width(15).TextColor(t.TextMuted)
+													}
+												}
+											case it.Kind == "agent":
+												dotCol, ok := semanticStatusColor(t, it.Status)
+												if !ok {
+													dotCol = t.Accent
+												}
+												ui.Box(c).Size(7, 7).Radius(4).Background(dotCol).Shrink(0)
+											case it.Kind == "workspace":
+												ui.Icon(c, icons.Terminal).Size(13, 13).TextColor(t.TextMuted)
+											case it.Swatch != nil:
+												ui.Box(c).Size(12, 12).Radius(3).Background(it.Swatch.Background.From).Border(1, theme.CardBorder(t)).Shrink(0)
+											default:
+												ui.Icon(c, icons.Chevron).Size(12, 12).TextColor(t.TextMuted.Alpha(0.7))
+											}
+											ui.Text(c, it.Title).FontSize(fonts.Scale(fonts.SizeBody)).TextColor(t.Text).
+												SingleLine().Ellipsis("…").Grow(1).MinWidth(48)
+											if it.Hint != "" {
+												pillBg := theme.PillHover(t)
+												pillFg := t.TextMuted
+												if dotCol, ok := semanticStatusColor(t, it.Status); ok && it.Kind == "agent" {
+													pillBg = dotCol.Alpha(0.14)
+													pillFg = dotCol
+												}
+												ui.Row(c).Padding(2, 6).Radius(5).Background(pillBg).Shrink(0).Children(func() {
+													ui.Text(c, it.Hint).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).
+														TextColor(pillFg).SingleLine()
+												})
+											}
+										})
+									})
+									it2 := it
+									row.Cursor(ui.CursorPointer).HandleInput(func(ev ui.InputEvent) bool {
+										if ev.Kind == ui.InputPointerDown {
+											it2.run(w)
+											return true
+										}
+										return false
+									})
+								}
+							})
 						})
+						ui.Box(c).Absolute().Bottom(0).Left(0).Right(0).Height(22).PassThrough().
+							Material(glass.ScrollEdge{Bottom: true, Background: t.Surface})
 					})
 					ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(t)).Shrink(0)
 					ui.Row(c).Height(28).FillWidth().Shrink(0).Padding(0, 14).AlignItems(ui.Center).

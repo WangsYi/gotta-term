@@ -144,6 +144,8 @@ type Workspace struct {
 	updateModalOpen bool
 	paletteOpen     bool
 	pal             paletteState
+	settingsOpen    bool
+	settingsPane    *SettingsPane
 	// Win is the window holding this workspace; the window-buttons theme
 	// and the close confirmation need it.
 	Win        *mygo.Window
@@ -1640,6 +1642,7 @@ func (w *Workspace) focusCaptured() bool {
 		}
 	}
 	return w.paletteOpen ||
+		w.settingsOpen ||
 		w.editingTab() != nil ||
 		w.sideInputFocused ||
 		(w.explorer != nil && w.explorer.rename != nil) ||
