@@ -34,6 +34,21 @@ func TestSemanticPaletteContrast(t *testing.T) {
 		{"Dark", Dark},
 		{"Light", Light},
 	}
+	for _, pk := range Packs() {
+		if pk.ID == "sunbeam" {
+			continue
+		}
+		themes = append(themes,
+			struct {
+				name string
+				th   *Theme
+			}{pk.Dark.Name, pk.Dark.Resolve()},
+			struct {
+				name string
+				th   *Theme
+			}{pk.Light.Name, pk.Light.Resolve()},
+		)
+	}
 	for _, tc := range themes {
 		t.Run(tc.name, func(t *testing.T) {
 			u := tc.th.UI()
@@ -184,6 +199,34 @@ func TestBuiltinValues(t *testing.T) {
 	for _, b := range Builtins {
 		if b.Image != "" {
 			t.Fatalf("built-in theme %q still references image asset %q", b.Name, b.Image)
+		}
+	}
+}
+
+func TestThemePacksComplete(t *testing.T) {
+	packs := Packs()
+	if len(packs) != 8 {
+		t.Fatalf("len(Packs()) = %d, want 8", len(packs))
+	}
+	seen := map[string]bool{}
+	for _, pk := range packs {
+		if pk.ID == "" || pk.Label == "" || pk.Dark == nil || pk.Light == nil {
+			t.Fatalf("incomplete pack: %+v", pk)
+		}
+		if seen[pk.ID] {
+			t.Fatalf("duplicate pack id %q", pk.ID)
+		}
+		seen[pk.ID] = true
+		if !pk.Dark.DarkDetails || pk.Light.DarkDetails {
+			t.Fatalf("pack %q polarity mismatch: dark=%v light=%v", pk.ID, pk.Dark.DarkDetails, pk.Light.DarkDetails)
+		}
+		got, ok := PackForTheme(pk.Dark.Name)
+		if !ok || got.ID != pk.ID {
+			t.Fatalf("PackForTheme(%q) = %+v, %v", pk.Dark.Name, got, ok)
+		}
+		got, ok = PackForTheme(pk.Light.Name)
+		if !ok || got.ID != pk.ID {
+			t.Fatalf("PackForTheme(%q) = %+v, %v", pk.Light.Name, got, ok)
 		}
 	}
 }

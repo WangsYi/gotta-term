@@ -104,10 +104,11 @@ type SettingsPane struct {
 	conflict         string
 
 	// Modal, disclosure, & page-transition animation state.
-	entered     bool
-	lastPage    string
-	skillsOpen  bool
-	creditsOpen bool
+	entered        bool
+	lastPage       string
+	skillsOpen     bool
+	creditsOpen    bool
+	moreThemesOpen bool
 }
 
 // NewSettingsPane returns the leaf with buffers initialized from current settings.
@@ -792,16 +793,19 @@ func (s *SettingsPane) appearanceWidgets(v settings.Values) []widget {
 func (s *SettingsPane) themesSection(c *ui.Context) {
 	t := c.Theme()
 	v := settings.Current().Values()
-	wt := theme.Find(s.W.CurrentTheme().Name)
+	cur := s.W.CurrentTheme()
+	wt := theme.Find(cur.Name)
 	activeName := ""
+	activePackID := ""
 	if wt != nil {
 		activeName = wt.Name
+		activePackID = wt.Pack
 	}
-	all := theme.All()
+	packs := theme.Packs()
 
 	const gap = float32(10)
-	const cardMinW = float32(120)
-	grid := ui.Column(c).FillWidth().Padding(12, 0, 4, 0).Gap(gap).Bind(&s.themesHnd)
+	const cardMinW = float32(128)
+	grid := ui.Column(c).FillWidth().Padding(12, 0, 6, 0).Gap(gap).Bind(&s.themesHnd)
 	avail := s.themesHnd.Bounds(c).W
 	cols := 4
 	if avail > 0 {
@@ -809,24 +813,199 @@ func (s *SettingsPane) themesSection(c *ui.Context) {
 		if cols < 2 {
 			cols = 2
 		}
-		if cols > 5 {
-			cols = 5
+		if cols > 4 {
+			cols = 4
 		}
 	}
 
 	grid.Children(func() {
-		for row := 0; row*cols < len(all); row++ {
+		for row := 0; row*cols < len(packs); row++ {
 			ui.Row(c).FillWidth().Gap(gap).Children(func() {
 				for i := 0; i < cols; i++ {
 					idx := row*cols + i
-					if idx >= len(all) {
-						ui.Box(c).Grow(1).Shrink(1).MinWidth(0).Height(88)
+					if idx >= len(packs) {
+						ui.Box(c).Grow(1).Shrink(1).MinWidth(0).Height(84)
 						continue
 					}
-					th := all[idx]
+					pk := packs[idx]
+					pk2 := pk
+					active := activePackID == pk.ID
+					rad := float32(9)
+					if pk.Dark.Radius > 0 {
+						rad = pk.Dark.Radius
+						if rad < 4 {
+							rad = 4
+						}
+						if rad > 12 {
+							rad = 12
+						}
+					}
+					card := ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Height(84).Radius(rad).Clip().
+						Border(1, theme.CardBorder(t)).Cursor(ui.CursorPointer)
+					if active {
+						card = card.BorderColor(t.Accent).BorderWidth(2)
+					} else if card.Hovered() {
+						card = card.BorderColor(t.TextMuted.Alpha(0.5))
+					}
+					card.OnClick(func() {
+						curDark := s.W.CurrentTheme().Dark
+						settings.Current().Set(func(vv *settings.Values) {
+							vv.SelectedDarkTheme = pk2.Dark.Name
+							vv.SelectedLightTheme = pk2.Light.Name
+							if !vv.SyncWithOS {
+								if curDark {
+									vv.Theme = pk2.Dark.Name
+								} else {
+									vv.Theme = pk2.Light.Name
+								}
+							}
+						})
+					}).Children(func() {
+						// Split Dark | Light swatch preview showing both polarities + accents.
+						ui.Row(c).Height(52).FillWidth().Children(func() {
+							ui.Box(c).Grow(1).FillHeight().Background(pk.Dark.Background.From).Children(func() {
+								ui.Box(c).Absolute().Right(5).Top(6).Size(9, 9).Radius(5).Background(pk.Dark.Accent.From)
+								ui.Text(c, "Aa").Absolute().Left(8).Top(22).TextColor(pk.Dark.Foreground).
+									FontSize(fonts.Scale(fonts.SizeBody)).FontWeight(600).SingleLine()
+							})
+							ui.Box(c).Width(1).FillHeight().Background(theme.ChromeDivider(t))
+							ui.Box(c).Grow(1).FillHeight().Background(pk.Light.Background.From).Children(func() {
+								ui.Box(c).Absolute().Right(5).Top(6).Size(9, 9).Radius(5).Background(pk.Light.Accent.From)
+								ui.Text(c, "Aa").Absolute().Left(8).Top(22).TextColor(pk.Light.Foreground).
+									FontSize(fonts.Scale(fonts.SizeBody)).FontWeight(600).SingleLine()
+							})
+						})
+						ui.Row(c).Grow(1).FillWidth().Background(t.Background).AlignItems(ui.Center).Justify(ui.Center).Padding(0, 6).Gap(5).Children(func() {
+							if active {
+								ui.Box(c).Size(5, 5).Radius(3).Background(t.Accent).Shrink(0)
+							}
+							ui.Text(c, pk.Label).FontSize(fonts.Scale(fonts.SizeCaption)).
+								FontWeight(map[bool]int{true: 600, false: 400}[active]).
+								TextColor(map[bool]ui.Color{true: t.Text, false: t.TextMuted}[active]).
+								SingleLine().Ellipsis("…")
+						})
+					})
+				}
+			})
+		}
+	})
+
+	ui.Box(c).Height(6).Shrink(0)
+	rowDivider(c, t)
+	modeIdx := 1
+	switch {
+	case v.SyncWithOS:
+		modeIdx = 2
+	case !cur.Dark:
+		modeIdx = 0
+	}
+	settingRow(c, t, i18n.T("gotta.theme.mode"), "", func() {
+		ternSegment(c, t, []string{
+			i18n.T("gotta.theme.light"),
+			i18n.T("gotta.theme.dark"),
+			i18n.T("gotta.theme.mode_system"),
+		}, modeIdx, func(i int) {
+			settings.Current().Set(func(vv *settings.Values) {
+				switch i {
+				case 0:
+					vv.SyncWithOS = false
+					if pk, ok := theme.PackForTheme(vv.Theme); ok {
+						vv.SelectedLightTheme = pk.Light.Name
+						vv.SelectedDarkTheme = pk.Dark.Name
+						vv.Theme = pk.Light.Name
+					} else if vv.SelectedLightTheme != "" {
+						vv.Theme = vv.SelectedLightTheme
+					} else {
+						vv.Theme = "Light"
+					}
+				case 1:
+					vv.SyncWithOS = false
+					if pk, ok := theme.PackForTheme(vv.Theme); ok {
+						vv.SelectedLightTheme = pk.Light.Name
+						vv.SelectedDarkTheme = pk.Dark.Name
+						vv.Theme = pk.Dark.Name
+					} else if vv.SelectedDarkTheme != "" {
+						vv.Theme = vv.SelectedDarkTheme
+					} else {
+						vv.Theme = "Dark"
+					}
+				case 2:
+					vv.SyncWithOS = true
+				}
+			})
+		})
+	})
+
+	if v.SyncWithOS {
+		rowDivider(c, t)
+		settingRow(c, t, i18n.T("gotta.theme.light"), "", func() {
+			sel := v.SelectedLightTheme
+			ui.Select(c, &sel, themeNames(true)).Width(168).OnChange(func() {
+				settings.Current().Set(func(vv *settings.Values) { vv.SelectedLightTheme = sel })
+			})
+		})
+		rowDivider(c, t)
+		settingRow(c, t, i18n.T("gotta.theme.dark"), "", func() {
+			sel2 := v.SelectedDarkTheme
+			ui.Select(c, &sel2, themeNames(false)).Width(168).OnChange(func() {
+				settings.Current().Set(func(vv *settings.Values) { vv.SelectedDarkTheme = sel2 })
+			})
+		})
+	}
+
+	var classic []*theme.ThemeDef
+	for _, w := range theme.All() {
+		if w.Pack == "" {
+			classic = append(classic, w)
+		}
+	}
+	if len(classic) == 0 {
+		return
+	}
+	rowDivider(c, t)
+	hdr := ui.Row(c).FillWidth().MinHeight(42).Padding(6, 0).Gap(8).
+		AlignItems(ui.Center).Cursor(ui.CursorPointer)
+	hdr.OnClick(func() {
+		s.moreThemesOpen = !s.moreThemesOpen
+	}).Children(func() {
+		ui.Text(c, i18n.T("gotta.theme.more")).FontSize(fonts.Scale(fonts.SizeBody)).TextColor(t.Text).Grow(1)
+		if activePackID == "" && activeName != "" {
+			ui.Text(c, activeName).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(t.Accent).SingleLine()
+		}
+		ui.Text(c, fmt.Sprintf("%d", len(classic))).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(t.TextMuted).SingleLine()
+		chev := icons.ChevEnd
+		if s.moreThemesOpen {
+			chev = icons.ChevDown
+		}
+		ui.Icon(c, chev).Size(12, 12).TextColor(t.TextMuted)
+	})
+	if !s.moreThemesOpen {
+		return
+	}
+
+	classicCols := 4
+	if avail > 0 {
+		classicCols = int((avail + gap) / (120 + gap))
+		if classicCols < 2 {
+			classicCols = 2
+		}
+		if classicCols > 5 {
+			classicCols = 5
+		}
+	}
+	ui.Column(c).FillWidth().Padding(4, 0, 8, 0).Gap(gap).Children(func() {
+		for row := 0; row*classicCols < len(classic); row++ {
+			ui.Row(c).FillWidth().Gap(gap).Children(func() {
+				for i := 0; i < classicCols; i++ {
+					idx := row*classicCols + i
+					if idx >= len(classic) {
+						ui.Box(c).Grow(1).Shrink(1).MinWidth(0).Height(82)
+						continue
+					}
+					th := classic[idx]
 					th2 := th
 					active := th.Name == activeName
-					card := ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Height(88).Radius(9).Clip().
+					card := ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Height(82).Radius(9).Clip().
 						Border(1, theme.CardBorder(t)).Cursor(ui.CursorPointer)
 					if active {
 						card = card.BorderColor(t.Accent).BorderWidth(2)
@@ -839,7 +1018,7 @@ func (s *SettingsPane) themesSection(c *ui.Context) {
 							vv.SyncWithOS = false
 						})
 					}).Children(func() {
-						pv := ui.Box(c).Height(56).FillWidth()
+						pv := ui.Box(c).Height(50).FillWidth()
 						if th.Background.IsGradient {
 							pv = pv.LinearGradient(th.Background.Gradient())
 						} else {
@@ -851,8 +1030,8 @@ func (s *SettingsPane) themesSection(c *ui.Context) {
 							} else if !settled {
 								c.After(80 * time.Millisecond)
 							}
-							ui.Box(c).Absolute().Right(6).Top(6).Size(11, 11).Radius(6).Background(th.Accent.From)
-							ui.Text(c, "Aa").Absolute().Left(8).Top(24).TextColor(th.Foreground).FontSize(fonts.Scale(fonts.SizeSubtitle))
+							ui.Box(c).Absolute().Right(6).Top(6).Size(10, 10).Radius(5).Background(th.Accent.From)
+							ui.Text(c, "Aa").Absolute().Left(8).Top(20).TextColor(th.Foreground).FontSize(fonts.Scale(fonts.SizeSubtitle))
 						})
 						ui.Row(c).Grow(1).FillWidth().Background(t.Background).AlignItems(ui.Center).Justify(ui.Center).Padding(0, 6).Gap(4).Children(func() {
 							if active {
@@ -868,27 +1047,6 @@ func (s *SettingsPane) themesSection(c *ui.Context) {
 			})
 		}
 	})
-
-	ui.Box(c).Height(8).Shrink(0)
-	rowDivider(c, t)
-	s.switchRow(c, t, i18n.T("settings.appearance.theme.sync_with_os"), "", v.SyncWithOS, false,
-		func(vv *settings.Values, b bool) { vv.SyncWithOS = b })
-	if v.SyncWithOS {
-		rowDivider(c, t)
-		settingRow(c, t, i18n.T("gotta.theme.light"), "", func() {
-			sel := v.SelectedLightTheme
-			ui.Select(c, &sel, themeNames(true)).Width(160).OnChange(func() {
-				settings.Current().Set(func(vv *settings.Values) { vv.SelectedLightTheme = sel })
-			})
-		})
-		rowDivider(c, t)
-		settingRow(c, t, i18n.T("gotta.theme.dark"), "", func() {
-			sel2 := v.SelectedDarkTheme
-			ui.Select(c, &sel2, themeNames(false)).Width(160).OnChange(func() {
-				settings.Current().Set(func(vv *settings.Values) { vv.SelectedDarkTheme = sel2 })
-			})
-		})
-	}
 }
 
 func themeNames(light bool) []string {

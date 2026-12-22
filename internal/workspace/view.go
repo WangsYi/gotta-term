@@ -273,7 +273,14 @@ func (w *Workspace) CurrentTheme() *theme.Theme {
 	v := settings.Current().Values()
 	name := v.Theme
 	if v.SyncWithOS {
-		if mygo.Theme.IsDark() {
+		isDark := w.winDark
+		if !w.winDarkSet {
+			isDark = true
+		}
+		if w.Win != nil {
+			isDark = mygo.Theme.IsDark()
+		}
+		if isDark {
 			name = v.SelectedDarkTheme
 		} else {
 			name = v.SelectedLightTheme

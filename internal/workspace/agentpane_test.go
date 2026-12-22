@@ -5,7 +5,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -89,7 +88,8 @@ func TestAgentSessionPaneTimelineApprovalAndNav(t *testing.T) {
 
 	// Scroll back to bottom and click "Allow once" to resolve pending approval.
 	pane.stickyBottom = true
-	pane.scroll.Y = math.MaxFloat32
+	pane.needSnapBottom = true
+	pane.scroll.Y = pane.scroll.MaxY
 	tt.Frame()
 	if err := tt.Click("Allow once"); err != nil {
 		t.Fatalf("click Allow once failed: %v", err)

@@ -39,10 +39,17 @@ func (f Fill) Gradient() ui.LinearGradient {
 // ThemeDef is one theme's raw definition.
 type ThemeDef struct {
 	Name        string
-	DarkDetails bool // darker vs lighter sub-surfaces
+	Pack        string // optional design-system pack id (e.g. "sunbeam", "fluent")
+	DarkDetails bool   // darker vs lighter sub-surfaces
 	Background  Fill
 	Foreground  ui.Color
 	Accent      Fill
+	// Optional design-system overrides (zero value uses derived defaults).
+	AccentText ui.Color
+	Surface    ui.Color
+	Border     ui.Color
+	Muted      ui.Color
+	Radius     float32
 	// Image names an optional background image file path, opacity 0-100.
 	Image string
 	// ImageOpacity is the image's opacity (percent).
@@ -55,18 +62,22 @@ type ThemeDef struct {
 // background/foreground/details plus its 16 ANSI colors.
 type Theme struct {
 	Name       string
+	Pack       string
 	Dark       bool
 	Background ui.Color
 	BgFill     Fill // original fill (gradient when set)
 	Foreground ui.Color
 	Accent     ui.Color
+	AccentText ui.Color
+	Radius     float32
 	// Surface, Border and Muted derive from the theme's Details the way
 	// Warp's appearance computes them: for Darker surfaces the foreground
 	// is blended over the background at low opacity; for Lighter it is
-	// darkened instead.
-	Surface ui.Color
-	Border  ui.Color
-	Muted   ui.Color
+	// darkened instead. Design-system packs may supply exact overrides.
+	Surface      ui.Color
+	customSurf   bool
+	Border       ui.Color
+	Muted        ui.Color
 	// Error is the failed-block red (normal ANSI red); Success the green.
 	Error        ui.Color
 	Success      ui.Color
@@ -622,12 +633,19 @@ func (t *Theme) UI() *ui.Theme {
 	u.Accent = t.Accent
 	u.AccentHover = blend(t.Foreground, 0.12, t.Accent)
 	u.AccentPressed = blend(t.Foreground, 0.20, t.Accent)
-	u.AccentText = accentTextFor(t.Accent)
+	if t.AccentText.A != 0 {
+		u.AccentText = t.AccentText
+	} else {
+		u.AccentText = accentTextFor(t.Accent)
+	}
 	u.Focus = t.Accent
 	u.Selection = t.Accent.Alpha(0.32)
-	if t.Dark {
+	switch {
+	case t.customSurf:
+		u.Surface = t.Surface
+	case t.Dark:
 		u.Surface = blend(t.Foreground, 0.065, t.Background)
-	} else {
+	default:
 		u.Surface = ui.Hex("#FFFFFF")
 	}
 	u.SurfaceHover = blend(t.Foreground, 0.04, u.Surface)
@@ -635,6 +653,9 @@ func (t *Theme) UI() *ui.Theme {
 	u.TextMuted = t.Muted
 	u.Danger = t.Error
 	u.Success = t.Success
+	if t.Radius > 0 {
+		u.Radius = t.Radius
+	}
 	// The UI's own face follows Windows Terminal / WinUI 3 native UI
 	// typography (with user override when set) and scaled Body size.
 	u.Font = fonts.UIStack(t.UIFont)
@@ -663,14 +684,28 @@ func (w *ThemeDef) Resolve() *Theme {
 		border = blend(ui.Hex("#000000"), 0.12, bg)
 		muted = blend(ui.Hex("#000000"), 0.55, bg)
 	}
+	customSurf := w.Surface.A != 0
+	if customSurf {
+		surface = w.Surface
+	}
+	if w.Border.A != 0 {
+		border = w.Border
+	}
+	if w.Muted.A != 0 {
+		muted = w.Muted
+	}
 	t := &Theme{
 		Name:       w.Name,
+		Pack:       w.Pack,
 		Dark:       w.DarkDetails,
 		Background: bg,
 		BgFill:     w.Background,
 		Foreground: fg,
 		Accent:     w.Accent.From,
+		AccentText: w.AccentText,
+		Radius:     w.Radius,
 		Surface:    surface,
+		customSurf: customSurf,
 		Border:     border,
 		Muted:      muted,
 		Error:      w.Normal[1],

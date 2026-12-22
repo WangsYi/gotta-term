@@ -71,7 +71,8 @@ type Pane struct {
 	slowShown    bool
 	linkBlock    string // last Ctrl-hovered link (block menu items)
 	linkPath     bool
-	lockScroll   bool
+	lockScroll     bool
+	needSnapBottom bool
 	blocksOf     func() []*session.Block // test hook
 
 	initOpen  bool // startup block expanded after commands exist
@@ -326,9 +327,17 @@ done:
 		}
 		p.slowShown = false
 	}
-	if p.lockScroll {
-		p.scroll.Y = math.MaxFloat32 // stay pinned to the running block's tail
+	// Never assign math.MaxFloat32 to ScrollState.Y: MyGo v0.10.0's laidOutOrigin
+	// subtracts the unclamped scrollY when attaching popover menus/tooltips.
+	if p.scroll.Y > p.scroll.MaxY {
+		p.scroll.Y = p.scroll.MaxY
 	}
+	snapNow := p.needSnapBottom
+	if p.lockScroll {
+		p.scroll.Y = p.scroll.MaxY // stay pinned to the running block's tail
+		snapNow = true
+	}
+	p.needSnapBottom = false
 	if p.Sess.Bare() {
 		return p.bareView(c, t)
 	}
@@ -420,6 +429,9 @@ done:
 							p.popupView(c)
 							p.inputView(c)
 						}
+						if snapNow {
+							ui.Box(c).Size(0, 0).ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollEnd})
+						}
 					})
 				})
 			default:
@@ -428,6 +440,9 @@ done:
 						p.initView(c, len(blocks) > 0)
 						for _, b := range blocks {
 							p.blockView(c, b)
+						}
+						if snapNow {
+							ui.Box(c).Size(0, 0).ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollEnd})
 						}
 					})
 				})
@@ -1622,7 +1637,8 @@ func (p *Pane) submit() {
 	}
 	p.ed.Buffer.Set("")
 	p.ed.Select(0, 0)
-	p.scroll.Y = math.MaxFloat32
+	p.needSnapBottom = true
+	p.scroll.Y = p.scroll.MaxY
 	if b := p.Sess.Submit(cmd); b != nil && p.OnSubmit != nil {
 		p.OnSubmit(cmd)
 	}

@@ -923,16 +923,16 @@ func TestKettuE2E_SettingsThemeI18nKeysAndFonts(t *testing.T) {
 	// 2. Open Appearance page: click Light theme card, increment font size via '+' button, toggle language Select.
 	w.OpenSettingsPage("Appearance")
 	tt.Frame()
-	if err := tt.Click("Light"); err != nil {
-		t.Fatalf("click Light theme card: %v", err)
+	if err := tt.Click(i18n.T("gotta.theme.light")); err != nil {
+		t.Fatalf("click Light mode segment: %v", err)
 	}
 	tt.Frame()
 	if w.CurrentTheme().Name != theme.Light.Name {
 		t.Fatalf("expected active theme %q after clicking Light card, got %q", theme.Light.Name, w.CurrentTheme().Name)
 	}
 
-	// Scroll modal down so Typography & Scale (Font size) and Language & Region are visible inside the 790px floating modal.
-	tt.Scroll(750, 1000, 0, 560)
+	// Scroll modal down so Typography & Scale (Font size) and Language & Region are visible inside the floating modal.
+	tt.Scroll(750, 1000, 0, 220)
 	tt.Frame()
 
 	// Click '+' next to Font size (px) row (NumberInput Width(110) sits at Gap(16) after label).

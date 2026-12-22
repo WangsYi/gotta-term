@@ -58,6 +58,7 @@ type AgentSessionPane struct {
 	scroll               ui.ScrollState
 	wantFocus            bool
 	stickyBottom         bool
+	needSnapBottom       bool
 	lastEntryLen         int
 	prevMaxY             float32
 	expanded             map[string]bool
@@ -126,7 +127,8 @@ func NewAgentSessionPane(w *Workspace, sess *agentproto.Session, opts LaunchAgen
 		imgCache:         newMDImageCache(),
 		wantFocus:        true,
 		stickyBottom:     true,
-		scroll:           ui.ScrollState{Y: math.MaxFloat32},
+		needSnapBottom:   true,
+		scroll:           ui.ScrollState{},
 		expanded:         map[string]bool{},
 		cycleOpen:        map[string]bool{},
 		subGroupOpen:     map[string]bool{},
@@ -348,7 +350,8 @@ func (p *AgentSessionPane) retryLastTurn(snap agentproto.Snapshot) {
 	}
 	p.queueErr = ""
 	p.stickyBottom = true
-	p.scroll.Y = math.MaxFloat32
+	p.needSnapBottom = true
+	p.scroll.Y = p.scroll.MaxY
 	sess := p.Sess
 	w := p.W
 	go func() {
@@ -518,7 +521,8 @@ func (p *AgentSessionPane) submitPromptWithSteer(wantSteer bool) {
 	p.historyDraft = ""
 	p.attachments = nil
 	p.stickyBottom = true
-	p.scroll.Y = math.MaxFloat32
+	p.needSnapBottom = true
+	p.scroll.Y = p.scroll.MaxY
 	if p.W != nil {
 		p.W.changed()
 	}
@@ -604,22 +608,34 @@ func (p *AgentSessionPane) View(c *ui.Context) ui.Element {
 	}
 
 	// Follow timeline end unless the user explicitly scrolled up after layout.
+	// Never assign math.MaxFloat32 to ScrollState.Y: MyGo v0.10.0's laidOutOrigin
+	// subtracts the unclamped scrollY when attaching popover menus/tooltips, which
+	// sends every right-click context menu to the top edge of the window.
 	entriesChanged := len(snap.Entries) != p.lastEntryLen
 	maxChanged := p.scroll.MaxY != p.prevMaxY
+	snapNow := false
+	if p.scroll.Y > p.scroll.MaxY {
+		p.scroll.Y = p.scroll.MaxY
+	}
 	if entriesChanged || maxChanged {
 		p.lastEntryLen = len(snap.Entries)
 		p.prevMaxY = p.scroll.MaxY
-		if p.stickyBottom {
-			p.scroll.Y = math.MaxFloat32
+		if p.stickyBottom && !p.scroll.Scrolling() {
+			p.scroll.Y = p.scroll.MaxY
+			snapNow = true
 		}
-	} else if p.scroll.MaxY > 24 && p.scroll.Y <= p.scroll.MaxY && p.scroll.Y < p.scroll.MaxY-28 {
+	} else if p.scroll.MaxY > 24 && p.scroll.Y <= p.scroll.MaxY && p.scroll.Y < p.scroll.MaxY-28 && !p.scroll.Scrolling() {
 		p.stickyBottom = false
-	} else if p.scroll.MaxY > 0 && p.scroll.Y >= p.scroll.MaxY-12 {
+	} else if p.scroll.MaxY > 0 && p.scroll.Y >= p.scroll.MaxY-12 && !p.scroll.Scrolling() {
 		p.stickyBottom = true
-		p.scroll.Y = math.MaxFloat32
+		p.scroll.Y = p.scroll.MaxY
 	}
-	if p.stickyBottom {
-		p.scroll.Y = math.MaxFloat32
+	if p.stickyBottom && !p.scroll.Scrolling() {
+		p.scroll.Y = p.scroll.MaxY
+		if p.needSnapBottom {
+			snapNow = true
+			p.needSnapBottom = false
+		}
 	}
 
 	// Keep live elapsed timer ticking smoothly while work cycle / turn is active.
@@ -680,6 +696,10 @@ func (p *AgentSessionPane) View(c *ui.Context) ui.Element {
 							}
 						}
 					})
+					bottom := ui.Box(c).Size(0, 0)
+					if snapNow {
+						bottom.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollEnd})
+					}
 				})
 			})
 
@@ -695,7 +715,8 @@ func (p *AgentSessionPane) View(c *ui.Context) ui.Element {
 					}
 					jb.OnClick(func() {
 						p.stickyBottom = true
-						p.scroll.ScrollTo(0, math.MaxFloat32, ui.Smooth)
+						p.needSnapBottom = false
+						p.scroll.ScrollTo(0, p.scroll.MaxY, ui.Smooth)
 						if p.W != nil {
 							p.W.changed()
 						}
