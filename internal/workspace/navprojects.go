@@ -408,9 +408,10 @@ func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 						ui.Text(c, fmt.Sprintf("%d", len(projects))).FontSize(fonts.Scale(fonts.SizeBadge)).
 							TextColor(u.TextMuted.Alpha(0.75)).SingleLine().Shrink(0)
 					}
+					st := theme.CurrentStyle()
 					actTip := i18n.T("gotta.sidebar.active_only")
 					actCol := u.TextMuted.Alpha(0.78)
-					actBtn := ui.Row(c).Size(22, 22).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+					actBtn := ui.Row(c).Size(22, 22).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
 						Cursor(ui.CursorPointer).Shrink(0)
 					if w.projectsActiveOnly {
 						actBtn = actBtn.Background(theme.PillActive(u))
@@ -427,7 +428,7 @@ func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 					})
 					grpTip := i18n.T("gotta.sidebar.group_by_machine")
 					grpCol := u.TextMuted.Alpha(0.78)
-					grpBtn := ui.Row(c).Size(22, 22).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+					grpBtn := ui.Row(c).Size(22, 22).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
 						Cursor(ui.CursorPointer).Shrink(0)
 					if grouped {
 						grpTip = i18n.T("gotta.sidebar.flat_projects")
@@ -445,7 +446,7 @@ func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 					}).Children(func() {
 						ui.Icon(c, icons.Monitor).Size(12, 12).TextColor(grpCol)
 					})
-					addBtn := ui.Row(c).Size(22, 22).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+					addBtn := ui.Row(c).Size(22, 22).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
 						Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.sidebar.add_project"))
 					if addBtn.Hovered() {
 						addBtn = addBtn.Background(theme.PillHover(u))
@@ -713,7 +714,22 @@ func (w *Workspace) navProjectSessionRow(c *ui.Context, u *ui.Theme, s sidebarSe
 		return
 	}
 
-	ui.Box(c).FillWidth().Radius(7).Clip().Children(func() {
+	pkSt := theme.CurrentStyle()
+	rowRad := pkSt.ControlRadius
+	if pkSt.Tab == theme.TabTonalPill {
+		rowRad = pkSt.PillRadius
+	}
+	ui.Box(c).FillWidth().Radius(rowRad).Clip().Children(func() {
+		if active && (pkSt.Tab == theme.TabRail || pkSt.Tab == theme.TabUnderline) {
+			barW := float32(2)
+			barTop := float32(4)
+			if pkSt.Tab == theme.TabUnderline {
+				barW = 3
+				barTop = 6
+			}
+			ui.Box(c).Absolute().Left(0).Top(barTop).Bottom(barTop).Width(barW).
+				Radius(barW / 2).Background(u.Accent).PassThrough()
+		}
 		navRow(c, navRowSpec{
 			height: 29,
 			indent: indent,

@@ -20,13 +20,14 @@ const StatusBarHeight = 26
 // statusBar renders a quiet icon-first bottom status bar keeping only the
 // minimal essential identifiers (remote host/distro, working path, branch, counts).
 func (w *Workspace) statusBar(c *ui.Context, u *ui.Theme) {
+	st := theme.CurrentStyle()
 	ui.Row(c).Height(StatusBarHeight).FillWidth().Shrink(0).
 		Background(theme.Canvas(u)).
 		Padding(0, 8).Gap(4).AlignItems(ui.Center).
 		Children(func() {
 			// Left: icon-first environment indicator + concise working path.
 			envIcon, envText, envTip, envCol, envPath := w.statusEnv(u)
-			envBtn := ui.Row(c).Height(20).Padding(0, 6).Gap(5).Radius(5).
+			envBtn := ui.Row(c).Height(20).Padding(0, 6).Gap(5).Radius(st.ControlRadius).
 				AlignItems(ui.Center).Cursor(ui.CursorPointer)
 			envFg := u.TextMuted
 			if envBtn.Hovered() {
@@ -42,7 +43,7 @@ func (w *Workspace) statusBar(c *ui.Context, u *ui.Theme) {
 			})
 
 			if envPath != "" {
-				pRow := ui.Row(c).Height(20).Padding(0, 5).Gap(4).Radius(5).AlignItems(ui.Center).
+				pRow := ui.Row(c).Height(20).Padding(0, 5).Gap(4).Radius(st.ControlRadius).AlignItems(ui.Center).
 					Shrink(1).MinWidth(0).Cursor(ui.CursorPointer)
 				pCol := u.TextMuted
 				if pRow.Hovered() {
@@ -66,7 +67,7 @@ func (w *Workspace) statusBar(c *ui.Context, u *ui.Theme) {
 
 			br := w.statusGitBranch()
 			if br != "" {
-				gb := ui.Row(c).Height(20).Padding(0, 6).Gap(4).Radius(5).
+				gb := ui.Row(c).Height(20).Padding(0, 6).Gap(4).Radius(st.ControlRadius).
 					AlignItems(ui.Center).Cursor(ui.CursorPointer)
 				gbCol := u.TextMuted
 				if gb.Hovered() {
@@ -228,7 +229,7 @@ func (w *Workspace) statusAgentChip(c *ui.Context, u *ui.Theme) {
 	if tip != "" {
 		summary = stripInlineBackticks(summary) + " — " + tip
 	}
-	chip := ui.Row(c).Height(20).Padding(0, 6).Gap(4).Radius(5).AlignItems(ui.Center).
+	chip := ui.Row(c).Height(20).Padding(0, 6).Gap(4).Radius(theme.CurrentStyle().BadgeRadius).AlignItems(ui.Center).
 		Background(col.Alpha(0.14)).Border(1, col.Alpha(0.30)).Cursor(ui.CursorPointer)
 	if chip.Hovered() {
 		chip = chip.Background(col.Alpha(0.24))
@@ -263,7 +264,7 @@ func (w *Workspace) statusDaemonChip(c *ui.Context, u *ui.Theme) {
 	if extra := i18n.T("gotta.daemon.chip_tip"); extra != "" {
 		tip += " — " + extra
 	}
-	chip := ui.Row(c).Height(20).Padding(0, 6).Gap(5).Radius(5).AlignItems(ui.Center).
+	chip := ui.Row(c).Height(20).Padding(0, 6).Gap(5).Radius(theme.CurrentStyle().BadgeRadius).AlignItems(ui.Center).
 		Background(bg).Border(1, bd).Cursor(ui.CursorPointer)
 	if chip.Hovered() {
 		chip = chip.Background(theme.BadgeTeal(u).Alpha(0.24))

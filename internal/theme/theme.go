@@ -653,12 +653,30 @@ func (t *Theme) UI() *ui.Theme {
 	u.TextMuted = t.Muted
 	u.Danger = t.Error
 	u.Success = t.Success
-	if t.Radius > 0 {
+	st := StyleForPack(t.Pack)
+	if t.Pack != "" {
+		u.Radius = st.ControlRadius
+	} else if t.Radius > 0 {
 		u.Radius = t.Radius
+	} else {
+		u.Radius = st.ControlRadius
 	}
-	// The UI's own face follows Windows Terminal / WinUI 3 native UI
-	// typography (with user override when set) and scaled Body size.
-	u.Font = fonts.UIStack(t.UIFont)
+	if st.UISpacing > 0 {
+		u.Spacing = st.UISpacing
+	}
+	if st.ScrollbarWidth > 0 {
+		u.ScrollbarWidth = st.ScrollbarWidth
+	}
+	// The UI's own face follows the user override when set, otherwise the
+	// active design-system pack's preferred font (e.g. Segoe UI Variable on
+	// Fluent 2) or bundled Inter with native CJK fallback.
+	if t.UIFont != "" {
+		u.Font = fonts.UIStack(t.UIFont)
+	} else if st.UIFont != "" {
+		u.Font = fonts.UIStack(st.UIFont)
+	} else {
+		u.Font = fonts.DefaultUIFamily
+	}
 	u.FontSize = fonts.Scale(fonts.SizeBody)
 	return &u
 }

@@ -1,8 +1,8 @@
-// Package fonts embeds the bundled Plus Jakarta Sans UI font (SIL OFL 1.1),
+// Package fonts embeds the bundled Inter UI font (SIL OFL 1.1),
 // the bundled Hack monospace font, and a symbol-only subset of a Nerd Font
 // for the prompt glyphs Hack lacks, registering them under
-// "Plus Jakarta Sans", "Hack", and "Gotta Symbols". See
-// LICENSE-PLUS-JAKARTA-SANS.md (Plus Jakarta Sans, SIL OFL 1.1), LICENSE.md
+// "Inter", "Hack", and "Gotta Symbols". See
+// LICENSE-INTER.md (Inter, SIL OFL 1.1), LICENSE.md
 // (Bitstream Vera + Hack license), and LICENSE-SYMBOLS.md (Nerd Fonts,
 // Cascadia Code, SIL OFL 1.1).
 package fonts
@@ -14,19 +14,19 @@ import (
 	"github.com/egoist/mygo/ui"
 )
 
-//go:embed PlusJakartaSans-Regular.ttf
+//go:embed Inter-Regular.ttf
 var uiRegular []byte
 
-//go:embed PlusJakartaSans-Italic.ttf
+//go:embed Inter-Italic.ttf
 var uiItalic []byte
 
-//go:embed PlusJakartaSans-Medium.ttf
+//go:embed Inter-Medium.ttf
 var uiMedium []byte
 
-//go:embed PlusJakartaSans-SemiBold.ttf
+//go:embed Inter-SemiBold.ttf
 var uiSemiBold []byte
 
-//go:embed PlusJakartaSans-Bold.ttf
+//go:embed Inter-Bold.ttf
 var uiBold []byte
 
 //go:embed Hack-Regular.ttf
@@ -44,8 +44,8 @@ var boldItalic []byte
 //go:embed GottaSymbols.ttf
 var symbols []byte
 
-//go:embed LICENSE-PLUS-JAKARTA-SANS.md
-var PlusJakartaSansLicense string
+//go:embed LICENSE-INTER.md
+var InterLicense string
 
 //go:embed LICENSE.md
 var License string
@@ -54,7 +54,7 @@ var License string
 var SymbolsLicense string
 
 // UIPrimary is the registered name of the bundled proportional UI font.
-const UIPrimary = "Plus Jakarta Sans"
+const UIPrimary = "Inter"
 
 // Family is the registered name of the bundled monospace font.
 const Family = "Hack"
@@ -68,13 +68,13 @@ const Symbols = "Gotta Symbols"
 // prompt glyphs for what it lacks.
 const Stack = Family + ", " + Symbols
 
-// UIFamily is the UI's default font family: bundled Plus Jakarta Sans for
+// UIFamily is the UI's default font family: bundled Inter for
 // Latin and numeric UI typography with native platform and CJK fallback.
 const UIFamily = DefaultUIFamily
 
 var once sync.Once
 
-// Register installs Plus Jakarta Sans, Hack, and Gotta Symbols with
+// Register installs Inter, Hack, and Gotta Symbols with
 // ui.RegisterFont. Safe to call repeatedly.
 func Register() {
 	once.Do(func() {

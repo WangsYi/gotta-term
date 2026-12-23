@@ -6,7 +6,7 @@ package fonts
 // behind the bundled UI Latin face and behind any user-selected UI font.
 const PlatformUIFallback = "Segoe UI Variable Text, Segoe UI Variable, Segoe UI, Microsoft YaHei UI, Microsoft YaHei, system-ui"
 
-// DefaultUIFamily is the default Windows UI font stack: bundled Plus Jakarta Sans
+// DefaultUIFamily is the default Windows UI font stack: bundled Inter
 // for crisp Latin/numeric UI typography, falling back to native Windows
 // UI and Microsoft YaHei UI for CJK and extra symbols.
 const DefaultUIFamily = UIPrimary + ", " + PlatformUIFallback

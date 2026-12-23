@@ -1092,7 +1092,7 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 						}).Children(func() {
 							ui.Icon(c, icons.Refresh).Size(13, 13).TextColor(u.TextMuted)
 						})
-						hubBtn := ui.Row(c).Height(26).Padding(0, 8).Gap(5).Radius(6).
+						hubBtn := ui.Row(c).Height(26).Padding(0, 8).Gap(5).Radius(theme.CurrentStyle().ControlRadius).
 							AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
 						hubFg := u.TextMuted
 						if hubBtn.Hovered() {
@@ -1109,8 +1109,9 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 				})
 
 				// 2. Unified 2-Row Icon-First Form Card
-				ui.Column(c).FillWidth().Radius(10).Background(theme.ComposerBg(u)).
-					Border(1, theme.CardBorder(u)).Padding(10, 12, 6, 12).Children(func() {
+				nsCard := ui.Column(c).FillWidth().Padding(10, 12, 6, 12)
+				nsCard = applyCardChrome(nsCard, u, theme.CurrentStyle(), theme.ComposerBg(u))
+				nsCard.Children(func() {
 					// Row 1: Environment | Agent | compact Mode toggle (when supported)
 					ui.Row(c).FillWidth().Gap(0).AlignItems(ui.Start).Children(func() {
 						ui.Column(c).Grow(1).MinWidth(0).Children(func() {

@@ -27,8 +27,9 @@ const (
 // sideCardHeader is Zone 1 of the Left Sidebar: Kettu utility strip aligned with
 // the workspace top bar, holding Collapse, [< >] history, Search, and New Session.
 func (w *Workspace) sideCardHeader(c *ui.Context, u *ui.Theme) {
+	st := theme.CurrentStyle()
 	iconBtn := func(ic *ui.SVG, tip string, enabled bool, onClick func(), rMenu func(*ui.Menu)) {
-		b := ui.Row(c).Size(24, 24).Radius(6).Justify(ui.Center).AlignItems(ui.Center).Tooltip(tip).Label(tip)
+		b := ui.Row(c).Size(24, 24).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).Tooltip(tip).Label(tip)
 		fg := u.TextMuted
 		if !enabled {
 			fg = u.TextMuted.Alpha(0.32)
@@ -85,7 +86,7 @@ func (w *Workspace) sideCardHeader(c *ui.Context, u *ui.Theme) {
 			if overviewBadge > 0 {
 				ovTip = fmt.Sprintf("%s (%d)", ovTitle, overviewBadge)
 			}
-			ovBtn := ui.Row(c).Size(24, 24).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+			ovBtn := ui.Row(c).Size(24, 24).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
 				Cursor(ui.CursorPointer).Tooltip(ovTip).Label(ovTitle)
 			ovFg := u.TextMuted
 			if isOverview {
@@ -108,7 +109,7 @@ func (w *Workspace) sideCardHeader(c *ui.Context, u *ui.Theme) {
 					if overviewBadge > 99 {
 						badgeLbl = "99+"
 					}
-					ui.Row(c).Absolute().Top(-1).Right(-2).Height(13).MinWidth(13).Padding(0, 3).Radius(7).
+					ui.Row(c).Absolute().Top(-1).Right(-2).Height(13).MinWidth(13).Padding(0, 3).Radius(st.BadgeRadius).
 						Background(bgCol).Justify(ui.Center).AlignItems(ui.Center).PassThrough().Children(func() {
 						ui.Text(c, badgeLbl).FontSize(fonts.Scale(9)).FontWeight(700).
 							TextColor(u.AccentText).SingleLine()
@@ -175,10 +176,11 @@ func (w *Workspace) outlineActiveFilterChip(c *ui.Context, u *ui.Theme) {
 // sidebarFooter is Zone 4: quiet 36px bottom bar with Settings, Daemon status
 // link to the Environments Hub, and a 1-click Light/Dark theme switcher.
 func (w *Workspace) sidebarFooter(c *ui.Context, u *ui.Theme) {
+	st := theme.CurrentStyle()
 	ui.Box(c).Height(1).FillWidth().Shrink(0).Background(theme.ChromeDivider(u))
 	ui.Row(c).Height(36).FillWidth().Shrink(0).Padding(0, 8, 0, 8).Gap(6).
 		AlignItems(ui.Center).Background(theme.SidebarBg(u)).Children(func() {
-		setBtn := ui.Row(c).Size(26, 26).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+		setBtn := ui.Row(c).Size(26, 26).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
 			Cursor(ui.CursorPointer).Tooltip(i18n.T("menu.settings")).Label(i18n.T("menu.settings"))
 		setFg := u.TextMuted
 		if setBtn.Hovered() {
@@ -206,7 +208,7 @@ func (w *Workspace) sidebarFooter(c *ui.Context, u *ui.Theme) {
 		if extra := i18n.T("gotta.daemon.chip_tip"); extra != "" {
 			tip += " — " + extra
 		}
-		dBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(5).Radius(6).
+		dBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(5).Radius(st.ControlRadius).
 			AlignItems(ui.Center).Cursor(ui.CursorPointer).Tooltip(tip).Label(tip)
 		if dBtn.Hovered() {
 			dBtn = dBtn.Background(theme.PillHover(u))
@@ -242,7 +244,7 @@ func (w *Workspace) sidebarFooter(c *ui.Context, u *ui.Theme) {
 			themeTip = i18n.T("gotta.env.theme_dark")
 			themeIcon = icons.Moon
 		}
-		thBtn := ui.Row(c).Size(26, 26).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+		thBtn := ui.Row(c).Size(26, 26).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
 			Cursor(ui.CursorPointer).Tooltip(themeTip).Label(themeTip)
 		thCol := u.TextMuted
 		if thBtn.Hovered() {

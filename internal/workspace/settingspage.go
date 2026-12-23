@@ -286,9 +286,13 @@ func (w *Workspace) settingsOverlay(c *ui.Context, _ *theme.Theme) {
 			// Layer 3 (Absolute #2): centered floating rounded Settings card with Tern entrance motion.
 			ui.Row(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).
 				Padding(34, 48).Justify(ui.Center).AlignItems(ui.Center).PassThrough().Children(func() {
+				st := theme.CurrentStyle()
 				card := ui.Row(c).Grow(1).Shrink(1).MaxWidth(1120).FillHeight().MaxHeight(790).MinHeight(0).
-					Radius(16).Background(t.Background).Border(1, theme.CardBorder(t)).
+					Radius(st.ModalRadius).Background(t.Background).
 					Shadow(0, 24, 60, 0, ui.RGBA(0, 0, 0, 0.56)).Clip()
+				if st.ModalBorderW > 0 {
+					card = card.Border(st.ModalBorderW, theme.CardBorder(t))
+				}
 				if !sp.entered {
 					card.Jump("in", 0)
 					sp.entered = true
@@ -400,7 +404,12 @@ func (s *SettingsPane) renderSurface(c *ui.Context, t *ui.Theme, modal bool) {
 		}
 		it := pg
 		active := pg == page
-		row := ui.Row(c).Height(32).FillWidth().Radius(8).Cursor(ui.CursorPointer)
+		st := theme.CurrentStyle()
+		navRad := st.ControlRadius
+		if st.Tab == theme.TabTonalPill {
+			navRad = st.PillRadius
+		}
+		row := ui.Row(c).Height(32).FillWidth().Radius(navRad).Cursor(ui.CursorPointer)
 		fg := t.TextMuted
 		icCol := t.TextMuted
 		weight := 400
@@ -417,9 +426,7 @@ func (s *SettingsPane) renderSurface(c *ui.Context, t *ui.Theme, modal bool) {
 			s.Page = it
 		}).Children(func() {
 			if active {
-				ui.Box(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).Radius(8).
-					PassThrough().Background(t.Surface).Border(1, theme.CardBorder(t)).
-					Transition(matchPlate(settingsNavMatchKey{}))
+				renderActiveNavPlate(c, t, st, settingsNavMatchKey{})
 			} else {
 				ui.Box(c).Size(0, 0)
 			}
@@ -436,8 +443,9 @@ func (s *SettingsPane) renderSurface(c *ui.Context, t *ui.Theme, modal bool) {
 	ui.Column(c).Width(244).Shrink(0).FillHeight().Background(theme.SidebarBg(t)).
 		BorderEndWidth(1).BorderColor(theme.ChromeDivider(t)).
 		Padding(16, 12, 12, 12).Gap(2).Children(func() {
+		st := theme.CurrentStyle()
 		ui.Row(c).FillWidth().Padding(0, 4, 12, 4).Gap(9).AlignItems(ui.Center).Children(func() {
-			ui.Row(c).Size(24, 24).Radius(7).Background(t.Accent).
+			ui.Row(c).Size(24, 24).Radius(st.ControlRadius).Background(t.Accent).
 				Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Children(func() {
 				ui.Icon(c, icons.Settings).Size(14, 14).TextColor(t.AccentText)
 			})
@@ -445,8 +453,9 @@ func (s *SettingsPane) renderSurface(c *ui.Context, t *ui.Theme, modal bool) {
 				FontWeight(600).TextColor(t.Text).SingleLine()
 		})
 
-		ui.Row(c).Height(32).FillWidth().Padding(0, 9).Gap(7).Radius(8).
-			Background(theme.InputBg(t)).Border(1, theme.CardBorder(t)).AlignItems(ui.Center).Children(func() {
+		sBox := ui.Row(c).Height(32).FillWidth().Padding(0, 9).Gap(7).AlignItems(ui.Center)
+		sBox = applyControlChrome(sBox, t, st, theme.InputBg(t), theme.CardBorder(t))
+		sBox.Children(func() {
 			ui.Icon(c, icons.Search).Size(13, 13).TextColor(t.TextMuted).Shrink(0)
 			ui.TextInput(c.Key("settings-search"), &s.query).Grow(1).FillHeight().
 				Placeholder(i18n.T("gotta.settings.search")).
@@ -523,7 +532,7 @@ func (s *SettingsPane) renderSurface(c *ui.Context, t *ui.Theme, modal bool) {
 		ui.Row(c).FillWidth().Shrink(0).Padding(22, 30, 14, 34).AlignItems(ui.Center).Gap(6).Children(func() {
 			ui.Text(c, pageLabel(s.Page)).FontSize(fonts.Scale(fonts.SizeTitle)).Bold().TextColor(t.Text).Grow(1)
 			if s.Page != "About" && s.Page != "MCP" && s.Page != "Machines" {
-				rstBtn := ui.Row(c).Size(28, 28).Radius(7).Justify(ui.Center).AlignItems(ui.Center).
+				rstBtn := ui.Row(c).Size(28, 28).Radius(theme.CurrentStyle().ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.settings.reset_page")).Label(i18n.T("gotta.settings.reset_page"))
 				fg := t.TextMuted
 				if rstBtn.Hovered() {
@@ -537,7 +546,7 @@ func (s *SettingsPane) renderSurface(c *ui.Context, t *ui.Theme, modal bool) {
 				})
 			}
 			if modal && s.W != nil {
-				closeBtn := ui.Row(c).Size(28, 28).Radius(7).Justify(ui.Center).AlignItems(ui.Center).
+				closeBtn := ui.Row(c).Size(28, 28).Radius(theme.CurrentStyle().ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Tooltip("Esc").Label(i18n.T("gotta.update.close"))
 				fg := t.TextMuted
 				if closeBtn.Hovered() {
@@ -634,8 +643,10 @@ func (s *SettingsPane) renderPageBody(c *ui.Context, t *ui.Theme, v settings.Val
 			ui.Text(c, wgt.header).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).
 				TextColor(t.TextMuted.Alpha(0.85)).Padding(2, 4, 10, 4)
 		}
-		ui.Column(c).FillWidth().Margin(0, 0, 26, 0).Padding(6, 20).
-			Radius(12).Background(t.Surface).Border(1, theme.CardBorder(t)).Children(func() {
+		st := theme.CurrentStyle()
+		card := ui.Column(c).FillWidth().Margin(0, 0, 26, 0).Padding(6, 20)
+		card = applyCardChrome(card, t, st, t.Surface)
+		card.Children(func() {
 			wgt.render(c)
 		})
 	}
@@ -723,62 +734,6 @@ func settingRow(c *ui.Context, t *ui.Theme, title, tip string, control func()) {
 	})
 }
 
-func ternSegment(c *ui.Context, t *ui.Theme, options []string, activeIdx int, onPick func(int)) {
-	ui.Row(c).Height(30).Padding(2).Radius(8).
-		Background(t.Background).Border(1, theme.CardBorder(t)).AlignItems(ui.Center).Children(func() {
-		for i, lbl := range options {
-			i := i
-			active := i == activeIdx
-			btn := ui.Row(c).Height(24).Padding(0, 11).Radius(6).
-				AlignItems(ui.Center).Justify(ui.Center).Cursor(ui.CursorPointer)
-			fg := t.TextMuted
-			weight := 400
-			if active {
-				btn = btn.Background(t.Surface).Border(1, theme.CardBorder(t))
-				fg = t.Text
-				weight = 600
-			} else if btn.Hovered() {
-				btn = btn.Background(theme.PillHover(t))
-				fg = t.Text
-			}
-			btn.OnClick(func() {
-				onPick(i)
-			}).Children(func() {
-				ui.Text(c, lbl).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(weight).TextColor(fg).SingleLine()
-			})
-		}
-	})
-}
-
-func ternSwitch(c *ui.Context, t *ui.Theme, checked, disabled bool, onToggle func(bool)) {
-	target := float32(0)
-	targetBg := t.TextMuted.Alpha(0.28)
-	if checked {
-		target = 1
-		targetBg = t.Accent
-	}
-	alpha := float32(1)
-	if disabled {
-		alpha = 0.45
-	}
-	track := ui.Box(c).Size(34, 20).Radius(10).Shrink(0).Opacity(alpha)
-	if !disabled {
-		track = track.Cursor(ui.CursorPointer)
-	}
-	pos := track.AnimateTo("pos", target, animPop)
-	bg := track.AnimateColor("bg", targetBg, animPop)
-	track = track.Background(bg)
-	if !disabled {
-		track.OnClick(func() {
-			onToggle(!checked)
-		})
-	}
-	track.Children(func() {
-		ui.Box(c).Absolute().Top(3).Left(3 + 14*pos).Size(14, 14).Radius(7).
-			Background(ui.Hex("#FFFFFF")).PassThrough()
-	})
-}
-
 func (s *SettingsPane) switchRow(c *ui.Context, t *ui.Theme, title, tip string, cur, disabled bool, set func(*settings.Values, bool)) {
 	apply := func(next bool) {
 		if disabled {
@@ -800,7 +755,7 @@ func (s *SettingsPane) switchRow(c *ui.Context, t *ui.Theme, title, tip string, 
 	}
 	row.Children(func() {
 		ui.Text(c, title).Grow(1).Shrink(1).MinWidth(0).FontSize(fonts.Scale(fonts.SizeBody)).TextColor(fg).SingleLine().Ellipsis("…")
-		ternSwitch(c, t, cur, disabled, apply)
+		styledSwitch(c, t, cur, disabled, apply)
 	})
 }
 
@@ -920,18 +875,13 @@ func (s *SettingsPane) themesSection(c *ui.Context) {
 					}
 					pk := packs[idx]
 					pk2 := pk
+					pkStyle := theme.StyleForPack(pk.ID)
 					active := activePackID == pk.ID
-					rad := float32(9)
-					if pk.Dark.Radius > 0 {
-						rad = pk.Dark.Radius
-						if rad < 4 {
-							rad = 4
-						}
-						if rad > 12 {
-							rad = 12
-						}
+					rad := pkStyle.CardRadius
+					if rad > 14 {
+						rad = 14
 					}
-					card := ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Height(84).Radius(rad).Clip().
+					card := ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Height(88).Radius(rad).Clip().
 						Border(1, theme.CardBorder(t)).Cursor(ui.CursorPointer)
 					if active {
 						card = card.BorderColor(t.Accent).BorderWidth(2)
@@ -952,19 +902,11 @@ func (s *SettingsPane) themesSection(c *ui.Context) {
 							}
 						})
 					}).Children(func() {
-						// Split Dark | Light swatch preview showing both polarities + accents.
-						ui.Row(c).Height(52).FillWidth().Children(func() {
-							ui.Box(c).Grow(1).FillHeight().Background(pk.Dark.Background.From).Children(func() {
-								ui.Box(c).Absolute().Right(5).Top(6).Size(9, 9).Radius(5).Background(pk.Dark.Accent.From)
-								ui.Text(c, "Aa").Absolute().Left(8).Top(22).TextColor(pk.Dark.Foreground).
-									FontSize(fonts.Scale(fonts.SizeBody)).FontWeight(600).SingleLine()
-							})
+						// Split Dark | Light preview showing real control silhouettes (radius, border/tonal, switch, tab bar).
+						ui.Row(c).Height(56).FillWidth().Children(func() {
+							renderPackMiniPreview(c, pk.Dark, pkStyle)
 							ui.Box(c).Width(1).FillHeight().Background(theme.ChromeDivider(t))
-							ui.Box(c).Grow(1).FillHeight().Background(pk.Light.Background.From).Children(func() {
-								ui.Box(c).Absolute().Right(5).Top(6).Size(9, 9).Radius(5).Background(pk.Light.Accent.From)
-								ui.Text(c, "Aa").Absolute().Left(8).Top(22).TextColor(pk.Light.Foreground).
-									FontSize(fonts.Scale(fonts.SizeBody)).FontWeight(600).SingleLine()
-							})
+							renderPackMiniPreview(c, pk.Light, pkStyle)
 						})
 						ui.Row(c).Grow(1).FillWidth().Background(t.Background).AlignItems(ui.Center).Justify(ui.Center).Padding(0, 6).Gap(5).Children(func() {
 							if active {
@@ -991,7 +933,7 @@ func (s *SettingsPane) themesSection(c *ui.Context) {
 		modeIdx = 0
 	}
 	settingRow(c, t, i18n.T("gotta.theme.mode"), "", func() {
-		ternSegment(c, t, []string{
+		styledSegment(c, t, []string{
 			i18n.T("gotta.theme.light"),
 			i18n.T("gotta.theme.dark"),
 			i18n.T("gotta.theme.mode_system"),
@@ -1378,7 +1320,7 @@ func (s *SettingsPane) agentsWidgets(v settings.Values) []widget {
 					if strings.EqualFold(v.AgentWorkingSendMode, "steer") {
 						idx = 1
 					}
-					ternSegment(c, t, []string{qLbl, sLbl}, idx, func(i int) {
+					styledSegment(c, t, []string{qLbl, sLbl}, idx, func(i int) {
 						mode := "queue"
 						if i == 1 {
 							mode = "steer"

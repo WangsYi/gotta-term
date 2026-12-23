@@ -47,6 +47,33 @@ func TestThemePackPickerSwitching(t *testing.T) {
 	if th.Background != ui.Hex("#202020") || th.UI().Radius != 4 {
 		t.Fatalf("unexpected Fluent 2 Dark theme: bg=%s radius=%v", theme.HexOf(th.Background), th.UI().Radius)
 	}
+	if st := theme.CurrentStyle(); st.Pack != "fluent" || st.Switch != theme.SwitchFluent || st.Tab != theme.TabUnderline || st.Segment != theme.SegmentLine {
+		t.Fatalf("unexpected Fluent 2 control style: %+v", st)
+	}
+
+	// Switch to Material 3 -> borderless tonal cards + oversized pill switch + tonal pill tabs.
+	if err := tt.Click("Material 3"); err != nil {
+		t.Fatalf("click Material 3 pack failed: %v", err)
+	}
+	tt.Frame()
+	if st := theme.CurrentStyle(); st.Pack != "md3" || st.CardBorderWidth != 0 || st.Switch != theme.SwitchMD3 || st.Tab != theme.TabTonalPill {
+		t.Fatalf("unexpected Material 3 control style: %+v", st)
+	}
+
+	// Switch to Frostyard -> sharp rectangular box switch + left rail tabs.
+	if err := tt.Click("Frostyard"); err != nil {
+		t.Fatalf("click Frostyard pack failed: %v", err)
+	}
+	tt.Frame()
+	if st := theme.CurrentStyle(); st.Pack != "frostyard" || st.Switch != theme.SwitchBox || st.Tab != theme.TabRail || st.Segment != theme.SegmentBox {
+		t.Fatalf("unexpected Frostyard control style: %+v", st)
+	}
+
+	// Switch back to Fluent 2 for the remaining polarity checks.
+	if err := tt.Click("Fluent 2"); err != nil {
+		t.Fatalf("click Fluent 2 pack failed: %v", err)
+	}
+	tt.Frame()
 
 	// Flip mode toggle to Light -> switches to Fluent 2 Light.
 	if err := tt.Click(i18n.T("gotta.theme.light")); err != nil {

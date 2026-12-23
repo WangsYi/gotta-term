@@ -467,7 +467,7 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 					ui.Text(c, i18n.T("gotta.overview.subtitle")).FontSize(fonts.Scale(fonts.SizeCaption)).
 						TextColor(u.TextMuted).Wrap()
 				})
-				newBtn := ui.Row(c).Height(32).Padding(0, 12).Gap(6).Radius(8).Background(u.Accent).
+				newBtn := ui.Row(c).Height(32).Padding(0, 12).Gap(6).Radius(theme.CurrentStyle().ControlRadius).Background(u.Accent).
 					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
 				if newBtn.Hovered() {
 					newBtn = newBtn.Background(u.Accent.Alpha(0.88))
@@ -479,8 +479,8 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 					ui.Text(c, i18n.T("gotta.newsession.title")).FontSize(fonts.Scale(fonts.SizeCaption)).
 						FontWeight(600).TextColor(u.AccentText).SingleLine()
 				})
-				hubBtn := ui.Row(c).Height(32).Padding(0, 12).Gap(6).Radius(8).
-					Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+				hubBtn := ui.Row(c).Height(32).Padding(0, 12).Gap(6).Radius(theme.CurrentStyle().ControlRadius).
+					Background(theme.InputBg(u)).Border(theme.CurrentStyle().ControlBorderW, theme.CardBorder(u)).
 					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
 				if hubBtn.Hovered() {
 					hubBtn = hubBtn.Background(theme.PillHover(u))
@@ -504,8 +504,17 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 						bg = theme.PillActive(u)
 						bd = u.Accent
 					}
-					card := ui.Column(c).Grow(1).Shrink(1).MinWidth(96).Radius(10).
-						Background(bg).Border(1, bd).Padding(11, 14).Gap(5).Cursor(ui.CursorPointer)
+					st := theme.CurrentStyle()
+					card := ui.Column(c).Grow(1).Shrink(1).MinWidth(96).Radius(st.CardRadius).
+						Background(bg).Padding(11, 14).Gap(5).Cursor(ui.CursorPointer)
+					if active {
+						card = card.Border(1.5, bd)
+					} else if st.CardBorderWidth > 0 {
+						card = card.Border(st.CardBorderWidth, bd)
+					}
+					if a := cardShadowAlpha(u, st); a > 0 {
+						card = card.Shadow(0, 2, 8, 0, ui.RGBA(0, 0, 0, a*0.65))
+					}
 					if !active && card.Hovered() {
 						card = card.Background(theme.PillHover(u))
 					}
@@ -742,8 +751,15 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 						if isSel {
 							bd = u.Accent
 						}
-						ui.Row(c).FillWidth().Radius(10).Background(theme.ComposerBg(u)).
-							Border(1, bd).Padding(10, 14).Gap(10).AlignItems(ui.Center).Children(func() {
+						st := theme.CurrentStyle()
+						sCard := ui.Row(c).FillWidth().Radius(st.CardRadius).Background(theme.ComposerBg(u)).
+							Padding(10, 14).Gap(10).AlignItems(ui.Center)
+						if isSel {
+							sCard = sCard.Border(1.5, bd)
+						} else if st.CardBorderWidth > 0 {
+							sCard = sCard.Border(st.CardBorderWidth, bd)
+						}
+						sCard.Children(func() {
 							ic := icons.Terminal
 							if s.agentID != "" {
 								ic = icons.ForAgent(s.agentID)
@@ -802,8 +818,15 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 						if isSel {
 							bd = u.Accent
 						}
-						ui.Row(c).FillWidth().Radius(10).Background(theme.ComposerBg(u)).
-							Border(1, bd).Padding(10, 14).Gap(10).AlignItems(ui.Center).Children(func() {
+						st := theme.CurrentStyle()
+						sCard := ui.Row(c).FillWidth().Radius(st.CardRadius).Background(theme.ComposerBg(u)).
+							Padding(10, 14).Gap(10).AlignItems(ui.Center)
+						if isSel {
+							sCard = sCard.Border(1.5, bd)
+						} else if st.CardBorderWidth > 0 {
+							sCard = sCard.Border(st.CardBorderWidth, bd)
+						}
+						sCard.Children(func() {
 							ic := icons.Terminal
 							if bg.agentID != "" {
 								ic = icons.ForAgent(bg.agentID)

@@ -751,7 +751,7 @@ func (p *AgentSessionPane) renderPaneActionBar(c *ui.Context, u *ui.Theme, snap 
 		ui.Icon(c, icons.ForAgent(p.AgentID)).Size(13, 13).TextColor(brandCol).Shrink(0)
 		ui.Text(c, p.Title()).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
 			TextColor(u.Text).SingleLine().Ellipsis("…").Shrink(1).MinWidth(48)
-		ui.Row(c).Height(18).Padding(0, 6).Radius(4).Background(theme.BadgeTeal(u)).
+		ui.Row(c).Height(18).Padding(0, 6).Radius(theme.CurrentStyle().BadgeRadius).Background(theme.BadgeTeal(u)).
 			AlignItems(ui.Center).Shrink(0).Children(func() {
 			ui.Text(c, p.ProtocolBadge()).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).
 				TextColor(theme.BadgeTealText(u)).SingleLine()
@@ -825,9 +825,10 @@ func hasUserEntry(entries []agentproto.Entry) bool {
 }
 
 func (p *AgentSessionPane) renderEmptyState(c *ui.Context, u *ui.Theme, snap agentproto.Snapshot, brandCol ui.Color) {
-	ui.Column(c).FillWidth().Margin(24, 0, 0, 0).Padding(22, 24).Gap(12).Radius(14).
-		Background(theme.ComposerBg(u)).Border(1, theme.CardBorder(u)).
-		AlignItems(ui.Center).Children(func() {
+	st := theme.CurrentStyle()
+	esCard := ui.Column(c).FillWidth().Margin(24, 0, 0, 0).Padding(22, 24).Gap(12).AlignItems(ui.Center)
+	esCard = applyCardChrome(esCard, u, st, theme.ComposerBg(u))
+	esCard.Children(func() {
 		ui.Row(c).Size(40, 40).Radius(10).Background(brandCol.Alpha(0.14)).
 			Justify(ui.Center).AlignItems(ui.Center).Children(func() {
 			ui.Icon(c, icons.ForAgent(p.AgentID)).Size(20, 20).TextColor(brandCol)
@@ -835,7 +836,7 @@ func (p *AgentSessionPane) renderEmptyState(c *ui.Context, u *ui.Theme, snap age
 		ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, p.Title()).FontSize(fonts.Scale(fonts.SizeTitle)).FontWeight(600).
 				TextColor(u.Text).SingleLine()
-			ui.Row(c).Height(20).Padding(0, 7).Radius(5).Background(theme.BadgeTeal(u)).
+			ui.Row(c).Height(20).Padding(0, 7).Radius(theme.CurrentStyle().BadgeRadius).Background(theme.BadgeTeal(u)).
 				AlignItems(ui.Center).Children(func() {
 				ui.Text(c, p.ProtocolBadge()).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
 					TextColor(theme.BadgeTealText(u)).SingleLine()
@@ -1269,8 +1270,8 @@ func (p *AgentSessionPane) renderNestedStep(c *ui.Context, u *ui.Theme, ent agen
 				}
 			})
 			if open && hasDetail {
-				ui.Column(c).FillWidth().Padding(8, 12).Radius(6).
-					Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+				ui.Column(c).FillWidth().Padding(8, 12).Radius(theme.CurrentStyle().ControlRadius).
+					Background(theme.InputBg(u)).Border(theme.CurrentStyle().ControlBorderW, theme.CardBorder(u)).
 					Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
 					ui.Text(c, trimToolOutput(ent.ToolDetail, 2400)).
 						Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
@@ -1443,8 +1444,8 @@ func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentprot
 				}
 			})
 			if open && hasDetail {
-				ui.Column(c).FillWidth().Padding(8, 12).Radius(6).
-					Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+				ui.Column(c).FillWidth().Padding(8, 12).Radius(theme.CurrentStyle().ControlRadius).
+					Background(theme.InputBg(u)).Border(theme.CurrentStyle().ControlBorderW, theme.CardBorder(u)).
 					Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
 					ui.Text(c, trimToolOutput(ent.ToolDetail, 2400)).
 						Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
@@ -1501,8 +1502,13 @@ func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentprot
 			bg = fg.Alpha(0.08)
 			bd = fg.Alpha(0.35)
 		}
-		ui.Row(c).FillWidth().Padding(8, 12).Radius(8).Background(bg).Border(1, bd).
-			Clip().Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
+		st := theme.CurrentStyle()
+		sysCard := ui.Row(c).FillWidth().Padding(8, 12).Radius(st.ControlRadius).Background(bg).
+			Clip().Selectable().SelectionColor(u.Accent.Alpha(0.32))
+		if st.ControlBorderW > 0 {
+			sysCard = sysCard.Border(st.ControlBorderW, bd)
+		}
+		sysCard.Children(func() {
 			ui.Text(c, ent.Text).FontSize(fonts.Scale(fonts.SizeCaption)).
 				TextColor(fg).Grow(1).MinWidth(0).Wrap()
 		})
@@ -1599,8 +1605,12 @@ func (p *AgentSessionPane) renderApprovalCard(c *ui.Context, u *ui.Theme, ent ag
 	sending := p.approvalSending[ent.ApprovalID]
 	errMsg := p.approvalErr[ent.ApprovalID]
 
-	ui.Column(c).FillWidth().Padding(14, 16).Gap(10).Radius(12).
-		Background(bg).Border(1, bd).Children(func() {
+	st := theme.CurrentStyle()
+	apCard := ui.Column(c).FillWidth().Padding(14, 16).Gap(10).Radius(st.CardRadius).Background(bg)
+	if st.CardBorderWidth > 0 {
+		apCard = apCard.Border(st.CardBorderWidth, bd)
+	}
+	apCard.Children(func() {
 		// Header row: Lock icon + title + tool name + risk badge + resolved pill
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Icon(c, icons.Lock).Size(14, 14).TextColor(fg).Shrink(0)
@@ -2059,7 +2069,7 @@ func (p *AgentSessionPane) renderStatusStrip(c *ui.Context, u *ui.Theme, snap ag
 			ui.Box(c).Size(0, 0)
 		}
 
-		ui.Row(c).Height(20).Padding(0, 7).Radius(5).Background(theme.BadgeTeal(u)).
+		ui.Row(c).Height(20).Padding(0, 7).Radius(theme.CurrentStyle().BadgeRadius).Background(theme.BadgeTeal(u)).
 			AlignItems(ui.Center).Shrink(0).Children(func() {
 			ui.Text(c, p.ProtocolBadge()).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
 				TextColor(theme.BadgeTealText(u)).SingleLine()
@@ -2176,9 +2186,16 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 		}
 
 		var mdlBtn ui.Element
+		st := theme.CurrentStyle()
 		cardBorder := theme.ComposerBorder(u)
-		card := ui.Column(c).FillWidth().MaxWidth(780).Padding(5, 10, 5, 10).Gap(2).
-			Radius(8).Background(theme.ComposerBg(u)).Border(1, cardBorder)
+		card := ui.Column(c).FillWidth().MaxWidth(780).Padding(5, 10, 5, 10).Gap(2)
+		card = card.Radius(st.CardRadius).Background(theme.ComposerBg(u))
+		if st.CardBorderWidth > 0 {
+			card = card.Border(st.CardBorderWidth, cardBorder)
+		}
+		if a := cardShadowAlpha(u, st); a > 0 {
+			card = card.Shadow(0, 2, 10, 0, ui.RGBA(0, 0, 0, a*0.75))
+		}
 		if dropped := card.DroppedFiles(); len(dropped) > 0 {
 			p.attachLocalFiles(dropped)
 		}
@@ -2339,7 +2356,7 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 			// Whisper-quiet Delta x Kettu ghost control bar + circular primary action
 			ui.Row(c).FillWidth().Height(28).Gap(4).AlignItems(ui.Center).Children(func() {
 				// 1. [+] Unified ghost menu: Attach/Upload @file / Commands (/) / Resume / CLI split
-				attBtn := ui.Row(c).Size(24, 24).Radius(6).
+				attBtn := ui.Row(c).Size(24, 24).Radius(theme.CurrentStyle().ControlRadius).
 					Justify(ui.Center).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.composer.attach"))
 				if attBtn.Hovered() {
@@ -2441,7 +2458,7 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 				})
 
 				// 2. [History] Resume saved session (ghost icon)
-				resBtn := ui.Row(c).Size(24, 24).Radius(6).
+				resBtn := ui.Row(c).Size(24, 24).Radius(theme.CurrentStyle().ControlRadius).
 					Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
 					Label(i18n.T("gotta.composer.resume")).Tooltip(i18n.T("gotta.composer.resume"))
 				if resBtn.Hovered() {
@@ -2489,7 +2506,7 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 					mdlName = p.Title()
 				}
 				thinkOpts := thinkingOptionsFor(snap)
-				mdlBtn = ui.Row(c).Height(24).Padding(0, 6).Gap(4).Radius(6).
+				mdlBtn = ui.Row(c).Height(24).Padding(0, 6).Gap(4).Radius(theme.CurrentStyle().ControlRadius).
 					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(1).MinWidth(100).
 					Label(i18n.T("gotta.composer.model"))
 				if p.showModelPicker {
@@ -2533,7 +2550,7 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 				// 5a. Fast Speed Tier Ghost Toggle (driven by Capabilities.FastMode)
 				if caps.FastMode {
 					fastFg := u.TextMuted
-					fastBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(3).Radius(6).
+					fastBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(3).Radius(theme.CurrentStyle().ControlRadius).
 						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
 						Tooltip(i18n.T("gotta.composer.cmd_fast"))
 					if snap.FastMode {
@@ -2565,7 +2582,7 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 						mdLbl = i18n.T("gotta.composer.mode")
 					}
 					mdFg := u.TextMuted
-					mdBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(4).Radius(6).
+					mdBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(4).Radius(theme.CurrentStyle().ControlRadius).
 						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
 					isYoloMode := unifiedPerm && (snap.Yolo || isPermModeYolo(snap.Mode))
 					if isYoloMode {
@@ -2606,7 +2623,7 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 				if caps.Permission == agentproto.PermissionToggle || (caps.Permission == agentproto.PermissionUnifiedMode && len(snap.AvailableModes) == 0) {
 					permFg := u.TextMuted
 					permLbl := i18n.T("gotta.composer.ask_short")
-					permBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(4).Radius(6).
+					permBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(4).Radius(theme.CurrentStyle().ControlRadius).
 						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
 					if snap.Yolo {
 						permFg = theme.StatusBlocked(u)

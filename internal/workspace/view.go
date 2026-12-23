@@ -137,6 +137,7 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 	// scale, this also enlarges icons, spacing and the terminal grid.
 	c.SetZoom(sv.UIZoom)
 	th := w.CurrentTheme()
+	theme.SetActivePack(th.Pack)
 	c.SetTheme(th.UI())
 	c.SetMenuPresentation(ui.PopoverMenus)
 	if w.Win != nil && (!w.winDarkSet || w.winDark != th.Dark) {
@@ -522,9 +523,13 @@ func (w *Workspace) leafView(c *ui.Context, th *theme.Theme, t *Tab, n *PaneNode
 	rad := float32(0)
 	cardBorder := ui.Transparent
 	bdW := float32(0)
+	st := theme.CurrentStyle()
 	if t.LeafCount() > 1 {
 		pad = 2
-		rad = 6
+		rad = st.CardRadius
+		if rad > 10 {
+			rad = 10
+		}
 		bdW = 1
 		cardBorder = theme.PaneCardBorder(u)
 		if focused {
@@ -644,8 +649,9 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 		}
 
 		stripRow.Children(func() {
+			ctrlRad := theme.CurrentStyle().ControlRadius
 			if !w.explorerOpen {
-				sb := ui.Row(c).Key("sidebar-open-btn").Size(26, 26).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+				sb := ui.Row(c).Key("sidebar-open-btn").Size(26, 26).Radius(ctrlRad).Justify(ui.Center).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.sidebar.toggle")).Label(i18n.T("gotta.sidebar.toggle"))
 				if sb.Hovered() {
 					sb = sb.Background(theme.PillHover(u))
@@ -676,7 +682,7 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 				}
 			})
 
-			addBtn := ui.Row(c).Size(26, 26).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+			addBtn := ui.Row(c).Size(26, 26).Radius(ctrlRad).Justify(ui.Center).AlignItems(ui.Center).
 				Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.newsession.title")).
 				Label(i18n.T("gotta.newsession.title"))
 			if addBtn.Hovered() {
@@ -691,8 +697,9 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 
 		// Right cluster: layout splits, right drawer toggle, update badge, main menu, OS caption spacer.
 		ui.Row(c).Height(capH).AlignSelf(ui.Start).Shrink(0).AlignItems(ui.Center).Children(func() {
+			ctrlRad := theme.CurrentStyle().ControlRadius
 			canSplit := at != nil && at.Focused != nil && !isUtilityLeaf(at.Focused.Leaf)
-			splitR := ui.Row(c).Size(28, 28).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+			splitR := ui.Row(c).Size(28, 28).Radius(ctrlRad).Justify(ui.Center).AlignItems(ui.Center).
 				Tooltip(i18n.T("terminal.menu.split_pane_right")).Label(i18n.T("terminal.menu.split_pane_right"))
 			if canSplit {
 				splitR = splitR.Cursor(ui.CursorPointer)
@@ -709,7 +716,7 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 				ui.Icon(c, icons.PanelRight).Size(13, 13).TextColor(u.TextMuted)
 			})
 
-			splitD := ui.Row(c).Size(28, 28).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+			splitD := ui.Row(c).Size(28, 28).Radius(ctrlRad).Justify(ui.Center).AlignItems(ui.Center).
 				Tooltip(i18n.T("terminal.menu.split_pane_down")).Label(i18n.T("terminal.menu.split_pane_down"))
 			if canSplit {
 				splitD = splitD.Cursor(ui.CursorPointer)
@@ -752,7 +759,7 @@ var _ = arrowWidth
 var _ = arrowOpacity
 
 func (w *Workspace) rightDrawerToggleButton(c *ui.Context, u *ui.Theme) {
-	btn := ui.Row(c).Size(28, 28).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+	btn := ui.Row(c).Size(28, 28).Radius(theme.CurrentStyle().ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
 		Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.inspector.toggle")).Label(i18n.T("gotta.inspector.toggle"))
 	icCol := u.TextMuted
 	if w.rightOpen {
@@ -833,7 +840,12 @@ func (w *Workspace) topTabPill(c *ui.Context, th *theme.Theme, i int, width floa
 	} else if pillW < 40 {
 		pillW = 40
 	}
-	el := ui.Row(c).Height(28).Margin(0, 1).Radius(6).
+	st := theme.CurrentStyle()
+	tabRad := st.ControlRadius
+	if st.Tab == theme.TabTonalPill {
+		tabRad = st.PillRadius
+	}
+	el := ui.Row(c).Height(28).Margin(0, 1).Radius(tabRad).
 		AlignItems(ui.Center).Cursor(ui.CursorPointer).Clip()
 	if !tab.entered {
 		el.Jump("in", 0.35)
@@ -862,9 +874,7 @@ func (w *Workspace) topTabPill(c *ui.Context, th *theme.Theme, i int, width floa
 
 	el.Children(func() {
 		if active {
-			ui.Box(c).Key("tab-active-plate").Absolute().Top(0).Bottom(0).Left(0).Right(0).Radius(6).
-				PassThrough().Background(theme.PillActive(t)).Border(1, theme.PillActiveBorder(t)).
-				Transition(matchPlate(tabActiveMatchKey{}))
+			renderActiveTabPlate(c, t, st, tabActiveMatchKey{})
 		} else {
 			ui.Box(c).Key("tab-active-plate").Size(0, 0)
 		}

@@ -526,8 +526,15 @@ func (m *MCPHubPane) renderContent(c *ui.Context, u *ui.Theme, embedded bool) {
 						hubBg = theme.PillActive(u)
 						hubBd = theme.PillActiveBorder(u)
 					}
-					hubRow := ui.Row(c).Key("srv:hub").FillWidth().Padding(10, 14).Gap(10).Radius(9).
-						Background(hubBg).Border(1, hubBd).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					st := theme.CurrentStyle()
+					hubRow := ui.Row(c).Key("srv:hub").FillWidth().Padding(10, 14).Gap(10).Radius(st.CardRadius).
+						Background(hubBg).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					if hubSel || st.CardBorderWidth > 0 {
+						hubRow = hubRow.Border(1, hubBd)
+					}
+					if a := cardShadowAlpha(u, st); a > 0 {
+						hubRow = hubRow.Shadow(0, 2, 8, 0, ui.RGBA(0, 0, 0, a*0.6))
+					}
 					hubRow.OnClick(func() {
 						m.selected = mcpHubServerID
 						m.W.changed()
@@ -697,8 +704,10 @@ func (m *MCPHubPane) renderContent(c *ui.Context, u *ui.Theme, embedded bool) {
 				m.renderSelectedDetail(c, u, hub, tools, selExt)
 
 				// Add External MCP Server Form
-				ui.Column(c).FillWidth().Padding(14, 16).Gap(10).Radius(10).
-					Background(theme.ComposerBg(u)).Border(1, theme.CardBorder(u)).Children(func() {
+				st := theme.CurrentStyle()
+				addCard := ui.Column(c).FillWidth().Padding(14, 16).Gap(10)
+				addCard = applyCardChrome(addCard, u, st, theme.ComposerBg(u))
+				addCard.Children(func() {
 					ui.Text(c, i18n.T("gotta.mcp.add_server")).FontSize(fonts.Scale(fonts.SizeBadge)).
 						FontWeight(600).TextColor(u.TextMuted).SingleLine()
 					ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
@@ -709,7 +718,7 @@ func (m *MCPHubPane) renderContent(c *ui.Context, u *ui.Theme, embedded bool) {
 							Placeholder(i18n.T("gotta.mcp.cmd_hint")).Padding(0, 8).Radius(7).
 							Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
 							OnSubmit(func() { m.addServerSubmit() })
-						addBtn := ui.Row(c).Height(30).Padding(0, 12).Radius(7).Background(u.Accent).
+						addBtn := ui.Row(c).Height(30).Padding(0, 12).Radius(st.ControlRadius).Background(u.Accent).
 							AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
 						addBtn.OnClick(func() { m.addServerSubmit() }).Children(func() {
 							ui.Text(c, i18n.T("gotta.mcp.add")).FontSize(fonts.Scale(fonts.SizeBadge)).
@@ -728,8 +737,10 @@ func (m *MCPHubPane) renderSelectedDetail(c *ui.Context, u *ui.Theme, hub *mcphu
 	if ext != nil {
 		title = ext.Name
 	}
-	ui.Column(c).FillWidth().Padding(14, 16).Gap(12).Radius(10).
-		Background(theme.ComposerBg(u)).Border(1, theme.CardBorder(u)).Children(func() {
+	st := theme.CurrentStyle()
+	detCard := ui.Column(c).FillWidth().Padding(14, 16).Gap(12)
+	detCard = applyCardChrome(detCard, u, st, theme.ComposerBg(u))
+	detCard.Children(func() {
 		// Detail header + 5-tab bar
 		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, title).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).

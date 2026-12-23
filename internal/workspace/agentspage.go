@@ -397,9 +397,9 @@ func (a *AgentsPane) renderEmbedded(c *ui.Context, u *ui.Theme) {
 				}
 			}
 
-			picker := ui.Row(c).Grow(1).Shrink(1).MinWidth(0).MaxWidth(420).Height(34).Padding(0, 12).Gap(8).Radius(8).
-				Background(u.Surface).Border(1, theme.CardBorder(u)).
-				AlignItems(ui.Center).Cursor(ui.CursorPointer)
+			st := theme.CurrentStyle()
+			picker := ui.Row(c).Grow(1).Shrink(1).MinWidth(0).MaxWidth(420).Height(34).Padding(0, 12).Gap(8).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+			picker = applyControlChrome(picker, u, st, u.Surface, theme.CardBorder(u))
 			if picker.Hovered() {
 				picker = picker.Background(theme.PillHover(u))
 			}
@@ -469,9 +469,9 @@ func (a *AgentsPane) renderEmbedded(c *ui.Context, u *ui.Theme) {
 
 			ui.Spacer(c)
 
-			refBtn := ui.Row(c).Size(32, 32).Radius(8).Justify(ui.Center).AlignItems(ui.Center).
-				Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+			refBtn := ui.Row(c).Size(32, 32).Justify(ui.Center).AlignItems(ui.Center).
 				Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.env.refresh_all")).Label(i18n.T("gotta.env.refresh_all"))
+			refBtn = applyControlChrome(refBtn, u, st, theme.InputBg(u), theme.CardBorder(u))
 			refFg := u.TextMuted
 			if refBtn.Hovered() {
 				refBtn = refBtn.Background(theme.PillHover(u))
@@ -482,10 +482,10 @@ func (a *AgentsPane) renderEmbedded(c *ui.Context, u *ui.Theme) {
 			}).Children(func() {
 				ui.Icon(c, icons.Refresh).Size(13, 13).TextColor(refFg)
 			})
-			addBtn := ui.Row(c).Height(32).Padding(0, 11).Gap(5).Radius(8).
-				Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+			addBtn := ui.Row(c).Height(32).Padding(0, 11).Gap(5).
 				AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
 				Tooltip(i18n.T("gotta.daemon.connect_ssh"))
+			addBtn = applyControlChrome(addBtn, u, st, theme.InputBg(u), theme.CardBorder(u))
 			if addBtn.Hovered() {
 				addBtn = addBtn.Background(theme.PillHover(u))
 			}
@@ -503,9 +503,9 @@ func (a *AgentsPane) renderEmbedded(c *ui.Context, u *ui.Theme) {
 }
 
 func deltaGhostBtn(c *ui.Context, u *ui.Theme, label string, disabled bool, onClick func()) {
-	btn := ui.Row(c).Height(28).Padding(0, 10).Gap(5).Radius(7).
-		Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
-		AlignItems(ui.Center).Shrink(0)
+	st := theme.CurrentStyle()
+	btn := ui.Row(c).Height(28).Padding(0, 10).Gap(5).AlignItems(ui.Center).Shrink(0)
+	btn = applyControlChrome(btn, u, st, theme.InputBg(u), theme.CardBorder(u))
 	fg := u.Text
 	if disabled {
 		fg = u.TextMuted
@@ -526,7 +526,8 @@ func deltaGhostBtn(c *ui.Context, u *ui.Theme, label string, disabled bool, onCl
 }
 
 func deltaPrimaryBtn(c *ui.Context, u *ui.Theme, label string, onClick func()) {
-	btn := ui.Row(c).Height(30).Padding(0, 14).Gap(6).Radius(8).
+	st := theme.CurrentStyle()
+	btn := ui.Row(c).Height(30).Padding(0, 14).Gap(6).Radius(st.ControlRadius).
 		Background(u.Accent).Justify(ui.Center).AlignItems(ui.Center).
 		Cursor(ui.CursorPointer).Shrink(0)
 	if btn.Hovered() {
@@ -760,8 +761,10 @@ func (a *AgentsPane) envSummaryCard(c *ui.Context, u *ui.Theme, sel envTarget) {
 		machIcon = icons.Globe
 	}
 
-	ui.Column(c).FillWidth().Padding(14, 18).Gap(8).Radius(10).
-		Background(u.Surface).Border(1, theme.CardBorder(u)).Children(func() {
+	st := theme.CurrentStyle()
+	sumCard := ui.Column(c).FillWidth().Padding(14, 18).Gap(8)
+	sumCard = applyCardChrome(sumCard, u, st, u.Surface)
+	sumCard.Children(func() {
 		// Row 1: Icon + full machine title on left, compact Delta action pills on right
 		ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
 			ui.Icon(c, machIcon).Size(17, 17).TextColor(u.Accent).Shrink(0)
@@ -936,8 +939,17 @@ func (a *AgentsPane) envAgentCard(c *ui.Context, u *ui.Theme, sel envTarget, ag 
 	plan := agentcli.BuildUpgradePlan(ag)
 	up := a.W.AgentUpgradeState(sel.ID, ag.Preset.ID)
 
-	card := ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Padding(12, 14).Gap(6).Radius(8).
-		Background(bg).Border(1, bdr).Cursor(ui.CursorPointer)
+	st := theme.CurrentStyle()
+	card := ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Padding(12, 14).Gap(6).Radius(st.CardRadius).
+		Background(bg).Cursor(ui.CursorPointer)
+	if selected {
+		card = card.Border(1.5, u.Accent)
+	} else if st.CardBorderWidth > 0 {
+		card = card.Border(st.CardBorderWidth, bdr)
+	}
+	if a := cardShadowAlpha(u, st); a > 0 && ag.Installed {
+		card = card.Shadow(0, 2, 8, 0, ui.RGBA(0, 0, 0, a*0.65))
+	}
 	if !selected && card.Hovered() {
 		card = card.Background(theme.PillHover(u))
 	}

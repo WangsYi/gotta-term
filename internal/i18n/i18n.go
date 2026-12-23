@@ -1099,7 +1099,7 @@ var messages = map[string][2]string{
 	"settings.appearance.text.font_size":               {"Font size (px)", "字号（px）"},
 	"settings.appearance.text.line_height":             {"Line height", "行高"},
 	"settings.appearance.text.ui_font":                 {"UI font", "界面字体"},
-	"settings.appearance.text.ui_font_system":          {"Default (Plus Jakarta Sans)", "默认 (Plus Jakarta Sans)"},
+	"settings.appearance.text.ui_font_system":          {"Default (Inter)", "默认 (Inter)"},
 	"settings.appearance.text.ui_scale":                {"UI text size", "界面字体大小"},
 	"settings.appearance.text.ui_scale_hint":           {"Labels, menus and dialogs · terminal font is separate", "标签、菜单与对话框 · 终端字体独立"},
 	"settings.appearance.text.ui_zoom":                 {"Interface zoom", "界面缩放"},

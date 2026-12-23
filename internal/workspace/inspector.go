@@ -87,7 +87,7 @@ func (w *Workspace) rightInspectorHeader(c *ui.Context, u *ui.Theme) {
 			w.inspectorIconTab(c, u, icons.Brain, i18n.T("gotta.inspector.tab_state"), rightState, stateBadge)
 			w.inspectorIconTab(c, u, icons.Monitor, i18n.T("gotta.inspector.tab_info"), rightInfo, 0)
 		})
-		closeBtn := ui.Row(c).Size(20, 20).Radius(5).Justify(ui.Center).AlignItems(ui.Center).Shrink(0).
+		closeBtn := ui.Row(c).Size(20, 20).Radius(theme.CurrentStyle().ControlRadius).Justify(ui.Center).AlignItems(ui.Center).Shrink(0).
 			Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.explorer.collapse")).Label(i18n.T("gotta.explorer.collapse"))
 		closeCol := u.TextMuted
 		if closeBtn.Hovered() {
@@ -104,6 +104,7 @@ func (w *Workspace) rightInspectorHeader(c *ui.Context, u *ui.Theme) {
 }
 
 func (w *Workspace) inspectorPrimaryTab(c *ui.Context, u *ui.Theme, icon *ui.SVG, label string, page int, badge int) {
+	st := theme.CurrentStyle()
 	active := w.rightPage == page
 	col := u.TextMuted
 	weight := 500
@@ -116,12 +117,69 @@ func (w *Workspace) inspectorPrimaryTab(c *ui.Context, u *ui.Theme, icon *ui.SVG
 	if !active && btn.Hovered() {
 		col = u.Text
 	}
+	pillBg := ui.Transparent
+	pillBd := ui.Transparent
+	pillRad := st.ControlRadius
+	if st.Tab == theme.TabTonalPill {
+		pillRad = st.PillRadius
+	}
+	if active && st.Tab != theme.TabUnderline {
+		pillBg = theme.PillActive(u)
+		switch st.Tab {
+		case theme.TabRail:
+			pillBd = u.Accent.Alpha(0.42)
+		case theme.TabElevated:
+			if u.Dark {
+				pillBg = u.Surface
+			} else {
+				pillBg = ui.Hex("#FFFFFF")
+			}
+			pillBd = theme.CardBorder(u)
+		case theme.TabPill:
+			pillBd = theme.PillActiveBorder(u)
+		}
+	}
 	btn.OnClick(func() {
 		w.rightPage = page
 		w.rightOpen = true
 		w.changed()
 	}).Children(func() {
-		ui.Row(c).Grow(1).Gap(4).AlignItems(ui.Center).Children(func() {
+		if st.Tab == theme.TabUnderline {
+			ui.Row(c).Grow(1).Gap(4).AlignItems(ui.Center).Children(func() {
+				icCol := col
+				if active {
+					icCol = u.Accent
+				}
+				ui.Icon(c, icon).Size(12, 12).TextColor(icCol).Shrink(0)
+				ui.Text(c, label).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(weight).
+					TextColor(col).SingleLine().Shrink(0)
+				if badge > 0 {
+					ui.Row(c).Padding(0, 4).Radius(st.BadgeRadius).Background(theme.PillActive(u)).Shrink(0).Children(func() {
+						ui.Text(c, fmt.Sprintf("%d", badge)).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+							FontWeight(600).TextColor(u.Accent).SingleLine()
+					})
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
+			})
+			lineCol := ui.Transparent
+			if active {
+				lineCol = u.Accent
+			}
+			ui.Box(c).FillWidth().Height(2).Background(lineCol)
+			return
+		}
+		pill := ui.Row(c).Height(22).Padding(0, 7).Gap(4).Radius(pillRad).
+			Background(pillBg).AlignItems(ui.Center).Clip()
+		if pillBd.A > 0 {
+			pill = pill.Border(1, pillBd)
+		}
+		pill.Children(func() {
+			if active && st.Tab == theme.TabRail {
+				ui.Box(c).Width(2).Height(12).Background(u.Accent).Shrink(0)
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
 			icCol := col
 			if active {
 				icCol = u.Accent
@@ -130,7 +188,7 @@ func (w *Workspace) inspectorPrimaryTab(c *ui.Context, u *ui.Theme, icon *ui.SVG
 			ui.Text(c, label).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(weight).
 				TextColor(col).SingleLine().Shrink(0)
 			if badge > 0 {
-				ui.Row(c).Padding(0, 4).Radius(7).Background(theme.PillActive(u)).Shrink(0).Children(func() {
+				ui.Row(c).Padding(0, 4).Radius(st.BadgeRadius).Background(theme.PillActive(u)).Shrink(0).Children(func() {
 					ui.Text(c, fmt.Sprintf("%d", badge)).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
 						FontWeight(600).TextColor(u.Accent).SingleLine()
 				})
@@ -138,17 +196,12 @@ func (w *Workspace) inspectorPrimaryTab(c *ui.Context, u *ui.Theme, icon *ui.SVG
 				ui.Box(c).Size(0, 0)
 			}
 		})
-		lineCol := ui.Transparent
-		if active {
-			lineCol = u.Accent
-		}
-		ui.Box(c).FillWidth().Height(2).Background(lineCol)
 	})
 }
 
 func (w *Workspace) inspectorIconTab(c *ui.Context, u *ui.Theme, icon *ui.SVG, label string, page int, badge int) {
 	active := w.rightPage == page
-	btn := ui.Row(c).Size(22, 22).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
+	btn := ui.Row(c).Size(22, 22).Radius(theme.CurrentStyle().ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
 		Cursor(ui.CursorPointer).Shrink(0).Tooltip(label).Label(label)
 	icCol := u.TextMuted
 	if active {
