@@ -258,6 +258,9 @@ type Workspace struct {
 	mcpStore *mcphub.Store
 	mcpHub   *mcphub.Server
 
+	// Multi-provider voice input controller (system mic + Xiaomi RC003 ATVV).
+	voice *voiceController
+
 	// AG-UI Shared State right inspector tab view state.
 	stateViewMode string
 	stateEditKey  string

@@ -2248,6 +2248,9 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 			ui.Box(c).Size(0, 0)
 		}
 
+		// 1c. Voice recording / transcription HUD pill
+		p.renderVoiceHUD(c, u)
+
 		// 1b. Active thread goal pill (Codex thread/goal/*)
 		if strings.TrimSpace(snap.Goal) != "" {
 			applyChatWidth(ui.Row(c).FillWidth(), chatMaxWidth()).Padding(0, 4, 4, 4).Gap(6).AlignItems(ui.Center).Children(func() {
@@ -2618,6 +2621,9 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 				}).Children(func() {
 					ui.Icon(c, icons.Plus).Size(12, 12).TextColor(u.TextMuted)
 				})
+
+				// 1b. [Mic] Voice input toggle (system mic / RC003)
+				p.renderVoiceComposerButton(c, u)
 
 				// 2. [History] Resume saved session (ghost icon)
 				resBtn := ui.Row(c).Size(24, 24).Radius(theme.CurrentStyle().ControlRadius).

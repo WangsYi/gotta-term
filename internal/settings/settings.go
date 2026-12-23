@@ -122,6 +122,32 @@ type Values struct {
 	// lightweight per-session gotta-ui MCP bridge (ui_render_widget, ui_ask_form,
 	// ui_patch_state). Defaults to true so local CLIs can render native AG-UI cards.
 	AgentExposeUIMCP bool `key:"agent.expose_ui_mcp"`
+	// Voice input settings (system mic + Xiaomi RC003 ATVV remote, 4 ASR backends).
+	VoiceEnabled            bool   `key:"voice.enabled"`
+	VoiceSource             string `key:"voice.source"`
+	VoiceProvider           string `key:"voice.provider"`
+	VoiceReleaseAction      string `key:"voice.release_action"`
+	VoiceConfirmKey         bool   `key:"voice.confirm_key"`
+	VoiceLanguage           string `key:"voice.language"`
+	VoiceHotwords           string `key:"voice.hotwords"`
+	VoiceDoubaoAppID        string `key:"voice.doubao.app_id"`
+	VoiceDoubaoAccessKey    string `key:"voice.doubao.access_key"`
+	VoiceDoubaoResourceID   string `key:"voice.doubao.resource_id"`
+	VoiceDoubaoEndpoint     string `key:"voice.doubao.endpoint"`
+	VoiceSiliconFlowAPIKey  string `key:"voice.siliconflow.api_key"`
+	VoiceSiliconFlowBaseURL string `key:"voice.siliconflow.base_url"`
+	VoiceSiliconFlowModel   string `key:"voice.siliconflow.model"`
+	VoiceOpenAIAPIKey       string `key:"voice.openai.api_key"`
+	VoiceOpenAIBaseURL      string `key:"voice.openai.base_url"`
+	VoiceOpenAIModel        string `key:"voice.openai.model"`
+	VoiceLocalDir           string `key:"voice.local.dir"`
+	VoiceLocalThreads       int    `key:"voice.local.threads"`
+	VoiceLocalUseITN        bool   `key:"voice.local.use_itn"`
+	VoicePolishEnabled      bool   `key:"voice.polish.enabled"`
+	VoicePolishBaseURL      string `key:"voice.polish.base_url"`
+	VoicePolishAPIKey       string `key:"voice.polish.api_key"`
+	VoicePolishModel        string `key:"voice.polish.model"`
+	VoiceRemoteBridgeCmd    string `key:"voice.remote.bridge_cmd"`
 	// Notifications configures desktop notifications for agent events.
 	Notifications Notifications `key:"notifications"`
 }
@@ -155,6 +181,13 @@ func Default() Values {
 		DaemonEnabled: true, DaemonAutoResume: false, RemoteDaemonAutoDeploy: true,
 		AgentWorkingSendMode: "queue",
 		AgentExposeUIMCP:     true,
+		VoiceEnabled:         true,
+		VoiceSource:          "mic",
+		VoiceProvider:        "system",
+		VoiceReleaseAction:   "insert",
+		VoiceConfirmKey:      true,
+		VoiceLanguage:        "auto",
+		VoiceLocalUseITN:     true,
 		Notifications: Notifications{
 			Enabled:    true,
 			OnApproval: true,
@@ -451,6 +484,31 @@ func applyParsed(v *Values, m map[string]string) {
 	s("agent.default", &v.DefaultAgent)
 	s("agent.working_send_mode", &v.AgentWorkingSendMode)
 	b("agent.expose_ui_mcp", &v.AgentExposeUIMCP)
+	b("voice.enabled", &v.VoiceEnabled)
+	s("voice.source", &v.VoiceSource)
+	s("voice.provider", &v.VoiceProvider)
+	s("voice.release_action", &v.VoiceReleaseAction)
+	b("voice.confirm_key", &v.VoiceConfirmKey)
+	s("voice.language", &v.VoiceLanguage)
+	s("voice.hotwords", &v.VoiceHotwords)
+	s("voice.doubao.app_id", &v.VoiceDoubaoAppID)
+	s("voice.doubao.access_key", &v.VoiceDoubaoAccessKey)
+	s("voice.doubao.resource_id", &v.VoiceDoubaoResourceID)
+	s("voice.doubao.endpoint", &v.VoiceDoubaoEndpoint)
+	s("voice.siliconflow.api_key", &v.VoiceSiliconFlowAPIKey)
+	s("voice.siliconflow.base_url", &v.VoiceSiliconFlowBaseURL)
+	s("voice.siliconflow.model", &v.VoiceSiliconFlowModel)
+	s("voice.openai.api_key", &v.VoiceOpenAIAPIKey)
+	s("voice.openai.base_url", &v.VoiceOpenAIBaseURL)
+	s("voice.openai.model", &v.VoiceOpenAIModel)
+	s("voice.local.dir", &v.VoiceLocalDir)
+	n("voice.local.threads", &v.VoiceLocalThreads)
+	b("voice.local.use_itn", &v.VoiceLocalUseITN)
+	b("voice.polish.enabled", &v.VoicePolishEnabled)
+	s("voice.polish.base_url", &v.VoicePolishBaseURL)
+	s("voice.polish.api_key", &v.VoicePolishAPIKey)
+	s("voice.polish.model", &v.VoicePolishModel)
+	s("voice.remote.bridge_cmd", &v.VoiceRemoteBridgeCmd)
 	b("notifications.enabled", &v.Notifications.Enabled)
 	b("notifications.on_approval", &v.Notifications.OnApproval)
 	b("notifications.on_turn_done", &v.Notifications.OnTurnDone)
@@ -592,6 +650,90 @@ func (s *Store) marshal() string {
 			w("", "working_send_mode", q(v.AgentWorkingSendMode))
 		}
 		w("", "expose_ui_mcp", strconv.FormatBool(v.AgentExposeUIMCP))
+	}
+	b.WriteString("\n[voice]\n")
+	w("", "enabled", strconv.FormatBool(v.VoiceEnabled))
+	if v.VoiceSource != "" {
+		w("", "source", q(v.VoiceSource))
+	}
+	if v.VoiceProvider != "" {
+		w("", "provider", q(v.VoiceProvider))
+	}
+	if v.VoiceReleaseAction != "" {
+		w("", "release_action", q(v.VoiceReleaseAction))
+	}
+	w("", "confirm_key", strconv.FormatBool(v.VoiceConfirmKey))
+	if v.VoiceLanguage != "" {
+		w("", "language", q(v.VoiceLanguage))
+	}
+	if v.VoiceHotwords != "" {
+		w("", "hotwords", q(v.VoiceHotwords))
+	}
+	if v.VoiceDoubaoAppID != "" || v.VoiceDoubaoAccessKey != "" || v.VoiceDoubaoResourceID != "" || v.VoiceDoubaoEndpoint != "" {
+		b.WriteString("\n[voice.doubao]\n")
+		if v.VoiceDoubaoAppID != "" {
+			w("", "app_id", q(v.VoiceDoubaoAppID))
+		}
+		if v.VoiceDoubaoAccessKey != "" {
+			w("", "access_key", q(v.VoiceDoubaoAccessKey))
+		}
+		if v.VoiceDoubaoResourceID != "" {
+			w("", "resource_id", q(v.VoiceDoubaoResourceID))
+		}
+		if v.VoiceDoubaoEndpoint != "" {
+			w("", "endpoint", q(v.VoiceDoubaoEndpoint))
+		}
+	}
+	if v.VoiceSiliconFlowAPIKey != "" || v.VoiceSiliconFlowBaseURL != "" || v.VoiceSiliconFlowModel != "" {
+		b.WriteString("\n[voice.siliconflow]\n")
+		if v.VoiceSiliconFlowAPIKey != "" {
+			w("", "api_key", q(v.VoiceSiliconFlowAPIKey))
+		}
+		if v.VoiceSiliconFlowBaseURL != "" {
+			w("", "base_url", q(v.VoiceSiliconFlowBaseURL))
+		}
+		if v.VoiceSiliconFlowModel != "" {
+			w("", "model", q(v.VoiceSiliconFlowModel))
+		}
+	}
+	if v.VoiceOpenAIAPIKey != "" || v.VoiceOpenAIBaseURL != "" || v.VoiceOpenAIModel != "" {
+		b.WriteString("\n[voice.openai]\n")
+		if v.VoiceOpenAIAPIKey != "" {
+			w("", "api_key", q(v.VoiceOpenAIAPIKey))
+		}
+		if v.VoiceOpenAIBaseURL != "" {
+			w("", "base_url", q(v.VoiceOpenAIBaseURL))
+		}
+		if v.VoiceOpenAIModel != "" {
+			w("", "model", q(v.VoiceOpenAIModel))
+		}
+	}
+	if v.VoiceLocalDir != "" || v.VoiceLocalThreads > 0 || !v.VoiceLocalUseITN {
+		b.WriteString("\n[voice.local]\n")
+		if v.VoiceLocalDir != "" {
+			w("", "dir", q(v.VoiceLocalDir))
+		}
+		if v.VoiceLocalThreads > 0 {
+			w("", "threads", strconv.Itoa(v.VoiceLocalThreads))
+		}
+		w("", "use_itn", strconv.FormatBool(v.VoiceLocalUseITN))
+	}
+	if v.VoicePolishEnabled || v.VoicePolishBaseURL != "" || v.VoicePolishAPIKey != "" || v.VoicePolishModel != "" {
+		b.WriteString("\n[voice.polish]\n")
+		w("", "enabled", strconv.FormatBool(v.VoicePolishEnabled))
+		if v.VoicePolishBaseURL != "" {
+			w("", "base_url", q(v.VoicePolishBaseURL))
+		}
+		if v.VoicePolishAPIKey != "" {
+			w("", "api_key", q(v.VoicePolishAPIKey))
+		}
+		if v.VoicePolishModel != "" {
+			w("", "model", q(v.VoicePolishModel))
+		}
+	}
+	if v.VoiceRemoteBridgeCmd != "" {
+		b.WriteString("\n[voice.remote]\n")
+		w("", "bridge_cmd", q(v.VoiceRemoteBridgeCmd))
 	}
 	b.WriteString("\n[notifications]\n")
 	w("", "enabled", strconv.FormatBool(v.Notifications.Enabled))

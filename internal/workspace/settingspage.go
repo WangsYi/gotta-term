@@ -335,6 +335,8 @@ func pageLabel(pg string) string {
 		return i18n.T("gotta.settings.page_terminal")
 	case "Agents":
 		return i18n.T("gotta.settings.page_agents")
+	case "Voice":
+		return i18n.T("gotta.nav.voice")
 	case "MCP":
 		return i18n.T("gotta.mcp.title")
 	case "Editor":
@@ -359,6 +361,8 @@ func pageIcon(pg string) *ui.SVG {
 		return icons.Terminal
 	case "Agents":
 		return icons.Brain
+	case "Voice":
+		return icons.Mic
 	case "MCP":
 		return icons.Globe
 	case "Editor":
@@ -395,7 +399,7 @@ func (s *SettingsPane) renderSurface(c *ui.Context, t *ui.Theme, modal bool) {
 		s.keysQuery = sceneKeysQueryVal
 	}
 
-	appPages := []string{"Appearance", "Terminal", "Agents", "MCP", "Editor", "Notifications", "Keyboard shortcuts"}
+	appPages := []string{"Appearance", "Terminal", "Agents", "Voice", "MCP", "Editor", "Notifications", "Keyboard shortcuts"}
 	sysPages := []string{"Machines", "About"}
 
 	renderNavRow := func(pg string) {
@@ -694,6 +698,14 @@ func (s *SettingsPane) resetCurrentPage() {
 			v.DaemonEnabled = def.DaemonEnabled
 			v.DaemonAutoResume = def.DaemonAutoResume
 			v.RemoteDaemonAutoDeploy = def.RemoteDaemonAutoDeploy
+		case "Voice":
+			v.VoiceEnabled = def.VoiceEnabled
+			v.VoiceSource = def.VoiceSource
+			v.VoiceProvider = def.VoiceProvider
+			v.VoiceReleaseAction = def.VoiceReleaseAction
+			v.VoiceConfirmKey = def.VoiceConfirmKey
+			v.VoiceLanguage = def.VoiceLanguage
+			v.VoiceLocalUseITN = def.VoiceLocalUseITN
 		case "Editor":
 			v.EditorShowHiddenFiles = def.EditorShowHiddenFiles
 			v.EditorShowFileSizes = def.EditorShowFileSizes
@@ -768,6 +780,8 @@ func (s *SettingsPane) widgets(pg string, v settings.Values) []widget {
 		return s.terminalWidgets(v)
 	case "Agents":
 		return s.agentsWidgets(v)
+	case "Voice":
+		return s.voiceWidgets(v)
 	case "MCP":
 		return []widget{{
 			terms: "mcp hub server tools oauth context7 github loopback external import 服务 工具 外部",
