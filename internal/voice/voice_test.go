@@ -250,3 +250,45 @@ func TestIsProviderConfigured(t *testing.T) {
 		t.Fatalf("local with empty dir should not be configured")
 	}
 }
+
+func TestRC003DeviceMatchingAndDetail(t *testing.T) {
+	if !isRC003Device("小米蓝牙语音遥控器", "") {
+		t.Fatal("expected Chinese Xiaomi remote name to match")
+	}
+	if !isRC003Device("", `BTHLEDEVICE\{AB5E0001-5A21-4F05-BC7D-AF01F617B664}_DEV_VID&012717_PID&32B8_REV&00A4_C05D39F87CB7\A&0300`) {
+		t.Fatal("expected ATVV/VID/PID instance ID to match")
+	}
+	if !isRC003Device("Bluetooth LE Device", `BTHLEDEVICE\{00001812-0000-1000-8000-00805F9B34FB}_DEV_VID&012717_PID&32B8_REV&00A4`) {
+		t.Fatal("expected VID 2717 + PID 32B8 to match even without friendly name")
+	}
+	if isRC003Device("Logitech MX Master 3S", `BTHLE\DEV_AABBCCDDEEFF\9&1`) {
+		t.Fatal("unrelated BLE device should not match RC003")
+	}
+	if got := formatRC003Detail(true, true, 88); got != "已连接 · 88%（ATVV 就绪）" {
+		t.Fatalf("got %q", got)
+	}
+	if got := formatRC003Detail(false, true, 0); got != "已配对，未连接（按任意键唤醒遥控器）" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+func TestLiveRC003ProbeWhenRequested(t *testing.T) {
+	if os.Getenv("GOTTA_LIVE_RC003") != "1" {
+		t.Skip("set GOTTA_LIVE_RC003=1 to probe paired Xiaomi RC003 hardware")
+	}
+	st := ProbeRC003()
+	t.Logf("ProbeRC003: paired=%v connected=%v name=%q battery=%d detail=%q path=%q",
+		st.Paired, st.Connected, st.Name, st.Battery, st.Detail, st.ATVVPath)
+	if !st.Paired || st.ATVVPath == "" {
+		t.Fatalf("expected paired RC003 with ATVV interface, got %+v", st)
+	}
+	l, err := OpenRC003ATVV(st.ATVVPath, ATVVCallbacks{
+		OnError: func(err error) { t.Logf("ATVV err: %v", err) },
+	})
+	if err != nil {
+		t.Fatalf("OpenRC003ATVV: %v", err)
+	}
+	if err := l.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+}

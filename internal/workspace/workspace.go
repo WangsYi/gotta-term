@@ -934,6 +934,9 @@ func (w *Workspace) ActivateLast() {
 
 // CloseSources closes pooled SSH clients and Loopback MCP hub when the window closes.
 func (w *Workspace) CloseSources() {
+	if w.voice != nil {
+		w.voice.Close()
+	}
 	w.daemon.closeProbes()
 	if w.sshPool != nil {
 		w.sshPool.CloseAll()

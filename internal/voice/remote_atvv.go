@@ -2,6 +2,8 @@ package voice
 
 import (
 	"encoding/binary"
+	"fmt"
+	"strings"
 	"sync"
 )
 
@@ -37,7 +39,40 @@ type RemoteStatus struct {
 	Paired    bool   `json:"paired"`
 	Connected bool   `json:"connected"`
 	Name      string `json:"name,omitempty"`
+	Battery   int    `json:"battery,omitempty"`
+	ATVVPath  string `json:"atvv_path,omitempty"`
 	Detail    string `json:"detail,omitempty"`
+}
+
+func isRC003Device(name, instanceID string) bool {
+	low := strings.ToLower(name)
+	if strings.Contains(low, "rc003") || strings.Contains(low, "xmrm") ||
+		strings.Contains(low, "xiaomi") || strings.Contains(low, "mi rc") ||
+		strings.Contains(name, "小米") {
+		return true
+	}
+	idLow := strings.ToLower(instanceID)
+	if strings.Contains(idLow, strings.ToLower(ATVVServiceUUID)) {
+		return true
+	}
+	return strings.Contains(idLow, "2717") && strings.Contains(idLow, "32b8")
+}
+
+func formatRC003Detail(connected, hasATVV bool, battery int) string {
+	bat := ""
+	if battery > 0 && battery <= 100 {
+		bat = fmt.Sprintf(" · %d%%", battery)
+	}
+	if connected {
+		if hasATVV {
+			return fmt.Sprintf("已连接%s（ATVV 就绪）", bat)
+		}
+		return fmt.Sprintf("已连接%s（BLE HID）", bat)
+	}
+	if hasATVV {
+		return fmt.Sprintf("已配对，未连接%s（按任意键唤醒遥控器）", bat)
+	}
+	return fmt.Sprintf("已配对%s（等待连接）", bat)
 }
 
 // GATTWriter sends ATVV commands to AB5E0002 (Write / WriteWithoutResponse).
