@@ -140,12 +140,15 @@ func TestDaemonAndSkillModalsAndSettingsRender(t *testing.T) {
 	})
 	w := newWS(t)
 
-	// Open inline New Session Canvas and verify composer controls render.
+	// Open Orca-style Quick Launch modal and verify direct launch controls render.
 	w.OpenAgentLaunchDialog()
+	if w.quickLaunch == nil || !w.quickLaunch.open {
+		t.Fatal("expected Quick Launch modal to be open")
+	}
 	tt := frameOutline(w)
 	tt.Frame()
-	if !tt.HasText(i18n.T("gotta.newsession.title")) || !tt.HasText(i18n.T("gotta.newsession.start")) || !tt.HasText("This PC (Local)") {
-		t.Fatalf("new-session canvas missing composer controls: %v", tt.Texts())
+	if !tt.HasText(i18n.T("gotta.quicklaunch.terminal")) || !tt.HasText("Claude Code") || !tt.HasText(i18n.T("gotta.env.sidebar_hub")) {
+		t.Fatalf("Quick Launch modal missing controls: %v", tt.Texts())
 	}
 
 	// Open Settings -> Features and verify Daemon & Agent Skills section renders.

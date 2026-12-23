@@ -42,8 +42,8 @@ func TestNavigatorHeadCarriesTheConnectionButton(t *testing.T) {
 	}
 	tt.ClickAt(r.X+r.W/2, r.Y+r.H/2)
 	tt.Frame()
-	if !tt.HasText(i18n.T("gotta.newsession.start")) {
-		t.Fatalf("clicking New Session did not open composer: %v", tt.Texts())
+	if w.quickLaunch == nil || !w.quickLaunch.open || !tt.HasText(i18n.T("gotta.quicklaunch.terminal")) {
+		t.Fatalf("clicking New Session did not open Quick Launch modal: %v", tt.Texts())
 	}
 }
 

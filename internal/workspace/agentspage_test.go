@@ -89,18 +89,21 @@ func TestRedesignedLaunchModalShowsMachineAgentDirectory(t *testing.T) {
 	}
 
 	w.OpenAgentLaunchDialog()
+	if w.quickLaunch == nil || !w.quickLaunch.open {
+		t.Fatal("expected Quick Launch modal to be open")
+	}
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 800)
 	tt.Frame()
 
 	for _, want := range []string{
-		i18n.T("gotta.newsession.title"),
-		"This PC (Local)",
+		i18n.T("gotta.quicklaunch.terminal"),
 		"Claude Code",
-		"v2.3.4",
-		i18n.T("gotta.newsession.start"),
+		"2.3.4",
+		"CLI",
+		i18n.T("gotta.env.sidebar_hub"),
 	} {
 		if !tt.HasText(want) {
-			t.Fatalf("inline new-session canvas missing %q: %v", want, tt.Texts())
+			t.Fatalf("Quick Launch modal missing %q: %v", want, tt.Texts())
 		}
 	}
 }
