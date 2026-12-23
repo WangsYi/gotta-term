@@ -9,6 +9,7 @@ import (
 	"gotta/internal/agentproto"
 	"gotta/internal/daemon"
 	"gotta/internal/editorpane"
+	"gotta/internal/i18n"
 	"gotta/internal/termview"
 )
 
@@ -84,7 +85,31 @@ func normalizeProjectDir(targetID, dir string) string {
 	return norm
 }
 
+func scratchProjectDir() string {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return filepath.Join(os.TempDir(), "gotta-scratch")
+	}
+	return filepath.Join(strings.TrimSpace(home), "gotta-scratch")
+}
+
+func ensureScratchProjectDir() string {
+	dir := scratchProjectDir()
+	_ = os.MkdirAll(dir, 0o755)
+	return dir
+}
+
+func isScratchProject(targetID, dir string) bool {
+	if targetID != "" && targetID != "local" {
+		return false
+	}
+	return strings.EqualFold(normalizeProjectDir("local", dir), normalizeProjectDir("local", scratchProjectDir()))
+}
+
 func projectDisplayName(targetID, dir string) string {
+	if isScratchProject(targetID, dir) {
+		return i18n.T("gotta.project.scratch")
+	}
 	norm := normalizeProjectDir(targetID, dir)
 	switch norm {
 	case "", ".":

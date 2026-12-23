@@ -494,11 +494,7 @@ func TestKettuE2E_NewSessionAndResume(t *testing.T) {
 		},
 	}
 
-	w.OpenNewSession("", "")
-	ns, ok := w.ActiveTab().Focused.Leaf.(*NewSessionPane)
-	if !ok {
-		t.Fatalf("expected *NewSessionPane")
-	}
+	ns := openNewSessionTabForTest(w, "", "")
 	if !strings.EqualFold(filepath.Clean(ns.Cwd), filepath.Clean(projDir)) {
 		t.Fatalf("NewSession Cwd = %q, want inherited project %q", ns.Cwd, projDir)
 	}

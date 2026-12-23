@@ -320,7 +320,7 @@ func TestTopBarTabPositionsStayFixedAcrossTabSwitch(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	w.OpenNewSession("local", "")
+	openNewSessionTabForTest(w, "local", "")
 	if len(w.Tabs) != 4 {
 		t.Fatalf("tabs = %d, want 4", len(w.Tabs))
 	}

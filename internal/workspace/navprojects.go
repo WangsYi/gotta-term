@@ -270,13 +270,24 @@ func (w *Workspace) openProjectSessionMenu(m *ui.Menu, targetID, dir string) {
 		for _, pre := range agents[:limit] {
 			pre := pre
 			if m.Item(pre.Name).Chosen() {
-				w.LaunchAgent(LaunchAgentRequest{
+				w.launchQuickSession(LaunchAgentRequest{
 					TargetID:  targetID,
 					AgentID:   pre.ID,
 					Cwd:       dir,
 					Label:     pre.Name,
 					Placement: "tab",
-				})
+				}, false, false)
+			}
+			if pre.SupportsStructured() {
+				if m.Item(pre.Name + " (CLI)").Chosen() {
+					w.launchQuickSession(LaunchAgentRequest{
+						TargetID:  targetID,
+						AgentID:   pre.ID,
+						Cwd:       dir,
+						Label:     pre.Name,
+						Placement: "tab",
+					}, true, false)
+				}
 			}
 		}
 	}

@@ -145,11 +145,7 @@ func (w *Workspace) outlineView(c *ui.Context, u *ui.Theme) {
 			if w.outlineQuery != "" {
 				w.outlineActiveFilterChip(c, u)
 			}
-			ui.Scroll(c).TrackScroll(&w.outlineScroll).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
-				ui.Column(c).FillWidth().Padding(4, 0, 0, 0).Children(func() {
-					w.navProjectsTree(c, u)
-				})
-			})
+			w.navAgentsSplit(c, u, func() { w.navProjectsTree(c, u) })
 			w.outlineFooter(c, u)
 			w.sidebarFooter(c, u)
 			w.maybeMuxPoll()

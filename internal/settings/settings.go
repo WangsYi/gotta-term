@@ -70,6 +70,10 @@ type Values struct {
 	// ChatFontSize sets the independent conversation content font size in DIPs
 	// (default 13, clamped to 10-28). UI chrome, terminal, and editor keep their own sizes.
 	ChatFontSize float32 `key:"appearance.chat.font_size"`
+	// PromptSuggestions controls Orca-style composer ghost-text predictions:
+	// "auto" (default: native agent events + local rules, 0 extra tokens),
+	// "llm" (native + lightweight LLM over last 2 turns + local fallback), or "off".
+	PromptSuggestions string `key:"appearance.chat.prompt_suggestions"`
 	CursorBlink      bool    `key:"appearance.cursor.cursor_blink"`
 	// WindowOpacity is appearance.window.override_opacity (0-100);
 	// WindowBlur > 0 requests the acrylic window material.
@@ -172,6 +176,7 @@ func Default() Values {
 		PaneDividerWidth:      1,
 		ChatWidth:             "normal",
 		ChatFontSize:          fonts.DefaultChatSize,
+		PromptSuggestions:     "auto",
 		CursorBlink:           true,
 		WindowOpacity:         100,
 		RestoreSession:        true,
@@ -456,6 +461,7 @@ func applyParsed(v *Values, m map[string]string) {
 	f("appearance.panes.divider_width", &v.PaneDividerWidth)
 	s("appearance.chat.width", &v.ChatWidth)
 	f("appearance.chat.font_size", &v.ChatFontSize)
+	s("appearance.chat.prompt_suggestions", &v.PromptSuggestions)
 	b("appearance.cursor.cursor_blink", &v.CursorBlink)
 	s("appearance.language", &v.Language)
 	f("appearance.window.override_opacity", &v.WindowOpacity)
@@ -592,6 +598,9 @@ func (s *Store) marshal() string {
 	}
 	if v.ChatFontSize > 0 {
 		w("", "font_size", strconv.FormatFloat(float64(v.ChatFontSize), 'g', -1, 32))
+	}
+	if v.PromptSuggestions != "" {
+		w("", "prompt_suggestions", q(v.PromptSuggestions))
 	}
 	b.WriteString("\n[appearance.cursor]\n")
 	w("", "cursor_blink", strconv.FormatBool(v.CursorBlink))

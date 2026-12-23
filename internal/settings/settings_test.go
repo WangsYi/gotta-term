@@ -25,6 +25,7 @@ func TestRoundtrip(t *testing.T) {
 		v.PaneDividerColor = "#ff8800"
 		v.PaneDividerWidth = 3
 		v.ChatFontSize = 17
+		v.PromptSuggestions = "llm"
 		v.PaletteRecents = []string{"tab:new"}
 	})
 	// rewrite from disk
@@ -50,6 +51,9 @@ func TestRoundtrip(t *testing.T) {
 	}
 	if v.ChatFontSize != 17 {
 		t.Fatalf("ChatFontSize lost: %v, want 17", v.ChatFontSize)
+	}
+	if v.PromptSuggestions != "llm" {
+		t.Fatalf("PromptSuggestions lost: %q, want %q", v.PromptSuggestions, "llm")
 	}
 }
 

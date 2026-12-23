@@ -41,9 +41,9 @@ func TestTheAgentListPutsTheOneNeedingAPersonFirst(t *testing.T) {
 	}
 	tt := frameOutline(w)
 	tt.Frame()
-	for _, txt := range tt.Texts() {
-		if txt == i18n.T("gotta.outline.agents") {
-			t.Fatalf("bottom Agents section should be removed from sidebar: %v", tt.Texts())
+	for _, want := range []string{"codex", "claude", "approve?"} {
+		if !tt.HasText(want) {
+			t.Fatalf("the sidebar is missing %q: %v", want, tt.Texts())
 		}
 	}
 }
@@ -80,9 +80,15 @@ func TestAnAgentOnAScreenJoinsTheListWithoutAReport(t *testing.T) {
 	}
 	tt := frameOutline(w)
 	tt.Frame()
-	// Bottom Agents section was removed; the project tree row still shows the tab.
-	if !tt.HasText("ps") {
-		t.Fatalf("the project tree row should show tab 'ps': %v", tt.Texts())
+	// The project tree row shows the tab title ("ps") with the agent icon,
+	// while the Agents list at the bottom names the agent ("pi") and state.
+	if got := countText(tt.Texts(), "pi"); got < 1 {
+		t.Fatalf("the agents list should name the agent 'pi', found %d: %v",
+			got, tt.Texts())
+	}
+	if got := countText(tt.Texts(), "ps"); got < 2 {
+		t.Fatalf("both the tree row and the agents list should show tab 'ps', found %d: %v",
+			got, tt.Texts())
 	}
 }
 
@@ -116,13 +122,14 @@ func TestAFoldedAgentListKeepsItsHead(t *testing.T) {
 	w.setFold(outlineSectAgents, false) // folded by choice
 	tt := frameOutline(w)
 	tt.Frame()
-	for _, txt := range tt.Texts() {
-		if txt == i18n.T("gotta.outline.agents") {
-			t.Fatalf("bottom Agents section should stay removed: %v", tt.Texts())
-		}
+	if !tt.HasText(i18n.T("gotta.outline.agents")) {
+		t.Fatalf("a folded list lost its head, so it cannot be unfolded: %v", tt.Texts())
+	}
+	if countText(tt.Texts(), "approve?") > 1 {
+		t.Fatalf("a folded list still shows its agents: %v", tt.Texts())
 	}
 	if !tt.HasText(i18n.T("gotta.sidebar.projects")) {
-		t.Fatalf("sidebar lost Projects section: %v", tt.Texts())
+		t.Fatalf("folding the list took the tree with it: %v", tt.Texts())
 	}
 }
 

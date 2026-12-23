@@ -233,11 +233,7 @@ func TestNewSessionPaneStructuredVsCLIToggle(t *testing.T) {
 		},
 	}
 
-	w.OpenNewSession("local", `C:\repo`)
-	ns, ok := w.ActiveTab().Focused.Leaf.(*NewSessionPane)
-	if !ok {
-		t.Fatalf("expected *NewSessionPane")
-	}
+	ns := openNewSessionTabForTest(w, "local", `C:\repo`)
 	ns.AgentID = "agy"
 	ns.agentPickedManually = true
 
@@ -452,11 +448,7 @@ func TestNewSessionPaneTypeAndEnterLaunch(t *testing.T) {
 	}
 
 	// Case 1: "replace" placement with typed prompt + Enter replaces NewSessionPane.
-	w.OpenNewSession("local", t.TempDir())
-	ns, ok := w.ActiveTab().Focused.Leaf.(*NewSessionPane)
-	if !ok {
-		t.Fatalf("expected *NewSessionPane")
-	}
+	ns := openNewSessionTabForTest(w, "local", t.TempDir())
 	ns.AgentID = ""
 	ns.agentPickedManually = true
 
@@ -471,11 +463,7 @@ func TestNewSessionPaneTypeAndEnterLaunch(t *testing.T) {
 	}
 
 	// Case 2: "split-right" placement launches a split pane AND clears ns.Prompt.
-	w.OpenNewSession("local", t.TempDir())
-	ns2, ok := w.ActiveTab().Focused.Leaf.(*NewSessionPane)
-	if !ok {
-		t.Fatalf("expected 2nd *NewSessionPane")
-	}
+	ns2 := openNewSessionTabForTest(w, "local", t.TempDir())
 	ns2.AgentID = ""
 	ns2.agentPickedManually = true
 	ns2.Placement = "split-right"
@@ -528,8 +516,7 @@ rl.on('line', (line) => {
 				{Preset: piPre, Installed: true, Path: cmdPath, Version: "1.0.0"},
 			},
 		}
-		w.OpenNewSession("local", t.TempDir())
-		ns3 := w.ActiveTab().Focused.Leaf.(*NewSessionPane)
+		ns3 := openNewSessionTabForTest(w, "local", t.TempDir())
 		ns3.AgentID = "pi"
 		ns3.agentPickedManually = true
 		ns3.UseCLI = false

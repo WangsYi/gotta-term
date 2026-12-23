@@ -228,6 +228,7 @@ type Snapshot struct {
 	StartedAt         time.Time    `json:"started_at"`
 	TurnStartedAt     time.Time    `json:"turn_started_at,omitempty"`
 	Metrics           *TurnMetrics `json:"metrics,omitempty"`
+	PromptSuggestion  string       `json:"prompt_suggestion,omitempty"`
 }
 
 // EffectiveCapabilities returns the normalized feature capabilities for this
@@ -389,6 +390,7 @@ type Event struct {
 	UsageCacheInInput bool // true when Usage.InputTokens already includes CacheReadTokens (OpenAI/Codex convention)
 	APIDurationMs    int64 // optional provider-reported API duration (e.g. Claude duration_api_ms)
 	TurnDurationMs   int64 // optional provider-reported wall duration (e.g. Claude duration_ms)
+	PromptSuggestion string
 	Commands         []SlashCommand
 	Mentions         []SlashCommand
 	Activity         *ActivityCard

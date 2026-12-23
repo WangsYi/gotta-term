@@ -687,6 +687,9 @@ func (s *SettingsPane) resetCurrentPage() {
 			v.CursorBlink = def.CursorBlink
 			v.WindowOpacity = def.WindowOpacity
 			v.WindowBlur = def.WindowBlur
+			v.ChatWidth = def.ChatWidth
+			v.ChatFontSize = def.ChatFontSize
+			v.PromptSuggestions = def.PromptSuggestions
 			v.Language = def.Language
 		case "Terminal":
 			v.RestoreSession = def.RestoreSession
@@ -822,7 +825,7 @@ func (s *SettingsPane) appearanceWidgets(v settings.Values) []widget {
 			render: s.textSection,
 		},
 		{
-			terms:  "appearance panes dim inactive divider color width thickness chat width font size text narrow normal wide full cursor blink window opacity transparency blur acrylic 分隔线 聊天宽度 对话字号 聊天字号 文字大小 正文字号 宽度 铺满 光标 不透明度 亚克力",
+			terms:  "appearance panes dim inactive divider color width thickness chat width font size text narrow normal wide full prompt suggest ghost tab cursor blink window opacity transparency blur acrylic 分隔线 聊天宽度 对话字号 聊天字号 文字大小 正文字号 宽度 铺满 预测 提示 自动补全 光标 不透明度 亚克力",
 			header: i18n.T("gotta.settings.cat_panes"),
 			render: s.panesAndWindowSection,
 		},
@@ -1277,6 +1280,29 @@ func (s *SettingsPane) panesAndWindowSection(c *ui.Context) {
 			if idx >= 0 && idx < len(ids) {
 				picked := ids[idx]
 				settings.Current().Set(func(vv *settings.Values) { vv.ChatWidth = picked })
+			}
+		})
+	})
+	rowDivider(c, t)
+	settingRow(c, t, i18n.T("gotta.settings.prompt_suggest"), i18n.T("gotta.settings.prompt_suggest_desc"), func() {
+		ids := []string{"auto", "llm", "off"}
+		labels := []string{
+			i18n.T("gotta.settings.prompt_suggest_auto"),
+			i18n.T("gotta.settings.prompt_suggest_llm"),
+			i18n.T("gotta.settings.prompt_suggest_off"),
+		}
+		curIdx := 0
+		curMode := strings.ToLower(strings.TrimSpace(v.PromptSuggestions))
+		for i, id := range ids {
+			if id == curMode {
+				curIdx = i
+				break
+			}
+		}
+		styledSegment(c, t, labels, curIdx, func(idx int) {
+			if idx >= 0 && idx < len(ids) {
+				picked := ids[idx]
+				settings.Current().Set(func(vv *settings.Values) { vv.PromptSuggestions = picked })
 			}
 		})
 	})

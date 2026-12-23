@@ -13,6 +13,12 @@ import (
 	"gotta/internal/i18n"
 )
 
+func openNewSessionTabForTest(w *Workspace, targetID, cwd string) *NewSessionPane {
+	ns := NewNewSessionPane(w, targetID, cwd)
+	w.pushTabIn(ns, i18n.T("gotta.newsession.title"), w.curSpaceKey())
+	return ns
+}
+
 func TestNewSessionStructuredDropdownSelection(t *testing.T) {
 	testStore(t)
 	w := newWS(t)
@@ -69,12 +75,7 @@ func TestNewSessionStructuredDropdownSelection(t *testing.T) {
 
 	// Open a live terminal tab first so the Placement dropdown appears.
 	w.AddTab("")
-	w.OpenNewSession("local", dirA)
-
-	ns, ok := w.ActiveTab().Focused.Leaf.(*NewSessionPane)
-	if !ok {
-		t.Fatalf("expected *NewSessionPane, got %T", w.ActiveTab().Focused.Leaf)
-	}
+	ns := openNewSessionTabForTest(w, "local", dirA)
 
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 860)
 	tt.Frame()
@@ -270,11 +271,7 @@ func TestNewSessionRemoteTargetCwdAndFolderBrowser(t *testing.T) {
 	// Ensure switching to SSH never leaks a Windows drive path even if one sits in recentDirs.
 	dm.recentDirs["ssh:dgx-head"] = []string{localDir}
 
-	w.OpenNewSession("local", localDir)
-	ns, ok := w.ActiveTab().Focused.Leaf.(*NewSessionPane)
-	if !ok {
-		t.Fatalf("expected *NewSessionPane, got %T", w.ActiveTab().Focused.Leaf)
-	}
+	ns := openNewSessionTabForTest(w, "local", localDir)
 
 	// Verify suggestedCwdForTarget strips Windows/WSL paths for SSH targets.
 	quick, def := w.suggestedCwdForTarget("ssh:dgx-head")
@@ -336,16 +333,38 @@ func TestNewSessionRemoteTargetCwdAndFolderBrowser(t *testing.T) {
 		t.Fatalf("expected browseDir=/home/wangs/work with 'gotta', got dir=%q texts=%v", ns.browseDir, tt.Texts())
 	}
 
-	// Confirm "Use this folder".
-	if err := tt.Click(i18n.T("gotta.newsession.browse_select")); err != nil {
-		t.Fatalf("click browse_select: %v", err)
+	// No redundant "Use this folder" button competes with the primary Launch button.
+	if tt.HasText(i18n.T("gotta.newsession.browse_select")) {
+		t.Fatal("expected redundant browse_select button to be removed from folder picker header")
+	}
+	// Right-clicking a folder or empty area provides "Use as working directory" and file-manager actions.
+	if err := tt.RightClick("gotta"); err != nil {
+		t.Fatalf("right-click folder row: %v", err)
 	}
 	tt.Frame()
-	if ns.Cwd != "/home/wangs/work" {
-		t.Fatalf("ns.Cwd = %q, want /home/wangs/work", ns.Cwd)
+	for _, want := range []string{
+		i18n.T("gotta.newsession.browse_open_dir"),
+		i18n.T("gotta.newsession.browse_launch_here"),
+		i18n.T("gotta.newsession.browse_set_cwd"),
+		i18n.T("gotta.newsession.browse_mkdir_sub"),
+		i18n.T("gotta.newsession.browse_rename"),
+		i18n.T("gotta.newsession.browse_delete"),
+		i18n.T("gotta.newsession.browse_copy_path"),
+	} {
+		if !tt.HasText(want) {
+			t.Fatalf("folder context menu missing %q, texts=%v", want, tt.Texts())
+		}
+	}
+	// Clicking Launch directly commits browseDir in one step (no separate select step required).
+	if err := tt.Click(i18n.T("gotta.newsession.browse_set_cwd")); err != nil {
+		t.Fatalf("click browse_set_cwd: %v", err)
+	}
+	tt.Frame()
+	if ns.Cwd != "/home/wangs/work/gotta" {
+		t.Fatalf("ns.Cwd = %q, want /home/wangs/work/gotta", ns.Cwd)
 	}
 	if ns.browsingDir {
-		t.Fatal("expected ns.browsingDir = false after selecting folder")
+		t.Fatal("expected ns.browsingDir = false after setting working directory")
 	}
 }
 
@@ -382,11 +401,7 @@ func TestNewSessionUsesRealCachedModelsPerTarget(t *testing.T) {
 	dm.modelProbed[agentModelCacheKey("local", "pi")] = true
 	dm.modelProbed[agentModelCacheKey("ssh:dgx-head", "pi")] = true
 
-	w.OpenNewSession("local", t.TempDir())
-	ns, ok := w.ActiveTab().Focused.Leaf.(*NewSessionPane)
-	if !ok {
-		t.Fatalf("expected *NewSessionPane, got %T", w.ActiveTab().Focused.Leaf)
-	}
+	ns := openNewSessionTabForTest(w, "local", t.TempDir())
 	ns.AgentID = "pi"
 	ns.agentPickedManually = true
 
@@ -517,15 +532,7 @@ func TestNewSessionUnifiedDirPickerFlow(t *testing.T) {
 		ProbedAt: time.Now(),
 	}
 
-	w.OpenNewSession("ssh:dgx-head", "/home/wangs/workspace/sub")
-	tb := w.ActiveTab()
-	if tb == nil || tb.Focused == nil {
-		t.Fatal("missing NewSession tab")
-	}
-	ns, ok := tb.Focused.Leaf.(*NewSessionPane)
-	if !ok {
-		t.Fatalf("expected *NewSessionPane, got %T", tb.Focused.Leaf)
-	}
+	ns := openNewSessionTabForTest(w, "ssh:dgx-head", "/home/wangs/workspace/sub")
 
 	known := map[string][]string{
 		"/home/wangs":               {"workspace"},

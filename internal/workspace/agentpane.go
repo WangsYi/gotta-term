@@ -89,6 +89,10 @@ type AgentSessionPane struct {
 	atCacheAt            time.Time
 	atCache              []atPathItem
 	atFetching           bool
+	suggestTurnKey       string
+	suggestLLMText       string
+	suggestDismissedKey  string
+	suggestFetching      bool
 	remoteSessions       []agentproto.SavedSession
 	remoteFetching       bool
 	lastRemoteFetch      time.Time
@@ -2432,11 +2436,20 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 			p.renderAttachmentsStrip(c, u)
 
 			overlayOpen := p.showResumePicker || p.showModelPicker || p.lightboxImg != nil
+			sug := p.activePromptSuggestion(snap)
+			p.maybeFetchLLMSuggestion(snap)
+			phText := i18n.T("gotta.proto.followup_hint")
+			phCol := u.TextMuted.Alpha(0.75)
+			if sug != "" {
+				phText = sug
+				phCol = u.TextMuted.Alpha(0.58)
+			}
 			inp := ui.TextArea(c, &p.Prompt).Bind(&p.composerHandle).
 				ReadOnly(overlayOpen).
 				Lines(1, 8).FillWidth().
 				FontSize(fonts.Scale(fonts.SizeItem)).
-				Placeholder(i18n.T("gotta.proto.followup_hint")).
+				Placeholder(phText).
+				PlaceholderColor(phCol).
 				Background(ui.Transparent).Border(0, ui.Transparent).
 				Padding(4, 2).
 				OnChange(func() {
@@ -2571,6 +2584,24 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 								return true
 							}
 							return false
+						}
+					}
+					if strings.TrimSpace(txt) == "" && sug != "" {
+						switch k.Key {
+						case ui.KeyTab:
+							p.Prompt = sug
+							p.wantCaretEnd = true
+							k.SetText(sug)
+							if p.W != nil {
+								p.W.changed()
+							}
+							return true
+						case ui.KeyEscape:
+							p.suggestDismissedKey = p.currentSuggestTurnKey(snap)
+							if p.W != nil {
+								p.W.changed()
+							}
+							return true
 						}
 					}
 					switch k.Key {

@@ -187,6 +187,7 @@ type Workspace struct {
 	// runner seam (nil → real git).
 	git          *gitPanel
 	askText      *textAsk
+	quickLaunch  *quickLaunchState
 	gitClientFor func(t *gitTarget) *gitcmd.Client
 	onDetached   func(*detached) // test seam (nil → real OS window)
 	// sideView picks the sidebar's page (sideExplorer/sideOutline);

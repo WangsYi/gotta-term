@@ -39,41 +39,31 @@ func TestKettuNewSessionInPlaceMorphAndProjectRegistration(t *testing.T) {
 	if len(w.Tabs) != 1 {
 		t.Fatalf("tabs=%d, want 1 after OpenNewSessionReplacingEmpty", len(w.Tabs))
 	}
-	ns, ok := w.Tabs[0].Focused.Leaf.(*NewSessionPane)
-	if !ok {
-		t.Fatalf("focused leaf = %T, want *NewSessionPane", w.Tabs[0].Focused.Leaf)
+	if w.quickLaunch == nil || !w.quickLaunch.open {
+		t.Fatal("expected quickLaunch modal open after OpenNewSessionReplacingEmpty")
 	}
-	ns.applyTargetAndDir("local", projDir)
-	ns.AgentID = "" // plain shell launch replaces leaf cleanly in tests
-	ns.Placement = "replace"
+	if !isScratchProject(w.quickLaunch.targetID, w.quickLaunch.cwd) {
+		t.Fatalf("default quickLaunch project = (%q, %q), want local scratch", w.quickLaunch.targetID, w.quickLaunch.cwd)
+	}
 
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 800)
 	tt.Frame()
 	for _, want := range []string{
-		i18n.T("gotta.newsession.title"),
-		i18n.T("gotta.env.local_name"),
-		shortHeaderPath(projDir),
-		i18n.T("gotta.newsession.start"),
+		i18n.T("gotta.project.scratch"),
+		i18n.T("gotta.quicklaunch.terminal"),
+		"~/gotta-scratch",
 	} {
 		if !tt.HasText(want) {
-			t.Fatalf("NewSessionPane missing %q in %v", want, tt.Texts())
+			t.Fatalf("Quick Launch modal missing %q in %v", want, tt.Texts())
 		}
 	}
 
-	w.LaunchAgent(LaunchAgentRequest{
-		TargetID:    "local",
-		AgentID:     "",
-		Cwd:         projDir,
-		Placement:   "replace",
-		ReplaceTab:  w.Tabs[0],
-		ReplaceNode: w.Tabs[0].Focused,
-	})
+	w.quickLaunch.targetID = "local"
+	w.quickLaunch.cwd = projDir
+	w.quickLaunchCommit(w.quickLaunch, "", false)
 	tt.Frame()
-	if len(w.Tabs) != 1 {
-		t.Fatalf("tabs=%d, want 1 after replace launch", len(w.Tabs))
-	}
-	if _, stillNew := w.Tabs[0].Focused.Leaf.(*NewSessionPane); stillNew {
-		t.Fatal("replace launch did not morph NewSessionPane into live session")
+	if w.quickLaunch != nil && w.quickLaunch.open {
+		t.Fatal("expected quickLaunch modal closed after launching terminal")
 	}
 	_, projects := w.sidebarProjects("")
 	foundProj := false
@@ -301,8 +291,7 @@ func TestNewSessionModelThinkingWorktreeAndNoViewMutation(t *testing.T) {
 		},
 	}
 
-	w.OpenNewSession("local", `C:\repo`)
-	ns := w.ActiveTab().Focused.Leaf.(*NewSessionPane)
+	ns := openNewSessionTabForTest(w, "local", `C:\repo`)
 	ns.TargetID = "ssh:missing"
 	ns.AgentID = "nonexistent-agent"
 	ns.agentPickedManually = false

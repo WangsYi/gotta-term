@@ -31,11 +31,9 @@ func TestSidebarCleanupActiveFilterAndIconStatusBar(t *testing.T) {
 	tt.Frame()
 	tt.Frame()
 
-	// 1. Bottom Agents section and Artifacts nav item are gone.
-	for _, txt := range tt.Texts() {
-		if txt == i18n.T("gotta.outline.agents") {
-			t.Fatalf("sidebar should not contain removed bottom Agents section: %v", tt.Texts())
-		}
+	// 1. Standalone bottom Agents section is restored, while Artifacts remains removed.
+	if !tt.HasText(i18n.T("gotta.outline.agents")) {
+		t.Fatalf("sidebar should show restored bottom Agents section: %v", tt.Texts())
 	}
 	if tt.HasText(i18n.T("gotta.sidebar.artifacts")) || tt.HasText(i18n.T("gotta.inspector.tab_artifacts")) {
 		t.Fatalf("Artifacts UI should be removed: %v", tt.Texts())

@@ -323,11 +323,7 @@ rl.on('close', () => process.exit(0));
 	}
 
 	projDir := t.TempDir()
-	w.OpenNewSession("local", projDir)
-	ns, ok := w.ActiveTab().Focused.Leaf.(*NewSessionPane)
-	if !ok {
-		t.Fatal("expected *NewSessionPane")
-	}
+	ns := openNewSessionTabForTest(w, "local", projDir)
 	ns.AgentID = "pi"
 	ns.agentPickedManually = true
 

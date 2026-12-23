@@ -124,6 +124,22 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 		c.OnWindowShortcut(0, ui.KeyEscape, func() {
 			w.CloseSettings()
 		})
+	} else if w.quickLaunch != nil && w.quickLaunch.open {
+		c.OnWindowShortcut(0, ui.KeyEscape, func() {
+			if ql := w.quickLaunch; ql != nil && ql.browsing {
+				if ql.picker != nil && strings.TrimSpace(ql.picker.dirQuery) != "" {
+					ql.picker.dirQuery = ""
+					ql.picker.dirErr = ""
+					w.changed()
+					return
+				}
+				ql.browsing = false
+				ql.picker = nil
+				w.changed()
+				return
+			}
+			w.CloseNewSessionModal()
+		})
 	} else if ap := w.focusedAgentPane(); ap != nil {
 		ap.paneKeys(c)
 	}
@@ -167,6 +183,9 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 		}
 		if w.settingsOpen && w.settingsPane != nil {
 			w.settingsOverlay(c, th)
+		}
+		if w.quickLaunch != nil && w.quickLaunch.open {
+			w.quickLaunchOverlay(c, th)
 		}
 		w.confirmDialog(c)
 		w.sshDialog(c)

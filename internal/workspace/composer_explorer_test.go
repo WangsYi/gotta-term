@@ -47,7 +47,7 @@ func TestExplorerAutoFollowsAgentAndNewSession(t *testing.T) {
 	}
 
 	// 2. Focus a NewSessionPane bound to dirB -> explorer follows dirB
-	w.OpenNewSession("local", dirB)
+	openNewSessionTabForTest(w, "local", dirB)
 	tt.Frame()
 	if e.root != vfs.Local.Clean(dirB) {
 		t.Fatalf("explorer did not follow NewSessionPane dirB: got %q, want %q", e.root, vfs.Local.Clean(dirB))

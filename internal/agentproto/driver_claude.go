@@ -485,6 +485,11 @@ func (d *claudeDriver) readLoop() {
 				},
 			})
 
+		case "prompt_suggestion":
+			if sug := strings.TrimSpace(strVal(m, "suggestion", "text", "prompt")); sug != "" {
+				d.emit(Event{Kind: "prompt_suggestion", PromptSuggestion: sug})
+			}
+
 		case "result":
 			ctxWin := 0
 			if mu := mapVal(m, "modelUsage"); mu != nil {

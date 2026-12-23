@@ -12,6 +12,7 @@ import (
 
 	"github.com/egoist/mygo"
 
+	"gotta/internal/agentproto"
 	"gotta/internal/editorpane"
 	"gotta/internal/session"
 	"gotta/internal/settings"
@@ -210,6 +211,27 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		ws.OpenOverviewRichDemo()
 	case a == "acp-demo":
 		ws.OpenAgentDemo()
+	case a == "prompt-suggest-demo":
+		ws.OpenAgentDemo()
+		if tb := ws.ActiveTab(); tb != nil && tb.Focused != nil {
+			if ap, ok := tb.Focused.Leaf.(*workspace.AgentSessionPane); ok {
+				ap.Sess = agentproto.NewDemoSession(agentproto.Snapshot{
+					AgentID:          "claude",
+					AgentName:        "Claude Code",
+					Protocol:         "stream-json",
+					TargetID:         "local",
+					Cwd:              `E:\work\warp-go`,
+					SessionID:        "demo-suggest-01",
+					State:            agentproto.StateIdle,
+					PromptSuggestion: "运行测试并检查 git diff",
+					Entries: []agentproto.Entry{
+						{ID: "u-1", Kind: agentproto.EntryUser, Timestamp: time.Now().Add(-30 * time.Second), Text: "将新建会话改为 Orca 风格轻量浮层，并支持默认临时项目 ~/gotta-scratch。"},
+						{ID: "a-1", Kind: agentproto.EntryAssistant, Timestamp: time.Now().Add(-10 * time.Second), Text: "已完成重构：\n\n- 新增居中浮层 `quicklaunch.go`，点击终端或代理直接启动，不再创建多余的“新建会话”标签页。\n- 未选择项目时默认使用 `~/gotta-scratch`（显示为 **临时**），仅在有会话时出现在侧栏。"},
+					},
+				})
+				ap.Prompt = ""
+			}
+		}
 	case a == "side-split-demo":
 		ws.OpenSidePaneDemo("split")
 	case a == "side-btw-demo":

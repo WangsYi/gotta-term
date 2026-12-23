@@ -521,6 +521,7 @@ func (s *Session) prepareDispatchLocked(text string, images []ImageBlock) (Drive
 	now := time.Now()
 	s.snap.TurnStartedAt = now
 	s.snap.Err = ""
+	s.snap.PromptSuggestion = ""
 	s.activeTurn = true
 	s.metrics.start(now)
 	s.snap.Metrics = s.metrics.snapshot(now, false)
@@ -1855,6 +1856,8 @@ func (s *Session) applyEvent(ev Event) {
 		}
 	case "activity":
 		s.snap.Activity = ev.Text
+	case "prompt_suggestion":
+		s.snap.PromptSuggestion = strings.TrimSpace(ev.PromptSuggestion)
 	case "text_delta":
 		s.snap.State = StateWorking
 		if s.runningToolNameLocked() == "" {
