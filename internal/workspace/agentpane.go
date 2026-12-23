@@ -616,6 +616,9 @@ func (p *AgentSessionPane) View(c *ui.Context) ui.Element {
 	}
 
 	// Follow timeline end unless the user explicitly scrolled up after layout.
+	// Check user scroll-up against BOTH current MaxY and prevMaxY BEFORE updating
+	// prevMaxY, so continuous streaming deltas (where maxChanged is almost always
+	// true) never yank the viewport away from a tool/cycle header being clicked.
 	// Never assign math.MaxFloat32 to ScrollState.Y: MyGo v0.10.0's laidOutOrigin
 	// subtracts the unclamped scrollY when attaching popover menus/tooltips, which
 	// sends every right-click context menu to the top edge of the window.
@@ -625,6 +628,12 @@ func (p *AgentSessionPane) View(c *ui.Context) ui.Element {
 	if p.scroll.Y > p.scroll.MaxY {
 		p.scroll.Y = p.scroll.MaxY
 	}
+	userScrolledUp := p.scroll.MaxY > 24 &&
+		p.scroll.Y < p.scroll.MaxY-28 &&
+		(p.prevMaxY <= 0 || p.scroll.Y < p.prevMaxY-28)
+	if !p.scroll.Scrolling() && userScrolledUp {
+		p.stickyBottom = false
+	}
 	if entriesChanged || maxChanged {
 		p.lastEntryLen = len(snap.Entries)
 		p.prevMaxY = p.scroll.MaxY
@@ -632,8 +641,6 @@ func (p *AgentSessionPane) View(c *ui.Context) ui.Element {
 			p.scroll.Y = p.scroll.MaxY
 			snapNow = true
 		}
-	} else if p.scroll.MaxY > 24 && p.scroll.Y <= p.scroll.MaxY && p.scroll.Y < p.scroll.MaxY-28 && !p.scroll.Scrolling() {
-		p.stickyBottom = false
 	} else if p.scroll.MaxY > 0 && p.scroll.Y >= p.scroll.MaxY-12 && !p.scroll.Scrolling() {
 		p.stickyBottom = true
 		p.scroll.Y = p.scroll.MaxY
@@ -1133,30 +1140,40 @@ func (p *AgentSessionPane) renderTimelineBlocks(c *ui.Context, u *ui.Theme, snap
 }
 
 func (p *AgentSessionPane) renderWorkCycleGroup(c *ui.Context, u *ui.Theme, cyc workCycle) {
-	open, set := p.cycleOpen[cyc.id]
+	cid := cyc.id
+	active := cyc.active
+	open, set := p.cycleOpen[cid]
 	if !set {
-		open = cyc.active
+		open = active
 	}
 	lbl := i18n.T("gotta.proto.worked_for", cyc.durLabel)
-	if cyc.active {
+	if active {
 		lbl = i18n.T("gotta.proto.working_for", cyc.durLabel)
 	}
-	ui.Column(c).FillWidth().Gap(4).Children(func() {
-		// Level 1: Work cycle summary header
-		hdr := ui.Row(c).FillWidth().Gap(6).Padding(2, 0).AlignItems(ui.Center).
+	ui.Column(c).Key(cid).FillWidth().Gap(4).Children(func() {
+		// Level 1: Work cycle summary header. Keep slot 0 always mounted so
+		// active <-> completed transitions never reshuffle sibling IDs or drop
+		// an in-flight click press during streaming output.
+		hdr := ui.Row(c).Key(cid + ":hdr").FillWidth().Gap(6).Padding(2, 0).AlignItems(ui.Center).
 			Cursor(ui.CursorPointer).Unselectable()
 		hdrCol := u.TextMuted
 		if hdr.Hovered() {
 			hdrCol = u.Text
 		}
 		hdr.OnClick(func() {
-			p.cycleOpen[cyc.id] = !open
+			cur, ok := p.cycleOpen[cid]
+			if !ok {
+				cur = active
+			}
+			p.cycleOpen[cid] = !cur
 			if p.W != nil {
 				p.W.changed()
 			}
 		}).Children(func() {
-			if cyc.active {
+			if active {
 				ui.Spinner(c).Size(12, 12).TextColor(theme.StatusWorking(u))
+			} else {
+				ui.Box(c).Size(0, 0)
 			}
 			ui.Text(c, lbl).FontSize(fonts.Scale(fonts.SizeCaption)).
 				FontWeight(500).TextColor(hdrCol).SingleLine()
@@ -1177,7 +1194,8 @@ func (p *AgentSessionPane) renderWorkCycleGroup(c *ui.Context, u *ui.Theme, cyc 
 		ui.Column(c).FillWidth().PaddingStart(8).Gap(4).Children(func() {
 			for _, sg := range cyc.subGroups {
 				sg := sg
-				subOpen, subSet := p.subGroupOpen[sg.id]
+				sgID := sg.id
+				subOpen, subSet := p.subGroupOpen[sgID]
 				if !subSet {
 					subOpen = true
 				}
@@ -1198,34 +1216,40 @@ func (p *AgentSessionPane) renderWorkCycleGroup(c *ui.Context, u *ui.Theme, cyc 
 						leadTitle += " · " + prev
 					}
 				}
-				sRow := ui.Row(c).FillWidth().Gap(6).Padding(4, 6).Radius(6).
-					AlignItems(ui.Center).Cursor(ui.CursorPointer).Unselectable()
-				if sRow.Hovered() {
-					sRow = sRow.Background(theme.PillHover(u))
-				} else {
-					sRow = sRow.Background(u.Text.Alpha(0.024))
-				}
-				sRow.OnClick(func() {
-					p.subGroupOpen[sg.id] = !subOpen
-					if p.W != nil {
-						p.W.changed()
+				ui.Column(c).Key(sgID).FillWidth().Gap(4).Children(func() {
+					sRow := ui.Row(c).Key(sgID + ":hdr").FillWidth().Gap(6).Padding(4, 6).Radius(6).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer).Unselectable()
+					if sRow.Hovered() {
+						sRow = sRow.Background(theme.PillHover(u))
+					} else {
+						sRow = sRow.Background(u.Text.Alpha(0.024))
 					}
-				}).Children(func() {
-					ui.Icon(c, toolStepIcon(sg.lead)).Size(12, 12).TextColor(u.TextMuted).Shrink(0)
-					ui.Text(c, leadTitle).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
-						TextColor(u.TextMuted).Grow(1).MinWidth(40).SingleLine().Ellipsis("…")
-					ui.Text(c, i18n.T("gotta.proto.steps_count", len(sg.entries))).
-						FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted.Alpha(0.65)).
-						SingleLine().Shrink(0)
-					chev := icons.Chevron
+					sRow.OnClick(func() {
+						cur, ok := p.subGroupOpen[sgID]
+						if !ok {
+							cur = true
+						}
+						p.subGroupOpen[sgID] = !cur
+						if p.W != nil {
+							p.W.changed()
+						}
+					}).Children(func() {
+						ui.Icon(c, toolStepIcon(sg.lead)).Size(12, 12).TextColor(u.TextMuted).Shrink(0)
+						ui.Text(c, leadTitle).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+							TextColor(u.TextMuted).Grow(1).MinWidth(40).SingleLine().Ellipsis("…")
+						ui.Text(c, i18n.T("gotta.proto.steps_count", len(sg.entries))).
+							FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted.Alpha(0.65)).
+							SingleLine().Shrink(0)
+						chev := icons.Chevron
+						if subOpen {
+							chev = icons.ChevDown
+						}
+						ui.Icon(c, chev).Size(10, 10).TextColor(u.TextMuted.Alpha(0.75)).Shrink(0)
+					})
 					if subOpen {
-						chev = icons.ChevDown
+						p.renderCycleStepsWithRail(c, u, sg.entries)
 					}
-					ui.Icon(c, chev).Size(10, 10).TextColor(u.TextMuted.Alpha(0.75)).Shrink(0)
 				})
-				if subOpen {
-					p.renderCycleStepsWithRail(c, u, sg.entries)
-				}
 			}
 		})
 	})
@@ -1245,16 +1269,17 @@ func (p *AgentSessionPane) renderCycleStepsWithRail(c *ui.Context, u *ui.Theme, 
 func (p *AgentSessionPane) renderNestedStep(c *ui.Context, u *ui.Theme, ent agentproto.Entry) {
 	switch ent.Kind {
 	case agentproto.EntryThought:
-		open := p.expanded[ent.ID]
+		entID := ent.ID
+		open := p.expanded[entID]
 		preview := singleLinePreview(ent.Text, 84)
-		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			hdr := ui.Row(c).FillWidth().Gap(6).Padding(2, 4).Radius(5).
+		ui.Column(c).Key(entID).FillWidth().Gap(4).Children(func() {
+			hdr := ui.Row(c).Key(entID + ":hdr").FillWidth().Gap(6).Padding(2, 4).Radius(5).
 				AlignItems(ui.Center).Cursor(ui.CursorPointer).Unselectable()
 			if hdr.Hovered() {
 				hdr = hdr.Background(theme.PillHover(u))
 			}
 			hdr.OnClick(func() {
-				p.expanded[ent.ID] = !p.expanded[ent.ID]
+				p.expanded[entID] = !p.expanded[entID]
 				if p.W != nil {
 					p.W.changed()
 				}
@@ -1285,18 +1310,19 @@ func (p *AgentSessionPane) renderNestedStep(c *ui.Context, u *ui.Theme, ent agen
 		})
 
 	case agentproto.EntryToolCall:
-		open := p.expanded[ent.ID]
+		entID := ent.ID
+		open := p.expanded[entID]
 		fileAbs, fileLine, fileCol, hasFile := p.resolveChatFileRef(ent.ToolDetail)
 		hasDetail := strings.TrimSpace(ent.ToolDetail) != ""
-		ui.Column(c).FillWidth().Gap(4).Children(func() {
-			hdr := ui.Row(c).FillWidth().Gap(6).Padding(3, 6).Radius(5).
+		ui.Column(c).Key(entID).FillWidth().Gap(4).Children(func() {
+			hdr := ui.Row(c).Key(entID + ":hdr").FillWidth().Gap(6).Padding(3, 6).Radius(5).
 				AlignItems(ui.Center).Unselectable()
 			if hasDetail {
 				if hdr.Hovered() {
 					hdr = hdr.Background(theme.PillHover(u))
 				}
 				hdr = hdr.Cursor(ui.CursorPointer).OnClick(func() {
-					p.expanded[ent.ID] = !p.expanded[ent.ID]
+					p.expanded[entID] = !p.expanded[entID]
 					if p.W != nil {
 						p.W.changed()
 					}

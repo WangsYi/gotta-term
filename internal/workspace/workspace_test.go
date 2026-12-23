@@ -53,6 +53,8 @@ func fakeFactory() (NewPaneFunc, *int) {
 func newWS(t *testing.T) *Workspace {
 	factory, _ := fakeFactory()
 	w := &Workspace{NewPane: factory, Active: -1}
+	w.daemonMgrFor().disableProbes = true
+	t.Cleanup(w.CloseSources)
 	if err := w.AddTab("d:\\one"); err != nil {
 		t.Fatal(err)
 	}

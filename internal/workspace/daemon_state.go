@@ -69,6 +69,31 @@ type daemonMgr struct {
 	modelProbing   map[string]bool
 	modelProbed    map[string]bool
 	recentDirs     map[string][]string
+	probeCtx       context.Context
+	probeCancel    context.CancelFunc
+	disableProbes  bool
+}
+
+func (d *daemonMgr) probeContext() context.Context {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.probeCtx == nil {
+		d.probeCtx, d.probeCancel = context.WithCancel(context.Background())
+	}
+	return d.probeCtx
+}
+
+func (d *daemonMgr) closeProbes() {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	cancel := d.probeCancel
+	d.probeCancel = nil
+	d.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
 }
 
 func (w *Workspace) daemonMgrFor() *daemonMgr {
@@ -730,14 +755,18 @@ func (w *Workspace) ProbeEnvironment(targetID string) {
 		targetID = "local"
 	}
 	dm := w.daemonMgrFor()
-	if dm.envProbing[targetID] {
+	if dm.disableProbes || dm.envProbing[targetID] {
+		return
+	}
+	pctx := dm.probeContext()
+	if pctx.Err() != nil {
 		return
 	}
 	dm.envProbing[targetID] = true
 	w.changed()
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		ctx, cancel := context.WithTimeout(pctx, 12*time.Second)
 		defer cancel()
 		var res agentcli.EnvProbeResult
 		switch {
@@ -1221,6 +1250,13 @@ func (w *Workspace) ProbeAgentModels(targetID, agentID, binPath string, force bo
 		return
 	}
 	dm := w.daemonMgrFor()
+	if dm.disableProbes {
+		return
+	}
+	pctx := dm.probeContext()
+	if pctx.Err() != nil {
+		return
+	}
 	key := agentModelCacheKey(targetID, agentID)
 	if dm.modelProbing[key] {
 		return
@@ -1232,7 +1268,7 @@ func (w *Workspace) ProbeAgentModels(targetID, agentID, binPath string, force bo
 	w.changed()
 
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		ctx, cancel := context.WithTimeout(pctx, 15*time.Second)
 		defer cancel()
 
 		var models []agentcli.ProbedModel
@@ -1309,8 +1345,16 @@ func (w *Workspace) InstallEnvSkills(targetID string, agents []string) {
 		w.RunSkillSetup(agents)
 		return
 	}
+	dm := w.daemonMgrFor()
+	if dm.disableProbes {
+		return
+	}
+	pctx := dm.probeContext()
+	if pctx.Err() != nil {
+		return
+	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		ctx, cancel := context.WithTimeout(pctx, 12*time.Second)
 		defer cancel()
 		var err error
 		switch {
