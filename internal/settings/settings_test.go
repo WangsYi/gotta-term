@@ -24,6 +24,7 @@ func TestRoundtrip(t *testing.T) {
 		v.GitFollowPinned = true
 		v.PaneDividerColor = "#ff8800"
 		v.PaneDividerWidth = 3
+		v.ChatFontSize = 17
 		v.PaletteRecents = []string{"tab:new"}
 	})
 	// rewrite from disk
@@ -46,6 +47,9 @@ func TestRoundtrip(t *testing.T) {
 	}
 	if v.PaneDividerColor != "#ff8800" || v.PaneDividerWidth != 3 {
 		t.Fatalf("divider lost: %q/%v", v.PaneDividerColor, v.PaneDividerWidth)
+	}
+	if v.ChatFontSize != 17 {
+		t.Fatalf("ChatFontSize lost: %v, want 17", v.ChatFontSize)
 	}
 }
 

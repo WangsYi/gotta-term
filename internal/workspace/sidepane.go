@@ -327,13 +327,13 @@ func (p *SideThreadPane) View(c *ui.Context) ui.Element {
 					}
 				}
 				if p.Parent != nil && p.W != nil {
-					pb := ui.Row(c).Height(22).Padding(0, 6).Radius(st.ControlRadius).
-						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.activity.back_parent"))
+					pb := ui.Row(c).Size(22, 22).Radius(st.ControlRadius).
+						Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.activity.back_parent"))
 					if pb.Hovered() {
 						pb = pb.Background(theme.PillHover(u))
 					}
 					pb.OnClick(func() { p.W.focusPaneLeaf(p.Parent) }).Children(func() {
-						ui.Text(c, i18n.T("gotta.activity.back_parent")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
+						ui.Icon(c, icons.ChevStart).Size(12, 12).TextColor(u.TextMuted)
 					})
 				}
 				return
@@ -378,23 +378,23 @@ func (p *SideThreadPane) View(c *ui.Context) ui.Element {
 				})
 			}
 			if p.W != nil && p.Parent != nil {
-				bb := ui.Row(c).Height(24).Padding(0, 7).Gap(4).Radius(st.ControlRadius).
-					AlignItems(ui.Center).Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.activity.open_board"))
+				bb := ui.Row(c).Size(24, 24).Radius(st.ControlRadius).
+					Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.activity.open_board"))
 				if bb.Hovered() {
 					bb = bb.Background(theme.PillHover(u))
 				}
 				bb.OnClick(func() { p.W.OpenSubagentsBoardPane(p.Parent, false) }).Children(func() {
-					ui.Icon(c, icons.ListTree).Size(11, 11).TextColor(u.TextMuted)
+					ui.Icon(c, icons.ListTree).Size(12, 12).TextColor(u.TextMuted)
 				})
 			}
 			if p.Parent != nil && p.W != nil {
-				pb := ui.Row(c).Height(24).Padding(0, 7).Gap(4).Radius(st.ControlRadius).
-					AlignItems(ui.Center).Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.activity.back_parent"))
+				pb := ui.Row(c).Size(24, 24).Radius(st.ControlRadius).
+					Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.activity.back_parent"))
 				if pb.Hovered() {
 					pb = pb.Background(theme.PillHover(u))
 				}
 				pb.OnClick(func() { p.W.focusPaneLeaf(p.Parent) }).Children(func() {
-					ui.Text(c, i18n.T("gotta.activity.back_parent")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
+					ui.Icon(c, icons.ChevStart).Size(12, 12).TextColor(u.TextMuted)
 				})
 			}
 		})
@@ -408,7 +408,7 @@ func (p *SideThreadPane) View(c *ui.Context) ui.Element {
 					if !isBTW {
 						hint = i18n.T("gotta.activity.board_empty")
 					}
-					ui.Text(c, hint).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted).Wrap()
+					ui.Text(c, hint).FontSize(fonts.ChatScale(fonts.SizeCaption)).TextColor(u.TextMuted).Wrap()
 				}
 				for _, m := range ts.Messages {
 					renderSideMessage(c, u, st, m, badgeFg)
@@ -425,7 +425,7 @@ func (p *SideThreadPane) View(c *ui.Context) ui.Element {
 				if ts.Err != "" {
 					ui.Row(c).FillWidth().Padding(8, 10).Radius(st.ControlRadius).
 						Background(theme.RiskDestructiveBg(u)).Border(1, theme.StatusError(u).Alpha(0.35)).Children(func() {
-						ui.Text(c, ts.Err).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(theme.StatusError(u)).Wrap()
+						ui.Text(c, ts.Err).FontSize(fonts.ChatScale(fonts.SizeCaption)).TextColor(theme.StatusError(u)).Wrap()
 					})
 				}
 			})
@@ -497,7 +497,7 @@ func renderSideMessage(c *ui.Context, u *ui.Theme, st theme.Style, m agentproto.
 			card = card.Border(st.ControlBorderW, u.Accent.Alpha(0.24))
 		}
 		card.Children(func() {
-			ui.Text(c, m.Text).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.Text).Wrap()
+			ui.Text(c, m.Text).FontSize(fonts.ChatScale(fonts.SizeCaption)).TextColor(u.Text).Wrap()
 		})
 	case "tool":
 		dotCol := u.TextMuted.Alpha(0.55)
@@ -515,10 +515,10 @@ func renderSideMessage(c *ui.Context, u *ui.Theme, st theme.Style, m agentproto.
 			} else {
 				ui.Box(c).Size(6, 6).Margin(4, 0, 0, 0).Radius(3).Background(dotCol).Shrink(0)
 			}
-			ui.Text(c, m.Text).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).Grow(1).MinWidth(0).Wrap()
+			ui.Text(c, m.Text).Font(fonts.Family).FontSize(fonts.ChatScale(fonts.SizeBadge)).TextColor(u.TextMuted).Grow(1).MinWidth(0).Wrap()
 		})
 	case "system":
-		ui.Text(c, m.Text).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).Wrap()
+		ui.Text(c, m.Text).FontSize(fonts.ChatScale(fonts.SizeBadge)).TextColor(u.TextMuted).Wrap()
 	default:
 		ui.Column(c).FillWidth().Gap(4).Children(func() {
 			renderMarkdown(c, u, m.Text, nil, mdCallbacks{})

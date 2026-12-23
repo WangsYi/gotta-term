@@ -161,6 +161,7 @@ func (d *detached) view(c *ui.Context) {
 	// A detached window is still this app's window: it follows the same
 	// text scale and the same content zoom as the one it came from.
 	fonts.SetTextScale(effectiveTextScale(c, v.UITextScale))
+	fonts.SetChatFontSize(v.ChatFontSize)
 	c.SetZoom(v.UIZoom)
 	th := w.CurrentTheme()
 	c.SetTheme(th.UI())

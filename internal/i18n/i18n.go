@@ -856,6 +856,9 @@ var messages = map[string][2]string{
 	"gotta.settings.chat_width_wide":       {"Wide", "宽"},
 	"gotta.settings.chat_width_wider":      {"XL", "超宽"},
 	"gotta.settings.chat_width_full":       {"Full", "铺满"},
+	"gotta.settings.chat_font_size":        {"Chat font size", "对话字号"},
+	"gotta.settings.chat_font_size_desc":   {"Independent font size for conversation messages, markdown, and side panes", "独立调整对话正文、Markdown 与侧窗格的文字大小"},
+	"gotta.settings.chat_font_reset":       {"Reset (13px)", "恢复默认 (13px)"},
 	"gotta.nav.voice":                      {"Voice", "语音"},
 	"gotta.voice.title":                    {"Voice Input", "语音输入"},
 	"gotta.voice.enable":                   {"Enable voice input", "启用语音输入"},
@@ -968,7 +971,7 @@ var messages = map[string][2]string{
 	"gotta.agent.retry_turn":      {"Retry turn", "重试本轮"},
 	"gotta.agent.save_artifact":   {"Save as artifact", "保存为产物"},
 	"gotta.agent.saved_artifact":  {"Saved to Artifacts", "已保存到产物"},
-	"gotta.agent.steer_hint":      {"Shift+Enter steers immediately while working", "运行中按 Shift+Enter 立即引导"},
+	"gotta.agent.steer_hint":      {"Ctrl+Enter steers immediately while working", "运行中按 Ctrl+Enter 立即引导"},
 
 	// Statusbar / Sidebar / Palette
 	"gotta.status.agents_blocked":     {"{0} waiting", "{0} 等待确认"},

@@ -82,6 +82,13 @@ type AgentSessionPane struct {
 	mentionIdx           int
 	lastMentionFilter    string
 	mentionScroll        ui.ScrollState
+	atIdx                int
+	lastAtFilter         string
+	atScroll             ui.ScrollState
+	atCacheKey           string
+	atCacheAt            time.Time
+	atCache              []atPathItem
+	atFetching           bool
 	remoteSessions       []agentproto.SavedSession
 	remoteFetching       bool
 	lastRemoteFetch      time.Time
@@ -758,25 +765,15 @@ func (p *AgentSessionPane) renderPaneActionBar(c *ui.Context, u *ui.Theme, snap 
 		})
 		ui.Spacer(c)
 
-		barW := p.composerHandle.Bounds(c).W
-		compactBar := barW > 0 && barW < 540
-		actionPill := func(ic *ui.SVG, lbl, tip string, fn func()) {
-			showLbl := lbl != "" && !compactBar
-			padX := float32(7)
-			if !showLbl {
-				padX = 6
-			}
-			btn := ui.Row(c).Height(22).Padding(0, padX).Gap(4).Radius(5).
-				AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip)
+		st := theme.CurrentStyle()
+		actionPill := func(ic *ui.SVG, tip string, fn func()) {
+			btn := ui.Row(c).Size(24, 24).Radius(st.ControlRadius).
+				Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip)
 			if btn.Hovered() {
 				btn = btn.Background(theme.PillHover(u))
 			}
 			btn.OnClick(fn).Children(func() {
 				ui.Icon(c, ic).Size(12, 12).TextColor(u.TextMuted).Shrink(0)
-				if showLbl {
-					ui.Text(c, lbl).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(500).
-						TextColor(u.TextMuted).SingleLine()
-				}
 			})
 		}
 
@@ -787,7 +784,7 @@ func (p *AgentSessionPane) renderPaneActionBar(c *ui.Context, u *ui.Theme, snap 
 		if subCnt > 0 {
 			cntStr := fmt.Sprintf("%d", subCnt)
 			tip := fmt.Sprintf("%s (%d)", i18n.T("gotta.activity.open_board"), subCnt)
-			btn := ui.Row(c).Height(22).Padding(0, 7).Gap(4).Radius(5).
+			btn := ui.Row(c).Height(24).Padding(0, 6).Gap(4).Radius(st.ControlRadius).
 				AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip)
 			if btn.Hovered() {
 				btn = btn.Background(theme.PillHover(u))
@@ -808,7 +805,7 @@ func (p *AgentSessionPane) renderPaneActionBar(c *ui.Context, u *ui.Theme, snap 
 				btwCnt = p.Sess.BTWCount()
 			}
 			if btwCnt == 0 {
-				actionPill(icons.Sparkles, i18n.T("gotta.activity.btw"), i18n.T("gotta.activity.btw_new"), func() {
+				actionPill(icons.Sparkles, i18n.T("gotta.activity.btw_new"), func() {
 					if p.W != nil {
 						p.W.OpenBTWChat(p, "")
 					}
@@ -816,7 +813,7 @@ func (p *AgentSessionPane) renderPaneActionBar(c *ui.Context, u *ui.Theme, snap 
 			} else {
 				cntStr := fmt.Sprintf("%d", btwCnt)
 				tip := fmt.Sprintf("%s (%d)", i18n.T("gotta.activity.btw_threads"), btwCnt)
-				btwBtn := ui.Row(c).Height(22).Padding(0, 7).Gap(4).Radius(5).
+				btwBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(4).Radius(st.ControlRadius).
 					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip)
 				if btwBtn.Hovered() {
 					btwBtn = btwBtn.Background(theme.PillHover(u))
@@ -853,18 +850,18 @@ func (p *AgentSessionPane) renderPaneActionBar(c *ui.Context, u *ui.Theme, snap 
 				})
 			}
 		}
-		actionPill(icons.GitBranch, i18n.T("gotta.agent.fork"), i18n.T("gotta.agent.fork"), func() {
+		actionPill(icons.GitBranch, i18n.T("gotta.agent.fork"), func() {
 			if p.W != nil {
 				p.W.ForkAgentSession(p, "")
 			}
 		})
-		actionPill(icons.ChevEnd, i18n.T("gotta.agent.handoff"), i18n.T("gotta.agent.handoff"), func() {
+		actionPill(icons.ChevEnd, i18n.T("gotta.agent.handoff"), func() {
 			p.openModelPicker(snap)
 			if p.W != nil {
 				p.W.changed()
 			}
 		})
-		actionPill(icons.Terminal, i18n.T("gotta.agent.raw_terminal"), i18n.T("gotta.agent.raw_terminal"), func() {
+		actionPill(icons.Terminal, i18n.T("gotta.agent.raw_terminal"), func() {
 			p.openCLIFallback()
 		})
 	})
@@ -1398,7 +1395,7 @@ func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentprot
 				m.EditItems()
 			}).Children(func() {
 				if strings.TrimSpace(ent.Text) != "" {
-					ui.Text(c, ent.Text).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(500).
+					ui.Text(c, ent.Text).FontSize(fonts.ChatScale(fonts.SizeItem)).FontWeight(500).
 						TextColor(u.Text).Wrap()
 				}
 				for _, ib := range ent.Images {
@@ -1446,10 +1443,10 @@ func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentprot
 					chev = icons.ChevDown
 				}
 				ui.Icon(c, chev).Size(11, 11).TextColor(u.TextMuted.Alpha(0.7))
-				ui.Text(c, i18n.T("gotta.proto.thinking")).FontSize(fonts.Scale(fonts.SizeBadge)).
+				ui.Text(c, i18n.T("gotta.proto.thinking")).FontSize(fonts.ChatScale(fonts.SizeBadge)).
 					FontWeight(600).TextColor(u.TextMuted).SingleLine()
 				if !open && preview != "" {
-					ui.Text(c, preview).FontSize(fonts.Scale(fonts.SizeBadge)).
+					ui.Text(c, preview).FontSize(fonts.ChatScale(fonts.SizeBadge)).
 						TextColor(u.TextMuted.Alpha(0.72)).Grow(1).MinWidth(40).SingleLine().Ellipsis("…")
 				}
 			})
@@ -1457,7 +1454,7 @@ func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentprot
 				ui.Row(c).FillWidth().Gap(10).PaddingStart(6).
 					Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
 					ui.Box(c).Width(2).FillHeight().Radius(1).Background(u.Text.Alpha(0.12))
-					ui.Text(c, strings.TrimSpace(ent.Text)).FontSize(fonts.Scale(fonts.SizeCaption)).
+					ui.Text(c, strings.TrimSpace(ent.Text)).FontSize(fonts.ChatScale(fonts.SizeCaption)).
 						TextColor(u.TextMuted).Grow(1).Wrap()
 				})
 			}
@@ -1491,7 +1488,7 @@ func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentprot
 				if name == "" {
 					name = i18n.T("gotta.proto.tool_call")
 				}
-				ui.Text(c, name).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(500).
+				ui.Text(c, name).FontSize(fonts.ChatScale(fonts.SizeCaption)).FontWeight(500).
 					TextColor(u.Text).SingleLine().Shrink(0)
 				if hasFile {
 					chipLbl := shortToolFileLabel(fileAbs, p.CWD(), fileLine)
@@ -1506,7 +1503,7 @@ func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentprot
 						p.openChatFile(fileAbs, fileLine, fileCol)
 					}).Children(func() {
 						ui.Icon(c, icons.File).Size(10, 10).TextColor(u.Accent).Shrink(0)
-						ui.Text(c, chipLbl).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+						ui.Text(c, chipLbl).Font(fonts.Family).FontSize(fonts.ChatScale(fonts.SizeBadge - 1)).
 							TextColor(u.Accent).SingleLine().Ellipsis("…")
 					})
 					ui.Spacer(c)
@@ -1514,7 +1511,7 @@ func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentprot
 					ui.Spacer(c)
 				}
 				if ent.ToolKind != "" {
-					ui.Text(c, ent.ToolKind).FontSize(fonts.Scale(fonts.SizeBadge)).
+					ui.Text(c, ent.ToolKind).FontSize(fonts.ChatScale(fonts.SizeBadge)).
 						TextColor(u.TextMuted.Alpha(0.75)).SingleLine().Shrink(0)
 				}
 				if hasDetail {
@@ -1530,7 +1527,7 @@ func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentprot
 					Background(theme.InputBg(u)).Border(theme.CurrentStyle().ControlBorderW, theme.CardBorder(u)).
 					Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
 					ui.Text(c, trimToolOutput(ent.ToolDetail, 2400)).
-						Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+						Font(fonts.Family).FontSize(fonts.ChatScale(fonts.SizeBadge)).
 						TextColor(u.TextMuted).Wrap()
 				})
 			}
@@ -1541,7 +1538,7 @@ func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentprot
 			Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
 			ui.Box(c).Width(2).FillHeight().Radius(1).Background(u.Accent.Alpha(0.45))
 			ui.Column(c).Grow(1).Gap(6).Children(func() {
-				ui.Text(c, i18n.T("gotta.proto.plan_title")).FontSize(fonts.Scale(fonts.SizeBadge)).
+				ui.Text(c, i18n.T("gotta.proto.plan_title")).FontSize(fonts.ChatScale(fonts.SizeBadge)).
 					FontWeight(600).TextColor(u.TextMuted).SingleLine()
 				for _, st := range ent.PlanSteps {
 					st := st
@@ -1556,7 +1553,7 @@ func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentprot
 							dotCol = theme.StatusError(u)
 						}
 						ui.Box(c).Size(7, 7).Radius(4).Background(dotCol)
-						ui.Text(c, st.Title).FontSize(fonts.Scale(fonts.SizeCaption)).
+						ui.Text(c, st.Title).FontSize(fonts.ChatScale(fonts.SizeCaption)).
 							TextColor(u.Text).Wrap()
 					})
 				}
@@ -1591,7 +1588,7 @@ func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentprot
 			sysCard = sysCard.Border(st.ControlBorderW, bd)
 		}
 		sysCard.Children(func() {
-			ui.Text(c, ent.Text).FontSize(fonts.Scale(fonts.SizeCaption)).
+			ui.Text(c, ent.Text).FontSize(fonts.ChatScale(fonts.SizeCaption)).
 				TextColor(fg).Grow(1).MinWidth(0).Wrap()
 		})
 	}
@@ -1699,7 +1696,7 @@ func (p *AgentSessionPane) renderApprovalCard(c *ui.Context, u *ui.Theme, ent ag
 			ui.Text(c, i18n.T("gotta.proto.approval_title")).FontSize(fonts.Scale(fonts.SizeCaption)).
 				FontWeight(700).TextColor(fg).SingleLine().Shrink(0)
 			if ent.ToolName != "" {
-				ui.Text(c, ent.ToolName).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeCaption)).
+				ui.Text(c, ent.ToolName).Font(fonts.Family).FontSize(fonts.ChatScale(fonts.SizeCaption)).
 					FontWeight(600).TextColor(u.Text).Grow(1).MinWidth(40).Ellipsis("…")
 			} else {
 				ui.Spacer(c)
@@ -1724,7 +1721,7 @@ func (p *AgentSessionPane) renderApprovalCard(c *ui.Context, u *ui.Theme, ent ag
 		// Summary text with literal markdown backticks stripped cleanly
 		if sum := strings.TrimSpace(stripInlineBackticks(ent.Text)); sum != "" {
 			ui.Column(c).FillWidth().Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
-				ui.Text(c, sum).FontSize(fonts.Scale(fonts.SizeCaption)).
+				ui.Text(c, sum).FontSize(fonts.ChatScale(fonts.SizeCaption)).
 					TextColor(u.Text).Wrap()
 			})
 		}
@@ -1733,7 +1730,7 @@ func (p *AgentSessionPane) renderApprovalCard(c *ui.Context, u *ui.Theme, ent ag
 		if tp := strings.TrimSpace(ent.TargetPath); tp != "" {
 			ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
 				ui.Icon(c, icons.File).Size(11, 11).TextColor(u.TextMuted).Shrink(0)
-				ui.Text(c, tp).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+				ui.Text(c, tp).Font(fonts.Family).FontSize(fonts.ChatScale(fonts.SizeBadge - 1)).
 					TextColor(u.TextMuted).SingleLine().Ellipsis("…")
 			})
 		}
@@ -1768,7 +1765,7 @@ func (p *AgentSessionPane) renderApprovalCard(c *ui.Context, u *ui.Theme, ent ag
 								lnFg = u.Accent
 							}
 							ui.Row(c).FillWidth().Padding(1, 10).Background(lnBg).Children(func() {
-								ui.Text(c, ln).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+								ui.Text(c, ln).Font(fonts.Family).FontSize(fonts.ChatScale(fonts.SizeBadge)).
 									TextColor(lnFg).SingleLine()
 							})
 						}
@@ -1815,7 +1812,7 @@ func (p *AgentSessionPane) renderApprovalCard(c *ui.Context, u *ui.Theme, ent ag
 				Border(1, theme.CardBorder(u)).Clip().Children(func() {
 				ui.Column(c).FillWidth().Padding(8, 10).
 					Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
-					ui.Text(c, shown).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+					ui.Text(c, shown).Font(fonts.Family).FontSize(fonts.ChatScale(fonts.SizeBadge)).
 						TextColor(u.Text).Wrap()
 				})
 				if tooLong {
@@ -1849,7 +1846,7 @@ func (p *AgentSessionPane) renderApprovalCard(c *ui.Context, u *ui.Theme, ent ag
 				AlignItems(ui.Center).Children(func() {
 				ui.Icon(c, icons.Close).Size(11, 11).TextColor(errCol).Shrink(0)
 				ui.Text(c, i18n.T("gotta.agent.approval_failed", errMsg)).
-					FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(errCol).Wrap()
+					FontSize(fonts.ChatScale(fonts.SizeBadge)).TextColor(errCol).Wrap()
 			})
 		}
 
@@ -2151,6 +2148,37 @@ func (p *AgentSessionPane) renderStatusStrip(c *ui.Context, u *ui.Theme, snap ag
 			ui.Box(c).Size(0, 0)
 		}
 
+		curChatSz := fonts.ChatFontSize()
+		szLbl := fmt.Sprintf("%.0f", curChatSz)
+		szBtn := ui.Row(c).Height(20).Padding(0, 5).Radius(4).Background(u.Text.Alpha(0.05)).
+			AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+			Tooltip(i18n.T("gotta.settings.chat_font_size") + ": " + szLbl + "px")
+		if szBtn.Hovered() {
+			szBtn = szBtn.Background(theme.PillHover(u))
+		}
+		szBtn.PopoverMenuButton(func(m *ui.Menu) {
+			presets := []float32{11, 12, 13, 14, 15, 16, 18, 20, 22, 24}
+			for _, ps := range presets {
+				ps := ps
+				if m.Item(fmt.Sprintf("%.0fpx", ps)).Checked(curChatSz == ps).Chosen() {
+					settings.Current().Set(func(vv *settings.Values) { vv.ChatFontSize = ps })
+					if p.W != nil {
+						p.W.changed()
+					}
+				}
+			}
+			m.Separator()
+			if m.Item(i18n.T("gotta.settings.chat_font_reset")).Chosen() {
+				settings.Current().Set(func(vv *settings.Values) { vv.ChatFontSize = fonts.DefaultChatSize })
+				if p.W != nil {
+					p.W.changed()
+				}
+			}
+		}).Children(func() {
+			ui.Text(c, szLbl).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+				TextColor(u.TextMuted).SingleLine()
+		})
+
 		widthLbl, widthID := chatWidthLabel()
 		wBtn := ui.Row(c).Height(20).Padding(0, 5).Radius(4).Background(u.Text.Alpha(0.05)).
 			AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
@@ -2244,6 +2272,8 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 			p.renderSlashPopup(c, u, snap, strings.TrimPrefix(trimmed, "/"))
 		} else if _, dq, ok := dollarTokenAtEnd(p.Prompt); ok {
 			p.renderMentionPopup(c, u, snap, dq)
+		} else if _, aq, ok := atTokenAtEnd(p.Prompt); ok {
+			p.renderAtPathPopup(c, u, aq)
 		} else {
 			ui.Box(c).Size(0, 0)
 		}
@@ -2470,6 +2500,45 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 							}
 							return false
 						}
+					} else if startIdx, aq, ok := atTokenAtEnd(txt); ok {
+						aHits := p.atPathHits(aq)
+						if len(aHits) > 0 {
+							switch k.Key {
+							case ui.KeyDown:
+								p.atIdx = (p.atIdx + 1) % len(aHits)
+								keepPopupRowInView(&p.atScroll, p.atIdx)
+								if p.W != nil {
+									p.W.changed()
+								}
+								return true
+							case ui.KeyUp:
+								p.atIdx = (p.atIdx - 1 + len(aHits)) % len(aHits)
+								keepPopupRowInView(&p.atScroll, p.atIdx)
+								if p.W != nil {
+									p.W.changed()
+								}
+								return true
+							case ui.KeyTab, ui.KeyEnter:
+								idx := p.atIdx
+								if idx < 0 || idx >= len(aHits) {
+									idx = 0
+								}
+								p.Prompt = txt
+								p.applyAtPath(startIdx, aHits[idx])
+								k.SetText(p.Prompt)
+								return true
+							case ui.KeyEscape:
+								p.Prompt = strings.TrimRight(txt[:startIdx], " ")
+								p.atIdx = 0
+								p.atScroll.Y = 0
+								k.SetText(p.Prompt)
+								if p.W != nil {
+									p.W.changed()
+								}
+								return true
+							}
+							return false
+						}
 					}
 					switch k.Key {
 					case ui.KeyEnter:
@@ -2621,9 +2690,6 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 				}).Children(func() {
 					ui.Icon(c, icons.Plus).Size(12, 12).TextColor(u.TextMuted)
 				})
-
-				// 1b. [Mic] Voice input toggle (system mic / RC003)
-				p.renderVoiceComposerButton(c, u)
 
 				// 2. [History] Resume saved session (ghost icon)
 				resBtn := ui.Row(c).Size(24, 24).Radius(theme.CurrentStyle().ControlRadius).
@@ -2814,15 +2880,8 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 					ui.Box(c).Size(0, 0)
 				}
 
-				// 7. Steer hint badge when working & supported + Circular primary Send / Stop buttons
-				if snap.State == agentproto.StateWorking &&
-					snap.EffectiveCapabilities().Steer {
-					ui.Text(c, "Ctrl+↵").Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
-						TextColor(u.TextMuted.Alpha(0.75)).SingleLine().Shrink(0).
-						Tooltip(i18n.T("gotta.agent.steer_hint"))
-				} else {
-					ui.Box(c).Size(0, 0)
-				}
+				// 7. Voice input toggle + Circular primary Send / Stop buttons (shortcuts live in tooltips)
+				p.renderVoiceComposerButton(c, u)
 				p.renderCircularActionButtons(c, u, snap)
 			})
 		})
@@ -2984,12 +3043,15 @@ func (p *AgentSessionPane) renderCircularActionButtons(c *ui.Context, u *ui.Them
 	isRunning := snap.State == agentproto.StateWorking || snap.State == agentproto.StateBlocked || snap.State == agentproto.StateStarting
 	hasPrompt := strings.TrimSpace(p.Prompt) != "" || len(p.attachments) > 0
 	sendDisabled := p.Sess == nil || p.Sess.Exited()
-	sendTip := i18n.T("gotta.proto.send")
+	sendTip := i18n.T("gotta.proto.send") + " (Enter)"
 	if isRunning {
 		if strings.EqualFold(settings.Current().Values().AgentWorkingSendMode, "steer") && snap.EffectiveCapabilities().Steer {
-			sendTip = i18n.T("gotta.proto.steer_send")
+			sendTip = i18n.T("gotta.proto.steer_send") + " (Enter)"
 		} else {
-			sendTip = i18n.T("gotta.proto.queue_send")
+			sendTip = i18n.T("gotta.proto.queue_send") + " (Enter)"
+			if snap.EffectiveCapabilities().Steer {
+				sendTip += " · " + i18n.T("gotta.agent.steer_hint")
+			}
 		}
 	}
 
@@ -4004,6 +4066,9 @@ func (p *AgentSessionPane) hasActivePopup() bool {
 	if _, dq, ok := dollarTokenAtEnd(p.Prompt); ok {
 		return len(p.mentionHits(snap, dq)) > 0
 	}
+	if _, aq, ok := atTokenAtEnd(p.Prompt); ok {
+		return len(p.atPathHits(aq)) > 0
+	}
 	return false
 }
 
@@ -4320,6 +4385,50 @@ func (p *AgentSessionPane) popupKeys(c *ui.Context) {
 				p.Prompt = strings.TrimRight(p.Prompt[:startIdx], " ")
 				p.mentionIdx = 0
 				p.mentionScroll.Y = 0
+				if p.W != nil {
+					p.W.changed()
+				}
+			})
+			return
+		}
+		if startIdx, aq, ok := atTokenAtEnd(p.Prompt); ok {
+			aHits := p.atPathHits(aq)
+			n := len(aHits)
+			if n == 0 {
+				return
+			}
+			c.OnShortcut(0, ui.KeyDown, func() {
+				p.atIdx = (p.atIdx + 1) % n
+				keepPopupRowInView(&p.atScroll, p.atIdx)
+				if p.W != nil {
+					p.W.changed()
+				}
+			})
+			c.OnShortcut(0, ui.KeyUp, func() {
+				p.atIdx = (p.atIdx - 1 + n) % n
+				keepPopupRowInView(&p.atScroll, p.atIdx)
+				if p.W != nil {
+					p.W.changed()
+				}
+			})
+			c.OnShortcut(0, ui.KeyTab, func() {
+				idx := p.atIdx
+				if idx < 0 || idx >= n {
+					idx = 0
+				}
+				p.applyAtPath(startIdx, aHits[idx])
+			})
+			c.OnShortcut(0, ui.KeyEnter, func() {
+				idx := p.atIdx
+				if idx < 0 || idx >= n {
+					idx = 0
+				}
+				p.applyAtPath(startIdx, aHits[idx])
+			})
+			c.OnShortcut(0, ui.KeyEscape, func() {
+				p.Prompt = strings.TrimRight(p.Prompt[:startIdx], " ")
+				p.atIdx = 0
+				p.atScroll.Y = 0
 				if p.W != nil {
 					p.W.changed()
 				}

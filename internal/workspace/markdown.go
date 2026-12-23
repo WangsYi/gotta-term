@@ -445,7 +445,7 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 				default:
 					sz = 12
 				}
-				renderInlineMarkdown(c, u, blk.text, fonts.Scale(sz), 700, u.Text, cb)
+				renderInlineMarkdown(c, u, blk.text, fonts.ChatScale(sz), 700, u.Text, cb)
 
 			case mdCode:
 				if isDiagramLang(blk.lang) {
@@ -505,7 +505,7 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 				ui.Row(c).FillWidth().Gap(10).Padding(2, 0).Children(func() {
 					ui.Box(c).Width(3).FillHeight().Radius(1.5).Background(u.Accent.Alpha(0.45))
 					ui.Column(c).Grow(1).Children(func() {
-						renderInlineMarkdown(c, u, blk.text, fonts.Scale(fonts.SizeCaption), 400, u.TextMuted, cb)
+						renderInlineMarkdown(c, u, blk.text, fonts.ChatScale(fonts.SizeCaption), 400, u.TextMuted, cb)
 					})
 				})
 
@@ -526,13 +526,13 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 							}
 						})
 					case blk.ordered:
-						ui.Text(c, blk.ordIdx).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
+						ui.Text(c, blk.ordIdx).FontSize(fonts.ChatScale(fonts.SizeItem)).FontWeight(600).
 							TextColor(u.TextMuted).MinWidth(18).SingleLine().Shrink(0).Unselectable()
 					default:
 						ui.Box(c).Size(5, 5).Margin(7, 4, 0, 4).Radius(2.5).Background(u.TextMuted.Alpha(0.75)).Shrink(0)
 					}
 					ui.Column(c).Grow(1).Children(func() {
-						renderInlineMarkdown(c, u, blk.text, fonts.Scale(fonts.SizeItem), 400, u.Text, cb)
+						renderInlineMarkdown(c, u, blk.text, fonts.ChatScale(fonts.SizeItem), 400, u.Text, cb)
 					})
 				})
 
@@ -546,7 +546,7 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 				if maxCols == 0 {
 					break
 				}
-				cellSize := fonts.Scale(fonts.SizeCaption)
+				cellSize := fonts.ChatScale(fonts.SizeCaption)
 				padX := float32(10)
 				padY := float32(7)
 				minColW := float32(56)
@@ -626,7 +626,7 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 				})
 
 			default:
-				renderInlineMarkdown(c, u, blk.text, fonts.Scale(fonts.SizeItem), 400, u.Text, cb)
+				renderInlineMarkdown(c, u, blk.text, fonts.ChatScale(fonts.SizeItem), 400, u.Text, cb)
 			}
 		}
 	})
@@ -1372,17 +1372,17 @@ func renderDiagramBlock(c *ui.Context, u *ui.Theme, src string) bool {
 					if i > 0 {
 						ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
 							ui.Box(c).Width(20).Height(2).Background(theme.DiagramLine(u))
-							ui.Text(c, "▸").FontSize(fonts.Scale(fonts.SizeBadge)).
+							ui.Text(c, "▸").FontSize(fonts.ChatScale(fonts.SizeBadge)).
 								TextColor(theme.DiagramLine(u)).SingleLine()
 						})
 					}
 					ui.Column(c).MinWidth(104).Padding(10, 14).Gap(2).Radius(8).
 						Background(theme.DiagramNodeBg(u)).Border(1, theme.DiagramNodeBorder(u)).
 						AlignItems(ui.Center).Shrink(0).Children(func() {
-						ui.Text(c, nd.title).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).
+						ui.Text(c, nd.title).FontSize(fonts.ChatScale(fonts.SizeCaption)).FontWeight(600).
 							TextColor(theme.DiagramText(u)).SingleLine()
 						if nd.sub != "" {
-							ui.Text(c, nd.sub).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+							ui.Text(c, nd.sub).FontSize(fonts.ChatScale(fonts.SizeBadge - 1)).
 								TextColor(theme.DiagramSubtext(u)).SingleLine()
 						}
 					})
@@ -1395,7 +1395,7 @@ func renderDiagramBlock(c *ui.Context, u *ui.Theme, src string) bool {
 
 func renderHighlightedCode(c *ui.Context, u *ui.Theme, code, lang string) {
 	normLang := normalizeCodeLang(lang)
-	sz := fonts.Scale(fonts.SizeCaption)
+	sz := fonts.ChatScale(fonts.SizeCaption)
 	lines := strings.Split(code, "\n")
 	if len(lines) == 0 {
 		return

@@ -132,6 +132,7 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 	// widgets, menus and dialogs, multiplied by the OS accessibility
 	// text scale. Terminal glyphs keep FontSize.
 	fonts.SetTextScale(effectiveTextScale(c, sv.UITextScale))
+	fonts.SetChatFontSize(sv.ChatFontSize)
 	// One zoom for the whole window, browser-style: SetZoom rebuilds
 	// this frame at the new size before showing it. Unlike the text
 	// scale, this also enlarges icons, spacing and the terminal grid.

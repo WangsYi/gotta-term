@@ -188,3 +188,58 @@ func TestGitPanelRightClickMenuOpensFileAndDiff(t *testing.T) {
 		return ep != nil && ep.Active() != nil && ep.Active().Diff != nil
 	}, "open diff tab")
 }
+
+func TestGitPanelClickDeletedFileOpensDiff(t *testing.T) {
+	testStore(t)
+	dir := t.TempDir()
+	runGit(t, dir, "init", "-b", "main")
+	runGit(t, dir, "config", "user.email", "t@t")
+	runGit(t, dir, "config", "user.name", "t")
+	if err := os.WriteFile(filepath.Join(dir, "gone.txt"), []byte("line1\nline2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "staged_gone.txt"), []byte("old1\nold2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "add", ".")
+	runGit(t, dir, "commit", "-m", "init")
+	if err := os.Remove(filepath.Join(dir, "gone.txt")); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, dir, "rm", "staged_gone.txt")
+
+	w := realWS(t)
+	if err := w.AddTabShell("", dir); err != nil {
+		t.Fatal(err)
+	}
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
+	tt.Frame()
+	w.GitOpen()
+	tt.Advance(300 * time.Millisecond)
+	g := w.gitPanelFor()
+	waitFor(t, tt, func() bool {
+		return g.st != nil && filepath.Base(filepath.FromSlash(g.root)) == filepath.Base(dir)
+	}, "real repo status")
+	tt.Frame()
+
+	for _, name := range []string{"gone.txt", "staged_gone.txt"} {
+		if err := tt.Click(name); err != nil {
+			t.Fatalf("click %s: %v (texts=%v)", name, err, tt.Texts())
+		}
+		waitFor(t, tt, func() bool {
+			_, ep := w.ActiveTab().editorLeaf()
+			if ep == nil || ep.Active() == nil || ep.Active().Diff == nil {
+				return false
+			}
+			return filepath.Base(ep.Active().Path) == name
+		}, "diff tab for "+name)
+		if g.outErr {
+			t.Fatalf("unexpected error clicking deleted %s: %s", name, g.out)
+		}
+		_, ep := w.ActiveTab().editorLeaf()
+		add, del := ep.Active().Diff.Stats()
+		if add != 0 || del != 2 {
+			t.Fatalf("%s diff stats +%d -%d, want +0 -2", name, add, del)
+		}
+	}
+}

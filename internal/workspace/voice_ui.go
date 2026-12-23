@@ -346,6 +346,7 @@ func (vc *voiceController) StartLocalDownload() {
 
 func (p *AgentSessionPane) renderVoiceComposerButton(c *ui.Context, u *ui.Theme) {
 	if p.W == nil || !settings.Current().Values().VoiceEnabled {
+		ui.Box(c).Size(0, 0)
 		return
 	}
 	vc := p.W.ensureVoice()

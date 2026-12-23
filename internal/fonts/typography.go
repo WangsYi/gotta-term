@@ -15,6 +15,9 @@ const (
 	DefaultEditorSize       float32 = 14
 	DefaultEditorLineHeight float32 = 1.45
 
+	// Independent structured conversation body font size in DIPs (matches SizeItem).
+	DefaultChatSize float32 = SizeItem
+
 	// Native 100% scale; OS DPI and OS Accessibility TextScale apply natively.
 	DefaultUITextScale float32 = 1.0
 	DefaultUIZoom      float32 = 1.0
@@ -33,6 +36,8 @@ const (
 	MaxTerminalSize float64 = 36
 	MinEditorSize   float64 = 8
 	MaxEditorSize   float64 = 36
+	MinChatSize     float64 = 10
+	MaxChatSize     float64 = 28
 	MinLineHeight   float64 = 0.8
 	MaxLineHeight   float64 = 2.5
 	MinUITextScale  float64 = 0.8
@@ -44,9 +49,15 @@ const (
 // PtToDIP converts typographic points (1/72 in) to 96-DPI DIPs (1/96 in).
 func PtToDIP(pt float32) float32 { return pt * 96 / 72 }
 
-var textScaleBits atomic.Uint32
+var (
+	textScaleBits atomic.Uint32
+	chatSizeBits  atomic.Uint32
+)
 
-func init() { textScaleBits.Store(math.Float32bits(DefaultUITextScale)) }
+func init() {
+	textScaleBits.Store(math.Float32bits(DefaultUITextScale))
+	chatSizeBits.Store(math.Float32bits(DefaultChatSize))
+}
 
 // SetTextScale sets the UI text scale multiplier (clamped to [0.75, 2],
 // defaulting to DefaultUITextScale for <=0 or NaN).
@@ -62,6 +73,24 @@ func TextScale() float32 { return math.Float32frombits(textScaleBits.Load()) }
 
 // Scale multiplies a UI font size by TextScale.
 func Scale(size float32) float32 { return size * TextScale() }
+
+// SetChatFontSize sets the independent conversation body font size in DIPs
+// (clamped to [MinChatSize, MaxChatSize], defaulting to DefaultChatSize for <=0 or NaN).
+func SetChatFontSize(sz float32) {
+	if sz <= 0 || math.IsNaN(float64(sz)) {
+		sz = DefaultChatSize
+	}
+	chatSizeBits.Store(math.Float32bits(min(max(sz, float32(MinChatSize)), float32(MaxChatSize))))
+}
+
+// ChatFontSize returns the current independent conversation body font size in DIPs.
+func ChatFontSize() float32 { return math.Float32frombits(chatSizeBits.Load()) }
+
+// ChatScale scales a conversation content size proportionally to ChatFontSize
+// (relative to DefaultChatSize) and multiplies by TextScale.
+func ChatScale(size float32) float32 {
+	return Scale(size * (ChatFontSize() / DefaultChatSize))
+}
 
 // MonoFamily returns the primary monospace family name, falling back to
 // the bundled Family when name is empty.

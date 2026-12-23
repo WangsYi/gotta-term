@@ -863,14 +863,24 @@ func (g *gitPanel) openDiff(ch gitcmd.Change, staged bool) {
 		if ch.Orig != "" {
 			oldPath = ch.Orig
 		}
+		isDel := (staged && ch.X == 'D') || (!staged && ch.Y == 'D')
 		if ch.Untracked() {
 			newText, err = readCap(fsys, absPath)
 		} else if staged {
-			oldText, _ = cli.ShowBlob(ctx, "HEAD:"+oldPath)
-			newText, err = cli.ShowBlob(ctx, ":"+ch.Path)
+			if ch.X != 'A' {
+				oldText, _ = cli.ShowBlob(ctx, "HEAD:"+oldPath)
+			}
+			if ch.X != 'D' {
+				newText, err = cli.ShowBlob(ctx, ":"+ch.Path)
+			}
 		} else {
 			oldText, _ = cli.ShowBlob(ctx, "HEAD:"+oldPath)
-			newText, err = readCap(fsys, absPath)
+			if len(oldText) == 0 && ch.X == 'A' {
+				oldText, _ = cli.ShowBlob(ctx, ":"+ch.Path)
+			}
+			if ch.Y != 'D' {
+				newText, err = readCap(fsys, absPath)
+			}
 		}
 		w.post(func() {
 			if g.gen != gen {
@@ -882,6 +892,11 @@ func (g *gitPanel) openDiff(ch gitcmd.Change, staged bool) {
 				return
 			}
 			if binaryBytes(oldText) || binaryBytes(newText) {
+				if isDel {
+					g.out, g.outErr = i18n.T("gotta.git.binary"), true
+					w.changed()
+					return
+				}
 				g.openFile(ch.Path)
 				return
 			}

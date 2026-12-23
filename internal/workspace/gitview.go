@@ -1359,7 +1359,8 @@ func (g *gitPanel) changeMenu(m *ui.Menu, ch gitcmd.Change, kind changeGroup) {
 			g.openDiff(ch, kind == groupStaged)
 		}
 	}
-	if m.Item(i18n.T("gotta.git.open_file")).Chosen() {
+	worktreeDeleted := ch.Y == 'D' || (ch.X == 'D' && ch.Y == '.')
+	if !worktreeDeleted && m.Item(i18n.T("gotta.git.open_file")).Chosen() {
 		g.openFile(ch.Path)
 	}
 	if !ch.Untracked() && m.Item(i18n.T("gotta.git.blame")).Chosen() {

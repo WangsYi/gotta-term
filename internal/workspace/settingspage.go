@@ -83,11 +83,12 @@ type SettingsPane struct {
 	synced     bool
 	lastSynced settings.Values
 
-	fontBuf   float64
-	lineBuf   float64
-	edFontBuf float64
-	edLineBuf float64
-	uiBuf     float64
+	fontBuf     float64
+	lineBuf     float64
+	edFontBuf   float64
+	edLineBuf   float64
+	chatFontBuf float64
+	uiBuf       float64
 	zoomBuf   float64
 	divWidBuf float64
 	mirrorBuf string
@@ -161,6 +162,9 @@ func (s *SettingsPane) syncBuffers(v settings.Values) {
 	}
 	if !s.synced || s.lastSynced.EditorLineHeight != v.EditorLineHeight {
 		s.edLineBuf = float64(v.EditorLineHeight)
+	}
+	if !s.synced || s.lastSynced.ChatFontSize != v.ChatFontSize {
+		s.chatFontBuf = float64(v.ChatFontSize)
 	}
 	if !s.synced || s.lastSynced.UITextScale != v.UITextScale {
 		s.uiBuf = float64(v.UITextScale)
@@ -679,6 +683,7 @@ func (s *SettingsPane) resetCurrentPage() {
 			v.PaneDividerColor = def.PaneDividerColor
 			v.PaneDividerWidth = def.PaneDividerWidth
 			v.ChatWidth = def.ChatWidth
+			v.ChatFontSize = def.ChatFontSize
 			v.CursorBlink = def.CursorBlink
 			v.WindowOpacity = def.WindowOpacity
 			v.WindowBlur = def.WindowBlur
@@ -817,7 +822,7 @@ func (s *SettingsPane) appearanceWidgets(v settings.Values) []widget {
 			render: s.textSection,
 		},
 		{
-			terms:  "appearance panes dim inactive divider color width thickness chat width narrow normal wide full cursor blink window opacity transparency blur acrylic 分隔线 聊天宽度 宽度 铺满 光标 不透明度 亚克力",
+			terms:  "appearance panes dim inactive divider color width thickness chat width font size text narrow normal wide full cursor blink window opacity transparency blur acrylic 分隔线 聊天宽度 对话字号 聊天字号 文字大小 正文字号 宽度 铺满 光标 不透明度 亚克力",
 			header: i18n.T("gotta.settings.cat_panes"),
 			render: s.panesAndWindowSection,
 		},
@@ -1228,6 +1233,26 @@ func (s *SettingsPane) panesAndWindowSection(c *ui.Context) {
 	settingRow(c, t, i18n.T("settings.appearance.panes.divider_width"), "", func() {
 		ui.NumberInput(c, &s.divWidBuf, 1, 8, 1).Width(110).OnChange(func() {
 			settings.Current().Set(func(vv *settings.Values) { vv.PaneDividerWidth = float32(s.divWidBuf) })
+		})
+	})
+	rowDivider(c, t)
+	settingRow(c, t, i18n.T("gotta.settings.chat_font_size"), i18n.T("gotta.settings.chat_font_size_desc"), func() {
+		if v.ChatFontSize != fonts.DefaultChatSize && v.ChatFontSize > 0 {
+			rst := ui.Row(c).Size(24, 24).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+				Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.settings.follow_default"))
+			fg := t.TextMuted
+			if rst.Hovered() {
+				rst = rst.Background(theme.PillHover(t))
+				fg = t.Text
+			}
+			rst.OnClick(func() {
+				settings.Current().Set(func(vv *settings.Values) { vv.ChatFontSize = fonts.DefaultChatSize })
+			}).Children(func() {
+				ui.Icon(c, icons.Refresh).Size(12, 12).TextColor(fg)
+			})
+		}
+		ui.NumberInput(c, &s.chatFontBuf, fonts.MinChatSize, fonts.MaxChatSize, 1).Width(110).OnChange(func() {
+			settings.Current().Set(func(vv *settings.Values) { vv.ChatFontSize = float32(s.chatFontBuf) })
 		})
 	})
 	rowDivider(c, t)

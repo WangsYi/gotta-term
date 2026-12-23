@@ -575,6 +575,10 @@ func applySceneKV(v *settings.Values, k, val string) {
 		v.UIFontName = val
 	case "chat_width":
 		v.ChatWidth = val
+	case "chat_font_size":
+		if f, err := strconv.ParseFloat(val, 32); err == nil {
+			v.ChatFontSize = float32(f)
+		}
 	case "editor_font":
 		v.EditorFontName = val
 	case "editor_font_size":
