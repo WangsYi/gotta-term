@@ -23,6 +23,11 @@ type rpcEnvelope struct {
 	} `json:"error,omitempty"`
 }
 
+type acpSideStream struct {
+	onDelta func(string)
+	buf     strings.Builder
+}
+
 type acpDriver struct {
 	tr              Transport
 	wr              *lineWriter
@@ -31,12 +36,15 @@ type acpDriver struct {
 	nextID          atomic.Int64
 	sessionID       string
 	canListSessions bool
+	canForkSessions bool
 	authMethods     []string
 
 	mu                  sync.Mutex
 	pending             map[int64]chan rpcEnvelope
 	approvals           map[string]json.RawMessage
 	approvalOpts        map[string][]ApprovalOption
+	sideStreams         map[string]*acpSideStream
+	subagents           map[string]*ActivityCard
 	closed              bool
 	supportsImagePrompt bool
 	modelConfigID       string
@@ -74,6 +82,8 @@ func (d *acpDriver) Start(ctx context.Context, tr Transport, opts SessionOpts, e
 	d.pending = map[int64]chan rpcEnvelope{}
 	d.approvals = map[string]json.RawMessage{}
 	d.approvalOpts = map[string][]ApprovalOption{}
+	d.sideStreams = map[string]*acpSideStream{}
+	d.subagents = map[string]*ActivityCard{}
 	d.supportsImagePrompt = true
 
 	go d.readLoop()
@@ -142,6 +152,7 @@ func (d *acpDriver) Start(ctx context.Context, tr Transport, opts SessionOpts, e
 	d.sessionID = sessionID
 	d.mu.Unlock()
 	emit(Event{Kind: "session_id", SessionID: sessionID})
+	d.emitCapabilities()
 	d.parseACPSessionMeta(sessionMetaRaw)
 	if mdl := strings.TrimSpace(opts.Model); mdl != "" {
 		_ = d.SetModel(ctx, mdl)
@@ -510,6 +521,29 @@ func (d *acpDriver) handleUpdate(raw json.RawMessage) {
 	if upd == nil {
 		upd = params
 	}
+	sid := strVal(params, "sessionId")
+	if sid != "" {
+		d.mu.Lock()
+		ss := d.sideStreams[sid]
+		d.mu.Unlock()
+		if ss != nil {
+			if strVal(upd, "sessionUpdate", "type") == "agent_message_chunk" {
+				txt := ""
+				if content := mapVal(upd, "content"); content != nil {
+					txt = strVal(content, "text")
+				} else {
+					txt = strVal(upd, "text")
+				}
+				if txt != "" {
+					ss.buf.WriteString(txt)
+					if ss.onDelta != nil {
+						ss.onDelta(txt)
+					}
+				}
+			}
+			return
+		}
+	}
 	kind := strVal(upd, "sessionUpdate", "type")
 	switch kind {
 	case "user_message_chunk":
@@ -562,6 +596,15 @@ func (d *acpDriver) handleUpdate(raw json.RawMessage) {
 			st = "running"
 		}
 		detail, cmd, targetPath, diffText := extractACPToolMeta(upd)
+		if isSubagentToolName(title) || isSubagentToolName(tk) {
+			rawMap, _ := upd["rawInput"].(map[string]any)
+			card := buildSubagentCardFromTool(tid, title, st, detail, rawMap)
+			d.mu.Lock()
+			d.subagents[tid] = &card
+			d.mu.Unlock()
+			d.emit(Event{Kind: "activity_upsert", Activity: &card})
+			return
+		}
 		d.emit(Event{
 			Kind:       "tool_start",
 			ToolID:     tid,
@@ -576,15 +619,44 @@ func (d *acpDriver) handleUpdate(raw json.RawMessage) {
 	case "tool_call_update":
 		tid := strVal(upd, "toolCallId", "id")
 		st := strVal(upd, "status")
+		title := strVal(upd, "title", "name")
+		detail, cmd, targetPath, diffText := extractACPToolMeta(upd)
+		d.mu.Lock()
+		prev, isSub := d.subagents[tid]
+		d.mu.Unlock()
+		if isSub || isSubagentToolName(title) {
+			card := ActivityCard{ID: "sub-" + tid, Kind: "subagent", Title: title, Status: normalizeActivityStatus(st)}
+			if prev != nil {
+				card = *cloneActivityCard(prev)
+				if title != "" {
+					card.Title = title
+				}
+				if st != "" {
+					card.Status = normalizeActivityStatus(st)
+				}
+			}
+			if detail != "" {
+				if card.Status == "done" || card.Status == "error" {
+					card.Output = detail
+				} else {
+					card.Detail = detail
+				}
+			}
+			d.mu.Lock()
+			cp := *cloneActivityCard(&card)
+			d.subagents[tid] = &cp
+			d.mu.Unlock()
+			d.emit(Event{Kind: "activity_upsert", Activity: &card})
+			return
+		}
 		evKind := "tool_update"
 		if st == "completed" || st == "failed" {
 			evKind = "tool_end"
 		}
-		detail, cmd, targetPath, diffText := extractACPToolMeta(upd)
 		d.emit(Event{
 			Kind:       evKind,
 			ToolID:     tid,
-			ToolName:   strVal(upd, "title", "name"),
+			ToolName:   title,
 			ToolStatus: st,
 			ToolDetail: detail,
 			Command:    cmd,
@@ -624,19 +696,7 @@ func (d *acpDriver) handleUpdate(raw json.RawMessage) {
 			},
 		})
 	case "available_commands_update":
-		var cmds []SlashCommand
-		for _, item := range sliceVal(upd, "availableCommands") {
-			if m, ok := item.(map[string]any); ok {
-				name := strings.TrimPrefix(strVal(m, "name"), "/")
-				if name != "" {
-					cmds = append(cmds, SlashCommand{
-						Name:        name,
-						Description: strVal(m, "description"),
-					})
-				}
-			}
-		}
-		if len(cmds) > 0 {
+		if cmds := parseACPCommands(sliceVal(upd, "availableCommands")); len(cmds) > 0 {
 			d.emit(Event{Kind: "commands", Commands: cmds})
 		}
 	}
@@ -847,6 +907,9 @@ func (d *acpDriver) parseInitResult(raw json.RawMessage) {
 		if _, ok := sc["list"]; ok {
 			d.canListSessions = true
 		}
+		if _, ok := sc["fork"]; ok {
+			d.canForkSessions = true
+		}
 	}
 	for _, rawAM := range sliceVal(m, "authMethods") {
 		if am, ok := rawAM.(map[string]any); ok {
@@ -908,22 +971,53 @@ func (d *acpDriver) parseACPSessionMeta(raw json.RawMessage) {
 		d.parseACPConfigOptions(cfgs, true)
 	}
 	if rawCmds := sliceVal(m, "availableCommands"); len(rawCmds) > 0 {
-		var cmds []SlashCommand
-		for _, item := range rawCmds {
-			if cm, ok := item.(map[string]any); ok {
-				name := strings.TrimPrefix(strVal(cm, "name"), "/")
-				if name != "" {
-					cmds = append(cmds, SlashCommand{
-						Name:        name,
-						Description: strVal(cm, "description"),
-					})
-				}
-			}
-		}
-		if len(cmds) > 0 {
+		if cmds := parseACPCommands(rawCmds); len(cmds) > 0 {
 			d.emit(Event{Kind: "commands", Commands: cmds})
 		}
 	}
+}
+
+func (d *acpDriver) emitCapabilities() {
+	caps := Capabilities{
+		Permission:      PermissionToggle,
+		Models:          true,
+		Thinking:        true,
+		Modes:           true,
+		MultimodalImage: d.supportsImagePrompt,
+		Compact:         true,
+		Clear:           true,
+		ListSessions:    d.canListSessions,
+		Resume:          true,
+		Subagents:       true,
+		Fork:            d.canForkSessions,
+		SideQuestion:    d.canForkSessions,
+	}
+	d.emit(Event{Kind: "capabilities", Capabilities: &caps})
+}
+
+func parseACPCommands(raw []any) []SlashCommand {
+	var cmds []SlashCommand
+	for _, item := range raw {
+		cm, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		name := strings.TrimPrefix(strVal(cm, "name"), "/")
+		if name == "" {
+			continue
+		}
+		hint := ""
+		if inp := mapVal(cm, "input"); inp != nil {
+			hint = strVal(inp, "hint")
+		}
+		cmds = append(cmds, SlashCommand{
+			Name:        name,
+			Description: strVal(cm, "description"),
+			Kind:        "agent",
+			ArgsHint:    hint,
+		})
+	}
+	return cmds
 }
 
 func (d *acpDriver) parseACPConfigOptions(cfgs []any, isFullSnapshot bool) {
@@ -1072,4 +1166,61 @@ func (d *acpDriver) ListSessions(ctx context.Context) ([]SavedSession, error) {
 		})
 	}
 	return out, nil
+}
+
+func (d *acpDriver) ForkSession(ctx context.Context, _ string, _ bool) (string, error) {
+	if !d.canForkSessions {
+		return "", fmt.Errorf("acp agent does not advertise sessionCapabilities.fork")
+	}
+	d.mu.Lock()
+	sid := d.sessionID
+	d.mu.Unlock()
+	if sid == "" {
+		return "", fmt.Errorf("acp session not initialized")
+	}
+	cwd := strings.TrimSpace(d.opts.Cwd)
+	if cwd == "" {
+		cwd = "."
+	}
+	mcpServers := any([]any{})
+	if len(d.opts.MCPServers) > 0 {
+		mcpServers = d.opts.MCPServers
+	}
+	res, err := d.call(ctx, "session/fork", map[string]any{
+		"sessionId":  sid,
+		"cwd":        cwd,
+		"mcpServers": mcpServers,
+	})
+	if err != nil {
+		return "", err
+	}
+	var sp struct {
+		SessionID string `json:"sessionId"`
+	}
+	if err := json.Unmarshal(res, &sp); err != nil || sp.SessionID == "" {
+		return "", fmt.Errorf("acp session/fork invalid result: %s", string(res))
+	}
+	return sp.SessionID, nil
+}
+
+func (d *acpDriver) AskSideQuestion(ctx context.Context, question string, onDelta func(string)) (string, error) {
+	forkID, err := d.ForkSession(ctx, "", true)
+	if err != nil {
+		return "", err
+	}
+	ss := &acpSideStream{onDelta: onDelta}
+	d.mu.Lock()
+	d.sideStreams[forkID] = ss
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		delete(d.sideStreams, forkID)
+		d.mu.Unlock()
+		_, _ = d.call(context.Background(), "session/close", map[string]any{"sessionId": forkID})
+	}()
+	_, err = d.call(ctx, "session/prompt", map[string]any{
+		"sessionId": forkID,
+		"prompt":    []map[string]any{{"type": "text", "text": question}},
+	})
+	return strings.TrimSpace(ss.buf.String()), err
 }

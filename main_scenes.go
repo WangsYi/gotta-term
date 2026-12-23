@@ -420,6 +420,8 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		ws.OpenAgentLaunchDialog()
 	case a == "agui-demo":
 		ws.OpenAGUIDemo()
+	case a == "codex-features-demo":
+		ws.OpenCodexFeaturesDemo()
 	case a == "about-update-beta-demo":
 		updater.Default().SetSnapshotForScene(updater.Snapshot{
 			Status:         updater.StatusAvailable,

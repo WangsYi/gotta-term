@@ -401,6 +401,28 @@ func (s *Server) agentAction(req AgentActionRequest) (*AgentActionResult, error)
 		err = sess.Compact(ctx)
 	case "clear":
 		err = sess.Clear(ctx)
+	case "fork":
+		res.StrVal, err = sess.Fork(ctx, r.StrVal)
+	case "btw":
+		res.StrVal, err = sess.AskSideQuestion(ctx, r.Text)
+	case "review":
+		err = sess.StartReview(ctx, r.StrVal)
+	case "set_goal":
+		err = sess.SetGoal(ctx, r.StrVal)
+	case "clear_goal":
+		err = sess.ClearGoal(ctx)
+	case "get_goal":
+		res.StrVal, err = sess.GetGoal(ctx)
+	case "revert":
+		err = sess.RevertTurn(ctx, r.StrVal)
+	case "shell":
+		res.StrVal, err = sess.RunShellCommand(ctx, r.StrVal)
+	case "rename":
+		err = sess.RenameSession(ctx, r.StrVal)
+	case "refresh_catalog":
+		err = sess.RefreshCatalog(ctx)
+	case "dismiss_activity":
+		sess.DismissActivity(r.StrVal)
 	case "list_remote_sessions":
 		res.RemoteSessions = sess.ListRemoteSessions(ctx)
 	case "cancel":

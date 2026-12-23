@@ -536,38 +536,146 @@ func (p *AgentSessionPane) renderWidgetNode(c *ui.Context, u *ui.Theme, w *agent
 
 func (p *AgentSessionPane) renderActivityEntry(c *ui.Context, u *ui.Theme, ent agentproto.Entry) {
 	act := ent.Activity
-	if act == nil {
+	if act == nil || act.Dismissed {
 		return
 	}
 	p.ensureWidgetMaps()
+	kind := strings.ToLower(strings.TrimSpace(act.Kind))
 	collapsed := p.widgetCollapsed["act:"+act.ID]
+	status := strings.ToLower(strings.TrimSpace(act.Status))
 	statusCol := theme.StatusWorking(u)
-	switch strings.ToLower(act.Status) {
+	switch status {
 	case "done", "completed":
 		statusCol = theme.StatusDone(u)
 	case "error", "failed":
 		statusCol = theme.StatusError(u)
 	}
-	ui.Column(c).Key("act:" + act.ID).FillWidth().Padding(8, 12).Gap(6).Radius(8).
-		Background(theme.ComposerBg(u)).Border(1, theme.CardBorder(u)).Children(func() {
-		hdr := ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+
+	switch kind {
+	case "btw":
+		p.renderBTWActivityCard(c, u, act, status, statusCol, collapsed)
+	case "subagent":
+		p.renderSubagentActivityCard(c, u, act, status, statusCol, collapsed)
+	case "hook":
+		p.renderHookActivityCard(c, u, act, status, statusCol, collapsed)
+	case "review":
+		p.renderReviewActivityCard(c, u, act, status, statusCol, collapsed)
+	default:
+		ui.Column(c).Key("act:" + act.ID).FillWidth().Padding(8, 12).Gap(6).Radius(8).
+			Background(theme.ComposerBg(u)).Border(1, theme.CardBorder(u)).Children(func() {
+			hdr := ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+			hdr.OnClick(func() {
+				p.widgetCollapsed["act:"+act.ID] = !collapsed
+				if p.W != nil {
+					p.W.changed()
+				}
+			}).Children(func() {
+				if status == "running" {
+					ui.Spinner(c).Size(12, 12).TextColor(statusCol)
+				} else {
+					ui.Box(c).Size(7, 7).Radius(4).Background(statusCol).Shrink(0)
+				}
+				ui.Text(c, act.Title).FontSize(fonts.Scale(fonts.SizeCaption)).
+					FontWeight(600).TextColor(u.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				if act.Kind != "" {
+					ui.Row(c).Padding(1, 6).Radius(4).Background(u.Text.Alpha(0.06)).Shrink(0).Children(func() {
+						ui.Text(c, act.Kind).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
+					})
+				}
+				chev := icons.ChevDown
+				if collapsed {
+					chev = icons.Chevron
+				}
+				ui.Icon(c, chev).Size(11, 11).TextColor(u.TextMuted).Shrink(0)
+			})
+			if collapsed {
+				ui.Box(c).Size(0, 0)
+				return
+			}
+			if act.Detail != "" {
+				ui.Text(c, act.Detail).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).Wrap()
+			}
+			for i, st := range act.Steps {
+				renderActivityStepRow(c, u, fmt.Sprintf("act:%s:s%d", act.ID, i), st)
+			}
+		})
+	}
+}
+
+func renderActivityStepRow(c *ui.Context, u *ui.Theme, key string, st agentproto.WidgetStep) {
+	ui.Row(c).Key(key).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+		switch strings.ToLower(st.Status) {
+		case "running", "in_progress":
+			ui.Spinner(c).Size(10, 10).TextColor(theme.StatusWorking(u))
+		case "done", "completed":
+			ui.Icon(c, icons.Check).Size(10, 10).TextColor(theme.StatusDone(u)).Shrink(0)
+		case "failed", "error":
+			ui.Icon(c, icons.Close).Size(10, 10).TextColor(theme.StatusError(u)).Shrink(0)
+		default:
+			ui.Box(c).Size(5, 5).Radius(3).Background(u.TextMuted.Alpha(0.4)).Shrink(0)
+		}
+		ui.Text(c, st.Title).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.Text).Grow(1).MinWidth(0).Wrap()
+	})
+}
+
+func (p *AgentSessionPane) renderSubagentActivityCard(c *ui.Context, u *ui.Theme, act *agentproto.ActivityCard, status string, statusCol ui.Color, collapsed bool) {
+	borderCol := theme.CardBorder(u)
+	if status == "running" {
+		borderCol = u.Accent.Alpha(0.45)
+	} else if status == "error" || status == "failed" {
+		borderCol = theme.StatusError(u).Alpha(0.45)
+	}
+	doneSteps := 0
+	for _, st := range act.Steps {
+		if strings.EqualFold(st.Status, "done") || strings.EqualFold(st.Status, "completed") {
+			doneSteps++
+		}
+	}
+	ui.Column(c).Key("act:" + act.ID).FillWidth().Padding(9, 12).Gap(7).Radius(9).
+		Background(theme.ComposerBg(u)).Border(1, borderCol).Children(func() {
+		hdr := ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 		hdr.OnClick(func() {
 			p.widgetCollapsed["act:"+act.ID] = !collapsed
 			if p.W != nil {
 				p.W.changed()
 			}
 		}).Children(func() {
-			if strings.EqualFold(act.Status, "running") {
+			if status == "running" {
 				ui.Spinner(c).Size(12, 12).TextColor(statusCol)
 			} else {
-				ui.Box(c).Size(7, 7).Radius(4).Background(statusCol).Shrink(0)
+				ui.Icon(c, icons.GitBranch).Size(12, 12).TextColor(statusCol).Shrink(0)
 			}
 			ui.Text(c, act.Title).FontSize(fonts.Scale(fonts.SizeCaption)).
 				FontWeight(600).TextColor(u.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-			if act.Kind != "" {
-				ui.Row(c).Padding(1, 6).Radius(4).Background(u.Text.Alpha(0.06)).Shrink(0).Children(func() {
-					ui.Text(c, act.Kind).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
+			if act.Role != "" && !strings.EqualFold(act.Role, act.Title) {
+				ui.Row(c).Padding(1, 6).Radius(4).Background(u.Accent.Alpha(0.12)).Shrink(0).Children(func() {
+					ui.Text(c, act.Role).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+						FontWeight(600).TextColor(u.Accent).SingleLine()
 				})
+			} else {
+				ui.Row(c).Padding(1, 6).Radius(4).Background(u.Accent.Alpha(0.12)).Shrink(0).Children(func() {
+					ui.Text(c, i18n.T("gotta.activity.subagent")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+						FontWeight(600).TextColor(u.Accent).SingleLine()
+				})
+			}
+			if act.Model != "" || act.Effort != "" {
+				me := act.Model
+				if act.Effort != "" {
+					if me != "" {
+						me += " · " + act.Effort
+					} else {
+						me = act.Effort
+					}
+				}
+				ui.Row(c).Padding(1, 6).Radius(4).Background(u.Text.Alpha(0.06)).Shrink(0).Children(func() {
+					ui.Text(c, me).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+						TextColor(u.TextMuted).SingleLine()
+				})
+			}
+			if len(act.Steps) > 0 {
+				ui.Text(c, fmt.Sprintf("%d/%d", doneSteps, len(act.Steps))).
+					Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+					TextColor(u.TextMuted).SingleLine().Shrink(0)
 			}
 			chev := icons.ChevDown
 			if collapsed {
@@ -579,23 +687,188 @@ func (p *AgentSessionPane) renderActivityEntry(c *ui.Context, u *ui.Theme, ent a
 			ui.Box(c).Size(0, 0)
 			return
 		}
+		if strings.TrimSpace(act.Prompt) != "" {
+			ui.Column(c).FillWidth().Padding(6, 9).Gap(2).Radius(6).
+				Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+				Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
+				ui.Text(c, i18n.T("gotta.activity.prompt")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+					FontWeight(600).TextColor(u.TextMuted).SingleLine()
+				ui.Text(c, trimToolOutput(act.Prompt, 600)).FontSize(fonts.Scale(fonts.SizeBadge)).
+					TextColor(u.Text.Alpha(0.9)).Wrap()
+			})
+		}
 		if act.Detail != "" {
 			ui.Text(c, act.Detail).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).Wrap()
 		}
-		for i, st := range act.Steps {
-			ui.Row(c).Key(fmt.Sprintf("act:%s:s%d", act.ID, i)).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-				switch strings.ToLower(st.Status) {
-				case "running", "in_progress":
-					ui.Spinner(c).Size(10, 10).TextColor(theme.StatusWorking(u))
-				case "done", "completed":
-					ui.Icon(c, icons.Check).Size(10, 10).TextColor(theme.StatusDone(u)).Shrink(0)
-				case "failed", "error":
-					ui.Icon(c, icons.Close).Size(10, 10).TextColor(theme.StatusError(u)).Shrink(0)
-				default:
-					ui.Box(c).Size(5, 5).Radius(3).Background(u.TextMuted.Alpha(0.4)).Shrink(0)
-				}
-				ui.Text(c, st.Title).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.Text).Wrap()
+		if len(act.Steps) > 0 {
+			ui.Row(c).FillWidth().PaddingStart(6).Gap(8).Children(func() {
+				ui.Box(c).Width(2).FillHeight().Radius(1).Background(u.Accent.Alpha(0.28))
+				ui.Column(c).Grow(1).Gap(4).Children(func() {
+					for i, st := range act.Steps {
+						renderActivityStepRow(c, u, fmt.Sprintf("act:%s:s%d", act.ID, i), st)
+					}
+				})
 			})
+		}
+		if strings.TrimSpace(act.Output) != "" {
+			ui.Column(c).FillWidth().Padding(6, 9).Gap(2).Radius(6).
+				Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+				Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
+				ui.Text(c, i18n.T("gotta.activity.output")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+					FontWeight(600).TextColor(u.TextMuted).SingleLine()
+				ui.Text(c, trimToolOutput(act.Output, 1200)).Font(fonts.Family).
+					FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).Wrap()
+			})
+		}
+		if len(act.ThreadIDs) > 0 {
+			ui.Row(c).FillWidth().Gap(5).AlignItems(ui.Center).Wrap().Children(func() {
+				ui.Text(c, i18n.T("gotta.activity.threads")+":").FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+					TextColor(u.TextMuted.Alpha(0.8)).SingleLine().Shrink(0)
+				for ti, tid := range act.ThreadIDs {
+					short := tid
+					if len(short) > 10 {
+						short = short[len(short)-8:]
+					}
+					ui.Row(c).Key(fmt.Sprintf("act:%s:t%d", act.ID, ti)).Padding(1, 5).Radius(4).
+						Background(u.Text.Alpha(0.06)).Shrink(0).Tooltip(tid).Children(func() {
+						ui.Text(c, short).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+							TextColor(u.TextMuted).SingleLine()
+					})
+				}
+			})
+		}
+	})
+}
+
+func (p *AgentSessionPane) renderBTWActivityCard(c *ui.Context, u *ui.Theme, act *agentproto.ActivityCard, status string, statusCol ui.Color, collapsed bool) {
+	teal := theme.BadgeTeal(u)
+	borderCol := teal.Alpha(0.42)
+	if status == "error" || status == "failed" {
+		borderCol = theme.StatusError(u).Alpha(0.45)
+	}
+	ui.Column(c).Key("act:" + act.ID).FillWidth().Padding(9, 12).Gap(6).Radius(9).
+		Background(teal.Alpha(0.06)).Border(1, borderCol).Children(func() {
+		hdr := ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+		hdr.OnClick(func() {
+			p.widgetCollapsed["act:"+act.ID] = !collapsed
+			if p.W != nil {
+				p.W.changed()
+			}
+		}).Children(func() {
+			if status == "running" {
+				ui.Spinner(c).Size(12, 12).TextColor(teal)
+			} else {
+				ui.Icon(c, icons.Sparkles).Size(12, 12).TextColor(teal).Shrink(0)
+			}
+			ui.Row(c).Padding(1, 6).Radius(4).Background(teal.Alpha(0.18)).Shrink(0).Children(func() {
+				ui.Text(c, i18n.T("gotta.activity.btw")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+					FontWeight(700).TextColor(teal).SingleLine()
+			})
+			q := strings.TrimSpace(act.Prompt)
+			if q == "" {
+				q = act.Title
+			}
+			ui.Text(c, q).FontSize(fonts.Scale(fonts.SizeCaption)).
+				FontWeight(600).TextColor(u.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			chev := icons.ChevDown
+			if collapsed {
+				chev = icons.Chevron
+			}
+			ui.Icon(c, chev).Size(11, 11).TextColor(u.TextMuted).Shrink(0)
+			closeBtn := ui.Row(c).Size(20, 20).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
+				Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.activity.dismiss"))
+			if closeBtn.Hovered() {
+				closeBtn = closeBtn.Background(theme.PillHover(u))
+			}
+			closeBtn.OnClick(func() {
+				if p.Sess != nil {
+					p.Sess.DismissActivity(act.ID)
+				}
+				if p.W != nil {
+					p.W.changed()
+				}
+			}).Children(func() {
+				ui.Icon(c, icons.Close).Size(10, 10).TextColor(u.TextMuted)
+			})
+		})
+		if collapsed {
+			ui.Box(c).Size(0, 0)
+			return
+		}
+		if strings.TrimSpace(act.Output) != "" {
+			ui.Column(c).FillWidth().Selectable().SelectionColor(teal.Alpha(0.28)).Children(func() {
+				ui.Text(c, act.Output).FontSize(fonts.Scale(fonts.SizeCaption)).
+					TextColor(u.Text).Wrap()
+			})
+		} else if strings.TrimSpace(act.Detail) != "" {
+			ui.Text(c, act.Detail).FontSize(fonts.Scale(fonts.SizeBadge)).
+				TextColor(statusCol).Wrap()
+		}
+	})
+}
+
+func (p *AgentSessionPane) renderReviewActivityCard(c *ui.Context, u *ui.Theme, act *agentproto.ActivityCard, status string, statusCol ui.Color, collapsed bool) {
+	ui.Column(c).Key("act:" + act.ID).FillWidth().Padding(8, 12).Gap(5).Radius(8).
+		Background(u.Accent.Alpha(0.06)).Border(1, u.Accent.Alpha(0.32)).Children(func() {
+		hdr := ui.Row(c).FillWidth().Gap(7).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+		hdr.OnClick(func() {
+			p.widgetCollapsed["act:"+act.ID] = !collapsed
+			if p.W != nil {
+				p.W.changed()
+			}
+		}).Children(func() {
+			if status == "running" {
+				ui.Spinner(c).Size(12, 12).TextColor(statusCol)
+			} else {
+				ui.Icon(c, icons.Search).Size(12, 12).TextColor(u.Accent).Shrink(0)
+			}
+			ui.Row(c).Padding(1, 6).Radius(4).Background(u.Accent.Alpha(0.14)).Shrink(0).Children(func() {
+				ui.Text(c, i18n.T("gotta.activity.review")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+					FontWeight(600).TextColor(u.Accent).SingleLine()
+			})
+			ui.Text(c, act.Title).FontSize(fonts.Scale(fonts.SizeCaption)).
+				FontWeight(600).TextColor(u.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			chev := icons.ChevDown
+			if collapsed {
+				chev = icons.Chevron
+			}
+			ui.Icon(c, chev).Size(11, 11).TextColor(u.TextMuted).Shrink(0)
+		})
+		if !collapsed && act.Detail != "" {
+			ui.Text(c, act.Detail).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).Wrap()
+		}
+	})
+}
+
+func (p *AgentSessionPane) renderHookActivityCard(c *ui.Context, u *ui.Theme, act *agentproto.ActivityCard, status string, statusCol ui.Color, collapsed bool) {
+	ui.Column(c).Key("act:" + act.ID).FillWidth().Padding(5, 10).Gap(4).Radius(7).
+		Background(u.Text.Alpha(0.025)).Border(1, theme.CardBorder(u)).Children(func() {
+		hdr := ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+		hdr.OnClick(func() {
+			p.widgetCollapsed["act:"+act.ID] = !collapsed
+			if p.W != nil {
+				p.W.changed()
+			}
+		}).Children(func() {
+			if status == "running" {
+				ui.Spinner(c).Size(10, 10).TextColor(statusCol)
+			} else {
+				ui.Box(c).Size(6, 6).Radius(3).Background(statusCol).Shrink(0)
+			}
+			ui.Row(c).Padding(0, 5).Radius(3).Background(u.Text.Alpha(0.06)).Shrink(0).Children(func() {
+				ui.Text(c, i18n.T("gotta.activity.hook")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+					TextColor(u.TextMuted).SingleLine()
+			})
+			ui.Text(c, act.Title).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+				TextColor(u.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+			if collapsed && act.Detail != "" {
+				ui.Text(c, singleLinePreview(act.Detail, 40)).Font(fonts.Family).
+					FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted.Alpha(0.75)).SingleLine().Shrink(1)
+			}
+		})
+		if !collapsed && act.Detail != "" {
+			ui.Text(c, act.Detail).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+				TextColor(u.TextMuted).Wrap()
 		}
 	})
 }

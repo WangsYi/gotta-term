@@ -38,6 +38,14 @@ type Capabilities struct {
 	GenerativeUI        bool            `json:"generative_ui,omitempty"`
 	FrontendTools       bool            `json:"frontend_tools,omitempty"`
 	Subagents           bool            `json:"subagents,omitempty"`
+	Fork                bool            `json:"fork,omitempty"`
+	Review              bool            `json:"review,omitempty"`
+	Goal                bool            `json:"goal,omitempty"`
+	Revert              bool            `json:"revert,omitempty"`
+	ShellCmd            bool            `json:"shell_cmd,omitempty"`
+	SideQuestion        bool            `json:"side_question,omitempty"`
+	Skills              bool            `json:"skills,omitempty"`
+	Plugins             bool            `json:"plugins,omitempty"`
 }
 
 func (c Capabilities) isZero() bool {

@@ -29,6 +29,7 @@ type ProxyActionRequest struct {
 	SharedState  map[string]any `json:"shared_state,omitempty"`
 	PatchOps     []JSONPatchOp  `json:"patch_ops,omitempty"`
 	FromUser     bool           `json:"from_user,omitempty"`
+	Ephemeral    bool           `json:"ephemeral,omitempty"`
 }
 
 // ProxyActionResult carries the response of a ProxyActionRequest.

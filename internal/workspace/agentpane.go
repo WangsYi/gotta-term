@@ -79,6 +79,10 @@ type AgentSessionPane struct {
 	lastModelQuery       string
 	slashIdx             int
 	lastSlashFilter      string
+	slashScroll          ui.ScrollState
+	mentionIdx           int
+	lastMentionFilter    string
+	mentionScroll        ui.ScrollState
 	remoteSessions       []agentproto.SavedSession
 	remoteFetching       bool
 	lastRemoteFetch      time.Time
@@ -2124,10 +2128,41 @@ func (p *AgentSessionPane) renderStatusStrip(c *ui.Context, u *ui.Theme, snap ag
 func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agentproto.Snapshot, brandCol ui.Color) {
 	ui.Column(c).FillWidth().Padding(4, 14, 6, 14).Background(theme.PaneCardBg(u)).
 		AlignItems(ui.Center).Children(func() {
-		// 1. Inline Slash Command Palette when prompt starts with "/"
+		// 1. Inline Slash Command Palette when prompt starts with "/" or $ mention picker
 		trimmed := strings.TrimSpace(p.Prompt)
-		if strings.HasPrefix(trimmed, "/") {
+		if strings.HasPrefix(trimmed, "/") && !strings.Contains(trimmed, " ") {
 			p.renderSlashPopup(c, u, snap, strings.TrimPrefix(trimmed, "/"))
+		} else if _, dq, ok := dollarTokenAtEnd(p.Prompt); ok {
+			p.renderMentionPopup(c, u, snap, dq)
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
+
+		// 1b. Active thread goal pill (Codex thread/goal/*)
+		if strings.TrimSpace(snap.Goal) != "" {
+			ui.Row(c).FillWidth().MaxWidth(780).Padding(0, 4, 4, 4).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Row(c).MaxWidth(760).Padding(2, 8).Gap(6).Radius(6).
+					Background(u.Accent.Alpha(0.1)).Border(1, u.Accent.Alpha(0.28)).
+					AlignItems(ui.Center).Children(func() {
+					ui.Icon(c, icons.Sparkles).Size(11, 11).TextColor(u.Accent).Shrink(0)
+					ui.Text(c, i18n.T("gotta.composer.goal_label")+":").
+						FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(700).TextColor(u.Accent).SingleLine().Shrink(0)
+					ui.Text(c, snap.Goal).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+						TextColor(u.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+					clr := ui.Row(c).Size(16, 16).Radius(4).Justify(ui.Center).AlignItems(ui.Center).
+						Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.activity.dismiss"))
+					if clr.Hovered() {
+						clr = clr.Background(theme.PillHover(u))
+					}
+					clr.OnClick(func() {
+						if p.Sess != nil {
+							go func() { _ = p.Sess.ClearGoal(context.Background()) }()
+						}
+					}).Children(func() {
+						ui.Icon(c, icons.Close).Size(9, 9).TextColor(u.TextMuted)
+					})
+				})
+			})
 		} else {
 			ui.Box(c).Size(0, 0)
 		}
@@ -2240,12 +2275,14 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 							switch k.Key {
 							case ui.KeyDown:
 								p.slashIdx = (p.slashIdx + 1) % len(hits)
+								keepPopupRowInView(&p.slashScroll, p.slashIdx)
 								if p.W != nil {
 									p.W.changed()
 								}
 								return true
 							case ui.KeyUp:
 								p.slashIdx = (p.slashIdx - 1 + len(hits)) % len(hits)
+								keepPopupRowInView(&p.slashScroll, p.slashIdx)
 								if p.W != nil {
 									p.W.changed()
 								}
@@ -2261,7 +2298,47 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 							case ui.KeyEscape:
 								p.Prompt = ""
 								p.slashIdx = 0
+								p.slashScroll.Y = 0
 								k.SetText("")
+								if p.W != nil {
+									p.W.changed()
+								}
+								return true
+							}
+							return false
+						}
+					} else if startIdx, dq, ok := dollarTokenAtEnd(txt); ok {
+						mHits := p.mentionHits(snap, dq)
+						if len(mHits) > 0 {
+							switch k.Key {
+							case ui.KeyDown:
+								p.mentionIdx = (p.mentionIdx + 1) % len(mHits)
+								keepPopupRowInView(&p.mentionScroll, p.mentionIdx)
+								if p.W != nil {
+									p.W.changed()
+								}
+								return true
+							case ui.KeyUp:
+								p.mentionIdx = (p.mentionIdx - 1 + len(mHits)) % len(mHits)
+								keepPopupRowInView(&p.mentionScroll, p.mentionIdx)
+								if p.W != nil {
+									p.W.changed()
+								}
+								return true
+							case ui.KeyTab, ui.KeyEnter:
+								idx := p.mentionIdx
+								if idx < 0 || idx >= len(mHits) {
+									idx = 0
+								}
+								p.Prompt = txt
+								p.applyMention(startIdx, mHits[idx].Name)
+								k.SetText(p.Prompt)
+								return true
+							case ui.KeyEscape:
+								p.Prompt = strings.TrimRight(txt[:startIdx], " ")
+								p.mentionIdx = 0
+								p.mentionScroll.Y = 0
+								k.SetText(p.Prompt)
 								if p.W != nil {
 									p.W.changed()
 								}
@@ -2358,6 +2435,31 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 							}
 						}
 					})
+					if len(snap.AvailableMentions) > 0 {
+						m.Submenu(i18n.T("gotta.composer.mentions"), func(sm *ui.Menu) {
+							for _, mt := range snap.AvailableMentions {
+								mt := mt
+								lbl := "$" + mt.Name
+								if mt.Kind != "" {
+									lbl += " [" + mt.Kind + "]"
+								}
+								if mt.Description != "" {
+									lbl += "  ·  " + mt.Description
+								}
+								if sm.Item(lbl).Chosen() {
+									if p.Prompt != "" && !strings.HasSuffix(p.Prompt, " ") {
+										p.Prompt += " "
+									}
+									p.Prompt += "$" + mt.Name + " "
+									p.wantFocus = true
+									p.wantCaretEnd = true
+									if p.W != nil {
+										p.W.changed()
+									}
+								}
+							}
+						})
+					}
 					m.Submenu(i18n.T("gotta.composer.resume"), func(sm *ui.Menu) {
 						if sm.Item(i18n.T("gotta.composer.continue_latest")).Chosen() {
 							p.resumeWith("", true)
@@ -3584,20 +3686,78 @@ func (p *AgentSessionPane) slashHits(snap agentproto.Snapshot, filter string) []
 	q := strings.ToLower(strings.TrimSpace(filter))
 	var hits []agentproto.SlashCommand
 	for _, cmd := range p.allSlashCommands(snap) {
-		if q == "" || strings.Contains(strings.ToLower(cmd.Name), q) || strings.Contains(strings.ToLower(cmd.Description), q) {
+		if q == "" ||
+			strings.Contains(strings.ToLower(cmd.Name), q) ||
+			strings.Contains(strings.ToLower(cmd.Description), q) ||
+			strings.Contains(strings.ToLower(cmd.Kind), q) {
 			hits = append(hits, cmd)
-			if len(hits) >= 7 {
-				break
-			}
 		}
 	}
 	return hits
+}
+
+func dollarTokenAtEnd(text string) (startByte int, query string, ok bool) {
+	if text == "" {
+		return 0, "", false
+	}
+	trimmedStart := strings.TrimLeft(text, " \t")
+	if strings.HasPrefix(trimmedStart, "/") && !strings.Contains(trimmedStart, " ") {
+		return 0, "", false
+	}
+	i := len(text)
+	for i > 0 {
+		b := text[i-1]
+		if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+			b == '-' || b == '_' || b == '.' || b == ':' || b == '/' {
+			i--
+			continue
+		}
+		if b == '$' {
+			if i-1 == 0 || text[i-2] == ' ' || text[i-2] == '\t' || text[i-2] == '\n' || text[i-2] == '(' || text[i-2] == '[' {
+				return i - 1, text[i:], true
+			}
+			return 0, "", false
+		}
+		return 0, "", false
+	}
+	return 0, "", false
+}
+
+func (p *AgentSessionPane) mentionHits(snap agentproto.Snapshot, filter string) []agentproto.SlashCommand {
+	q := strings.ToLower(strings.TrimSpace(filter))
+	var hits []agentproto.SlashCommand
+	for _, mt := range snap.AvailableMentions {
+		if q == "" ||
+			strings.Contains(strings.ToLower(mt.Name), q) ||
+			strings.Contains(strings.ToLower(mt.DisplayName), q) ||
+			strings.Contains(strings.ToLower(mt.Description), q) ||
+			strings.Contains(strings.ToLower(mt.Kind), q) {
+			hits = append(hits, mt)
+		}
+	}
+	return hits
+}
+
+func (p *AgentSessionPane) applyMention(startByte int, name string) {
+	name = strings.TrimPrefix(strings.TrimSpace(name), "$")
+	if startByte < 0 || startByte > len(p.Prompt) {
+		startByte = len(p.Prompt)
+	}
+	p.Prompt = p.Prompt[:startByte] + "$" + name + " "
+	p.mentionIdx = 0
+	p.mentionScroll.Y = 0
+	p.wantFocus = true
+	p.wantCaretEnd = true
+	if p.W != nil {
+		p.W.changed()
+	}
 }
 
 func (p *AgentSessionPane) renderSlashPopup(c *ui.Context, u *ui.Theme, snap agentproto.Snapshot, filter string) {
 	if filter != p.lastSlashFilter {
 		p.lastSlashFilter = filter
 		p.slashIdx = 0
+		p.slashScroll.Y = 0
 	}
 	hits := p.slashHits(snap, filter)
 	if len(hits) == 0 || strings.Contains(strings.TrimSpace(filter), " ") {
@@ -3607,24 +3767,98 @@ func (p *AgentSessionPane) renderSlashPopup(c *ui.Context, u *ui.Theme, snap age
 	if p.slashIdx < 0 || p.slashIdx >= len(hits) {
 		p.slashIdx = 0
 	}
-	ui.Column(c).FillWidth().MaxWidth(780).Margin(0, 0, 6, 0).Padding(6, 8).Gap(2).Radius(10).
+	ui.Column(c).FillWidth().MaxWidth(780).Margin(0, 0, 6, 0).Padding(6, 6).Gap(2).Radius(10).
 		Background(theme.ComposerBg(u)).Border(1, theme.CardBorder(u)).Children(func() {
-		for i, cmd := range hits {
-			i, cmd := i, cmd
-			row := ui.Row(c).FillWidth().Height(26).Padding(0, 8).Gap(10).Radius(6).
-				AlignItems(ui.Center).Cursor(ui.CursorPointer)
-			if i == p.slashIdx {
-				row = row.Background(theme.PillActive(u))
-			} else if row.Hovered() {
-				row = row.Background(theme.PillHover(u))
-			}
-			row.OnClick(func() { p.executeSlashCommand(cmd.Name) }).Children(func() {
-				ui.Text(c, "/"+cmd.Name).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
-					FontWeight(600).TextColor(u.Accent).MinWidth(88).SingleLine()
-				ui.Text(c, cmd.Description).FontSize(fonts.Scale(fonts.SizeBadge)).
-					TextColor(u.TextMuted).Grow(1).SingleLine().Ellipsis("…")
+		ui.Scroll(c).TrackScroll(&p.slashScroll).FillWidth().MaxHeight(260).Children(func() {
+			ui.Column(c).FillWidth().Gap(2).Padding(0, 2).Children(func() {
+				for i, cmd := range hits {
+					i, cmd := i, cmd
+					row := ui.Row(c).Key("slash:" + cmd.Name).FillWidth().Height(28).Padding(0, 8).Gap(8).Radius(6).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					if i == p.slashIdx {
+						row = row.Background(theme.PillActive(u))
+					} else if row.Hovered() {
+						row = row.Background(theme.PillHover(u))
+					}
+					row.OnClick(func() { p.executeSlashCommand(cmd.Name) }).Children(func() {
+						ui.Text(c, "/"+cmd.Name).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+							FontWeight(600).TextColor(u.Accent).MinWidth(96).SingleLine().Shrink(0)
+						if cmd.ArgsHint != "" {
+							ui.Text(c, cmd.ArgsHint).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+								TextColor(u.TextMuted.Alpha(0.75)).SingleLine().Shrink(0)
+						}
+						ui.Text(c, cmd.Description).FontSize(fonts.Scale(fonts.SizeBadge)).
+							TextColor(u.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+						if cmd.Kind != "" {
+							badgeBg := u.Text.Alpha(0.06)
+							badgeFg := u.TextMuted
+							switch cmd.Kind {
+							case "skill":
+								badgeBg = theme.BadgeTeal(u).Alpha(0.14)
+								badgeFg = theme.BadgeTeal(u)
+							case "plugin", "app", "extension":
+								badgeBg = u.Accent.Alpha(0.12)
+								badgeFg = u.Accent
+							}
+							ui.Row(c).Padding(1, 5).Radius(4).Background(badgeBg).Shrink(0).Children(func() {
+								ui.Text(c, cmd.Kind).FontSize(fonts.Scale(fonts.SizeBadge - 2)).
+									FontWeight(600).TextColor(badgeFg).SingleLine()
+							})
+						}
+					})
+				}
 			})
-		}
+		})
+	})
+}
+
+func (p *AgentSessionPane) renderMentionPopup(c *ui.Context, u *ui.Theme, snap agentproto.Snapshot, filter string) {
+	if filter != p.lastMentionFilter {
+		p.lastMentionFilter = filter
+		p.mentionIdx = 0
+		p.mentionScroll.Y = 0
+	}
+	hits := p.mentionHits(snap, filter)
+	if len(hits) == 0 {
+		ui.Box(c).Size(0, 0)
+		return
+	}
+	if p.mentionIdx < 0 || p.mentionIdx >= len(hits) {
+		p.mentionIdx = 0
+	}
+	startIdx, _, _ := dollarTokenAtEnd(p.Prompt)
+	ui.Column(c).FillWidth().MaxWidth(780).Margin(0, 0, 6, 0).Padding(6, 6).Gap(2).Radius(10).
+		Background(theme.ComposerBg(u)).Border(1, theme.BadgeTeal(u).Alpha(0.4)).Children(func() {
+		ui.Scroll(c).TrackScroll(&p.mentionScroll).FillWidth().MaxHeight(240).Children(func() {
+			ui.Column(c).FillWidth().Gap(2).Padding(0, 2).Children(func() {
+				for i, mt := range hits {
+					i, mt := i, mt
+					row := ui.Row(c).Key("mention:" + mt.Kind + ":" + mt.Name).FillWidth().Height(28).Padding(0, 8).Gap(8).Radius(6).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					if i == p.mentionIdx {
+						row = row.Background(theme.PillActive(u))
+					} else if row.Hovered() {
+						row = row.Background(theme.PillHover(u))
+					}
+					row.OnClick(func() { p.applyMention(startIdx, mt.Name) }).Children(func() {
+						ui.Text(c, "$"+mt.Name).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+							FontWeight(600).TextColor(theme.BadgeTeal(u)).MinWidth(112).SingleLine().Shrink(0)
+						desc := mt.Description
+						if desc == "" {
+							desc = mt.DisplayName
+						}
+						ui.Text(c, desc).FontSize(fonts.Scale(fonts.SizeBadge)).
+							TextColor(u.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+						if mt.Kind != "" {
+							ui.Row(c).Padding(1, 5).Radius(4).Background(theme.BadgeTeal(u).Alpha(0.14)).Shrink(0).Children(func() {
+								ui.Text(c, mt.Kind).FontSize(fonts.Scale(fonts.SizeBadge - 2)).
+									FontWeight(600).TextColor(theme.BadgeTeal(u)).SingleLine()
+							})
+						}
+					})
+				}
+			})
+		})
 	})
 }
 
@@ -3632,13 +3866,16 @@ func (p *AgentSessionPane) hasActivePopup() bool {
 	if p.lightboxImg != nil || p.showResumePicker || p.showModelPicker {
 		return true
 	}
+	var snap agentproto.Snapshot
+	if p.Sess != nil {
+		snap = p.Sess.Snapshot()
+	}
 	trimmed := strings.TrimSpace(p.Prompt)
 	if strings.HasPrefix(trimmed, "/") && !strings.Contains(trimmed, " ") {
-		var snap agentproto.Snapshot
-		if p.Sess != nil {
-			snap = p.Sess.Snapshot()
-		}
 		return len(p.slashHits(snap, strings.TrimPrefix(trimmed, "/"))) > 0
+	}
+	if _, dq, ok := dollarTokenAtEnd(p.Prompt); ok {
+		return len(p.mentionHits(snap, dq)) > 0
 	}
 	return false
 }
@@ -3873,45 +4110,94 @@ func (p *AgentSessionPane) popupKeys(c *ui.Context) {
 
 	default:
 		trimmed := strings.TrimSpace(p.Prompt)
-		filter := strings.TrimPrefix(trimmed, "/")
-		hits := p.slashHits(snap, filter)
-		n := len(hits)
-		if n == 0 {
+		if strings.HasPrefix(trimmed, "/") && !strings.Contains(trimmed, " ") {
+			filter := strings.TrimPrefix(trimmed, "/")
+			hits := p.slashHits(snap, filter)
+			n := len(hits)
+			if n == 0 {
+				return
+			}
+			c.OnShortcut(0, ui.KeyDown, func() {
+				p.slashIdx = (p.slashIdx + 1) % n
+				keepPopupRowInView(&p.slashScroll, p.slashIdx)
+				if p.W != nil {
+					p.W.changed()
+				}
+			})
+			c.OnShortcut(0, ui.KeyUp, func() {
+				p.slashIdx = (p.slashIdx - 1 + n) % n
+				keepPopupRowInView(&p.slashScroll, p.slashIdx)
+				if p.W != nil {
+					p.W.changed()
+				}
+			})
+			c.OnShortcut(0, ui.KeyTab, func() {
+				idx := p.slashIdx
+				if idx < 0 || idx >= n {
+					idx = 0
+				}
+				p.executeSlashCommand(hits[idx].Name)
+			})
+			c.OnShortcut(0, ui.KeyEnter, func() {
+				idx := p.slashIdx
+				if idx < 0 || idx >= n {
+					idx = 0
+				}
+				p.executeSlashCommand(hits[idx].Name)
+			})
+			c.OnShortcut(0, ui.KeyEscape, func() {
+				p.Prompt = ""
+				p.slashIdx = 0
+				p.slashScroll.Y = 0
+				if p.W != nil {
+					p.W.changed()
+				}
+			})
 			return
 		}
-		c.OnShortcut(0, ui.KeyDown, func() {
-			p.slashIdx = (p.slashIdx + 1) % n
-			if p.W != nil {
-				p.W.changed()
+		if startIdx, dq, ok := dollarTokenAtEnd(p.Prompt); ok {
+			mHits := p.mentionHits(snap, dq)
+			n := len(mHits)
+			if n == 0 {
+				return
 			}
-		})
-		c.OnShortcut(0, ui.KeyUp, func() {
-			p.slashIdx = (p.slashIdx - 1 + n) % n
-			if p.W != nil {
-				p.W.changed()
-			}
-		})
-		c.OnShortcut(0, ui.KeyTab, func() {
-			idx := p.slashIdx
-			if idx < 0 || idx >= n {
-				idx = 0
-			}
-			p.executeSlashCommand(hits[idx].Name)
-		})
-		c.OnShortcut(0, ui.KeyEnter, func() {
-			idx := p.slashIdx
-			if idx < 0 || idx >= n {
-				idx = 0
-			}
-			p.executeSlashCommand(hits[idx].Name)
-		})
-		c.OnShortcut(0, ui.KeyEscape, func() {
-			p.Prompt = ""
-			p.slashIdx = 0
-			if p.W != nil {
-				p.W.changed()
-			}
-		})
+			c.OnShortcut(0, ui.KeyDown, func() {
+				p.mentionIdx = (p.mentionIdx + 1) % n
+				keepPopupRowInView(&p.mentionScroll, p.mentionIdx)
+				if p.W != nil {
+					p.W.changed()
+				}
+			})
+			c.OnShortcut(0, ui.KeyUp, func() {
+				p.mentionIdx = (p.mentionIdx - 1 + n) % n
+				keepPopupRowInView(&p.mentionScroll, p.mentionIdx)
+				if p.W != nil {
+					p.W.changed()
+				}
+			})
+			c.OnShortcut(0, ui.KeyTab, func() {
+				idx := p.mentionIdx
+				if idx < 0 || idx >= n {
+					idx = 0
+				}
+				p.applyMention(startIdx, mHits[idx].Name)
+			})
+			c.OnShortcut(0, ui.KeyEnter, func() {
+				idx := p.mentionIdx
+				if idx < 0 || idx >= n {
+					idx = 0
+				}
+				p.applyMention(startIdx, mHits[idx].Name)
+			})
+			c.OnShortcut(0, ui.KeyEscape, func() {
+				p.Prompt = strings.TrimRight(p.Prompt[:startIdx], " ")
+				p.mentionIdx = 0
+				p.mentionScroll.Y = 0
+				if p.W != nil {
+					p.W.changed()
+				}
+			})
+		}
 	}
 }
 
@@ -3980,32 +4266,56 @@ func (p *AgentSessionPane) allSlashCommands(snap agentproto.Snapshot) []agentpro
 	caps := snap.EffectiveCapabilities()
 	var cmds []agentproto.SlashCommand
 	if caps.Compact {
-		cmds = append(cmds, agentproto.SlashCommand{Name: "compact", Description: i18n.T("gotta.composer.cmd_compact")})
+		cmds = append(cmds, agentproto.SlashCommand{Name: "compact", Description: i18n.T("gotta.composer.cmd_compact"), Kind: "host"})
 	}
 	if caps.Clear {
-		cmds = append(cmds, agentproto.SlashCommand{Name: "clear", Description: i18n.T("gotta.composer.cmd_clear")})
+		cmds = append(cmds, agentproto.SlashCommand{Name: "clear", Description: i18n.T("gotta.composer.cmd_clear"), Kind: "host"})
 	}
 	cmds = append(cmds,
-		agentproto.SlashCommand{Name: "resume", Description: i18n.T("gotta.composer.cmd_resume")},
-		agentproto.SlashCommand{Name: "agent", Description: i18n.T("gotta.composer.cmd_agent")},
-		agentproto.SlashCommand{Name: "model", Description: i18n.T("gotta.composer.model")},
+		agentproto.SlashCommand{Name: "resume", Description: i18n.T("gotta.composer.cmd_resume"), Kind: "host"},
+		agentproto.SlashCommand{Name: "agent", Description: i18n.T("gotta.composer.cmd_agent"), Kind: "host"},
+		agentproto.SlashCommand{Name: "model", Description: i18n.T("gotta.composer.model"), Kind: "host"},
 	)
 	if len(snap.AvailableModes) > 0 {
-		cmds = append(cmds, agentproto.SlashCommand{Name: "mode", Description: i18n.T("gotta.composer.cmd_mode")})
+		cmds = append(cmds, agentproto.SlashCommand{Name: "mode", Description: i18n.T("gotta.composer.cmd_mode"), Kind: "host"})
 	}
 	if caps.FastMode {
-		cmds = append(cmds, agentproto.SlashCommand{Name: "fast", Description: i18n.T("gotta.composer.cmd_fast")})
+		cmds = append(cmds, agentproto.SlashCommand{Name: "fast", Description: i18n.T("gotta.composer.cmd_fast"), Kind: "host"})
 	}
 	if len(thinkingOptionsFor(snap)) > 0 {
-		cmds = append(cmds, agentproto.SlashCommand{Name: "think", Description: i18n.T("gotta.composer.thinking")})
+		cmds = append(cmds, agentproto.SlashCommand{Name: "think", Description: i18n.T("gotta.composer.thinking"), Kind: "host"})
+	}
+	if caps.SideQuestion {
+		cmds = append(cmds, agentproto.SlashCommand{Name: "btw", Description: i18n.T("gotta.composer.cmd_btw"), Kind: "host", ArgsHint: "<question>"})
+	}
+	if caps.Review {
+		cmds = append(cmds, agentproto.SlashCommand{Name: "review", Description: i18n.T("gotta.composer.cmd_review"), Kind: "host", ArgsHint: "[branch|commit <sha>]"})
+	}
+	if caps.Goal {
+		cmds = append(cmds, agentproto.SlashCommand{Name: "goal", Description: i18n.T("gotta.composer.cmd_goal"), Kind: "host", ArgsHint: "[objective|clear]"})
+	}
+	if caps.Revert {
+		cmds = append(cmds, agentproto.SlashCommand{Name: "revert", Description: i18n.T("gotta.composer.cmd_revert"), Kind: "host"})
+	}
+	if caps.Fork || caps.Review {
+		cmds = append(cmds, agentproto.SlashCommand{Name: "rename", Description: i18n.T("gotta.composer.cmd_rename"), Kind: "host", ArgsHint: "<title>"})
+	}
+	if caps.ShellCmd {
+		cmds = append(cmds, agentproto.SlashCommand{Name: "shell", Description: i18n.T("gotta.composer.cmd_shell"), Kind: "host", ArgsHint: "<command>"})
+	}
+	if caps.Skills || len(snap.AvailableMentions) > 0 {
+		cmds = append(cmds, agentproto.SlashCommand{Name: "skills", Description: i18n.T("gotta.composer.cmd_skills"), Kind: "host"})
+	}
+	if caps.Plugins {
+		cmds = append(cmds, agentproto.SlashCommand{Name: "plugins", Description: i18n.T("gotta.composer.cmd_plugins"), Kind: "host"})
 	}
 	cmds = append(cmds,
-		agentproto.SlashCommand{Name: "fork", Description: i18n.T("gotta.agent.fork")},
-		agentproto.SlashCommand{Name: "handoff", Description: i18n.T("gotta.agent.handoff")},
-		agentproto.SlashCommand{Name: "cli", Description: i18n.T("gotta.composer.cmd_cli")},
+		agentproto.SlashCommand{Name: "fork", Description: i18n.T("gotta.agent.fork"), Kind: "host"},
+		agentproto.SlashCommand{Name: "handoff", Description: i18n.T("gotta.agent.handoff"), Kind: "host"},
+		agentproto.SlashCommand{Name: "cli", Description: i18n.T("gotta.composer.cmd_cli"), Kind: "host"},
 	)
 	if caps.Permission != agentproto.PermissionNone {
-		cmds = append(cmds, agentproto.SlashCommand{Name: "yolo", Description: i18n.T("gotta.composer.cmd_yolo")})
+		cmds = append(cmds, agentproto.SlashCommand{Name: "yolo", Description: i18n.T("gotta.composer.cmd_yolo"), Kind: "host"})
 	}
 	seen := map[string]bool{}
 	for _, c := range cmds {
@@ -4015,10 +4325,32 @@ func (p *AgentSessionPane) allSlashCommands(snap agentproto.Snapshot) []agentpro
 		n := strings.TrimPrefix(ac.Name, "/")
 		if n != "" && !seen[n] {
 			seen[n] = true
-			cmds = append(cmds, agentproto.SlashCommand{Name: n, Description: ac.Description})
+			cp := ac
+			cp.Name = n
+			if cp.Kind == "" {
+				cp.Kind = "agent"
+			}
+			cmds = append(cmds, cp)
 		}
 	}
 	return cmds
+}
+
+func slashCommandNeedsArgs(name string, snap agentproto.Snapshot) bool {
+	switch strings.ToLower(strings.TrimPrefix(name, "/")) {
+	case "btw", "swarm", "teamwork", "boost", "goal", "review", "shell", "rename",
+		"plan", "schedule", "browser", "grill-me", "learn":
+		return true
+	}
+	for _, ac := range snap.AvailableCommands {
+		if strings.EqualFold(strings.TrimPrefix(ac.Name, "/"), strings.TrimPrefix(name, "/")) {
+			if ac.ArgsHint != "" || ac.Kind == "skill" || ac.Kind == "prompt" {
+				return true
+			}
+			break
+		}
+	}
+	return false
 }
 
 func (p *AgentSessionPane) submitOrRunCommand() {
@@ -4042,6 +4374,20 @@ func (p *AgentSessionPane) OpenSlashCommandForScene(name string) {
 }
 
 func (p *AgentSessionPane) executeSlashCommand(name string) {
+	var snap agentproto.Snapshot
+	if p.Sess != nil {
+		snap = p.Sess.Snapshot()
+	}
+	if slashCommandNeedsArgs(name, snap) {
+		p.Prompt = "/" + strings.TrimPrefix(name, "/") + " "
+		p.slashIdx = 0
+		p.wantFocus = true
+		p.wantCaretEnd = true
+		if p.W != nil {
+			p.W.changed()
+		}
+		return
+	}
 	p.Prompt = ""
 	if p.tryHostSlash(name, nil) {
 		if p.W != nil {
@@ -4049,7 +4395,7 @@ func (p *AgentSessionPane) executeSlashCommand(name string) {
 		}
 		return
 	}
-	p.Prompt = "/" + name + " "
+	p.Prompt = "/" + strings.TrimPrefix(name, "/") + " "
 	p.wantFocus = true
 	p.wantCaretEnd = true
 	if p.W != nil {
@@ -4179,7 +4525,154 @@ func (p *AgentSessionPane) tryHostSlash(name string, args []string) bool {
 		return true
 	case "fork":
 		if p.W != nil {
+			if p.Sess != nil && p.Sess.Snapshot().EffectiveCapabilities().Fork {
+				src := p
+				go func() {
+					newID, err := src.Sess.Fork(context.Background(), "")
+					if p.W == nil {
+						return
+					}
+					p.W.post(func() {
+						if err != nil || newID == "" {
+							p.W.ForkAgentSession(src, "")
+							return
+						}
+						snap := src.Sess.Snapshot()
+						label := strings.TrimSpace(src.CustomLabel)
+						if label == "" {
+							label = src.AgentID
+						}
+						if label != "" {
+							label += " (fork)"
+						}
+						p.W.LaunchStructuredAgent(LaunchAgentRequest{
+							TargetID:        src.TargetID,
+							AgentID:         src.AgentID,
+							BinaryPath:      src.BinPath,
+							Cwd:             src.CwdDir,
+							Label:           label,
+							Model:           snap.Usage.Model,
+							ThinkingLevel:   snap.ThinkingLevel,
+							ParentSessionID: snap.SessionID,
+							ResumeSessionID: newID,
+							Placement:       "tab",
+						})
+					})
+				}()
+				return true
+			}
 			p.W.ForkAgentSession(p, "")
+		}
+		return true
+	case "btw":
+		q := strings.TrimSpace(strings.Join(args, " "))
+		if q == "" {
+			p.Prompt = "/btw "
+			p.wantFocus = true
+			p.wantCaretEnd = true
+			return true
+		}
+		if p.Sess != nil {
+			if !p.Sess.Snapshot().EffectiveCapabilities().SideQuestion {
+				if p.W != nil {
+					p.W.say(i18n.T("gotta.composer.btw_unsupported"))
+				}
+				return true
+			}
+			go func() { _, _ = p.Sess.AskSideQuestion(context.Background(), q) }()
+		}
+		return true
+	case "review":
+		if p.Sess != nil && p.Sess.Snapshot().EffectiveCapabilities().Review {
+			tgt := strings.TrimSpace(strings.Join(args, " "))
+			go func() { _ = p.Sess.StartReview(context.Background(), tgt) }()
+			return true
+		}
+		return false
+	case "goal":
+		if p.Sess != nil && p.Sess.Snapshot().EffectiveCapabilities().Goal {
+			obj := strings.TrimSpace(strings.Join(args, " "))
+			go func() {
+				switch {
+				case obj == "":
+					_, _ = p.Sess.GetGoal(context.Background())
+				case strings.EqualFold(obj, "clear") || strings.EqualFold(obj, "none") || strings.EqualFold(obj, "off"):
+					_ = p.Sess.ClearGoal(context.Background())
+				default:
+					_ = p.Sess.SetGoal(context.Background(), obj)
+				}
+			}()
+			return true
+		}
+		return false
+	case "revert", "undo":
+		if p.Sess != nil && p.Sess.Snapshot().EffectiveCapabilities().Revert {
+			tid := ""
+			if len(args) > 0 {
+				tid = strings.TrimSpace(args[0])
+			}
+			go func() { _ = p.Sess.RevertTurn(context.Background(), tid) }()
+			return true
+		}
+		return false
+	case "rename":
+		title := strings.TrimSpace(strings.Join(args, " "))
+		if title == "" {
+			return false
+		}
+		p.CustomLabel = title
+		if p.Sess != nil {
+			go func() { _ = p.Sess.RenameSession(context.Background(), title) }()
+		}
+		return true
+	case "shell":
+		cmd := strings.TrimSpace(strings.Join(args, " "))
+		if cmd == "" {
+			return false
+		}
+		if p.Sess != nil && p.Sess.Snapshot().EffectiveCapabilities().ShellCmd {
+			go func() { _, _ = p.Sess.RunShellCommand(context.Background(), cmd) }()
+			return true
+		}
+		return false
+	case "skills", "plugins":
+		if p.Sess != nil {
+			wantKind := "skill"
+			if strings.EqualFold(name, "plugins") {
+				wantKind = ""
+			}
+			go func() { _ = p.Sess.RefreshCatalog(context.Background()) }()
+			snap := p.Sess.Snapshot()
+			var lines []string
+			for _, mt := range snap.AvailableMentions {
+				if wantKind == "skill" && mt.Kind != "skill" {
+					continue
+				}
+				if wantKind == "" && mt.Kind != "plugin" && mt.Kind != "app" {
+					continue
+				}
+				line := "$" + mt.Name
+				if mt.Kind != "" && wantKind == "" {
+					line += " [" + mt.Kind + "]"
+				}
+				if mt.Description != "" {
+					line += " — " + mt.Description
+				}
+				lines = append(lines, line)
+			}
+			if len(lines) == 0 {
+				if p.W != nil {
+					p.W.say(i18n.T("gotta.composer.no_mentions"))
+				}
+			} else {
+				p.Sess.UpsertActivity(agentproto.ActivityCard{
+					ID:     "catalog-" + strings.ToLower(name),
+					Kind:   "step",
+					Title:  "/" + strings.ToLower(name) + fmt.Sprintf(" (%d)", len(lines)),
+					Status: "done",
+					Detail: strings.Join(lines, "\n"),
+				})
+			}
 		}
 		return true
 	case "handoff":
@@ -5810,6 +6303,127 @@ func (w *Workspace) OpenAGUIDemo() {
 	})
 	w.pushTabIn(pane, "AG-UI Demo", w.curSpaceKey())
 	w.OpenStateDrawer()
+}
+
+// OpenCodexFeaturesDemo opens a realistic demo tab showcasing Codex 0.179.0
+// slash commands, $ skills/plugins/apps, goal pill, subagent, BTW, review & hook cards.
+func (w *Workspace) OpenCodexFeaturesDemo() {
+	snap := agentproto.Snapshot{
+		AgentID:   "codex",
+		AgentName: "Codex",
+		Protocol:  "codex-rpc",
+		TargetID:  "local",
+		Cwd:       `E:\work\warp-go`,
+		SessionID: "01a29e6f-653f-7ab2",
+		State:     agentproto.StateIdle,
+		Goal:      "Complete Codex 0.179.0 slash, $ skill/plugin & subagent UI",
+		Capabilities: agentproto.Capabilities{
+			Permission:      agentproto.PermissionUnifiedMode,
+			Models:          true,
+			Thinking:        true,
+			Modes:           true,
+			FastMode:        true,
+			MultimodalImage: true,
+			Compact:         true,
+			Clear:           true,
+			Resume:          true,
+			Steer:           true,
+			Subagents:       true,
+			Fork:            true,
+			Review:          true,
+			Goal:            true,
+			Revert:          true,
+			ShellCmd:        true,
+			SideQuestion:    true,
+			Skills:          true,
+			Plugins:         true,
+		},
+		AvailableCommands: []agentproto.SlashCommand{
+			{Name: "swarm", Description: "Coordinate parallel worker agents on the shared board", Kind: "agent", ArgsHint: "<task>"},
+			{Name: "teamwork", Description: "Run a multi-agent engineering team", Kind: "agent", ArgsHint: "<goal>"},
+			{Name: "boost", Description: "Deep thinking, strategic planning & rigorous verification", Kind: "agent", ArgsHint: "<prompt>"},
+			{Name: "plan", Description: "Step-by-step interactive planning mode", Kind: "agent", ArgsHint: "<task>"},
+			{Name: "grill-me", Description: "Interactive design interview to align requirements", Kind: "agent"},
+			{Name: "schedule", Description: "Schedule a one-shot timer or recurring cron", Kind: "agent", ArgsHint: "<spec>"},
+			{Name: "browser", Description: "Operate a web browser to test live UI", Kind: "agent", ArgsHint: "<url|task>"},
+			{Name: "learn", Description: "Persist corrections for future tasks", Kind: "agent"},
+			{Name: "usage", Description: "Show model quota & token usage", Kind: "agent"},
+			{Name: "ext:lint", Description: "Run Pi lint extension", Kind: "extension"},
+			{Name: "skill:deploy", Description: "Pi deploy helper skill", Kind: "skill"},
+		},
+		AvailableMentions: []agentproto.SlashCommand{
+			{Name: "mygo-maintenance", DisplayName: "MyGo Maintenance", Description: "Maintain Go apps on github.com/egoist/mygo", Kind: "skill", Prefix: "$", Path: `E:\work\warp-go\.agents\skills\mygo-maintenance\SKILL.md`},
+			{Name: "cloudbase", DisplayName: "CloudBase", Description: "Develop, deploy & debug CloudBase projects", Kind: "skill", Prefix: "$", Path: `C:\Users\wangs\.agents\skills\cloudbase\SKILL.md`},
+			{Name: "linear", DisplayName: "Linear", Description: "Manage issues, cycles & specs", Kind: "plugin", Prefix: "$", Path: "plugin://linear@official"},
+			{Name: "github", DisplayName: "GitHub", Description: "PRs, reviews & Actions workflows", Kind: "app", Prefix: "$", Path: "app://github"},
+		},
+		Entries: []agentproto.Entry{
+			{ID: "u1", Kind: agentproto.EntryUser, Text: "Use $mygo-maintenance to audit driver_codex.go and verify /btw and subagent cards."},
+			{
+				ID:   "sub-1",
+				Kind: agentproto.EntryActivity,
+				Activity: &agentproto.ActivityCard{
+					ID:        "sub-codex-1",
+					Kind:      "subagent",
+					Title:     "Audit Codex 0.179.0 RPC schema",
+					Role:      "spawnAgent",
+					Model:     "qwen38-flash-next-tp1",
+					Effort:    "high",
+					Prompt:    "Verify thread/fork(ephemeral:true) requires excludeTurns:true and check UserInput skill/mention types.",
+					Output:    "Confirmed: ephemeral thread/fork requires excludeTurns:true; skill and mention both require name/path/type.",
+					Status:    "done",
+					ThreadIDs: []string{"01a29e6f-c844-7c61", "01a29e6f-9b21-40aa"},
+					Steps: []agentproto.WidgetStep{
+						{Title: "Check ThreadForkParams.json", Status: "done"},
+						{Title: "Verify live thread/compact/start", Status: "done"},
+						{Title: "Check TurnStartParams UserInput", Status: "done"},
+					},
+				},
+			},
+			{
+				ID:   "btw-1",
+				Kind: agentproto.EntryActivity,
+				Activity: &agentproto.ActivityCard{
+					ID:     "btw-demo-1",
+					Kind:   "btw",
+					Title:  "BTW",
+					Prompt: "Does thread/fork alter the main conversation turn?",
+					Output: "No. Ephemeral fork creates an isolated read-only thread (excludeTurns: true) and streams answers strictly into this side card.",
+					Status: "done",
+				},
+			},
+			{
+				ID:   "rev-1",
+				Kind: agentproto.EntryActivity,
+				Activity: &agentproto.ActivityCard{
+					ID:     "rev-demo-1",
+					Kind:   "review",
+					Title:  "Reviewing uncommittedChanges",
+					Status: "running",
+					Detail: "Checking internal/agentproto & internal/workspace",
+				},
+			},
+			{
+				ID:   "hk-1",
+				Kind: agentproto.EntryActivity,
+				Activity: &agentproto.ActivityCard{
+					ID:     "hk-demo-1",
+					Kind:   "hook",
+					Title:  "PostToolUse · repo",
+					Status: "done",
+					Detail: "18ms · passed",
+				},
+			},
+		},
+	}
+	sess := agentproto.NewDemoSession(snap)
+	pane := NewAgentSessionPane(w, sess, LaunchAgentRequest{
+		TargetID: "local",
+		AgentID:  "codex",
+		Cwd:      `E:\work\warp-go`,
+		Label:    "Codex 0.179 Demo",
+	})
+	w.pushTabIn(pane, "Codex 0.179 Demo", w.curSpaceKey())
 }
 
 type lightboxState struct {

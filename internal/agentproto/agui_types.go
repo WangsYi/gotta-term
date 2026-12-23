@@ -123,13 +123,21 @@ type WidgetAction struct {
 	Target     string `json:"target,omitempty"`
 }
 
-// ActivityCard represents an updatable inline step, progress, or subagent card.
+// ActivityCard represents an updatable inline step, progress, review, hook,
+// side-question (BTW), or subagent card.
 type ActivityCard struct {
 	ID        string       `json:"id"`
-	Kind      string       `json:"kind,omitempty"`   // "step" | "subagent" | "progress"
+	Kind      string       `json:"kind,omitempty"`   // "step"|"subagent"|"progress"|"btw"|"review"|"hook"
 	Title     string       `json:"title"`
-	Status    string       `json:"status,omitempty"` // "running" | "done" | "error"
+	Status    string       `json:"status,omitempty"` // "running"|"done"|"error"
 	Detail    string       `json:"detail,omitempty"`
+	Role      string       `json:"role,omitempty"`
+	Model     string       `json:"model,omitempty"`
+	Effort    string       `json:"effort,omitempty"`
+	Prompt    string       `json:"prompt,omitempty"`
+	Output    string       `json:"output,omitempty"`
+	ThreadIDs []string     `json:"thread_ids,omitempty"`
+	Dismissed bool         `json:"dismissed,omitempty"`
 	Steps     []WidgetStep `json:"steps,omitempty"`
 	StartedAt time.Time    `json:"started_at,omitempty"`
 	UpdatedAt time.Time    `json:"updated_at,omitempty"`
@@ -292,6 +300,9 @@ func cloneActivityCard(a *ActivityCard) *ActivityCard {
 	cp := *a
 	if len(a.Steps) > 0 {
 		cp.Steps = append([]WidgetStep(nil), a.Steps...)
+	}
+	if len(a.ThreadIDs) > 0 {
+		cp.ThreadIDs = append([]string(nil), a.ThreadIDs...)
 	}
 	return &cp
 }

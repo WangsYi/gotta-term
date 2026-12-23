@@ -9,26 +9,61 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
 
 	"gotta/internal/config"
 )
 
-type codexDriver struct {
-	tr       Transport
-	wr       *lineWriter
-	opts     SessionOpts
-	emit     func(Event)
-	nextID   atomic.Int64
-	threadID string
-	turnID   string
+type codexSideStream struct {
+	onDelta func(string)
+	buf     strings.Builder
+	done    chan struct{}
+	once    sync.Once
+}
 
-	mu            sync.Mutex
-	pending       map[int64]chan rpcEnvelope
-	approvals     map[string]json.RawMessage
-	closed        bool
-	mode          string
-	fastMode      bool
-	pendingCancel bool
+func (ss *codexSideStream) finish() {
+	ss.once.Do(func() { close(ss.done) })
+}
+
+type codexPendingUserInput struct {
+	rawID     json.RawMessage
+	questions []codexUserQuestion
+}
+
+type codexUserQuestion struct {
+	ID      string
+	Options []ApprovalOption
+}
+
+type codexPendingPerm struct {
+	rawID       json.RawMessage
+	permissions any
+}
+
+type codexDriver struct {
+	tr         Transport
+	wr         *lineWriter
+	opts       SessionOpts
+	emit       func(Event)
+	nextID     atomic.Int64
+	threadID   string
+	turnID     string
+	lastTurnID string
+
+	mu             sync.Mutex
+	pending        map[int64]chan rpcEnvelope
+	approvals      map[string]json.RawMessage
+	userInputs     map[string]codexPendingUserInput
+	permApprovals  map[string]codexPendingPerm
+	sideStreams    map[string]*codexSideStream
+	mentionsByName map[string]SlashCommand
+	subagents      map[string]*ActivityCard
+	toolBuf        map[string]*strings.Builder
+	closed         bool
+	mode           string
+	fastMode       bool
+	pendingCancel  bool
+	activeGoal     string
 }
 
 var defaultCodexModes = []ModeOption{
@@ -36,6 +71,20 @@ var defaultCodexModes = []ModeOption{
 	{ID: "plan", Name: "Plan", Description: "Read-only sandbox & planning mode"},
 	{ID: "auto", Name: "Auto Edit", Description: "Workspace-write sandbox, approve on failure"},
 	{ID: "yolo", Name: "Full Access", Description: "Never ask, full disk access"},
+}
+
+var codexBuiltinCommands = []SlashCommand{
+	{Name: "btw", Description: "Ask an ephemeral side question without altering this turn", Kind: "agent", ArgsHint: "<question>"},
+	{Name: "fork", Description: "Branch this Codex thread into a new tab", Kind: "agent"},
+	{Name: "review", Description: "Run native code review (uncommitted, branch, commit, or custom)", Kind: "agent", ArgsHint: "[branch|commit <sha>|instructions]"},
+	{Name: "goal", Description: "View, set, or clear the active thread goal", Kind: "agent", ArgsHint: "[objective|clear]"},
+	{Name: "revert", Description: "Revert the most recent turn in this thread", Kind: "agent"},
+	{Name: "undo", Description: "Alias for /revert", Kind: "agent"},
+	{Name: "rename", Description: "Rename the active Codex thread", Kind: "agent", ArgsHint: "<title>"},
+	{Name: "shell", Description: "Run a shell command directly in this thread's context", Kind: "agent", ArgsHint: "<command>"},
+	{Name: "skills", Description: "List discovered Codex skills ($name to invoke)", Kind: "agent"},
+	{Name: "plugins", Description: "List installed Codex plugins & apps ($name to mention)", Kind: "agent"},
+	{Name: "plan", Description: "Switch to read-only Plan collaboration mode", Kind: "agent"},
 }
 
 func init() {
@@ -54,6 +103,16 @@ func init() {
 			ListSessions:        true,
 			Resume:              true,
 			ModelsTrackThinking: true,
+			Steer:               true,
+			Subagents:           true,
+			Fork:                true,
+			Review:              true,
+			Goal:                true,
+			Revert:              true,
+			ShellCmd:            true,
+			SideQuestion:        true,
+			Skills:              true,
+			Plugins:             true,
 		},
 		NewDriver: func() Driver { return &codexDriver{} },
 	})
@@ -71,6 +130,12 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 	d.emit = emit
 	d.pending = map[int64]chan rpcEnvelope{}
 	d.approvals = map[string]json.RawMessage{}
+	d.userInputs = map[string]codexPendingUserInput{}
+	d.permApprovals = map[string]codexPendingPerm{}
+	d.sideStreams = map[string]*codexSideStream{}
+	d.mentionsByName = map[string]SlashCommand{}
+	d.subagents = map[string]*ActivityCard{}
+	d.toolBuf = map[string]*strings.Builder{}
 
 	go d.readLoop()
 
@@ -79,6 +144,9 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 			"name":    "gotta",
 			"title":   "Gotta",
 			"version": config.CurrentVersion(),
+		},
+		"capabilities": map[string]any{
+			"experimentalApi": true,
 		},
 	}); err != nil {
 		return fmt.Errorf("codex initialize: %w", err)
@@ -145,6 +213,7 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 	emit(Event{Kind: "mode", Mode: initMode, Modes: defaultCodexModes})
 	emit(Event{Kind: "fast_mode", FastMode: &fastOff, SupportsFastMode: &supFast})
 	emit(Event{Kind: "thinking", ThinkingLevels: []string{"low", "medium", "high", "xhigh"}})
+	emit(Event{Kind: "commands", Commands: append([]SlashCommand(nil), codexBuiltinCommands...)})
 	if len(resumedHistory) == 0 && strings.TrimSpace(opts.ResumeSessionID) != "" {
 		resumedHistory = LoadLocalHistoryEntries("codex", threadID, cwd)
 	}
@@ -154,6 +223,7 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 	emit(Event{Kind: "state", State: StateIdle})
 	go d.fetchModels()
 	go d.fetchCollaborationModes()
+	go d.fetchCatalog()
 	return nil
 }
 
@@ -195,6 +265,87 @@ func (d *codexDriver) call(ctx context.Context, method string, params any) (json
 	}
 }
 
+func (d *codexDriver) buildInputs(text string, images []ImageBlock) []map[string]any {
+	var inputs []map[string]any
+	for _, ib := range images {
+		if p := strings.TrimSpace(ib.Path); p != "" && !strings.HasPrefix(p, "/tmp/") {
+			inputs = append(inputs, map[string]any{"type": "localImage", "path": p})
+		} else if ib.DataBase64 != "" {
+			mime := strings.TrimSpace(ib.MIMEType)
+			if mime == "" {
+				mime = "image/png"
+			}
+			inputs = append(inputs, map[string]any{"type": "image", "url": "data:" + mime + ";base64," + ib.DataBase64})
+		} else if p != "" {
+			inputs = append(inputs, map[string]any{"type": "localImage", "path": p})
+		}
+	}
+	d.mu.Lock()
+	refs := extractCodexDollarRefs(text, d.mentionsByName)
+	d.mu.Unlock()
+	for _, ref := range refs {
+		if ref.Kind == "skill" && ref.Path != "" {
+			inputs = append(inputs, map[string]any{
+				"type": "skill",
+				"name": ref.Name,
+				"path": ref.Path,
+			})
+		} else if ref.Path != "" {
+			inputs = append(inputs, map[string]any{
+				"type": "mention",
+				"name": ref.Name,
+				"path": ref.Path,
+			})
+		}
+	}
+	if text != "" || len(inputs) == 0 {
+		inputs = append(inputs, map[string]any{"type": "text", "text": text})
+	}
+	return inputs
+}
+
+func extractCodexDollarRefs(text string, catalog map[string]SlashCommand) []SlashCommand {
+	if text == "" || len(catalog) == 0 || !strings.Contains(text, "$") {
+		return nil
+	}
+	var out []SlashCommand
+	seen := map[string]bool{}
+	runes := []rune(text)
+	for i := 0; i < len(runes); i++ {
+		if runes[i] != '$' {
+			continue
+		}
+		if i > 0 {
+			prev := runes[i-1]
+			if unicode.IsLetter(prev) || unicode.IsDigit(prev) || prev == '_' {
+				continue
+			}
+		}
+		j := i + 1
+		for j < len(runes) {
+			r := runes[j]
+			if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '-' || r == '_' || r == '.' || r == ':' || r == '/' {
+				j++
+			} else {
+				break
+			}
+		}
+		tok := strings.TrimRight(string(runes[i+1:j]), ".,:;!?")
+		if tok == "" {
+			continue
+		}
+		key := strings.ToLower(tok)
+		if seen[key] {
+			continue
+		}
+		if ref, ok := catalog[key]; ok {
+			seen[key] = true
+			out = append(out, ref)
+		}
+	}
+	return out
+}
+
 func (d *codexDriver) SendPrompt(ctx context.Context, text string) error {
 	return d.SendPromptWithImages(ctx, text, nil)
 }
@@ -210,26 +361,9 @@ func (d *codexDriver) SendPromptWithImages(ctx context.Context, text string, ima
 	d.pendingCancel = false
 	d.mu.Unlock()
 	d.emit(Event{Kind: "state", State: StateWorking})
-	var inputs []map[string]any
-	for _, ib := range images {
-		if p := strings.TrimSpace(ib.Path); p != "" && !strings.HasPrefix(p, "/tmp/") {
-			inputs = append(inputs, map[string]any{"type": "localImage", "path": p})
-		} else if ib.DataBase64 != "" {
-			mime := strings.TrimSpace(ib.MIMEType)
-			if mime == "" {
-				mime = "image/png"
-			}
-			inputs = append(inputs, map[string]any{"type": "image", "url": "data:" + mime + ";base64," + ib.DataBase64})
-		} else if p != "" {
-			inputs = append(inputs, map[string]any{"type": "localImage", "path": p})
-		}
-	}
-	if text != "" || len(inputs) == 0 {
-		inputs = append(inputs, map[string]any{"type": "text", "text": text})
-	}
 	params := map[string]any{
 		"threadId": tid,
-		"input":    inputs,
+		"input":    d.buildInputs(text, images),
 	}
 	if mdl != "" {
 		params["model"] = mdl
@@ -267,6 +401,7 @@ func (d *codexDriver) SendPromptWithImages(ctx context.Context, text string, ima
 	if json.Unmarshal(res, &parsed) == nil && parsed.Turn.ID != "" {
 		d.mu.Lock()
 		d.turnID = parsed.Turn.ID
+		d.lastTurnID = parsed.Turn.ID
 		cancelNow := d.pendingCancel
 		d.pendingCancel = false
 		d.mu.Unlock()
@@ -280,8 +415,312 @@ func (d *codexDriver) SendPromptWithImages(ctx context.Context, text string, ima
 	return nil
 }
 
+func (d *codexDriver) SendSteer(ctx context.Context, text string, images []ImageBlock) error {
+	d.mu.Lock()
+	tid := d.threadID
+	turnID := d.turnID
+	d.mu.Unlock()
+	if tid == "" || turnID == "" {
+		return d.SendPromptWithImages(ctx, text, images)
+	}
+	_, err := d.call(ctx, "turn/steer", map[string]any{
+		"threadId":       tid,
+		"expectedTurnId": turnID,
+		"input":          d.buildInputs(text, images),
+	})
+	return err
+}
+
+func (d *codexDriver) ForkSession(ctx context.Context, lastTurnID string, ephemeral bool) (string, error) {
+	d.mu.Lock()
+	tid := d.threadID
+	d.mu.Unlock()
+	if tid == "" {
+		return "", fmt.Errorf("codex thread not initialized")
+	}
+	params := map[string]any{
+		"threadId":  tid,
+		"ephemeral": ephemeral,
+	}
+	if ephemeral {
+		params["excludeTurns"] = true
+	}
+	if cwd := strings.TrimSpace(d.opts.Cwd); cwd != "" {
+		params["cwd"] = cwd
+	}
+	if strings.TrimSpace(lastTurnID) != "" {
+		params["lastTurnId"] = strings.TrimSpace(lastTurnID)
+	}
+	res, err := d.call(ctx, "thread/fork", params)
+	if err != nil {
+		return "", err
+	}
+	var parsed struct {
+		Thread struct {
+			ID string `json:"id"`
+		} `json:"thread"`
+	}
+	if err := json.Unmarshal(res, &parsed); err != nil || parsed.Thread.ID == "" {
+		return "", fmt.Errorf("codex thread/fork invalid result: %s", string(res))
+	}
+	return parsed.Thread.ID, nil
+}
+
+func (d *codexDriver) AskSideQuestion(ctx context.Context, question string, onDelta func(string)) (string, error) {
+	sideTID, err := d.ForkSession(ctx, "", true)
+	if err != nil {
+		return "", fmt.Errorf("codex /btw fork: %w", err)
+	}
+	ss := &codexSideStream{
+		onDelta: onDelta,
+		done:    make(chan struct{}),
+	}
+	d.mu.Lock()
+	d.sideStreams[sideTID] = ss
+	mdl := strings.TrimSpace(d.opts.Model)
+	effort := strings.TrimSpace(d.opts.ThinkingLevel)
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		delete(d.sideStreams, sideTID)
+		d.mu.Unlock()
+	}()
+
+	params := map[string]any{
+		"threadId":       sideTID,
+		"input":          d.buildInputs(question, nil),
+		"approvalPolicy": "never",
+		"sandboxPolicy":  map[string]any{"type": "readOnly"},
+	}
+	if mdl != "" {
+		params["model"] = mdl
+	}
+	if effort != "" && effort != "off" {
+		params["effort"] = effort
+	}
+	if _, err := d.call(ctx, "turn/start", params); err != nil {
+		return "", fmt.Errorf("codex /btw turn/start: %w", err)
+	}
+	select {
+	case <-ss.done:
+		return strings.TrimSpace(ss.buf.String()), nil
+	case <-ctx.Done():
+		return strings.TrimSpace(ss.buf.String()), ctx.Err()
+	}
+}
+
+func (d *codexDriver) StartReview(ctx context.Context, target string) error {
+	d.mu.Lock()
+	tid := d.threadID
+	d.mu.Unlock()
+	if tid == "" {
+		return fmt.Errorf("codex thread not initialized")
+	}
+	tgt := map[string]any{"type": "uncommittedChanges"}
+	trimmed := strings.TrimSpace(target)
+	if trimmed != "" && !strings.EqualFold(trimmed, "uncommitted") {
+		fields := strings.Fields(trimmed)
+		switch strings.ToLower(fields[0]) {
+		case "commit":
+			if len(fields) >= 2 {
+				tgt = map[string]any{"type": "commit", "sha": fields[1]}
+			} else {
+				tgt = map[string]any{"type": "custom", "instructions": trimmed}
+			}
+		case "branch", "base":
+			if len(fields) >= 2 {
+				tgt = map[string]any{"type": "baseBranch", "branch": fields[1]}
+			} else {
+				tgt = map[string]any{"type": "custom", "instructions": trimmed}
+			}
+		default:
+			tgt = map[string]any{"type": "custom", "instructions": trimmed}
+		}
+	}
+	d.emit(Event{Kind: "state", State: StateWorking})
+	_, err := d.call(ctx, "review/start", map[string]any{
+		"threadId": tid,
+		"target":   tgt,
+		"delivery": "inline",
+	})
+	return err
+}
+
+func (d *codexDriver) SetGoal(ctx context.Context, objective string) error {
+	d.mu.Lock()
+	tid := d.threadID
+	d.mu.Unlock()
+	if tid == "" {
+		return fmt.Errorf("codex thread not initialized")
+	}
+	_, err := d.call(ctx, "thread/goal/set", map[string]any{
+		"threadId":  tid,
+		"objective": strings.TrimSpace(objective),
+	})
+	if err == nil {
+		d.mu.Lock()
+		d.activeGoal = strings.TrimSpace(objective)
+		d.mu.Unlock()
+		d.emit(Event{Kind: "goal", Goal: strings.TrimSpace(objective), HasGoal: true})
+		d.emit(Event{Kind: "system", Text: "Goal set: " + strings.TrimSpace(objective)})
+	}
+	return err
+}
+
+func (d *codexDriver) ClearGoal(ctx context.Context) error {
+	d.mu.Lock()
+	tid := d.threadID
+	d.mu.Unlock()
+	if tid == "" {
+		return nil
+	}
+	_, err := d.call(ctx, "thread/goal/clear", map[string]any{"threadId": tid})
+	if err == nil {
+		d.mu.Lock()
+		d.activeGoal = ""
+		d.mu.Unlock()
+		d.emit(Event{Kind: "goal", Goal: "", HasGoal: true})
+		d.emit(Event{Kind: "system", Text: "Goal cleared"})
+	}
+	return err
+}
+
+func (d *codexDriver) GetGoal(ctx context.Context) (string, error) {
+	d.mu.Lock()
+	tid := d.threadID
+	d.mu.Unlock()
+	if tid == "" {
+		return "", nil
+	}
+	res, err := d.call(ctx, "thread/goal/get", map[string]any{"threadId": tid})
+	if err != nil {
+		return "", err
+	}
+	var m map[string]any
+	if json.Unmarshal(res, &m) == nil {
+		obj := strVal(m, "objective")
+		if g := mapVal(m, "goal"); g != nil && obj == "" {
+			obj = strVal(g, "objective")
+		}
+		d.mu.Lock()
+		d.activeGoal = obj
+		d.mu.Unlock()
+		d.emit(Event{Kind: "goal", Goal: obj, HasGoal: true})
+		return obj, nil
+	}
+	return "", nil
+}
+
+func (d *codexDriver) RevertTurn(ctx context.Context, beforeTurnID string) error {
+	d.mu.Lock()
+	tid := d.threadID
+	targetTurn := strings.TrimSpace(beforeTurnID)
+	if targetTurn == "" {
+		targetTurn = d.lastTurnID
+	}
+	d.mu.Unlock()
+	if tid == "" || targetTurn == "" {
+		return fmt.Errorf("no turn available to revert")
+	}
+	_, err := d.call(ctx, "thread/revert", map[string]any{
+		"threadId":     tid,
+		"beforeTurnId": targetTurn,
+	})
+	if err == nil {
+		d.emit(Event{Kind: "system", Text: "Reverted turn " + shortThreadID(targetTurn)})
+	}
+	return err
+}
+
+func (d *codexDriver) RunShellCommand(ctx context.Context, command string) (string, error) {
+	d.mu.Lock()
+	tid := d.threadID
+	d.mu.Unlock()
+	if tid == "" {
+		return "", fmt.Errorf("codex thread not initialized")
+	}
+	_, err := d.call(ctx, "thread/shellCommand", map[string]any{
+		"threadId": tid,
+		"command":  command,
+	})
+	if err != nil {
+		return "", err
+	}
+	d.emit(Event{Kind: "system", Text: "Executed shell command: " + command})
+	return "", nil
+}
+
+func (d *codexDriver) RenameSession(ctx context.Context, title string) error {
+	d.mu.Lock()
+	tid := d.threadID
+	d.mu.Unlock()
+	if tid == "" {
+		return fmt.Errorf("codex thread not initialized")
+	}
+	_, err := d.call(ctx, "thread/name/set", map[string]any{
+		"threadId": tid,
+		"name":     strings.TrimSpace(title),
+	})
+	if err == nil {
+		d.emit(Event{Kind: "system", Text: "Thread renamed to " + strings.TrimSpace(title)})
+	}
+	return err
+}
+
+func (d *codexDriver) RefreshCatalog(_ context.Context) error {
+	d.fetchCatalog()
+	return nil
+}
+
 func (d *codexDriver) RespondApproval(ctx context.Context, approvalID, optionID string, allow bool) error {
 	d.mu.Lock()
+	if uiReq, ok := d.userInputs[approvalID]; ok {
+		delete(d.userInputs, approvalID)
+		d.mu.Unlock()
+		answers := map[string]any{}
+		if allow {
+			for _, q := range uiReq.questions {
+				chosen := strings.TrimSpace(optionID)
+				if chosen == "" && len(q.Options) > 0 {
+					chosen = q.Options[0].ID
+				}
+				for _, opt := range q.Options {
+					if opt.ID == chosen && opt.Label != "" {
+						chosen = opt.Label
+						break
+					}
+				}
+				if chosen != "" {
+					answers[q.ID] = map[string]any{"answers": []string{chosen}}
+				}
+			}
+		}
+		return d.wr.writeJSON(map[string]any{
+			"id":     uiReq.rawID,
+			"result": map[string]any{"answers": answers},
+		})
+	}
+	if permReq, ok := d.permApprovals[approvalID]; ok {
+		delete(d.permApprovals, approvalID)
+		d.mu.Unlock()
+		granted := any(map[string]any{})
+		scope := "turn"
+		if allow {
+			if permReq.permissions != nil {
+				granted = permReq.permissions
+			}
+			if strings.EqualFold(optionID, "allow_always") || strings.EqualFold(optionID, "session") {
+				scope = "session"
+			}
+		}
+		return d.wr.writeJSON(map[string]any{
+			"id": permReq.rawID,
+			"result": map[string]any{
+				"permissions": granted,
+				"scope":       scope,
+			},
+		})
+	}
 	rawID, ok := d.approvals[approvalID]
 	delete(d.approvals, approvalID)
 	d.mu.Unlock()
@@ -399,7 +838,7 @@ func (d *codexDriver) Compact(ctx context.Context) error {
 	if tid == "" {
 		return nil
 	}
-	_, err := d.call(ctx, "thread/compact", map[string]any{"threadId": tid})
+	_, err := d.call(ctx, "thread/compact/start", map[string]any{"threadId": tid})
 	return err
 }
 
@@ -420,8 +859,14 @@ func (d *codexDriver) ClearSession(ctx context.Context) error {
 	if json.Unmarshal(res, &parsed) == nil && parsed.Thread.ID != "" {
 		d.mu.Lock()
 		d.threadID = parsed.Thread.ID
+		d.turnID = ""
+		d.lastTurnID = ""
+		d.activeGoal = ""
+		d.subagents = map[string]*ActivityCard{}
+		d.toolBuf = map[string]*strings.Builder{}
 		d.mu.Unlock()
 		d.emit(Event{Kind: "session_id", SessionID: parsed.Thread.ID})
+		d.emit(Event{Kind: "goal", Goal: "", HasGoal: true})
 	}
 	return nil
 }
@@ -434,9 +879,23 @@ func (d *codexDriver) Close() error {
 			close(ch)
 			delete(d.pending, id)
 		}
+		for sid, ss := range d.sideStreams {
+			ss.finish()
+			delete(d.sideStreams, sid)
+		}
 	}
 	d.mu.Unlock()
 	return d.tr.Close()
+}
+
+func (d *codexDriver) sideStreamFor(threadID string) *codexSideStream {
+	if threadID == "" {
+		return nil
+	}
+	d.mu.Lock()
+	ss := d.sideStreams[threadID]
+	d.mu.Unlock()
+	return ss
 }
 
 func (d *codexDriver) readLoop() {
@@ -462,52 +921,218 @@ func (d *codexDriver) readLoop() {
 		}
 		var params map[string]any
 		_ = json.Unmarshal(env.Params, &params)
+		evTID := strVal(params, "threadId")
+
 		switch env.Method {
 		case "item/agentMessage/delta":
-			if delta := strVal(params, "delta"); delta != "" {
+			delta := strVal(params, "delta")
+			if ss := d.sideStreamFor(evTID); ss != nil {
+				if delta != "" {
+					ss.buf.WriteString(delta)
+					if ss.onDelta != nil {
+						ss.onDelta(delta)
+					}
+				}
+				return
+			}
+			if delta != "" {
 				d.emit(Event{Kind: "text_delta", Text: delta})
 			}
+
 		case "item/reasoning/summaryTextDelta":
+			if d.sideStreamFor(evTID) != nil {
+				return
+			}
 			if delta := strVal(params, "delta"); delta != "" {
 				d.emit(Event{Kind: "thought_delta", Text: delta})
 			}
-		case "item/started":
-			if item := mapVal(params, "item"); item != nil {
-				typ := strVal(item, "type")
-				if typ == "commandExecution" || typ == "fileChange" || typ == "mcpToolCall" {
-					name := typ
-					if cmd := strVal(item, "command"); cmd != "" {
-						name = cmd
-					}
-					d.emit(Event{
-						Kind:       "tool_start",
-						ToolID:     strVal(item, "id"),
-						ToolName:   name,
-						ToolKind:   typ,
-						ToolStatus: "running",
-					})
+
+		case "turn/started":
+			if d.sideStreamFor(evTID) != nil {
+				return
+			}
+			if turn := mapVal(params, "turn"); turn != nil {
+				if tid := strVal(turn, "id"); tid != "" {
+					d.mu.Lock()
+					d.turnID = tid
+					d.lastTurnID = tid
+					d.mu.Unlock()
 				}
 			}
-		case "item/completed":
+
+		case "item/started":
+			if d.sideStreamFor(evTID) != nil {
+				return
+			}
 			if item := mapVal(params, "item"); item != nil {
-				st := strVal(item, "status")
-				if st == "" {
-					st = "completed"
+				d.handleItemEvent(item, false)
+			}
+
+		case "item/completed":
+			if d.sideStreamFor(evTID) != nil {
+				return
+			}
+			if item := mapVal(params, "item"); item != nil {
+				d.handleItemEvent(item, true)
+			}
+
+		case "item/commandExecution/outputDelta", "item/fileChange/outputDelta":
+			if d.sideStreamFor(evTID) != nil {
+				return
+			}
+			itemID := strVal(params, "itemId")
+			delta := strVal(params, "delta")
+			if itemID != "" && delta != "" {
+				d.mu.Lock()
+				b, ok := d.toolBuf[itemID]
+				if !ok {
+					b = &strings.Builder{}
+					d.toolBuf[itemID] = b
 				}
+				if b.Len() < 16384 {
+					b.WriteString(delta)
+				}
+				full := b.String()
+				d.mu.Unlock()
 				d.emit(Event{
-					Kind:       "tool_end",
-					ToolID:     strVal(item, "id"),
-					ToolStatus: st,
-					ToolDetail: strVal(item, "aggregatedOutput", "output"),
+					Kind:       "tool_update",
+					ToolID:     itemID,
+					ToolStatus: "running",
+					ToolDetail: full,
 				})
 			}
+
+		case "item/mcpToolCall/progress":
+			if d.sideStreamFor(evTID) != nil {
+				return
+			}
+			itemID := strVal(params, "itemId")
+			msg := strVal(params, "message")
+			if itemID != "" && msg != "" {
+				d.emit(Event{
+					Kind:       "tool_update",
+					ToolID:     itemID,
+					ToolStatus: "running",
+					ToolDetail: msg,
+				})
+			}
+
+		case "turn/plan/updated":
+			if d.sideStreamFor(evTID) != nil {
+				return
+			}
+			var steps []PlanStep
+			for _, raw := range sliceVal(params, "plan") {
+				if pm, ok := raw.(map[string]any); ok {
+					title := strVal(pm, "step", "title", "content")
+					if title != "" {
+						st := strVal(pm, "status")
+						if st == "" {
+							st = "pending"
+						}
+						steps = append(steps, PlanStep{Title: title, Status: st})
+					}
+				}
+			}
+			if len(steps) > 0 {
+				d.emit(Event{Kind: "plan", PlanSteps: steps})
+			}
+
+		case "turn/diff/updated":
+			if d.sideStreamFor(evTID) != nil {
+				return
+			}
+			if diff := strVal(params, "diff"); diff != "" {
+				d.emit(Event{Kind: "diff", DiffText: diff})
+			}
+
+		case "hook/started", "hook/completed":
+			if run := mapVal(params, "run"); run != nil {
+				hid := "hook-" + strVal(run, "id")
+				title := strVal(run, "eventName")
+				if src := strVal(run, "source"); src != "" {
+					if title != "" {
+						title += " · " + src
+					} else {
+						title = src
+					}
+				}
+				if title == "" {
+					title = "Hook"
+				}
+				st := "running"
+				if env.Method == "hook/completed" {
+					st = normalizeActivityStatus(strVal(run, "status"))
+					if st == "running" {
+						st = "done"
+					}
+				}
+				detail := strVal(run, "statusMessage")
+				if ms := intVal(run, "durationMs"); ms > 0 {
+					durStr := fmt.Sprintf("%dms", ms)
+					if detail != "" {
+						detail = durStr + " · " + detail
+					} else {
+						detail = durStr
+					}
+				}
+				d.emit(Event{
+					Kind: "activity_upsert",
+					Activity: &ActivityCard{
+						ID:     hid,
+						Kind:   "hook",
+						Title:  title,
+						Status: st,
+						Detail: detail,
+					},
+				})
+			}
+
+		case "skills/changed", "app/list/updated":
+			go d.fetchCatalog()
+
+		case "thread/compacted":
+			d.emit(Event{Kind: "system", Text: "Context compacted"})
+
+		case "thread/goal/updated":
+			obj := strVal(params, "objective")
+			if g := mapVal(params, "goal"); g != nil && obj == "" {
+				obj = strVal(g, "objective")
+			}
+			d.mu.Lock()
+			d.activeGoal = obj
+			d.mu.Unlock()
+			d.emit(Event{Kind: "goal", Goal: obj, HasGoal: true})
+
+		case "thread/goal/cleared":
+			d.mu.Lock()
+			d.activeGoal = ""
+			d.mu.Unlock()
+			d.emit(Event{Kind: "goal", Goal: "", HasGoal: true})
+
+		case "thread/name/updated":
+			if name := strVal(params, "name", "threadName"); name != "" {
+				d.emit(Event{Kind: "system", Text: "Thread renamed to " + name})
+			}
+
+		case "thread/reverted":
+			d.emit(Event{Kind: "system", Text: "Thread reverted"})
+
 		case "turn/completed":
+			if ss := d.sideStreamFor(evTID); ss != nil {
+				ss.finish()
+				return
+			}
 			d.mu.Lock()
 			d.turnID = ""
 			d.pendingCancel = false
 			d.mu.Unlock()
 			d.emit(Event{Kind: "turn_done"})
+
 		case "thread/tokenUsage/updated":
+			if d.sideStreamFor(evTID) != nil {
+				return
+			}
 			if tu := mapVal(params, "tokenUsage"); tu != nil {
 				tot := mapVal(tu, "total")
 				last := mapVal(tu, "last")
@@ -527,120 +1152,15 @@ func (d *codexDriver) readLoop() {
 					},
 				})
 			}
+
+		case "item/tool/requestUserInput":
+			d.handleRequestUserInput(env.ID, params)
+
+		case "item/permissions/requestApproval":
+			d.handlePermissionsApproval(env.ID, params)
+
 		case "item/commandExecution/requestApproval", "item/fileChange/requestApproval":
-			d.mu.Lock()
-			yolo := d.opts.Yolo
-			d.mu.Unlock()
-			if yolo {
-				_ = d.wr.writeJSON(map[string]any{
-					"id":     env.ID,
-					"result": map[string]any{"decision": "accept"},
-				})
-				return
-			}
-			appID := fmt.Sprintf("codex-app-%d", d.nextID.Add(1))
-			d.mu.Lock()
-			d.approvals[appID] = env.ID
-			d.mu.Unlock()
-			toolName := "commandExecution"
-			if env.Method == "item/fileChange/requestApproval" {
-				toolName = "fileChange"
-			}
-			cmdText := strVal(params, "command")
-			grantRoot := strVal(params, "grantRoot")
-			targetPath := grantRoot
-			diffText := strVal(params, "diff")
-			var detailParts []string
-			if cwd := strVal(params, "cwd"); cwd != "" {
-				detailParts = append(detailParts, "cwd: "+cwd)
-			}
-			if reason := strVal(params, "reason"); reason != "" {
-				detailParts = append(detailParts, reason)
-			}
-			if grantRoot != "" {
-				detailParts = append(detailParts, "grantRoot: "+grantRoot)
-			}
-			if netCtx := mapVal(params, "networkApprovalContext"); netCtx != nil {
-				if host := strVal(netCtx, "host"); host != "" {
-					detailParts = append(detailParts, "network: "+host)
-				} else if b, err := json.Marshal(netCtx); err == nil {
-					detailParts = append(detailParts, "network: "+string(b))
-				}
-			}
-			if changes := sliceVal(params, "changes"); len(changes) > 0 {
-				var diffBuf strings.Builder
-				for _, ch := range changes {
-					if cm, ok := ch.(map[string]any); ok {
-						p := strVal(cm, "path", "filePath")
-						if p != "" && targetPath == "" {
-							targetPath = p
-						}
-						if dStr := strVal(cm, "diff", "patch", "unifiedDiff"); dStr != "" {
-							if diffBuf.Len() > 0 {
-								diffBuf.WriteByte('\n')
-							}
-							diffBuf.WriteString(dStr)
-						} else if p != "" {
-							detailParts = append(detailParts, "file: "+p)
-						}
-					}
-				}
-				if diffText == "" && diffBuf.Len() > 0 {
-					diffText = diffBuf.String()
-				}
-			} else if changesMap := mapVal(params, "changes"); len(changesMap) > 0 {
-				var diffBuf strings.Builder
-				for p, raw := range changesMap {
-					if targetPath == "" {
-						targetPath = p
-					}
-					if cm, ok := raw.(map[string]any); ok {
-						if dStr := strVal(cm, "diff", "patch", "unifiedDiff"); dStr != "" {
-							if diffBuf.Len() > 0 {
-								diffBuf.WriteByte('\n')
-							}
-							diffBuf.WriteString(dStr)
-						} else {
-							detailParts = append(detailParts, "file: "+p)
-						}
-					}
-				}
-				if diffText == "" && diffBuf.Len() > 0 {
-					diffText = diffBuf.String()
-				}
-			}
-			if diffText != "" {
-				detailParts = append(detailParts, diffText)
-			}
-			detail := strings.Join(detailParts, "\n")
-			title := cmdText
-			if title == "" {
-				title = strVal(params, "reason")
-			}
-			if title == "" && targetPath != "" {
-				title = "Modify " + targetPath
-			}
-			if title == "" {
-				title = env.Method
-			}
-			risk, destructive := ClassifyApprovalRisk(toolName, title, strings.Join([]string{cmdText, targetPath, detail}, " "))
-			d.emit(Event{
-				Kind:        "approval_request",
-				ApprovalID:  appID,
-				ToolName:    toolName,
-				Text:        title,
-				ToolDetail:  detail,
-				Command:     cmdText,
-				TargetPath:  targetPath,
-				DiffText:    diffText,
-				RiskLevel:   risk,
-				Destructive: destructive,
-				Options: []ApprovalOption{
-					{ID: "accept", Label: "Approve", Kind: "allow_once"},
-					{ID: "acceptForSession", Label: "Allow Always", Kind: "allow_always"},
-					{ID: "decline", Label: "Deny", Kind: "reject"},
-				},
-			})
+			d.handleExecOrFileApproval(env.ID, env.Method, params)
 		}
 	})
 	_ = d.tr.Wait()
@@ -650,10 +1170,463 @@ func (d *codexDriver) readLoop() {
 		close(ch)
 		delete(d.pending, id)
 	}
+	for sid, ss := range d.sideStreams {
+		ss.finish()
+		delete(d.sideStreams, sid)
+	}
 	d.mu.Unlock()
 	if !closed {
 		d.emit(Event{Kind: "exited"})
 	}
+}
+
+func (d *codexDriver) handleItemEvent(item map[string]any, completed bool) {
+	typ := strVal(item, "type")
+	itemID := strVal(item, "id")
+	st := strVal(item, "status")
+	if st == "" {
+		if completed {
+			st = "completed"
+		} else {
+			st = "running"
+		}
+	}
+	switch typ {
+	case "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall":
+		name := typ
+		if cmd := strVal(item, "command"); cmd != "" {
+			name = cmd
+		} else if t := strVal(item, "tool", "name"); t != "" {
+			name = t
+		}
+		if completed {
+			d.mu.Lock()
+			delete(d.toolBuf, itemID)
+			d.mu.Unlock()
+			d.emit(Event{
+				Kind:       "tool_end",
+				ToolID:     itemID,
+				ToolName:   name,
+				ToolKind:   typ,
+				ToolStatus: st,
+				ToolDetail: strVal(item, "aggregatedOutput", "output", "result"),
+			})
+		} else {
+			d.emit(Event{
+				Kind:       "tool_start",
+				ToolID:     itemID,
+				ToolName:   name,
+				ToolKind:   typ,
+				ToolStatus: "running",
+			})
+		}
+
+	case "webSearch":
+		q := strVal(item, "query")
+		name := "webSearch"
+		if q != "" {
+			name = "Search: " + q
+		}
+		if completed {
+			d.emit(Event{Kind: "tool_end", ToolID: itemID, ToolName: name, ToolKind: "search", ToolStatus: "completed", ToolDetail: q})
+		} else {
+			d.emit(Event{Kind: "tool_start", ToolID: itemID, ToolName: name, ToolKind: "search", ToolStatus: "running", ToolDetail: q})
+		}
+
+	case "imageView":
+		p := strVal(item, "path")
+		if completed {
+			d.emit(Event{Kind: "tool_end", ToolID: itemID, ToolName: "imageView", ToolKind: "read", ToolStatus: "completed", ToolDetail: p})
+		} else {
+			d.emit(Event{Kind: "tool_start", ToolID: itemID, ToolName: "imageView", ToolKind: "read", ToolStatus: "running", ToolDetail: p})
+		}
+
+	case "imageGeneration":
+		sp := strVal(item, "savedPath", "revisedPrompt", "failure")
+		if completed {
+			d.emit(Event{Kind: "tool_end", ToolID: itemID, ToolName: "imageGeneration", ToolKind: "generate", ToolStatus: st, ToolDetail: sp})
+		} else {
+			d.emit(Event{Kind: "tool_start", ToolID: itemID, ToolName: "imageGeneration", ToolKind: "generate", ToolStatus: "running", ToolDetail: strVal(item, "revisedPrompt")})
+		}
+
+	case "collabAgentToolCall":
+		card := codexCollabCard(item, completed)
+		d.mu.Lock()
+		d.subagents[card.ID] = &card
+		d.mu.Unlock()
+		d.emit(Event{Kind: "activity_upsert", Activity: &card})
+
+	case "subAgentActivity":
+		card := d.mergeCodexSubAgentActivity(item, completed)
+		d.emit(Event{Kind: "activity_upsert", Activity: &card})
+
+	case "enteredReviewMode":
+		rev := strVal(item, "review")
+		if rev == "" {
+			rev = "Code review"
+		}
+		d.emit(Event{
+			Kind: "activity_upsert",
+			Activity: &ActivityCard{
+				ID:     "review-" + itemID,
+				Kind:   "review",
+				Title:  rev,
+				Status: "running",
+			},
+		})
+
+	case "exitedReviewMode":
+		rev := strVal(item, "review")
+		if rev == "" {
+			rev = "Code review completed"
+		}
+		d.emit(Event{
+			Kind: "activity_upsert",
+			Activity: &ActivityCard{
+				ID:     "review-" + itemID,
+				Kind:   "review",
+				Title:  rev,
+				Status: "done",
+			},
+		})
+
+	case "contextCompaction":
+		if completed {
+			d.emit(Event{Kind: "system", Text: "Context compacted"})
+		}
+
+	default:
+		if completed && itemID != "" {
+			d.emit(Event{
+				Kind:       "tool_end",
+				ToolID:     itemID,
+				ToolStatus: st,
+				ToolDetail: strVal(item, "aggregatedOutput", "output"),
+			})
+		}
+	}
+}
+
+func codexCollabCard(item map[string]any, completed bool) ActivityCard {
+	id := "sub-" + strVal(item, "id")
+	tool := strVal(item, "tool")
+	if tool == "" {
+		tool = "collabAgent"
+	}
+	prompt := strVal(item, "prompt")
+	title := tool
+	if prompt != "" {
+		first := strings.SplitN(strings.TrimSpace(prompt), "\n", 2)[0]
+		if len([]rune(first)) > 56 {
+			first = string([]rune(first)[:56]) + "…"
+		}
+		title = tool + ": " + first
+	}
+	var threadIDs []string
+	for _, raw := range sliceVal(item, "receiverThreadIds") {
+		if s, ok := raw.(string); ok && strings.TrimSpace(s) != "" {
+			threadIDs = append(threadIDs, s)
+		}
+	}
+	var steps []WidgetStep
+	if states := mapVal(item, "agentsStates"); states != nil {
+		for tid, raw := range states {
+			sm, ok := raw.(map[string]any)
+			if !ok {
+				continue
+			}
+			sst := normalizeActivityStatus(strVal(sm, "status"))
+			msg := strVal(sm, "message")
+			stTitle := shortThreadID(tid)
+			if msg != "" {
+				stTitle += " · " + msg
+			}
+			steps = append(steps, WidgetStep{
+				Title:  stTitle,
+				Status: sst,
+				Detail: strVal(sm, "status"),
+			})
+		}
+	}
+	st := normalizeActivityStatus(strVal(item, "status"))
+	if completed && st == "running" {
+		st = "done"
+	}
+	return ActivityCard{
+		ID:        id,
+		Kind:      "subagent",
+		Title:     title,
+		Role:      tool,
+		Model:     strVal(item, "model"),
+		Effort:    strVal(item, "reasoningEffort"),
+		Prompt:    prompt,
+		Status:    st,
+		ThreadIDs: threadIDs,
+		Steps:     steps,
+	}
+}
+
+func (d *codexDriver) mergeCodexSubAgentActivity(item map[string]any, completed bool) ActivityCard {
+	agentTID := strVal(item, "agentThreadId")
+	if agentTID == "" {
+		agentTID = strVal(item, "id")
+	}
+	id := "sub-" + agentTID
+	path := strVal(item, "agentPath")
+	if path == "" {
+		path = "subagent " + shortThreadID(agentTID)
+	}
+	kind := strVal(item, "kind")
+	st := normalizeActivityStatus(kind)
+	if completed && kind == "completed" {
+		st = "done"
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	prev := d.subagents[id]
+	var card ActivityCard
+	if prev != nil {
+		card = *cloneActivityCard(prev)
+	} else {
+		card = ActivityCard{
+			ID:        id,
+			Kind:      "subagent",
+			Title:     path,
+			Role:      "subAgent",
+			ThreadIDs: []string{agentTID},
+		}
+	}
+	if m := strVal(item, "model"); m != "" {
+		card.Model = m
+	}
+	if e := strVal(item, "reasoningEffort"); e != "" {
+		card.Effort = e
+	}
+	if path != "" {
+		card.Title = path
+	}
+	card.Status = st
+	if kind != "" {
+		card.Steps = append(card.Steps, WidgetStep{
+			Title:  kind,
+			Status: st,
+		})
+	}
+	cp := *cloneActivityCard(&card)
+	d.subagents[id] = &cp
+	return card
+}
+
+func (d *codexDriver) handleRequestUserInput(rawID json.RawMessage, params map[string]any) {
+	var qs []codexUserQuestion
+	var opts []ApprovalOption
+	title := "Input requested"
+	var detailParts []string
+	for _, raw := range sliceVal(params, "questions") {
+		qm, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		cq := codexUserQuestion{ID: strVal(qm, "id")}
+		qText := strVal(qm, "question")
+		if hdr := strVal(qm, "header"); hdr != "" && title == "Input requested" {
+			title = hdr
+		}
+		if qText != "" {
+			detailParts = append(detailParts, qText)
+		}
+		for _, ro := range sliceVal(qm, "options") {
+			if om, ok := ro.(map[string]any); ok {
+				lbl := strVal(om, "label", "title")
+				if lbl != "" {
+					ao := ApprovalOption{ID: lbl, Label: lbl, Kind: "allow_once"}
+					cq.Options = append(cq.Options, ao)
+					if len(opts) == 0 || len(qs) == 0 {
+						opts = append(opts, ao)
+					}
+				}
+			}
+		}
+		qs = append(qs, cq)
+	}
+	if len(opts) == 0 {
+		opts = []ApprovalOption{
+			{ID: "accept", Label: "Continue", Kind: "allow_once"},
+			{ID: "cancel", Label: "Cancel", Kind: "reject"},
+		}
+	}
+	appID := fmt.Sprintf("codex-ui-%d", d.nextID.Add(1))
+	d.mu.Lock()
+	d.userInputs[appID] = codexPendingUserInput{rawID: rawID, questions: qs}
+	d.mu.Unlock()
+	d.emit(Event{
+		Kind:       "approval_request",
+		ApprovalID: appID,
+		ToolName:   "requestUserInput",
+		Text:       title,
+		ToolDetail: strings.Join(detailParts, "\n"),
+		RiskLevel:  RiskLow,
+		Options:    opts,
+	})
+}
+
+func (d *codexDriver) handlePermissionsApproval(rawID json.RawMessage, params map[string]any) {
+	perms := params["permissions"]
+	d.mu.Lock()
+	yolo := d.opts.Yolo
+	d.mu.Unlock()
+	if yolo {
+		granted := any(map[string]any{})
+		if perms != nil {
+			granted = perms
+		}
+		_ = d.wr.writeJSON(map[string]any{
+			"id":     rawID,
+			"result": map[string]any{"permissions": granted, "scope": "turn"},
+		})
+		return
+	}
+	appID := fmt.Sprintf("codex-perm-%d", d.nextID.Add(1))
+	d.mu.Lock()
+	d.permApprovals[appID] = codexPendingPerm{rawID: rawID, permissions: perms}
+	d.mu.Unlock()
+	reason := strVal(params, "reason")
+	if reason == "" {
+		reason = "Permission profile expansion requested"
+	}
+	det := reason
+	if b, err := json.MarshalIndent(perms, "", "  "); err == nil && string(b) != "null" {
+		det = reason + "\n" + string(b)
+	}
+	d.emit(Event{
+		Kind:       "approval_request",
+		ApprovalID: appID,
+		ToolName:   "permissions",
+		Text:       reason,
+		ToolDetail: det,
+		RiskLevel:  RiskHigh,
+		Options: []ApprovalOption{
+			{ID: "turn", Label: "Approve (turn)", Kind: "allow_once"},
+			{ID: "session", Label: "Allow (session)", Kind: "allow_always"},
+			{ID: "deny", Label: "Deny", Kind: "reject"},
+		},
+	})
+}
+
+func (d *codexDriver) handleExecOrFileApproval(rawID json.RawMessage, method string, params map[string]any) {
+	d.mu.Lock()
+	yolo := d.opts.Yolo
+	d.mu.Unlock()
+	if yolo {
+		_ = d.wr.writeJSON(map[string]any{
+			"id":     rawID,
+			"result": map[string]any{"decision": "accept"},
+		})
+		return
+	}
+	appID := fmt.Sprintf("codex-app-%d", d.nextID.Add(1))
+	d.mu.Lock()
+	d.approvals[appID] = rawID
+	d.mu.Unlock()
+	toolName := "commandExecution"
+	if method == "item/fileChange/requestApproval" {
+		toolName = "fileChange"
+	}
+	cmdText := strVal(params, "command")
+	grantRoot := strVal(params, "grantRoot")
+	targetPath := grantRoot
+	diffText := strVal(params, "diff")
+	var detailParts []string
+	if cwd := strVal(params, "cwd"); cwd != "" {
+		detailParts = append(detailParts, "cwd: "+cwd)
+	}
+	if reason := strVal(params, "reason"); reason != "" {
+		detailParts = append(detailParts, reason)
+	}
+	if grantRoot != "" {
+		detailParts = append(detailParts, "grantRoot: "+grantRoot)
+	}
+	if netCtx := mapVal(params, "networkApprovalContext"); netCtx != nil {
+		if host := strVal(netCtx, "host"); host != "" {
+			detailParts = append(detailParts, "network: "+host)
+		} else if b, err := json.Marshal(netCtx); err == nil {
+			detailParts = append(detailParts, "network: "+string(b))
+		}
+	}
+	if changes := sliceVal(params, "changes"); len(changes) > 0 {
+		var diffBuf strings.Builder
+		for _, ch := range changes {
+			if cm, ok := ch.(map[string]any); ok {
+				p := strVal(cm, "path", "filePath")
+				if p != "" && targetPath == "" {
+					targetPath = p
+				}
+				if dStr := strVal(cm, "diff", "patch", "unifiedDiff"); dStr != "" {
+					if diffBuf.Len() > 0 {
+						diffBuf.WriteByte('\n')
+					}
+					diffBuf.WriteString(dStr)
+				} else if p != "" {
+					detailParts = append(detailParts, "file: "+p)
+				}
+			}
+		}
+		if diffText == "" && diffBuf.Len() > 0 {
+			diffText = diffBuf.String()
+		}
+	} else if changesMap := mapVal(params, "changes"); len(changesMap) > 0 {
+		var diffBuf strings.Builder
+		for p, raw := range changesMap {
+			if targetPath == "" {
+				targetPath = p
+			}
+			if cm, ok := raw.(map[string]any); ok {
+				if dStr := strVal(cm, "diff", "patch", "unifiedDiff"); dStr != "" {
+					if diffBuf.Len() > 0 {
+						diffBuf.WriteByte('\n')
+					}
+					diffBuf.WriteString(dStr)
+				} else {
+					detailParts = append(detailParts, "file: "+p)
+				}
+			}
+		}
+		if diffText == "" && diffBuf.Len() > 0 {
+			diffText = diffBuf.String()
+		}
+	}
+	if diffText != "" {
+		detailParts = append(detailParts, diffText)
+	}
+	detail := strings.Join(detailParts, "\n")
+	title := cmdText
+	if title == "" {
+		title = strVal(params, "reason")
+	}
+	if title == "" && targetPath != "" {
+		title = "Modify " + targetPath
+	}
+	if title == "" {
+		title = method
+	}
+	risk, destructive := ClassifyApprovalRisk(toolName, title, strings.Join([]string{cmdText, targetPath, detail}, " "))
+	d.emit(Event{
+		Kind:        "approval_request",
+		ApprovalID:  appID,
+		ToolName:    toolName,
+		Text:        title,
+		ToolDetail:  detail,
+		Command:     cmdText,
+		TargetPath:  targetPath,
+		DiffText:    diffText,
+		RiskLevel:   risk,
+		Destructive: destructive,
+		Options: []ApprovalOption{
+			{ID: "accept", Label: "Approve", Kind: "allow_once"},
+			{ID: "acceptForSession", Label: "Allow Always", Kind: "allow_always"},
+			{ID: "decline", Label: "Deny", Kind: "reject"},
+		},
+	})
 }
 
 func (d *codexDriver) fetchModels() {
@@ -702,39 +1675,200 @@ func (d *codexDriver) fetchModels() {
 func (d *codexDriver) fetchCollaborationModes() {
 	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 	defer cancel()
-	res, err := d.call(ctx, "collaborationMode/list", map[string]any{})
-	if err != nil || len(res) == 0 {
-		return
-	}
-	var m map[string]any
-	if json.Unmarshal(res, &m) != nil {
-		return
-	}
 	seen := map[string]bool{}
 	var modes []ModeOption
 	for _, base := range defaultCodexModes {
 		seen[base.ID] = true
 		modes = append(modes, base)
 	}
-	for _, item := range sliceVal(m, "data", "modes") {
-		mm, ok := item.(map[string]any)
-		if !ok {
-			continue
+	if res, err := d.call(ctx, "collaborationMode/list", map[string]any{}); err == nil && len(res) > 0 {
+		var m map[string]any
+		if json.Unmarshal(res, &m) == nil {
+			for _, item := range sliceVal(m, "data", "modes") {
+				mm, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				id := strVal(mm, "mode", "id", "name")
+				if id == "" || seen[id] {
+					continue
+				}
+				seen[id] = true
+				modes = append(modes, ModeOption{
+					ID:          id,
+					Name:        strVal(mm, "name", "displayName"),
+					Description: strVal(mm, "description"),
+				})
+			}
 		}
-		id := strVal(mm, "mode", "id", "name")
-		if id == "" || seen[id] {
-			continue
+		if len(modes) > len(defaultCodexModes) {
+			d.emit(Event{Kind: "mode", Modes: append([]ModeOption(nil), modes...)})
 		}
-		seen[id] = true
-		modes = append(modes, ModeOption{
-			ID:          id,
-			Name:        strVal(mm, "name", "displayName"),
-			Description: strVal(mm, "description"),
-		})
 	}
-	if len(modes) > len(defaultCodexModes) {
+	prevLen := len(modes)
+	if res, err := d.call(ctx, "permissionProfile/list", map[string]any{}); err == nil && len(res) > 0 {
+		var m map[string]any
+		if json.Unmarshal(res, &m) == nil {
+			for _, item := range sliceVal(m, "data", "profiles") {
+				if s, ok := item.(string); ok && s != "" && !seen[s] {
+					seen[s] = true
+					modes = append(modes, ModeOption{ID: s, Name: strings.TrimPrefix(s, ":")})
+				} else if pm, ok := item.(map[string]any); ok {
+					id := strVal(pm, "id", "name")
+					if id != "" && !seen[id] {
+						seen[id] = true
+						modes = append(modes, ModeOption{ID: id, Name: strVal(pm, "displayName", "name"), Description: strVal(pm, "description")})
+					}
+				}
+			}
+		}
+	}
+	if len(modes) > prevLen {
 		d.emit(Event{Kind: "mode", Modes: modes})
 	}
+}
+
+func (d *codexDriver) fetchCatalog() {
+	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+	defer cancel()
+	cwd := strings.TrimSpace(d.opts.Cwd)
+	if cwd == "" {
+		cwd = "."
+	}
+	var mentions []SlashCommand
+	byName := map[string]SlashCommand{}
+	addMention := func(sc SlashCommand) {
+		n := strings.TrimPrefix(strings.TrimSpace(sc.Name), "$")
+		if n == "" {
+			return
+		}
+		sc.Name = n
+		sc.Prefix = "$"
+		key := strings.ToLower(n)
+		if _, exists := byName[key]; exists {
+			return
+		}
+		byName[key] = sc
+		mentions = append(mentions, sc)
+	}
+
+	// 1. skills/list
+	if res, err := d.call(ctx, "skills/list", map[string]any{"cwds": []string{cwd}}); err == nil && len(res) > 0 {
+		var m map[string]any
+		if json.Unmarshal(res, &m) == nil {
+			for _, bucket := range sliceVal(m, "data") {
+				bm, ok := bucket.(map[string]any)
+				if !ok {
+					continue
+				}
+				for _, raw := range sliceVal(bm, "skills") {
+					sm, ok := raw.(map[string]any)
+					if !ok {
+						continue
+					}
+					if en, exists := sm["enabled"].(bool); exists && !en {
+						continue
+					}
+					iface := mapVal(sm, "interface")
+					desc := strVal(sm, "shortDescription", "description")
+					if desc == "" && iface != nil {
+						desc = strVal(iface, "shortDescription")
+					}
+					disp := ""
+					if iface != nil {
+						disp = strVal(iface, "displayName")
+					}
+					addMention(SlashCommand{
+						Name:        strVal(sm, "name"),
+						DisplayName: disp,
+						Description: desc,
+						Kind:        "skill",
+						Prefix:      "$",
+						Path:        strVal(sm, "path"),
+					})
+				}
+			}
+		}
+	}
+
+	// 2. plugin/installed
+	if res, err := d.call(ctx, "plugin/installed", map[string]any{}); err == nil && len(res) > 0 {
+		var m map[string]any
+		if json.Unmarshal(res, &m) == nil {
+			for _, mp := range sliceVal(m, "marketplaces") {
+				mpm, ok := mp.(map[string]any)
+				if !ok {
+					continue
+				}
+				for _, raw := range sliceVal(mpm, "plugins") {
+					pm, ok := raw.(map[string]any)
+					if !ok {
+						continue
+					}
+					if en, exists := pm["enabled"].(bool); exists && !en {
+						continue
+					}
+					pid := strVal(pm, "id", "name")
+					name := strVal(pm, "name", "id")
+					iface := mapVal(pm, "interface")
+					desc := strVal(pm, "description")
+					disp := ""
+					if iface != nil {
+						disp = strVal(iface, "displayName")
+						if desc == "" {
+							desc = strVal(iface, "shortDescription", "description")
+						}
+					}
+					p := strVal(pm, "path")
+					if p == "" && pid != "" {
+						p = "plugin://" + pid
+					}
+					addMention(SlashCommand{
+						Name:        name,
+						DisplayName: disp,
+						Description: desc,
+						Kind:        "plugin",
+						Prefix:      "$",
+						Path:        p,
+					})
+				}
+			}
+		}
+	}
+
+	// 3. app/installed
+	if res, err := d.call(ctx, "app/installed", map[string]any{}); err == nil && len(res) > 0 {
+		var m map[string]any
+		if json.Unmarshal(res, &m) == nil {
+			for _, raw := range sliceVal(m, "apps") {
+				am, ok := raw.(map[string]any)
+				if !ok {
+					continue
+				}
+				if en, exists := am["enabled"].(bool); exists && !en {
+					continue
+				}
+				aid := strVal(am, "id")
+				name := strVal(am, "runtimeName", "name", "id")
+				p := ""
+				if aid != "" {
+					p = "app://" + aid
+				}
+				addMention(SlashCommand{
+					Name:        name,
+					Description: "Installed Codex app",
+					Kind:        "app",
+					Prefix:      "$",
+					Path:        p,
+				})
+			}
+		}
+	}
+
+	d.mu.Lock()
+	d.mentionsByName = byName
+	d.mu.Unlock()
+	d.emit(Event{Kind: "mentions", Mentions: mentions})
 }
 
 func (d *codexDriver) ListSessions(ctx context.Context) ([]SavedSession, error) {
@@ -865,6 +1999,32 @@ func parseCodexTurns(turns []any) []Entry {
 				if t := strVal(im, "text"); t != "" {
 					out = append(out, Entry{ID: nextID("cx-a"), Kind: EntryAssistant, Text: t})
 				}
+			case "reasoning":
+				if t := strVal(im, "summary", "text"); t != "" {
+					out = append(out, Entry{ID: nextID("cx-r"), Kind: EntryThought, Text: t})
+				}
+			case "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall":
+				name := strVal(im, "command", "tool", "name", "type")
+				st := strVal(im, "status")
+				if st == "" {
+					st = "completed"
+				}
+				out = append(out, Entry{
+					ID:         nextID("cx-t"),
+					Kind:       EntryToolCall,
+					ToolName:   name,
+					ToolKind:   strVal(im, "type"),
+					ToolStatus: st,
+					ToolDetail: strVal(im, "aggregatedOutput", "output", "result"),
+				})
+			case "collabAgentToolCall":
+				card := codexCollabCard(im, true)
+				out = append(out, Entry{
+					ID:            nextID("cx-sub"),
+					Kind:          EntryActivity,
+					Activity:      &card,
+					SubagentRunID: card.ID,
+				})
 			}
 		}
 	}

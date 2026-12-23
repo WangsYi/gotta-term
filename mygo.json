@@ -1,7 +1,7 @@
 {
   "name": "gotta",
   "identifier": "com.example.gotta",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "out": "build/dev",
   "icon": "assets/icon.png",
   "resources": ["LICENSE", "README.md", "THIRD-PARTY-NOTICES.md"],

@@ -157,6 +157,7 @@ func (s *Session) Snapshot() Snapshot {
 	cp.AvailableThinking = append([]string(nil), s.snap.AvailableThinking...)
 	cp.AvailableModels = cloneModelOptions(s.snap.AvailableModels)
 	cp.AvailableCommands = append([]SlashCommand(nil), s.snap.AvailableCommands...)
+	cp.AvailableMentions = append([]SlashCommand(nil), s.snap.AvailableMentions...)
 	if len(s.snap.QueuedPrompts) > 0 {
 		cp.QueuedPrompts = make([]QueuedPrompt, len(s.snap.QueuedPrompts))
 		for i, qp := range s.snap.QueuedPrompts {
@@ -1120,6 +1121,388 @@ func (s *Session) ListRemoteSessions(ctx context.Context) []SavedSession {
 	return nil
 }
 
+// Fork branches the active conversation natively on drivers implementing ForkDriver
+// (e.g. Codex thread/fork, ACP session/fork) and returns the new session ID.
+func (s *Session) Fork(ctx context.Context, lastTurnID string) (string, error) {
+	if s == nil {
+		return "", fmt.Errorf("session is nil")
+	}
+	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		res, err := pr.Action(ctx, ProxyActionRequest{Action: "fork", StrVal: lastTurnID})
+		if err != nil {
+			return "", err
+		}
+		if res != nil {
+			return res.StrVal, nil
+		}
+		return "", nil
+	}
+	drv := s.driver
+	s.mu.Unlock()
+	fd, ok := drv.(ForkDriver)
+	if !ok {
+		return "", fmt.Errorf("native fork not supported by this agent")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return fd.ForkSession(ctx, lastTurnID, false)
+}
+
+// AskSideQuestion runs an ephemeral /btw side question against the current context
+// and streams the response into a collapsible BTW ActivityCard without altering
+// the main conversation turn.
+func (s *Session) AskSideQuestion(ctx context.Context, question string) (string, error) {
+	question = strings.TrimSpace(question)
+	if s == nil || question == "" {
+		return "", nil
+	}
+	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		res, err := pr.Action(ctx, ProxyActionRequest{Action: "btw", Text: question})
+		if err != nil {
+			return "", err
+		}
+		if res != nil {
+			return res.StrVal, nil
+		}
+		return "", nil
+	}
+	drv := s.driver
+	s.mu.Unlock()
+	sq, ok := drv.(SideQuestionDriver)
+	if !ok {
+		return "", fmt.Errorf("/btw side question is not supported by this agent")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cardID := fmt.Sprintf("btw-%d", time.Now().UnixNano())
+	card := ActivityCard{
+		ID:        cardID,
+		Kind:      "btw",
+		Title:     "BTW",
+		Status:    "running",
+		Prompt:    question,
+		StartedAt: time.Now(),
+	}
+	s.UpsertActivity(card)
+	var buf strings.Builder
+	ans, err := sq.AskSideQuestion(ctx, question, func(delta string) {
+		if delta == "" {
+			return
+		}
+		buf.WriteString(delta)
+		card.Output = buf.String()
+		card.UpdatedAt = time.Now()
+		s.UpsertActivity(card)
+	})
+	if err != nil {
+		card.Status = "error"
+		if ans != "" {
+			card.Output = ans
+		} else {
+			card.Detail = err.Error()
+		}
+		card.UpdatedAt = time.Now()
+		s.UpsertActivity(card)
+		return "", err
+	}
+	if ans != "" {
+		card.Output = ans
+	} else {
+		card.Output = buf.String()
+	}
+	card.Status = "done"
+	card.UpdatedAt = time.Now()
+	s.UpsertActivity(card)
+	return card.Output, nil
+}
+
+// StartReview launches a native code review turn (e.g. Codex review/start).
+func (s *Session) StartReview(ctx context.Context, target string) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		_, err := pr.Action(ctx, ProxyActionRequest{Action: "review", StrVal: target})
+		return err
+	}
+	drv := s.driver
+	s.mu.Unlock()
+	rd, ok := drv.(ReviewDriver)
+	if !ok {
+		return fmt.Errorf("native /review is not supported by this agent")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := rd.StartReview(ctx, target); err != nil {
+		s.recordSystemError(err)
+		return err
+	}
+	return nil
+}
+
+// SetGoal sets the thread's active objective on drivers implementing GoalDriver.
+func (s *Session) SetGoal(ctx context.Context, objective string) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		_, err := pr.Action(ctx, ProxyActionRequest{Action: "set_goal", StrVal: objective})
+		return err
+	}
+	drv := s.driver
+	s.mu.Unlock()
+	gd, ok := drv.(GoalDriver)
+	if !ok {
+		return fmt.Errorf("/goal tracking is not supported by this agent")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := gd.SetGoal(ctx, objective); err != nil {
+		s.recordSystemError(err)
+		return err
+	}
+	return nil
+}
+
+// ClearGoal clears the thread's active objective on drivers implementing GoalDriver.
+func (s *Session) ClearGoal(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		_, err := pr.Action(ctx, ProxyActionRequest{Action: "clear_goal"})
+		return err
+	}
+	drv := s.driver
+	s.mu.Unlock()
+	gd, ok := drv.(GoalDriver)
+	if !ok {
+		return fmt.Errorf("/goal tracking is not supported by this agent")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := gd.ClearGoal(ctx); err != nil {
+		s.recordSystemError(err)
+		return err
+	}
+	return nil
+}
+
+// GetGoal returns the thread's active objective from drivers implementing GoalDriver.
+func (s *Session) GetGoal(ctx context.Context) (string, error) {
+	if s == nil {
+		return "", nil
+	}
+	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		res, err := pr.Action(ctx, ProxyActionRequest{Action: "get_goal"})
+		if err != nil {
+			return "", err
+		}
+		if res != nil {
+			return res.StrVal, nil
+		}
+		return "", nil
+	}
+	drv := s.driver
+	s.mu.Unlock()
+	gd, ok := drv.(GoalDriver)
+	if !ok {
+		return "", fmt.Errorf("/goal tracking is not supported by this agent")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return gd.GetGoal(ctx)
+}
+
+// RevertTurn reverts the conversation to before the given turn (or the latest turn when empty).
+func (s *Session) RevertTurn(ctx context.Context, beforeTurnID string) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		_, err := pr.Action(ctx, ProxyActionRequest{Action: "revert", StrVal: beforeTurnID})
+		return err
+	}
+	drv := s.driver
+	s.mu.Unlock()
+	rd, ok := drv.(RevertDriver)
+	if !ok {
+		return fmt.Errorf("/revert is not supported by this agent")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := rd.RevertTurn(ctx, beforeTurnID); err != nil {
+		s.recordSystemError(err)
+		return err
+	}
+	return nil
+}
+
+// RunShellCommand executes a shell command directly in the agent's thread context.
+func (s *Session) RunShellCommand(ctx context.Context, command string) (string, error) {
+	command = strings.TrimSpace(command)
+	if s == nil || command == "" {
+		return "", nil
+	}
+	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		res, err := pr.Action(ctx, ProxyActionRequest{Action: "shell", StrVal: command})
+		if err != nil {
+			return "", err
+		}
+		if res != nil {
+			return res.StrVal, nil
+		}
+		return "", nil
+	}
+	drv := s.driver
+	s.mu.Unlock()
+	sd, ok := drv.(ShellDriver)
+	if !ok {
+		return "", fmt.Errorf("/shell is not supported by this agent")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	out, err := sd.RunShellCommand(ctx, command)
+	if err != nil {
+		s.recordSystemError(err)
+		return "", err
+	}
+	return out, nil
+}
+
+// RenameSession renames the active session/thread natively on drivers implementing RenameDriver.
+func (s *Session) RenameSession(ctx context.Context, title string) error {
+	title = strings.TrimSpace(title)
+	if s == nil || title == "" {
+		return nil
+	}
+	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		_, err := pr.Action(ctx, ProxyActionRequest{Action: "rename", StrVal: title})
+		return err
+	}
+	drv := s.driver
+	s.mu.Unlock()
+	rd, ok := drv.(RenameDriver)
+	if !ok {
+		return fmt.Errorf("native /rename is not supported by this agent")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return rd.RenameSession(ctx, title)
+}
+
+// RefreshCatalog refreshes live skills, plugins, and apps from the active driver.
+func (s *Session) RefreshCatalog(ctx context.Context) error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		_, err := pr.Action(ctx, ProxyActionRequest{Action: "refresh_catalog"})
+		return err
+	}
+	drv := s.driver
+	s.mu.Unlock()
+	rd, ok := drv.(RefreshCatalogDriver)
+	if !ok {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return rd.RefreshCatalog(ctx)
+}
+
+// DismissActivity hides a dismissible inline card (such as a BTW side-question).
+func (s *Session) DismissActivity(id string) {
+	id = strings.TrimSpace(id)
+	if s == nil || id == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		_, _ = pr.Action(context.Background(), ProxyActionRequest{Action: "dismiss_activity", StrVal: id})
+		return
+	}
+	if idx, ok := s.activityIdx[id]; ok && idx >= 0 && idx < len(s.snap.Entries) && s.snap.Entries[idx].Activity != nil {
+		cp := cloneActivityCard(s.snap.Entries[idx].Activity)
+		cp.Dismissed = true
+		s.snap.Entries[idx].Activity = cp
+	}
+	s.mu.Unlock()
+	s.notifyChange()
+}
+
 func (s *Session) recordSystemError(err error) {
 	if err == nil {
 		return
@@ -1291,6 +1674,16 @@ func (s *Session) applyEvent(ev Event) {
 		}
 	case "commands":
 		s.snap.AvailableCommands = append([]SlashCommand(nil), ev.Commands...)
+	case "mentions":
+		s.snap.AvailableMentions = append([]SlashCommand(nil), ev.Mentions...)
+	case "activity_upsert":
+		if ev.Activity != nil {
+			s.upsertActivityLocked(*ev.Activity)
+		}
+	case "goal":
+		s.snap.Goal = ev.Goal
+	case "diff":
+		s.snap.DiffSummary = ev.DiffText
 	case "models":
 		s.snap.AvailableModels = cloneModelOptions(ev.Models)
 		if opt, ok := findModelOption(s.snap.AvailableModels, s.snap.Usage.Model); ok {
@@ -1876,15 +2269,61 @@ func (s *Session) UpsertActivity(act ActivityCard) string {
 	if s.activityIdx == nil {
 		s.activityIdx = map[string]int{}
 	}
+	id := s.upsertActivityLocked(cp)
+	s.mu.Unlock()
+	s.notifyChange()
+	return id
+}
+
+func (s *Session) upsertActivityLocked(act ActivityCard) string {
+	now := time.Now()
+	cp := *cloneActivityCard(&act)
+	cp.ID = strings.TrimSpace(cp.ID)
+	if cp.UpdatedAt.IsZero() {
+		cp.UpdatedAt = now
+	}
+	if s.activityIdx == nil {
+		s.activityIdx = map[string]int{}
+	}
 	if cp.ID != "" {
 		if idx, ok := s.activityIdx[cp.ID]; ok && idx >= 0 && idx < len(s.snap.Entries) {
-			if cp.StartedAt.IsZero() && s.snap.Entries[idx].Activity != nil {
-				cp.StartedAt = s.snap.Entries[idx].Activity.StartedAt
+			if prev := s.snap.Entries[idx].Activity; prev != nil {
+				if cp.StartedAt.IsZero() {
+					cp.StartedAt = prev.StartedAt
+				}
+				if cp.Kind == "" {
+					cp.Kind = prev.Kind
+				}
+				if cp.Title == "" {
+					cp.Title = prev.Title
+				}
+				if cp.Role == "" {
+					cp.Role = prev.Role
+				}
+				if cp.Model == "" {
+					cp.Model = prev.Model
+				}
+				if cp.Effort == "" {
+					cp.Effort = prev.Effort
+				}
+				if cp.Prompt == "" {
+					cp.Prompt = prev.Prompt
+				}
+				if len(cp.ThreadIDs) == 0 && len(prev.ThreadIDs) > 0 {
+					cp.ThreadIDs = append([]string(nil), prev.ThreadIDs...)
+				}
+				if cp.Output == "" && prev.Output != "" && cp.Status != "running" {
+					cp.Output = prev.Output
+				}
+				if len(cp.Steps) == 0 && len(prev.Steps) > 0 {
+					cp.Steps = append([]WidgetStep(nil), prev.Steps...)
+				}
+				if prev.Dismissed {
+					cp.Dismissed = true
+				}
 			}
 			s.snap.Entries[idx].Activity = &cp
 			s.snap.Entries[idx].SubagentRunID = cp.ID
-			s.mu.Unlock()
-			s.notifyChange()
 			return cp.ID
 		}
 	}
@@ -1904,10 +2343,7 @@ func (s *Session) UpsertActivity(act ActivityCard) string {
 	}
 	s.activityIdx[cp.ID] = len(s.snap.Entries)
 	s.snap.Entries = append(s.snap.Entries, ent)
-	id := cp.ID
-	s.mu.Unlock()
-	s.notifyChange()
-	return id
+	return cp.ID
 }
 
 // SetSharedStateSnapshot replaces the session's shared state map (STATE_SNAPSHOT).

@@ -20,9 +20,11 @@ type claudeDriver struct {
 	closed        bool
 	mode          string
 	fastMode      bool
-	reqSeq        atomic.Int64
-	pendingInputs map[string]any
-	pendingTools  map[string]string
+	reqSeq          atomic.Int64
+	pendingInputs   map[string]any
+	pendingTools    map[string]string
+	subagents       map[string]*ActivityCard
+	childToolParent map[string]string
 }
 
 func init() {
@@ -40,6 +42,7 @@ func init() {
 			Clear:           true,
 			ListSessions:    true,
 			Resume:          true,
+			Subagents:       true,
 		},
 		NewDriver: func() Driver { return &claudeDriver{} },
 	})
@@ -57,6 +60,8 @@ func (d *claudeDriver) Start(ctx context.Context, tr Transport, opts SessionOpts
 	d.emit = emit
 	d.pendingInputs = map[string]any{}
 	d.pendingTools = map[string]string{}
+	d.subagents = map[string]*ActivityCard{}
+	d.childToolParent = map[string]string{}
 	go d.readLoop()
 	if opts.ResumeSessionID != "" || opts.ContinueLatest {
 		if hist := LoadLocalHistoryEntries("claude", opts.ResumeSessionID, opts.Cwd); len(hist) > 0 {
@@ -264,7 +269,7 @@ func (d *claudeDriver) readLoop() {
 				var cmds []SlashCommand
 				for _, item := range rawCmds {
 					if s, ok := item.(string); ok && s != "" {
-						cmds = append(cmds, SlashCommand{Name: s})
+						cmds = append(cmds, SlashCommand{Name: strings.TrimPrefix(s, "/"), Kind: "agent"})
 					}
 				}
 				if len(cmds) > 0 {
@@ -334,8 +339,11 @@ func (d *claudeDriver) readLoop() {
 			if msg == nil {
 				return
 			}
-			if mdl := strVal(msg, "model"); mdl != "" {
-				d.emit(Event{Kind: "model", Model: mdl})
+			parentID := strVal(m, "parent_tool_use_id")
+			if parentID == "" {
+				if mdl := strVal(msg, "model"); mdl != "" {
+					d.emit(Event{Kind: "model", Model: mdl})
+				}
 			}
 			for _, blk := range sliceVal(msg, "content") {
 				bm, ok := blk.(map[string]any)
@@ -343,17 +351,41 @@ func (d *claudeDriver) readLoop() {
 					continue
 				}
 				switch strVal(bm, "type") {
+				case "text":
+					if parentID != "" {
+						if t := strVal(bm, "text"); t != "" {
+							d.appendSubagentOutput(parentID, t)
+						}
+					}
 				case "image":
-					if ib := imageFromMap(bm); ib != nil {
-						d.emit(Event{Kind: "image", Image: ib})
+					if parentID == "" {
+						if ib := imageFromMap(bm); ib != nil {
+							d.emit(Event{Kind: "image", Image: ib})
+						}
 					}
 				case "tool_use":
+					tid := strVal(bm, "id")
+					name := strVal(bm, "name")
+					det := formatPiArgs(bm["input"])
+					if parentID != "" {
+						d.upsertSubagentChildStep(parentID, tid, name, "running", det)
+						continue
+					}
+					if isSubagentToolName(name) {
+						rawMap, _ := bm["input"].(map[string]any)
+						card := buildSubagentCardFromTool(tid, name, "running", det, rawMap)
+						d.mu.Lock()
+						d.subagents[tid] = &card
+						d.mu.Unlock()
+						d.emit(Event{Kind: "activity_upsert", Activity: &card})
+						continue
+					}
 					d.emit(Event{
 						Kind:       "tool_start",
-						ToolID:     strVal(bm, "id"),
-						ToolName:   strVal(bm, "name"),
+						ToolID:     tid,
+						ToolName:   name,
 						ToolStatus: "running",
-						ToolDetail: formatPiArgs(bm["input"]),
+						ToolDetail: det,
 					})
 				}
 			}
@@ -363,21 +395,43 @@ func (d *claudeDriver) readLoop() {
 			if msg == nil {
 				return
 			}
+			parentID := strVal(m, "parent_tool_use_id")
 			for _, blk := range sliceVal(msg, "content") {
 				bm, ok := blk.(map[string]any)
 				if !ok {
 					continue
 				}
 				if strVal(bm, "type") == "tool_result" {
+					tid := strVal(bm, "tool_use_id")
 					st := "completed"
 					if isErr, _ := bm["is_error"].(bool); isErr {
 						st = "failed"
 					}
+					det := formatPiArgs(bm["content"])
+					if parentID != "" {
+						d.upsertSubagentChildStep(parentID, tid, "", normalizeActivityStatus(st), det)
+						continue
+					}
+					d.mu.Lock()
+					prev, isSub := d.subagents[tid]
+					if isSub {
+						card := *cloneActivityCard(prev)
+						card.Status = normalizeActivityStatus(st)
+						if det != "" {
+							card.Output = det
+						}
+						cp := *cloneActivityCard(&card)
+						d.subagents[tid] = &cp
+						d.mu.Unlock()
+						d.emit(Event{Kind: "activity_upsert", Activity: &card})
+						continue
+					}
+					d.mu.Unlock()
 					d.emit(Event{
 						Kind:       "tool_end",
-						ToolID:     strVal(bm, "tool_use_id"),
+						ToolID:     tid,
 						ToolStatus: st,
-						ToolDetail: formatPiArgs(bm["content"]),
+						ToolDetail: det,
 					})
 				}
 			}
@@ -475,4 +529,66 @@ func (d *claudeDriver) readLoop() {
 	if !closed {
 		d.emit(Event{Kind: "exited"})
 	}
+}
+
+func (d *claudeDriver) upsertSubagentChildStep(parentID, childToolID, toolName, status, detail string) {
+	d.mu.Lock()
+	prev, ok := d.subagents[parentID]
+	if !ok {
+		prev = &ActivityCard{ID: "sub-" + parentID, Kind: "subagent", Title: "Subagent", Status: "running"}
+		d.subagents[parentID] = prev
+	}
+	card := *cloneActivityCard(prev)
+	label := toolName
+	if label == "" {
+		label = d.childToolParent[childToolID]
+	} else if childToolID != "" {
+		d.childToolParent[childToolID] = toolName
+	}
+	if label == "" {
+		label = "step"
+	}
+	if detail != "" && len([]rune(detail)) > 80 {
+		detail = string([]rune(detail)[:80]) + "…"
+	}
+	updated := false
+	for i := range card.Steps {
+		if childToolID != "" && strings.HasPrefix(card.Steps[i].Title, label) && card.Steps[i].Status == "running" {
+			card.Steps[i].Status = status
+			if detail != "" {
+				card.Steps[i].Detail = detail
+			}
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		stTitle := label
+		if detail != "" && status == "running" {
+			stTitle = label + ": " + detail
+		}
+		card.Steps = append(card.Steps, WidgetStep{Title: stTitle, Status: status, Detail: detail})
+	}
+	cp := *cloneActivityCard(&card)
+	d.subagents[parentID] = &cp
+	d.mu.Unlock()
+	d.emit(Event{Kind: "activity_upsert", Activity: &card})
+}
+
+func (d *claudeDriver) appendSubagentOutput(parentID, text string) {
+	d.mu.Lock()
+	prev, ok := d.subagents[parentID]
+	if !ok {
+		d.mu.Unlock()
+		return
+	}
+	card := *cloneActivityCard(prev)
+	if card.Output != "" {
+		card.Output += "\n"
+	}
+	card.Output += text
+	cp := *cloneActivityCard(&card)
+	d.subagents[parentID] = &cp
+	d.mu.Unlock()
+	d.emit(Event{Kind: "activity_upsert", Activity: &card})
 }

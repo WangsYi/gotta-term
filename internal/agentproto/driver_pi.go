@@ -45,6 +45,7 @@ func init() {
 			Resume:              true,
 			ModelsTrackThinking: true,
 			Steer:               true,
+			Subagents:           true,
 		},
 		NewDriver: func() Driver { return &piDriver{} },
 	})
@@ -378,9 +379,15 @@ func (d *piDriver) handleResponse(m map[string]any) {
 				if cm, ok := raw.(map[string]any); ok {
 					n := strings.TrimPrefix(strVal(cm, "name"), "/")
 					if n != "" {
+						src := strings.TrimSpace(strVal(cm, "source"))
+						if src == "" {
+							src = "agent"
+						}
 						cmds = append(cmds, SlashCommand{
 							Name:        n,
 							Description: strVal(cm, "description"),
+							Kind:        src,
+							ArgsHint:    strVal(cm, "argsHint", "hint"),
 						})
 					}
 				}
@@ -510,35 +517,59 @@ func (d *piDriver) readLoop() {
 			}
 
 		case "tool_execution_start":
+			tid := strVal(m, "toolCallId")
 			name := strVal(m, "toolName")
+			det := formatPiArgs(m["args"])
+			if isSubagentToolName(name) {
+				rawMap, _ := m["args"].(map[string]any)
+				card := buildSubagentCardFromTool(tid, name, "running", det, rawMap)
+				d.emit(Event{Kind: "activity_upsert", Activity: &card})
+				return
+			}
 			d.emit(Event{
 				Kind:       "tool_start",
-				ToolID:     strVal(m, "toolCallId"),
+				ToolID:     tid,
 				ToolName:   name,
 				ToolStatus: "running",
-				ToolDetail: formatPiArgs(m["args"]),
+				ToolDetail: det,
 			})
 
 		case "tool_execution_update":
+			tid := strVal(m, "toolCallId")
+			name := strVal(m, "toolName")
+			det := formatPiArgs(m["partialResult"])
+			if isSubagentToolName(name) {
+				card := ActivityCard{ID: "sub-" + tid, Kind: "subagent", Title: name, Status: "running", Detail: det}
+				d.emit(Event{Kind: "activity_upsert", Activity: &card})
+				return
+			}
 			d.emit(Event{
 				Kind:       "tool_update",
-				ToolID:     strVal(m, "toolCallId"),
-				ToolName:   strVal(m, "toolName"),
+				ToolID:     tid,
+				ToolName:   name,
 				ToolStatus: "running",
-				ToolDetail: formatPiArgs(m["partialResult"]),
+				ToolDetail: det,
 			})
 
 		case "tool_execution_end":
+			tid := strVal(m, "toolCallId")
+			name := strVal(m, "toolName")
 			st := "completed"
 			if isErr, _ := m["isError"].(bool); isErr {
 				st = "failed"
 			}
+			det := formatPiArgs(m["result"])
+			if isSubagentToolName(name) {
+				card := ActivityCard{ID: "sub-" + tid, Kind: "subagent", Title: name, Status: normalizeActivityStatus(st), Output: det}
+				d.emit(Event{Kind: "activity_upsert", Activity: &card})
+				return
+			}
 			d.emit(Event{
 				Kind:       "tool_end",
-				ToolID:     strVal(m, "toolCallId"),
-				ToolName:   strVal(m, "toolName"),
+				ToolID:     tid,
+				ToolName:   name,
 				ToolStatus: st,
-				ToolDetail: formatPiArgs(m["result"]),
+				ToolDetail: det,
 			})
 
 		case "turn_end":

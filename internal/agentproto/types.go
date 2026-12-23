@@ -71,11 +71,17 @@ type PlanStep struct {
 	Status string `json:"status"` // "pending", "in_progress", "completed", "failed"
 }
 
-// SlashCommand describes one native slash command advertised by the agent or host.
+// SlashCommand describes one native slash command or $-mention (skill/plugin/app)
+// advertised by the agent or host.
 type SlashCommand struct {
 	Name        string `json:"name"`
 	Description string `json:"description,omitempty"`
 	Hint        string `json:"hint,omitempty"`
+	Kind        string `json:"kind,omitempty"`         // "host"|"agent"|"skill"|"plugin"|"app"|"extension"|"prompt"
+	Prefix      string `json:"prefix,omitempty"`       // "/" (default) or "$"
+	Path        string `json:"path,omitempty"`         // skill/plugin file path for structured protocol inputs
+	DisplayName string `json:"display_name,omitempty"` // optional friendly display label
+	ArgsHint    string `json:"args_hint,omitempty"`    // optional argument hint shown beside command
 }
 
 // ModelOption describes one model reported live by an agent protocol.
@@ -204,6 +210,9 @@ type Snapshot struct {
 	AvailableThinking []string       `json:"available_thinking,omitempty"`
 	AvailableModels   []ModelOption  `json:"available_models,omitempty"`
 	AvailableCommands []SlashCommand `json:"available_commands,omitempty"`
+	AvailableMentions []SlashCommand `json:"available_mentions,omitempty"`
+	Goal              string         `json:"goal,omitempty"`
+	DiffSummary       string         `json:"diff_summary,omitempty"`
 	ContextWindow     int            `json:"context_window,omitempty"`
 	Usage             Usage          `json:"usage,omitempty"`
 	Entries           []Entry        `json:"entries"`
@@ -374,6 +383,10 @@ type Event struct {
 	Options          []ApprovalOption
 	Usage            *Usage
 	Commands         []SlashCommand
+	Mentions         []SlashCommand
+	Activity         *ActivityCard
+	Goal             string
+	HasGoal          bool
 	Image            *ImageBlock
 	Err              string
 }
@@ -422,6 +435,50 @@ type SteerDriver interface {
 // resumable sessions directly from the agent runtime (e.g. ACP session/list, Codex thread/list).
 type SessionLister interface {
 	ListSessions(ctx context.Context) ([]SavedSession, error)
+}
+
+// ForkDriver is an optional interface implemented by drivers supporting native
+// conversation branching (e.g. Codex thread/fork, ACP session/fork).
+type ForkDriver interface {
+	ForkSession(ctx context.Context, lastTurnID string, ephemeral bool) (newSessionID string, err error)
+}
+
+// SideQuestionDriver is an optional interface for ephemeral /btw side questions
+// that run on a forked/isolated context without polluting the main timeline.
+type SideQuestionDriver interface {
+	AskSideQuestion(ctx context.Context, question string, onDelta func(string)) (string, error)
+}
+
+// ReviewDriver is an optional interface for native code review turns (e.g. Codex review/start).
+type ReviewDriver interface {
+	StartReview(ctx context.Context, target string) error
+}
+
+// GoalDriver is an optional interface for thread-level objective tracking (e.g. Codex thread/goal/*).
+type GoalDriver interface {
+	SetGoal(ctx context.Context, objective string) error
+	ClearGoal(ctx context.Context) error
+	GetGoal(ctx context.Context) (string, error)
+}
+
+// RevertDriver is an optional interface for reverting the latest turn (e.g. Codex thread/revert).
+type RevertDriver interface {
+	RevertTurn(ctx context.Context, beforeTurnID string) error
+}
+
+// ShellDriver is an optional interface for running shell commands via the agent thread.
+type ShellDriver interface {
+	RunShellCommand(ctx context.Context, command string) (string, error)
+}
+
+// RenameDriver is an optional interface for renaming the active thread/session.
+type RenameDriver interface {
+	RenameSession(ctx context.Context, title string) error
+}
+
+// RefreshCatalogDriver is an optional interface for refreshing live skills/plugins/apps.
+type RefreshCatalogDriver interface {
+	RefreshCatalog(ctx context.Context) error
 }
 
 // BuildStructuredCommand constructs the CLI argv for launching opts.Agent in its
