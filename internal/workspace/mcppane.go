@@ -457,6 +457,16 @@ func (m *MCPHubPane) renderTabPill(c *ui.Context, u *ui.Theme, id, label string)
 // View renders the Loopback MCP Hub & External MCP Marketplace page.
 func (m *MCPHubPane) View(c *ui.Context) ui.Element {
 	u := c.Theme()
+	return ui.Scroll(c).TrackScroll(&m.scroll).Fill().Background(theme.PaneCardBg(u)).Children(func() {
+		ui.Column(c).FillWidth().AlignItems(ui.Center).Children(func() {
+			ui.Column(c).FillWidth().MaxWidth(960).Padding(22, 28, 30, 28).Gap(16).Children(func() {
+				m.renderContent(c, u, false)
+			})
+		})
+	})
+}
+
+func (m *MCPHubPane) renderContent(c *ui.Context, u *ui.Theme, embedded bool) {
 	hub := m.W.ensureMCPHub()
 	tools := hub.Tools()
 	servers := m.W.ensureMCPStore().List()
@@ -476,14 +486,14 @@ func (m *MCPHubPane) View(c *ui.Context) ui.Element {
 		}
 	}
 
-	return ui.Scroll(c).TrackScroll(&m.scroll).Fill().Background(theme.PaneCardBg(u)).Children(func() {
-		ui.Column(c).FillWidth().AlignItems(ui.Center).Children(func() {
-			ui.Column(c).FillWidth().MaxWidth(960).Padding(22, 28, 30, 28).Gap(16).Children(func() {
+	ui.Column(c).FillWidth().Gap(16).Children(func() {
 				// Header + 1-click Discover External Configs (async off UI thread)
 				ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Center).Children(func() {
 					ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-						ui.Text(c, i18n.T("gotta.mcp.title")).FontSize(fonts.Scale(fonts.SizeTitle)).
-							FontWeight(600).TextColor(u.Text).SingleLine()
+						if !embedded {
+							ui.Text(c, i18n.T("gotta.mcp.title")).FontSize(fonts.Scale(fonts.SizeTitle)).
+								FontWeight(600).TextColor(u.Text).SingleLine()
+						}
 						ui.Text(c, i18n.T("gotta.mcp.subtitle")).FontSize(fonts.Scale(fonts.SizeCaption)).
 							TextColor(u.TextMuted).Wrap()
 					})
@@ -710,8 +720,6 @@ func (m *MCPHubPane) View(c *ui.Context) ui.Element {
 
 				// Presets 1-click installer gallery
 				m.renderPresets(c, u, servers)
-			})
-		})
 	})
 }
 

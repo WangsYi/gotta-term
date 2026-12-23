@@ -295,11 +295,53 @@ func (w *Workspace) openProjectSessionMenu(m *ui.Menu, targetID, dir string) {
 	}
 }
 
+func isSidebarSessionActive(s sidebarSession) bool {
+	switch strings.ToLower(strings.TrimSpace(s.state)) {
+	case "working", "blocked", "starting", "error":
+		return true
+	}
+	return s.unread
+}
+
+func filterActiveProjects(pinned []sidebarSession, projects []sidebarProject) ([]sidebarSession, []sidebarProject) {
+	var fp []sidebarSession
+	for _, s := range pinned {
+		if isSidebarSessionActive(s) {
+			fp = append(fp, s)
+		}
+	}
+	var out []sidebarProject
+	for _, p := range projects {
+		var actSess, actBg []sidebarSession
+		for _, s := range p.sessions {
+			if isSidebarSessionActive(s) {
+				actSess = append(actSess, s)
+			}
+		}
+		for _, s := range p.background {
+			if isSidebarSessionActive(s) {
+				actBg = append(actBg, s)
+			}
+		}
+		if len(actSess) == 0 && len(actBg) == 0 {
+			continue
+		}
+		cp := p
+		cp.sessions = actSess
+		cp.background = actBg
+		out = append(out, cp)
+	}
+	return fp, out
+}
+
 // navProjectsTree renders the sidebar's Projects section in either:
 //   - Flat mode (default): Project → Session (inline machine badge on remote projects)
 //   - Grouped mode: Machine → Project → Session
 func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 	pinned, projects := w.sidebarProjects(w.outlineQ())
+	if w.projectsActiveOnly {
+		pinned, projects = filterActiveProjects(pinned, projects)
+	}
 	grouped := settings.Current().Values().SidebarGroupByMachine
 	tint := u.TextMuted
 
@@ -366,6 +408,23 @@ func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 						ui.Text(c, fmt.Sprintf("%d", len(projects))).FontSize(fonts.Scale(fonts.SizeBadge)).
 							TextColor(u.TextMuted.Alpha(0.75)).SingleLine().Shrink(0)
 					}
+					actTip := i18n.T("gotta.sidebar.active_only")
+					actCol := u.TextMuted.Alpha(0.78)
+					actBtn := ui.Row(c).Size(22, 22).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+						Cursor(ui.CursorPointer).Shrink(0)
+					if w.projectsActiveOnly {
+						actBtn = actBtn.Background(theme.PillActive(u))
+						actCol = u.Accent
+					} else if actBtn.Hovered() {
+						actBtn = actBtn.Background(theme.PillHover(u))
+						actCol = u.Text
+					}
+					actBtn.Tooltip(actTip).Label(actTip).OnClick(func() {
+						w.projectsActiveOnly = !w.projectsActiveOnly
+						w.changed()
+					}).Children(func() {
+						ui.Icon(c, icons.Filter).Size(12, 12).TextColor(actCol)
+					})
 					grpTip := i18n.T("gotta.sidebar.group_by_machine")
 					grpCol := u.TextMuted.Alpha(0.78)
 					grpBtn := ui.Row(c).Size(22, 22).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
@@ -419,7 +478,11 @@ func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 
 		if projSectOpen {
 			if len(projects) == 0 {
-				w.outlineHint(c, u, i18n.T("gotta.sidebar.no_projects"))
+				msg := i18n.T("gotta.sidebar.no_projects")
+				if w.projectsActiveOnly {
+					msg = i18n.T("gotta.sidebar.no_active_sessions")
+				}
+				w.outlineHint(c, u, msg)
 			} else if grouped {
 				for _, mg := range w.groupProjectsByMachine(projects) {
 					w.navMachineGroup(c, u, mg)

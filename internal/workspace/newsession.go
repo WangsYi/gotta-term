@@ -1100,7 +1100,7 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 							hubFg = u.Text
 						}
 						hubBtn.OnClick(func() {
-							w.OpenAgentsPage(sel.ID)
+							w.OpenMachinesSettings(sel.ID)
 						}).Children(func() {
 							ui.Text(c, i18n.T("gotta.env.sidebar_hub")).FontSize(fonts.Scale(fonts.SizeBadge)).
 								FontWeight(500).TextColor(hubFg).SingleLine()
@@ -1141,7 +1141,7 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 									w.ProbeEnvironment(sel.ID)
 								}
 								if m.Item(i18n.T("gotta.env.sidebar_hub")).Chosen() {
-									w.OpenAgentsPage(sel.ID)
+									w.OpenMachinesSettings(sel.ID)
 								}
 							}).Children(func() {
 								ui.Icon(c, envIconFor(sel.Kind)).Size(13, 13).TextColor(u.Accent).Shrink(0)
@@ -1225,7 +1225,7 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 								}
 								m.Separator()
 								if m.Item(i18n.T("gotta.env.sidebar_hub")).Chosen() {
-									w.OpenAgentsPage(sel.ID)
+									w.OpenMachinesSettings(sel.ID)
 								}
 							}).Children(func() {
 								ui.Icon(c, agentIcon).Size(13, 13).TextColor(u.Accent).Shrink(0)

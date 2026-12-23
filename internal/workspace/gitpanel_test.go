@@ -142,6 +142,7 @@ func TestGitPanelNotRepo(t *testing.T) {
 	w.GitOpen()
 	tt.Advance(300 * time.Millisecond)
 	waitFor(t, tt, func() bool { return w.git != nil && w.git.notRepo }, "not repo")
+	tt.Advance(100 * time.Millisecond)
 	tt.Frame()
 	if !tt.HasText(i18n.T("gotta.git.not_repo")) || !tt.HasText(i18n.T("gotta.git.init")) ||
 		!tt.HasText(i18n.T("gotta.git.open_folder")) {
@@ -517,7 +518,6 @@ func TestInspectorTabsAndInfoDrawer(t *testing.T) {
 	for _, key := range []string{
 		"gotta.inspector.files",
 		"gotta.inspector.git",
-		"gotta.inspector.tab_artifacts",
 		"gotta.inspector.tab_info",
 		"gotta.inspector.info_agent",
 		"gotta.inspector.info_protocol",

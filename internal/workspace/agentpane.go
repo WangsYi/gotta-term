@@ -21,7 +21,6 @@ import (
 
 	"gotta/internal/agentcli"
 	"gotta/internal/agentproto"
-	"gotta/internal/artifacts"
 	"gotta/internal/config"
 	"gotta/internal/daemon"
 	"gotta/internal/fonts"
@@ -91,7 +90,7 @@ type AgentSessionPane struct {
 	fileRefCache         map[string]resolvedFileRef
 	fileRefCwd           string
 
-	// Wave 2 composer, approval, artifact, notification, and lifecycle state.
+	// Wave 2 composer, approval, notification, and lifecycle state.
 	queueErr         string
 	queueEditingID   string
 	approvalSending  map[string]bool
@@ -99,7 +98,6 @@ type AgentSessionPane struct {
 	approvalExpanded map[string]bool
 	approvalEditing  map[string]bool
 	approvalEditBuf  map[string]string
-	savedArtifactIDs map[string]bool
 	claudeMCPConfig  string
 	uiBridge         *sessionUIBridge
 	widgetFormVals   map[string]map[string]string
@@ -142,7 +140,6 @@ func NewAgentSessionPane(w *Workspace, sess *agentproto.Session, opts LaunchAgen
 		approvalExpanded: map[string]bool{},
 		approvalEditing:  map[string]bool{},
 		approvalEditBuf:  map[string]string{},
-		savedArtifactIDs: map[string]bool{},
 		widgetFormVals:   map[string]map[string]string{},
 		widgetCollapsed:  map[string]bool{},
 	}
@@ -1911,43 +1908,11 @@ func (p *AgentSessionPane) renderApprovalCard(c *ui.Context, u *ui.Theme, ent ag
 	})
 }
 
-func (p *AgentSessionPane) saveReplyAsArtifact(ent agentproto.Entry) {
-	if p.W == nil {
-		return
-	}
-	store := p.W.Artifacts()
-	if store == nil {
-		return
-	}
-	title := singleLinePreview(stripInlineBackticks(ent.Text), 48)
-	if title == "" {
-		title = p.Title()
-	}
-	kind := artifacts.KindMarkdown
-	lang := "markdown"
-	if strings.Contains(strings.ToLower(ent.Text), "```html") {
-		kind = artifacts.KindHTML
-		lang = "html"
-	}
-	sessID := ""
-	if p.Sess != nil {
-		sessID = p.Sess.Snapshot().SessionID
-	}
-	store.Upsert(title, kind, lang, sessID, p.CWD(), ent.Text, "")
-	if p.savedArtifactIDs == nil {
-		p.savedArtifactIDs = map[string]bool{}
-	}
-	p.savedArtifactIDs[ent.ID] = true
-	p.W.say(i18n.T("gotta.agent.saved_artifact"))
-	p.W.changed()
-}
-
 func (p *AgentSessionPane) renderAssistantEntry(c *ui.Context, u *ui.Theme, ent agentproto.Entry, brandCol ui.Color) {
 	if strings.TrimSpace(ent.Text) == "" && len(ent.Images) == 0 {
 		return
 	}
 	cb := p.mdCallbacks()
-	saved := p.savedArtifactIDs[ent.ID]
 	ui.Column(c).FillWidth().Padding(4, 2).Gap(8).Children(func() {
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Unselectable().Children(func() {
 			ui.Icon(c, icons.ForAgent(p.AgentID)).Size(14, 14).TextColor(brandCol)
@@ -1967,26 +1932,6 @@ func (p *AgentSessionPane) renderAssistantEntry(c *ui.Context, u *ui.Theme, ent 
 				}
 			}).Children(func() {
 				ui.Icon(c, icons.GitBranch).Size(12, 12).TextColor(u.TextMuted)
-			})
-
-			// Save as Artifact
-			artTip := i18n.T("gotta.agent.save_artifact")
-			artCol := u.TextMuted
-			artIc := icons.File
-			if saved {
-				artTip = i18n.T("gotta.agent.saved_artifact")
-				artCol = theme.StatusDone(u)
-				artIc = icons.Check
-			}
-			arBtn := ui.Row(c).Size(22, 22).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
-				Cursor(ui.CursorPointer).Tooltip(artTip)
-			if arBtn.Hovered() {
-				arBtn = arBtn.Background(theme.PillHover(u))
-			}
-			arBtn.OnClick(func() {
-				p.saveReplyAsArtifact(ent)
-			}).Children(func() {
-				ui.Icon(c, artIc).Size(12, 12).TextColor(artCol)
 			})
 
 			// Quote
@@ -2023,9 +1968,6 @@ func (p *AgentSessionPane) renderAssistantEntry(c *ui.Context, u *ui.Theme, ent 
 			}
 			if m.Item(i18n.T("gotta.agent.fork_from_here")).Chosen() && p.W != nil {
 				p.W.ForkAgentSession(p, ent.ID)
-			}
-			if m.Item(i18n.T("gotta.agent.save_artifact")).Chosen() {
-				p.saveReplyAsArtifact(ent)
 			}
 			m.Separator()
 			m.EditItems()
@@ -3508,7 +3450,7 @@ func (p *AgentSessionPane) renderModelPickerPopover(c *ui.Context, u *ui.Theme, 
 						}
 						hubBtn.OnClick(func() {
 							p.showModelPicker = false
-							p.W.OpenAgentsPage(p.TargetID)
+							p.W.OpenMachinesSettings(p.TargetID)
 						}).Children(func() {
 							ui.Icon(c, icons.Settings).Size(13, 13).TextColor(u.TextMuted.Alpha(0.75))
 						})
@@ -6424,6 +6366,24 @@ func (w *Workspace) OpenCodexFeaturesDemo() {
 		Label:    "Codex 0.179 Demo",
 	})
 	w.pushTabIn(pane, "Codex 0.179 Demo", w.curSpaceKey())
+}
+
+// ToggleProjectsActiveOnlyForScene toggles the Projects active-only filter from scene hooks.
+func (w *Workspace) ToggleProjectsActiveOnlyForScene(on bool) {
+	w.projectsActiveOnly = on
+	w.changed()
+}
+
+// MarkActiveAgentWorkingForScene flips the active demo agent session to Working so
+// screenshots can show the active-only filter and iconified status bar badge.
+func (w *Workspace) MarkActiveAgentWorkingForScene() {
+	if ap := w.focusedAgentPane(); ap != nil && ap.Sess != nil {
+		snap := ap.Sess.Snapshot()
+		snap.State = agentproto.StateWorking
+		snap.Activity = "Running tests"
+		ap.Sess = agentproto.NewDemoSession(snap)
+	}
+	w.changed()
 }
 
 type lightboxState struct {

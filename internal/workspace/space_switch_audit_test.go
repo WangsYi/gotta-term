@@ -4,8 +4,6 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo/ui"
-
-	"gotta/internal/agentrules"
 )
 
 func TestNavPaneAndAgentClicksSyncSpace(t *testing.T) {
@@ -51,24 +49,6 @@ func TestNavPaneAndAgentClicksSyncSpace(t *testing.T) {
 	}
 	if w.Active != 0 {
 		t.Fatalf("after muxJump, Active = %d, want 0", w.Active)
-	}
-
-	// Switch back to sp3 and click navAgentRow for the local plain pane.
-	w.useSpace(sp3.Key)
-	w.paneRule = map[*PaneNode]agentrules.Hit{localNode: {Agent: "codex", State: "working"}}
-	w.paneTask = map[*PaneNode]string{localNode: "agent-task"}
-	tt.Frame()
-	if agentRow, ok := tt.Find("agent-task"); ok {
-		tt.ClickAt(agentRow.X+agentRow.W/2, agentRow.Y+agentRow.H/2)
-		tt.Frame()
-	} else {
-		t.Fatalf("agent row missing in outline: %v", tt.Texts())
-	}
-	if got, want := w.curSpaceKey(), spaceKey("", localSpaceID); got != want {
-		t.Fatalf("after clicking navAgentRow, space = %q, want %q", got, want)
-	}
-	if w.Active != 0 {
-		t.Fatalf("after clicking navAgentRow, Active = %d, want 0", w.Active)
 	}
 }
 

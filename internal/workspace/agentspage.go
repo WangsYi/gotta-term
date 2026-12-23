@@ -364,6 +364,144 @@ func (a *AgentsPane) View(c *ui.Context) ui.Element {
 	})
 }
 
+// renderEmbedded renders the Environments & Agents manager inside Settings
+// using a single-row machine selector bar (scales cleanly to 20+ SSH hosts).
+func (a *AgentsPane) renderEmbedded(c *ui.Context, u *ui.Theme) {
+	w := a.W
+	targets := w.ListEnvTargets()
+	sel, agentID := a.resolveEffectiveTargetAndAgent(targets)
+
+	col := ui.Column(c).FillWidth().Gap(16).Bind(&a.studioHnd)
+	avail := a.studioHnd.Bounds(c).W
+	col.Children(func() {
+		// Single-row machine switcher bar: grouped dropdown + Refresh all + SSH.
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			selIcon := icons.Monitor
+			switch sel.Kind {
+			case agentcli.EnvWSL:
+				selIcon = icons.Terminal
+			case agentcli.EnvSSH:
+				selIcon = icons.Globe
+			}
+			selDot := u.TextMuted.Alpha(0.5)
+			if sel.Online {
+				selDot = theme.StatusDone(u)
+			}
+			if sel.Probing {
+				selDot = theme.StatusWorking(u)
+			}
+			selInstalled := 0
+			for _, ag := range sel.Probe.Agents {
+				if ag.Installed {
+					selInstalled++
+				}
+			}
+
+			picker := ui.Row(c).Grow(1).Shrink(1).MinWidth(0).MaxWidth(420).Height(34).Padding(0, 12).Gap(8).Radius(8).
+				Background(u.Surface).Border(1, theme.CardBorder(u)).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer)
+			if picker.Hovered() {
+				picker = picker.Background(theme.PillHover(u))
+			}
+			picker.PopoverMenuButton(func(m *ui.Menu) {
+				groups := []string{agentcli.EnvLocal, agentcli.EnvWSL, agentcli.EnvSSH}
+				first := true
+				for _, kind := range groups {
+					var list []envTarget
+					for _, t := range targets {
+						if t.Kind == kind {
+							list = append(list, t)
+						}
+					}
+					if len(list) == 0 {
+						continue
+					}
+					if !first {
+						m.Separator()
+					}
+					first = false
+					for _, tgt := range list {
+						tgt := tgt
+						lbl := tgt.Name
+						if tgt.Probed {
+							cnt := 0
+							for _, ag := range tgt.Probe.Agents {
+								if ag.Installed {
+									cnt++
+								}
+							}
+							lbl = fmt.Sprintf("%s  (%d/%d)", tgt.Name, cnt, len(agentcli.Catalog()))
+						} else if tgt.Kind == agentcli.EnvSSH {
+							lbl = tgt.Name + "  (SSH)"
+						} else if tgt.Kind == agentcli.EnvWSL {
+							lbl = tgt.Name + "  (WSL)"
+						}
+						if m.Item(lbl).Checked(tgt.ID == sel.ID).Chosen() {
+							a.selectTarget(tgt.ID)
+						}
+					}
+				}
+				m.Separator()
+				if m.Item(i18n.T("gotta.daemon.connect_ssh")).Chosen() {
+					w.OpenRemoteDaemonDialog()
+				}
+				if m.Item(i18n.T("gotta.env.refresh_all")).Chosen() {
+					w.ProbeAllEnvironments()
+				}
+			}).Children(func() {
+				ui.Icon(c, selIcon).Size(14, 14).TextColor(u.Accent).Shrink(0)
+				ui.Text(c, sel.Name).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
+					TextColor(u.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(48)
+				ui.Box(c).Size(6, 6).Radius(3).Background(selDot).Shrink(0)
+				ui.Row(c).Padding(1, 6).Radius(4).Background(theme.HostBadgeBg(u)).Shrink(0).Children(func() {
+					ui.Text(c, strings.ToUpper(sel.Kind)).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+						FontWeight(600).TextColor(theme.HostBadgeFg(u)).SingleLine()
+				})
+				if sel.Probed {
+					ui.Text(c, fmt.Sprintf("%d/%d", selInstalled, len(agentcli.Catalog()))).
+						FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine().Shrink(0)
+				}
+				ui.Icon(c, icons.ChevDown).Size(12, 12).TextColor(u.TextMuted).Shrink(0)
+			})
+
+			ui.Text(c, fmt.Sprintf("%d", len(targets))).FontSize(fonts.Scale(fonts.SizeBadge)).
+				TextColor(u.TextMuted).SingleLine().Shrink(0).Tooltip(i18n.T("gotta.agents.filter_hosts"))
+
+			ui.Spacer(c)
+
+			refBtn := ui.Row(c).Size(32, 32).Radius(8).Justify(ui.Center).AlignItems(ui.Center).
+				Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+				Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.env.refresh_all")).Label(i18n.T("gotta.env.refresh_all"))
+			refFg := u.TextMuted
+			if refBtn.Hovered() {
+				refBtn = refBtn.Background(theme.PillHover(u))
+				refFg = u.Text
+			}
+			refBtn.OnClick(func() {
+				w.ProbeAllEnvironments()
+			}).Children(func() {
+				ui.Icon(c, icons.Refresh).Size(13, 13).TextColor(refFg)
+			})
+			addBtn := ui.Row(c).Height(32).Padding(0, 11).Gap(5).Radius(8).
+				Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+				Tooltip(i18n.T("gotta.daemon.connect_ssh"))
+			if addBtn.Hovered() {
+				addBtn = addBtn.Background(theme.PillHover(u))
+			}
+			addBtn.OnClick(func() {
+				w.OpenRemoteDaemonDialog()
+			}).Children(func() {
+				ui.Icon(c, icons.Plus).Size(12, 12).TextColor(u.Accent)
+				ui.Text(c, "SSH").FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(u.Text).SingleLine()
+			})
+		})
+
+		a.envSummaryCard(c, u, sel)
+		a.envAgentsSection(c, u, sel, agentID, avail)
+	})
+}
+
 func deltaGhostBtn(c *ui.Context, u *ui.Theme, label string, disabled bool, onClick func()) {
 	btn := ui.Row(c).Height(28).Padding(0, 10).Gap(5).Radius(7).
 		Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).

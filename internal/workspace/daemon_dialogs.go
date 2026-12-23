@@ -117,7 +117,7 @@ func (w *Workspace) agentLaunchDialog(c *ui.Context) {
 				mgr.OnClick(func() {
 					tid := d.targetID
 					d.open = false
-					w.OpenAgentsPage(tid)
+					w.OpenMachinesSettings(tid)
 				}).Children(func() {
 					ui.Text(c, i18n.T("gotta.env.manage_link")).FontSize(fonts.Scale(fonts.SizeBadge)).
 						FontWeight(600).TextColor(u.Accent).SingleLine()

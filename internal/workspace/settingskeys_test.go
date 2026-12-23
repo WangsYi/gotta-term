@@ -127,6 +127,12 @@ func TestSettingsThemeGridRendersAdeberryFullWidth(t *testing.T) {
 	tt.Frame()
 	tt.Frame() // second frame after themesHnd layout measurement
 
+	// Classic & custom themes are folded by default since v0.2.2; expand first.
+	if err := tt.Click(i18n.T("gotta.theme.more")); err != nil {
+		t.Fatalf("expand Classic & custom themes failed: %v", err)
+	}
+	tt.Frame()
+
 	b, ok := tt.Find("Adeberry")
 	if !ok {
 		t.Fatalf("21st theme Adeberry missing: %v", tt.Texts())
@@ -144,11 +150,11 @@ func TestSettingsRefactorPagesAndBufferSync(t *testing.T) {
 	if got := canonicalSettingPage("Features"); got != "Agents" {
 		t.Fatalf("canonicalSettingPage(Features) = %q, want Agents", got)
 	}
-	if len(settingPages) != 7 {
-		t.Fatalf("settingPages = %v, want 7 pages", settingPages)
+	if len(settingPages) != 9 {
+		t.Fatalf("settingPages = %v, want 9 pages", settingPages)
 	}
 
-	// All 7 pages render cleanly without panic.
+	// All 9 pages render cleanly without panic.
 	w.OpenSettingsPage("Appearance")
 	sp := w.ActiveSettingsPane()
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 2000)

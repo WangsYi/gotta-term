@@ -61,6 +61,61 @@ func (w *Workspace) sideCardHeader(c *ui.Context, u *ui.Theme) {
 
 			ui.Spacer(c)
 
+			entries := w.navAgentEntries()
+			blockedCnt, workingCnt := 0, 0
+			for _, e := range entries {
+				switch e.state {
+				case "blocked":
+					blockedCnt++
+				case "working":
+					workingCnt++
+				}
+			}
+			_, bgCount, _, _ := w.daemonStats()
+			overviewBadge := workingCnt + bgCount
+			overviewAlert := false
+			if blockedCnt > 0 {
+				overviewBadge = blockedCnt
+				overviewAlert = true
+			}
+			at := w.ActiveTab()
+			isOverview := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*OverviewPane); return ok }()
+			ovTitle := i18n.T("gotta.overview.title")
+			ovTip := ovTitle
+			if overviewBadge > 0 {
+				ovTip = fmt.Sprintf("%s (%d)", ovTitle, overviewBadge)
+			}
+			ovBtn := ui.Row(c).Size(24, 24).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+				Cursor(ui.CursorPointer).Tooltip(ovTip).Label(ovTitle)
+			ovFg := u.TextMuted
+			if isOverview {
+				ovBtn = ovBtn.Background(theme.PillActive(u))
+				ovFg = u.Accent
+			} else if ovBtn.Hovered() {
+				ovBtn = ovBtn.Background(theme.PillHover(u))
+				ovFg = u.Text
+			}
+			ovBtn.OnClick(func() {
+				w.OpenOverviewPage()
+			}).Children(func() {
+				ui.Icon(c, icons.ListTree).Size(13, 13).TextColor(ovFg)
+				if overviewBadge > 0 {
+					bgCol := u.Accent
+					if overviewAlert {
+						bgCol = theme.StatusBlocked(u)
+					}
+					badgeLbl := fmt.Sprintf("%d", overviewBadge)
+					if overviewBadge > 99 {
+						badgeLbl = "99+"
+					}
+					ui.Row(c).Absolute().Top(-1).Right(-2).Height(13).MinWidth(13).Padding(0, 3).Radius(7).
+						Background(bgCol).Justify(ui.Center).AlignItems(ui.Center).PassThrough().Children(func() {
+						ui.Text(c, badgeLbl).FontSize(fonts.Scale(9)).FontWeight(700).
+							TextColor(u.AccentText).SingleLine()
+					})
+				}
+			})
+
 			iconBtn(icons.Search, i18n.T("gotta.sidebar.search"), true, w.OpenPalette, nil)
 			iconBtn(icons.Plus, i18n.T("gotta.newsession.title"), true, func() {
 				w.OpenNewSession("", "")
@@ -82,176 +137,21 @@ func (w *Workspace) OutlineOpen() {
 	w.changed()
 }
 
-// outlineView renders Kettu's Project-first left navigator plus the live agent drawer.
+// outlineView renders Kettu's Project-first left navigator directly beneath the header icons.
 func (w *Workspace) outlineView(c *ui.Context, u *ui.Theme) {
 	ui.Box(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().Clip().Background(theme.SidebarBg(u)).Children(func() {
 		ui.Column(c).Fill().Children(func() {
-			w.outlineQuickActions(c, u)
 			if w.outlineQuery != "" {
 				w.outlineActiveFilterChip(c, u)
 			}
-			w.navAgentsSplit(c, u, func() { w.navProjectsTree(c, u) })
+			ui.Scroll(c).TrackScroll(&w.outlineScroll).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
+				ui.Column(c).FillWidth().Padding(4, 0, 0, 0).Children(func() {
+					w.navProjectsTree(c, u)
+				})
+			})
 			w.outlineFooter(c, u)
-			w.sidebarToolsStrip(c, u)
 			w.sidebarFooter(c, u)
 			w.maybeMuxPoll()
-		})
-	})
-}
-
-// outlineQuickActions is the calm 3-entry primary navigation at the top of the
-// left sidebar: New session, Overview (with live blocked/working badge), and
-// Environments & Agents. Secondary hubs live in the quiet bottom tools strip.
-func (w *Workspace) outlineQuickActions(c *ui.Context, u *ui.Theme) {
-	installedCnt := 0
-	if dm := w.daemon; dm != nil {
-		if p, ok := dm.envProbes["local"]; ok {
-			for _, a := range p.Agents {
-				if a.Installed {
-					installedCnt++
-				}
-			}
-		} else {
-			for _, a := range dm.agents {
-				if a.Installed {
-					installedCnt++
-				}
-			}
-		}
-	}
-	entries := w.navAgentEntries()
-	blockedCnt, workingCnt := 0, 0
-	for _, e := range entries {
-		switch e.state {
-		case "blocked":
-			blockedCnt++
-		case "working":
-			workingCnt++
-		}
-	}
-	_, bgCount, _, _ := w.daemonStats()
-
-	at := w.ActiveTab()
-	isNewSess := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*NewSessionPane); return ok }()
-	isOverview := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*OverviewPane); return ok }()
-	isAgents := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*AgentsPane); return ok }()
-
-	navItem := func(ic *ui.SVG, label string, active bool, badge int, badgeAlert bool, trail string, onClick func()) {
-		r := ui.Row(c).FillWidth().Height(29).Padding(0, 9).Gap(8).Radius(6).
-			AlignItems(ui.Center).Cursor(ui.CursorPointer)
-		fg := u.Text.Alpha(0.84)
-		icCol := u.TextMuted
-		weight := 500
-		if active {
-			fg = u.Text
-			icCol = u.Accent
-			weight = 600
-		} else if r.Hovered() {
-			r = r.Background(theme.PillHover(u))
-			fg = u.Text
-			icCol = u.Text
-		}
-		r.OnClick(onClick).Children(func() {
-			if active {
-				ui.Box(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).Radius(6).
-					PassThrough().Background(theme.PillActive(u)).
-					Transition(matchPlate(navActiveMatchKey{}))
-			} else {
-				ui.Box(c).Size(0, 0)
-			}
-			ui.Row(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).Padding(0, 9).Gap(8).
-				AlignItems(ui.Center).PassThrough().Children(func() {
-				ui.Icon(c, ic).Size(14, 14).TextColor(icCol).Shrink(0)
-				ui.Text(c, label).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(weight).
-					TextColor(fg).SingleLine().Ellipsis("…").Grow(1).MinWidth(48)
-				if badge > 0 {
-					bgCol := theme.InputBg(u)
-					txtCol := u.TextMuted
-					if badgeAlert {
-						bgCol = theme.StatusBlocked(u)
-						txtCol = u.AccentText
-					}
-					ui.Row(c).Height(18).MinWidth(18).Padding(0, 5).Radius(9).Background(bgCol).
-						Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Children(func() {
-						ui.Text(c, fmt.Sprintf("%d", badge)).FontSize(fonts.Scale(fonts.SizeBadge)).
-							FontWeight(600).TextColor(txtCol).SingleLine()
-					})
-				} else if trail != "" {
-					ui.Text(c, trail).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine().Shrink(0)
-				}
-			})
-		})
-	}
-
-	overviewBadge := workingCnt + bgCount
-	overviewAlert := false
-	if blockedCnt > 0 {
-		overviewBadge = blockedCnt
-		overviewAlert = true
-	}
-	hubTrail := ""
-	if installedCnt > 0 {
-		hubTrail = fmt.Sprintf("%d", installedCnt)
-	}
-
-	ui.Column(c).FillWidth().Shrink(0).Padding(8, 8, 6, 8).Gap(1).Children(func() {
-		navItem(icons.Plus, i18n.T("gotta.newsession.title"), isNewSess, 0, false, "Ctrl+N", func() {
-			w.OpenNewSession("", "")
-		})
-		navItem(icons.ListTree, i18n.T("gotta.overview.title"), isOverview, overviewBadge, overviewAlert, "", func() {
-			w.OpenOverviewPage()
-		})
-		navItem(icons.Monitor, i18n.T("gotta.env.sidebar_hub"), isAgents, 0, false, hubTrail, func() {
-			w.OpenAgentsPage("")
-		})
-	})
-}
-
-// sidebarToolsStrip tucks secondary hubs (MCP, Artifacts)
-// into a quiet single-row strip above the sidebar footer.
-func (w *Workspace) sidebarToolsStrip(c *ui.Context, u *ui.Theme) {
-	at := w.ActiveTab()
-	isMCP := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*MCPHubPane); return ok }()
-	isArtifacts := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*ArtifactsPane); return ok }()
-
-	mcpCnt := len(w.ensureMCPHub().Tools()) + len(w.ensureMCPStore().List())
-	artCnt := len(w.Artifacts().List(""))
-
-	toolBtn := func(ic *ui.SVG, label string, active bool, count int, live bool, onClick func()) {
-		tip := label
-		if count > 0 {
-			tip = fmt.Sprintf("%s (%d)", label, count)
-		}
-		b := ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(26).Radius(6).
-			Justify(ui.Center).AlignItems(ui.Center).Gap(4).
-			Cursor(ui.CursorPointer).Tooltip(tip).Label(label)
-		fg := u.TextMuted
-		if active {
-			b = b.Background(theme.PillActive(u))
-			fg = u.Accent
-		} else if b.Hovered() {
-			b = b.Background(theme.PillHover(u))
-			fg = u.Text
-		}
-		b.OnClick(onClick).Children(func() {
-			ui.Icon(c, ic).Size(13, 13).TextColor(fg).Shrink(0)
-			if live {
-				ui.Box(c).Size(5, 5).Radius(3).Background(theme.StatusWorking(u)).Shrink(0)
-			} else if count > 0 {
-				ui.Text(c, fmt.Sprintf("%d", count)).FontSize(fonts.Scale(fonts.SizeBadge)-1).
-					TextColor(fg.Alpha(0.85)).SingleLine().Shrink(0)
-			}
-		})
-	}
-
-	ui.Box(c).Height(1).FillWidth().Shrink(0).Background(theme.ChromeDivider(u))
-	ui.Row(c).Height(34).FillWidth().Shrink(0).Padding(0, 6).Gap(2).
-		AlignItems(ui.Center).Background(theme.SidebarBg(u)).Children(func() {
-		toolBtn(icons.Globe, i18n.T("gotta.mcp.title"), isMCP, mcpCnt, false, func() {
-			w.OpenMCPHubPage()
-		})
-		toolBtn(icons.File, i18n.T("gotta.sidebar.artifacts"), isArtifacts, artCnt, false, func() {
-			w.OpenArtifactsPage()
 		})
 	})
 }
@@ -293,46 +193,67 @@ func (w *Workspace) sidebarFooter(c *ui.Context, u *ui.Theme) {
 
 		localUp, bgCount, remoteHosts, _ := w.daemonStats()
 		dotCol := u.TextMuted.Alpha(0.5)
-		chipLabel := i18n.T("gotta.daemon.chip_running")
+		tip := i18n.T("gotta.daemon.chip_running")
 		if localUp {
 			dotCol = theme.StatusDone(u)
 		}
 		if bgCount > 0 {
-			chipLabel = i18n.T("gotta.daemon.chip_bg", bgCount)
+			tip = i18n.T("gotta.daemon.chip_bg", bgCount)
 		}
 		if remoteHosts > 0 {
-			chipLabel += fmt.Sprintf(" · %d SSH", remoteHosts)
+			tip += fmt.Sprintf(" · %d SSH", remoteHosts)
 		}
-		dBtn := ui.Row(c).Height(24).Padding(0, 8).Gap(6).Radius(6).
-			AlignItems(ui.Center).Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.daemon.chip_tip"))
+		if extra := i18n.T("gotta.daemon.chip_tip"); extra != "" {
+			tip += " — " + extra
+		}
+		dBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(5).Radius(6).
+			AlignItems(ui.Center).Cursor(ui.CursorPointer).Tooltip(tip).Label(tip)
 		if dBtn.Hovered() {
 			dBtn = dBtn.Background(theme.PillHover(u))
 		}
 		dBtn.OnClick(func() {
-			w.OpenOverviewPage()
+			w.OpenMachinesSettings("")
 		}).Children(func() {
-			ui.Box(c).Size(6, 6).Radius(3).Background(dotCol)
-			ui.Text(c, chipLabel).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
+			ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
+			if bgCount > 0 {
+				ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
+					ui.Icon(c, icons.Terminal).Size(12, 12).TextColor(u.TextMuted)
+					ui.Text(c, fmt.Sprintf("%d", bgCount)).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
+				})
+			}
+			if remoteHosts > 0 {
+				ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
+					ui.Icon(c, icons.Globe).Size(12, 12).TextColor(u.TextMuted)
+					ui.Text(c, fmt.Sprintf("%d", remoteHosts)).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
+				})
+			}
+			if bgCount == 0 && remoteHosts == 0 {
+				ui.Icon(c, icons.Monitor).Size(13, 13).TextColor(u.TextMuted)
+			}
 		})
 
 		ui.Spacer(c)
 
 		nextTheme := "Light"
-		themeLabel := i18n.T("gotta.env.theme_light")
+		themeTip := i18n.T("gotta.env.theme_light")
+		themeIcon := icons.Sun
 		if !u.Dark {
 			nextTheme = "Dark"
-			themeLabel = i18n.T("gotta.env.theme_dark")
+			themeTip = i18n.T("gotta.env.theme_dark")
+			themeIcon = icons.Moon
 		}
-		thBtn := ui.Row(c).Height(24).Padding(0, 8).Radius(6).AlignItems(ui.Center).
-			Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.palette.theme"))
+		thBtn := ui.Row(c).Size(26, 26).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+			Cursor(ui.CursorPointer).Tooltip(themeTip).Label(themeTip)
+		thCol := u.TextMuted
 		if thBtn.Hovered() {
 			thBtn = thBtn.Background(theme.PillHover(u))
+			thCol = u.Text
 		}
 		thBtn.OnClick(func() {
 			settings.Current().Set(func(v *settings.Values) { v.Theme = nextTheme })
 			w.changed()
 		}).Children(func() {
-			ui.Text(c, themeLabel).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
+			ui.Icon(c, themeIcon).Size(14, 14).TextColor(thCol)
 		})
 	})
 }

@@ -7,8 +7,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/egoist/mygo/ui"
-
 	"gotta/internal/agentrules"
 	"gotta/internal/i18n"
 	"gotta/internal/session"
@@ -43,9 +41,9 @@ func TestTheAgentListPutsTheOneNeedingAPersonFirst(t *testing.T) {
 	}
 	tt := frameOutline(w)
 	tt.Frame()
-	for _, want := range []string{"codex", "claude", "approve?"} {
-		if !tt.HasText(want) {
-			t.Fatalf("the sidebar is missing %q: %v", want, tt.Texts())
+	for _, txt := range tt.Texts() {
+		if txt == i18n.T("gotta.outline.agents") {
+			t.Fatalf("bottom Agents section should be removed from sidebar: %v", tt.Texts())
 		}
 	}
 }
@@ -82,15 +80,9 @@ func TestAnAgentOnAScreenJoinsTheListWithoutAReport(t *testing.T) {
 	}
 	tt := frameOutline(w)
 	tt.Frame()
-	// The project tree row shows the tab title ("ps") with the agent icon,
-	// while the Agents list at the bottom names the agent ("pi") and state.
-	if got := countText(tt.Texts(), "pi"); got < 1 {
-		t.Fatalf("the agents list should name the agent 'pi', found %d: %v",
-			got, tt.Texts())
-	}
-	if got := countText(tt.Texts(), "ps"); got < 2 {
-		t.Fatalf("both the tree row and the agents list should show tab 'ps', found %d: %v",
-			got, tt.Texts())
+	// Bottom Agents section was removed; the project tree row still shows the tab.
+	if !tt.HasText("ps") {
+		t.Fatalf("the project tree row should show tab 'ps': %v", tt.Texts())
 	}
 }
 
@@ -124,14 +116,13 @@ func TestAFoldedAgentListKeepsItsHead(t *testing.T) {
 	w.setFold(outlineSectAgents, false) // folded by choice
 	tt := frameOutline(w)
 	tt.Frame()
-	if !tt.HasText(i18n.T("gotta.outline.agents")) {
-		t.Fatalf("a folded list lost its head, so it cannot be unfolded: %v", tt.Texts())
-	}
-	if countText(tt.Texts(), "approve?") > 1 {
-		t.Fatalf("a folded list still shows its agents: %v", tt.Texts())
+	for _, txt := range tt.Texts() {
+		if txt == i18n.T("gotta.outline.agents") {
+			t.Fatalf("bottom Agents section should stay removed: %v", tt.Texts())
+		}
 	}
 	if !tt.HasText(i18n.T("gotta.sidebar.projects")) {
-		t.Fatalf("folding the list took the tree with it: %v", tt.Texts())
+		t.Fatalf("sidebar lost Projects section: %v", tt.Texts())
 	}
 }
 
@@ -344,65 +335,5 @@ func TestNavWhereUsesInlineSSHHost(t *testing.T) {
 	inlineAnon.SetInlineSSH(&session.InlineSSH{})
 	if got := navAgentWhere(&PaneNode{Leaf: &termview.Pane{Sess: inlineAnon}}); got != "ssh" {
 		t.Fatalf("inline ssh without host = %q, want ssh (never local)", got)
-	}
-}
-
-// Scrolling a long Agents list must keep the section header ("Agents" / "代理")
-// pinned above the scroll container rather than scrolling it out of view.
-func TestStickyAgentsHeaderRemainsPinnedOnScroll(t *testing.T) {
-	testStore(t)
-	w := newWS(t)
-	w.paneTold = map[*PaneNode]session.ProgramStatus{}
-	for i := 0; i < 12; i++ {
-		tb := w.pushTabIn(&fakePane{title: "a" + string(rune('a'+i)), cwd: "~"}, "a"+string(rune('a'+i)), spaceKey("", localSpaceID))
-		w.paneTold[tb.Leaves()[0]] = session.ProgramStatus{
-			State: "working",
-			App:   "codex",
-			Msg:   "task-" + string(rune('a'+i)),
-		}
-	}
-	w.setFold(outlineSectAgents, true)
-
-	w.OutlineOpen()
-	if e := w.explorerFor(); e != nil {
-		e.frac = 1
-		e.seen = true
-	}
-	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 460)
-	tt.Frame()
-
-	headBefore, ok := tt.Find(i18n.T("gotta.outline.agents"))
-	if !ok {
-		t.Fatalf("agents header missing: %v", tt.Texts())
-	}
-	firstRow, ok := tt.Find("task-a")
-	if !ok {
-		t.Fatalf("first agent task missing: %v", tt.Texts())
-	}
-	if firstRow.Y >= 460 {
-		t.Fatalf("first agent task laid out outside viewport: %+v (head=%+v)", firstRow, headBefore)
-	}
-	laterBefore, okLater := tt.Find("task-f")
-
-	scrollX := firstRow.X + 10
-	scrollY := firstRow.Y + firstRow.H/2
-	for i := 0; i < 6; i++ {
-		tt.Wheel(scrollX, scrollY, 0, 120)
-	}
-	tt.Advance(500 * time.Millisecond)
-	tt.Frame()
-
-	headAfter, ok := tt.Find(i18n.T("gotta.outline.agents"))
-	if !ok {
-		t.Fatalf("agents header disappeared after scrolling agents list: %v", tt.Texts())
-	}
-	if headAfter.Y != headBefore.Y {
-		t.Fatalf("agents header Y moved on scroll: before=%v after=%v", headBefore.Y, headAfter.Y)
-	}
-	if afterRow, ok := tt.Find("task-a"); ok && afterRow.Y >= firstRow.Y {
-		t.Fatalf("agent list did not scroll: task-a Y before=%v after=%v", firstRow.Y, afterRow.Y)
-	}
-	if laterAfter, ok := tt.Find("task-f"); okLater && ok && laterAfter.Y >= laterBefore.Y {
-		t.Fatalf("agent list later row did not scroll: task-f Y before=%v after=%v", laterBefore.Y, laterAfter.Y)
 	}
 }

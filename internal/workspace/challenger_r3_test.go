@@ -1,8 +1,6 @@
 package workspace
 
 import (
-	"os"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -10,55 +8,9 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/agentproto"
-	"gotta/internal/artifacts"
-	"gotta/internal/i18n"
 	"gotta/internal/notify"
 	"gotta/internal/settings"
 )
-
-func TestChallengerR3_ArtifactsExportSelectedVersionMismatch(t *testing.T) {
-	testStore(t)
-	cfgDir := t.TempDir()
-	t.Setenv("GOTTA_CONFIG_DIR", cfgDir)
-	projDir := t.TempDir()
-
-	w := newWS(t)
-	defer w.CloseSources()
-
-	st := w.Artifacts()
-	st.Upsert("Versioned Spec", artifacts.KindMarkdown, "markdown", "s-1", projDir, "# Version 1 Content", "v1")
-	art := st.Upsert("Versioned Spec", artifacts.KindMarkdown, "markdown", "s-1", projDir, "# Version 2 Content", "v2")
-
-	w.OpenArtifactsPage()
-	ap := w.ActiveTab().Focused.Leaf.(*ArtifactsPane)
-	ap.activeID = art.ID
-
-	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 840)
-	tt.Frame()
-
-	// Select v1 and click Export.
-	if err := tt.Click("v1"); err != nil {
-		t.Fatalf("click v1: %v", err)
-	}
-	tt.Frame()
-	if ap.activeVersion != 1 {
-		t.Fatalf("activeVersion = %d, want 1", ap.activeVersion)
-	}
-	if err := tt.Click(i18n.T("gotta.artifact.export")); err != nil {
-		t.Fatalf("click export: %v", err)
-	}
-	waitFor(t, tt, func() bool {
-		return ap.bannerOK != ""
-	}, "v1 artifact exported")
-
-	b, err := os.ReadFile(ap.bannerOK)
-	if err != nil {
-		t.Fatalf("read exported file %q: %v", ap.bannerOK, err)
-	}
-	if strings.Contains(string(b), "Version 2") || !strings.Contains(string(b), "Version 1") {
-		t.Errorf("exported %q for selected v1 contains wrong version content: %q", ap.bannerOK, string(b))
-	}
-}
 
 func TestChallengerR3_NotifyGatingActivePaneAndPerKindToggles(t *testing.T) {
 	testStore(t)

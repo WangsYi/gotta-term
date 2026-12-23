@@ -111,12 +111,17 @@ func TestRedesignedSidebarOmitsDuplicateSearchAndCompactsIdleAgents(t *testing.T
 	tt := frameOutline(w)
 	tt.Frame()
 
-	// Kettu sidebar shows New Session, Overview, Agents & Machines, and Projects.
-	if !tt.HasText(i18n.T("gotta.env.sidebar_hub")) ||
-		!tt.HasText(i18n.T("gotta.newsession.title")) ||
+	// Kettu sidebar keeps Projects directly below the header icons (Overview / Search / New Session).
+	// Agents & Machines moved into Settings.
+	if !tt.HasText(i18n.T("gotta.newsession.title")) ||
 		!tt.HasText(i18n.T("gotta.overview.title")) ||
 		!tt.HasText(i18n.T("gotta.sidebar.projects")) {
-		t.Fatalf("redesigned sidebar missing core actions: %v", tt.Texts())
+		t.Fatalf("redesigned sidebar missing core controls: %v", tt.Texts())
+	}
+	for _, txt := range tt.Texts() {
+		if txt == i18n.T("gotta.env.sidebar_hub") {
+			t.Fatalf("sidebar should not show Agents & Machines row (moved to Settings): %v", tt.Texts())
+		}
 	}
 	// Legacy duplicate outline filter input is hidden at rest, and idle Agents
 	// rests as a compact header bar without reserving an empty 25% panel.

@@ -673,15 +673,11 @@ func paletteItems(w *Workspace) []paletteItem {
 		},
 		paletteItem{
 			ID: "workspace:mcp", Title: i18n.T("gotta.palette.open_mcp"),
-			run: func(w *Workspace) { w.paletteOpen = false; w.OpenMCPHubPage() },
-		},
-		paletteItem{
-			ID: "workspace:artifacts", Title: i18n.T("gotta.palette.open_artifacts"),
-			run: func(w *Workspace) { w.paletteOpen = false; w.OpenArtifactsPage() },
+			run: func(w *Workspace) { w.paletteOpen = false; w.OpenSettingsPage("MCP") },
 		},
 		paletteItem{
 			ID: "agents:manage", Title: i18n.T("gotta.palette.agents_manage"),
-			run: func(w *Workspace) { w.paletteOpen = false; w.OpenAgentsPage("") },
+			run: func(w *Workspace) { w.paletteOpen = false; w.OpenMachinesSettings("") },
 		},
 		paletteItem{
 			ID: "daemon:connect-ssh", Title: i18n.T("gotta.palette.daemon_ssh"),

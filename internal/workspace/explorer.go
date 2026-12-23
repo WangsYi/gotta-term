@@ -1453,18 +1453,24 @@ func (e *explorer) rowContent(c *ui.Context, row ui.Element, u *ui.Theme, ent *f
 		}
 		svg, colored := icons.ForFile(ent.Path, ent.Dir, ent.Loaded)
 		if ent.Dir {
-			mark := "▸"
+			chev := icons.ChevEnd
 			if ent.Loaded {
-				mark = "▾"
+				chev = icons.ChevDown
 			}
-			ui.Text(c, mark).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge)).Width(12).Shrink(0)
+			ui.Row(c).Size(12, 12).Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Children(func() {
+				ui.Icon(c, chev).Size(9, 9).TextColor(u.TextMuted.Alpha(0.62))
+			})
 		} else {
-			ui.Text(c, " ").Width(12).Shrink(0)
+			ui.Box(c).Size(12, 12).Shrink(0)
 		}
 		if colored {
 			ui.Image(c, svg).Width(15).Height(15).Shrink(0)
 		} else {
-			ui.Icon(c, svg).Width(15).TextColor(u.TextMuted).Shrink(0)
+			tint := u.TextMuted
+			if ent.Dir {
+				tint = theme.StatusWorking(u).Alpha(0.82)
+			}
+			ui.Icon(c, svg).Width(15).Height(15).TextColor(tint).Shrink(0)
 		}
 		if ent.Dir {
 			ui.Text(c, ent.Name).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeItem)).

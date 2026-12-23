@@ -897,9 +897,6 @@ func (w *Workspace) topTabPill(c *ui.Context, th *theme.Theme, i int, width floa
 					case *MCPHubPane:
 						ic = icons.Globe
 						icCol = theme.BadgeTeal(t)
-					case *ArtifactsPane:
-						ic = icons.File
-						icCol = theme.BadgeTeal(t)
 					case *NewSessionPane:
 						ic = icons.Plus
 					case *OverviewPane:
@@ -1089,9 +1086,6 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 					icCol = agentBrandColor(t, lp.AgentID)
 				case *MCPHubPane:
 					ic = icons.Globe
-					icCol = theme.BadgeTeal(t)
-				case *ArtifactsPane:
-					ic = icons.File
 					icCol = theme.BadgeTeal(t)
 				case *NewSessionPane:
 					ic = icons.Plus

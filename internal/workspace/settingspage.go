@@ -26,9 +26,11 @@ var settingPages = []string{
 	"Appearance",
 	"Terminal",
 	"Agents",
+	"MCP",
 	"Editor",
 	"Notifications",
 	"Keyboard shortcuts",
+	"Machines",
 	"About",
 }
 
@@ -109,6 +111,31 @@ type SettingsPane struct {
 	skillsOpen     bool
 	creditsOpen    bool
 	moreThemesOpen bool
+
+	// Embedded hub panes for Settings → MCP and Settings → Machines.
+	mcpPane        *MCPHubPane
+	agentsPane     *AgentsPane
+	machinesProbed bool
+}
+
+func (s *SettingsPane) ensureMCPPane() *MCPHubPane {
+	if s.mcpPane == nil {
+		s.mcpPane = NewMCPHubPane(s.W)
+	}
+	return s.mcpPane
+}
+
+func (s *SettingsPane) ensureAgentsPane(targetID string) *AgentsPane {
+	if s.agentsPane == nil {
+		s.agentsPane = NewAgentsPane(s.W, targetID)
+	} else if targetID != "" {
+		s.agentsPane.TargetID = targetID
+		s.agentsPane.agentPickedManually = false
+		if s.W != nil {
+			_, s.agentsPane.Cwd = s.W.suggestedCwdForTarget(targetID)
+		}
+	}
+	return s.agentsPane
 }
 
 // NewSettingsPane returns the leaf with buffers initialized from current settings.
@@ -197,8 +224,32 @@ func (w *Workspace) OpenSettingsPage(page string) {
 	if !w.settingsOpen {
 		w.settingsPane.entered = false
 	}
+	if canon == "Machines" {
+		w.settingsPane.ensureAgentsPane("")
+		if !w.settingsPane.machinesProbed {
+			w.settingsPane.machinesProbed = true
+			w.ProbeAllEnvironments()
+		}
+	}
 	w.settingsOpen = true
 	w.changed()
+}
+
+// OpenMachinesSettings opens Settings directly on the Agents & Machines page,
+// pre-selecting targetID when supplied.
+func (w *Workspace) OpenMachinesSettings(targetID string) {
+	if w.settingsPane == nil {
+		w.settingsPane = NewSettingsPane(w, "Machines")
+	}
+	ap := w.settingsPane.ensureAgentsPane(targetID)
+	w.OpenSettingsPage("Machines")
+	if targetID != "" {
+		if _, ok := w.daemonMgrFor().envProbes[ap.TargetID]; !ok {
+			w.ProbeEnvironment(ap.TargetID)
+		} else {
+			w.CheckAgentUpdates(ap.TargetID, false)
+		}
+	}
 }
 
 // CloseSettings dismisses the floating Settings modal.
@@ -235,7 +286,7 @@ func (w *Workspace) settingsOverlay(c *ui.Context, _ *theme.Theme) {
 			// Layer 3 (Absolute #2): centered floating rounded Settings card with Tern entrance motion.
 			ui.Row(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).
 				Padding(34, 48).Justify(ui.Center).AlignItems(ui.Center).PassThrough().Children(func() {
-				card := ui.Row(c).Grow(1).Shrink(1).MaxWidth(1040).FillHeight().MaxHeight(790).MinHeight(0).
+				card := ui.Row(c).Grow(1).Shrink(1).MaxWidth(1120).FillHeight().MaxHeight(790).MinHeight(0).
 					Radius(16).Background(t.Background).Border(1, theme.CardBorder(t)).
 					Shadow(0, 24, 60, 0, ui.RGBA(0, 0, 0, 0.56)).Clip()
 				if !sp.entered {
@@ -280,12 +331,16 @@ func pageLabel(pg string) string {
 		return i18n.T("gotta.settings.page_terminal")
 	case "Agents":
 		return i18n.T("gotta.settings.page_agents")
+	case "MCP":
+		return i18n.T("gotta.mcp.title")
 	case "Editor":
 		return i18n.T("gotta.settings.page_editor")
 	case "Notifications":
 		return i18n.T("gotta.settings.page_notifications")
 	case "Keyboard shortcuts":
 		return i18n.T("gotta.nav.keyboard")
+	case "Machines":
+		return i18n.T("gotta.env.sidebar_hub")
 	case "About":
 		return i18n.T("gotta.settings.page_about")
 	}
@@ -300,12 +355,16 @@ func pageIcon(pg string) *ui.SVG {
 		return icons.Terminal
 	case "Agents":
 		return icons.Brain
+	case "MCP":
+		return icons.Globe
 	case "Editor":
 		return icons.File
 	case "Notifications":
 		return icons.Bookmark
 	case "Keyboard shortcuts":
 		return icons.Menu
+	case "Machines":
+		return icons.Monitor
 	case "About":
 		return icons.Monitor
 	}
@@ -332,8 +391,8 @@ func (s *SettingsPane) renderSurface(c *ui.Context, t *ui.Theme, modal bool) {
 		s.keysQuery = sceneKeysQueryVal
 	}
 
-	appPages := []string{"Appearance", "Terminal", "Agents", "Editor", "Notifications", "Keyboard shortcuts"}
-	sysPages := []string{"About"}
+	appPages := []string{"Appearance", "Terminal", "Agents", "MCP", "Editor", "Notifications", "Keyboard shortcuts"}
+	sysPages := []string{"Machines", "About"}
 
 	renderNavRow := func(pg string) {
 		if s.query != "" && !s.pageMatches(pg, v) {
@@ -463,7 +522,7 @@ func (s *SettingsPane) renderSurface(c *ui.Context, t *ui.Theme, modal bool) {
 	ui.Column(c).Grow(1).Shrink(1).MinWidth(0).FillHeight().Background(t.Background).Children(func() {
 		ui.Row(c).FillWidth().Shrink(0).Padding(22, 30, 14, 34).AlignItems(ui.Center).Gap(6).Children(func() {
 			ui.Text(c, pageLabel(s.Page)).FontSize(fonts.Scale(fonts.SizeTitle)).Bold().TextColor(t.Text).Grow(1)
-			if s.Page != "About" {
+			if s.Page != "About" && s.Page != "MCP" && s.Page != "Machines" {
 				rstBtn := ui.Row(c).Size(28, 28).Radius(7).Justify(ui.Center).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.settings.reset_page")).Label(i18n.T("gotta.settings.reset_page"))
 				fg := t.TextMuted
@@ -495,7 +554,11 @@ func (s *SettingsPane) renderSurface(c *ui.Context, t *ui.Theme, modal bool) {
 
 		ui.Scroll(c).Grow(1).Shrink(1).MinWidth(0).MinHeight(0).FillWidth().Children(func() {
 			ui.Row(c).FillWidth().Justify(ui.Center).Children(func() {
-				body := ui.Column(c).Grow(1).Shrink(1).MinWidth(0).MaxWidth(760).Padding(6, 34, 40, 34)
+				maxW := float32(760)
+				if s.Page == "MCP" || s.Page == "Machines" {
+					maxW = 920
+				}
+				body := ui.Column(c).Grow(1).Shrink(1).MinWidth(0).MaxWidth(maxW).Padding(6, 34, 40, 34)
 				if s.lastPage != s.Page {
 					body.Jump("pg", 0)
 					s.lastPage = s.Page
@@ -539,6 +602,26 @@ type widget struct {
 func (s *SettingsPane) renderPageBody(c *ui.Context, t *ui.Theme, v settings.Values) {
 	if s.Page != "Keyboard shortcuts" {
 		s.clearCapture()
+	}
+	if s.Page == "MCP" {
+		if s.query != "" && !s.pageMatches(s.Page, v) {
+			ui.Text(c, i18n.T("gotta.settings.no_match", s.query)).TextColor(t.TextMuted)
+			return
+		}
+		s.ensureMCPPane().renderContent(c, t, true)
+		return
+	}
+	if s.Page == "Machines" {
+		if s.query != "" && !s.pageMatches(s.Page, v) {
+			ui.Text(c, i18n.T("gotta.settings.no_match", s.query)).TextColor(t.TextMuted)
+			return
+		}
+		if !s.machinesProbed && s.W != nil {
+			s.machinesProbed = true
+			s.W.ProbeAllEnvironments()
+		}
+		s.ensureAgentsPane("").renderEmbedded(c, t)
+		return
 	}
 
 	any := false
@@ -729,12 +812,20 @@ func (s *SettingsPane) widgets(pg string, v settings.Values) []widget {
 		return s.terminalWidgets(v)
 	case "Agents":
 		return s.agentsWidgets(v)
+	case "MCP":
+		return []widget{{
+			terms: "mcp hub server tools oauth context7 github loopback external import 服务 工具 外部",
+		}}
 	case "Editor":
 		return s.editorWidgets(v)
 	case "Notifications":
 		return s.notificationsWidgets(v)
 	case "Keyboard shortcuts":
 		return []widget{s.keysWidget(v)}
+	case "Machines":
+		return []widget{{
+			terms: "machines environments hosts local wsl ssh daemon agents versions upgrade skills install 代理 机器 环境 主机 版本 升级 技能",
+		}}
 	case "About":
 		return s.aboutWidgets(v)
 	}

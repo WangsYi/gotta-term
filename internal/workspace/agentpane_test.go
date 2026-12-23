@@ -432,12 +432,6 @@ func TestAgentSessionQueueFullErrorRetryAndMCPCleanup(t *testing.T) {
 		}
 	}
 
-	// Saving an assistant reply as an artifact persists to w.Artifacts().
-	pane.saveReplyAsArtifact(sess.Snapshot().Entries[1])
-	if !pane.savedArtifactIDs["a-1"] {
-		t.Fatalf("expected savedArtifactIDs[a-1] = true")
-	}
-
 	// Close() cleans up temp MCP config file.
 	pane.Close()
 	if _, err := os.Stat(tmpCfg); !os.IsNotExist(err) {

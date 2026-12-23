@@ -21,7 +21,6 @@ import (
 
 	"gotta/internal/agentcli"
 	"gotta/internal/agentproto"
-	"gotta/internal/artifacts"
 	"gotta/internal/daemon"
 	"gotta/internal/fonts"
 	"gotta/internal/gitcmd"
@@ -622,13 +621,12 @@ func TestKettuE2E_GitExplorerInspectorEditorAndOutline(t *testing.T) {
 		t.Fatalf("Git Branches tab missing 'main': %v", tt.Texts())
 	}
 
-	// Switch Inspector tabs: Files -> Artifacts -> Info.
+	// Switch Inspector tabs: Files -> Info.
 	for _, tab := range []struct {
 		label string
 		page  int
 	}{
 		{i18n.T("gotta.inspector.files"), rightFiles},
-		{i18n.T("gotta.inspector.tab_artifacts"), rightArtifacts},
 		{i18n.T("gotta.inspector.tab_info"), rightInfo},
 	} {
 		if err := tt.Click(tab.label); err != nil {
@@ -1100,108 +1098,6 @@ func TestKettuE2E_MCPHubPresetsCustomProbeExternalAndToggle(t *testing.T) {
 	}
 }
 
-// 9. ArtifactsPane & internal/artifacts E2E: viewer, versions, add/resolve annotation,
-// export to file, SendArtifactFeedback back into linked AgentSessionPane.
-func TestKettuE2E_ArtifactsViewerAnnotationsExportAndFeedback(t *testing.T) {
-	testStore(t)
-	cfgDir := t.TempDir()
-	t.Setenv("GOTTA_CONFIG_DIR", cfgDir)
-	projDir := t.TempDir()
-
-	w := newWS(t)
-	defer w.CloseSources()
-
-	var mu sync.Mutex
-	var sentPrompts []string
-	sess, _ := kettuPipeSession(t, "pi", func(cmd map[string]any, wr *testJSONLineWriter) {
-		typ, _ := cmd["type"].(string)
-		id, _ := cmd["id"].(string)
-		switch typ {
-		case "get_state":
-			_ = wr.write(map[string]any{"id": id, "type": "response", "command": "get_state", "success": true, "data": map[string]any{"sessionId": "art-pi"}})
-		case "get_available_models", "get_commands", "get_messages", "get_session_stats":
-			_ = wr.write(map[string]any{"id": id, "type": "response", "command": typ, "success": true, "data": map[string]any{}})
-		case "prompt":
-			msg, _ := cmd["message"].(string)
-			mu.Lock()
-			sentPrompts = append(sentPrompts, msg)
-			mu.Unlock()
-			_ = wr.write(map[string]any{"id": id, "type": "response", "command": "prompt", "success": true})
-			_ = wr.write(map[string]any{"type": "agent_start"})
-			_ = wr.write(map[string]any{"type": "agent_end"})
-		}
-	})
-	ap := NewAgentSessionPane(w, sess, LaunchAgentRequest{TargetID: "local", AgentID: "pi", Cwd: projDir})
-	w.pushTabIn(ap, "Pi", w.curSpaceKey())
-
-	st := w.Artifacts()
-	st.Upsert("Auth Design", artifacts.KindMarkdown, "markdown", "art-pi", projDir, "# Auth v1\nline 1", "v1 draft")
-	art := st.Upsert("Auth Design", artifacts.KindMarkdown, "markdown", "art-pi", projDir, "# Auth v2\nline 2", "v2 updated")
-
-	w.OpenArtifactsPage()
-	artPane := w.ActiveTab().Focused.Leaf.(*ArtifactsPane)
-	artPane.activeID = art.ID
-
-	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 840)
-	tt.Frame()
-
-	// Switch version v1 -> v2.
-	if err := tt.Click("v1"); err != nil {
-		t.Fatalf("click v1: %v", err)
-	}
-	tt.Frame()
-	if !tt.HasText("v1 draft") {
-		t.Fatalf("expected v1 summary after clicking v1: %v", tt.Texts())
-	}
-	if err := tt.Click("v2"); err != nil {
-		t.Fatalf("click v2: %v", err)
-	}
-	tt.Frame()
-
-	// Add annotation via UI, resolve it, then add an unresolved annotation for feedback.
-	artPane.annLine = "2"
-	artPane.annBody = "Check token expiry"
-	artPane.addAnnotation(art.ID)
-	tt.Frame()
-	if !tt.HasText("Check token expiry") {
-		t.Fatalf("added annotation missing from UI: %v", tt.Texts())
-	}
-	if err := tt.Click(i18n.T("gotta.artifact.resolved")); err != nil {
-		t.Fatalf("resolve annotation click: %v", err)
-	}
-	tt.Frame()
-	curArt, _ := st.Get(art.ID)
-	if curArt.UnresolvedCount() != 0 {
-		t.Fatalf("expected 0 unresolved annotations after resolve, got %d", curArt.UnresolvedCount())
-	}
-
-	artPane.annLine = "3"
-	artPane.annBody = "Add retry backoff"
-	artPane.addAnnotation(art.ID)
-	tt.Frame()
-
-	// Export artifact to disk.
-	if err := tt.Click(i18n.T("gotta.artifact.export")); err != nil {
-		t.Fatalf("click export: %v", err)
-	}
-	waitFor(t, tt, func() bool {
-		return artPane.bannerOK != ""
-	}, "artifact exported to disk")
-	if _, err := os.Stat(artPane.bannerOK); err != nil {
-		t.Fatalf("exported artifact file missing at %q: %v", artPane.bannerOK, err)
-	}
-
-	// Send Feedback dispatches formatted annotation prompt back to linked AgentSessionPane.
-	if err := tt.Click(i18n.T("gotta.artifact.send_feedback")); err != nil {
-		t.Fatalf("click send feedback: %v", err)
-	}
-	waitFor(t, tt, func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		return len(sentPrompts) == 1 && strings.Contains(sentPrompts[0], "Add retry backoff")
-	}, "SendArtifactFeedback sent prompt to linked agent session")
-}
-
 // 12. Palette, StatusBar, Tabs, Daemon, Nav, and Notify E2E.
 func TestKettuE2E_PaletteStatusBarTabsDaemonNavAndNotify(t *testing.T) {
 	testStore(t)
@@ -1283,9 +1179,10 @@ func TestKettuE2E_PaletteStatusBarTabsDaemonNavAndNotify(t *testing.T) {
 	tt.Frame()
 	tt.Advance(200 * time.Millisecond)
 
-	// Verify StatusBar daemon chip & branch chip render.
-	if !tt.HasText(i18n.T("gotta.daemon.chip_bg", 1)) {
-		t.Fatalf("StatusBar missing background daemon chip: %v", tt.Texts())
+	// Verify StatusBar icon-first daemon chip renders background count.
+	_, bgCnt, _, _ := w.daemonStats()
+	if bgCnt != 1 || !tt.HasText("1") {
+		t.Fatalf("StatusBar missing background daemon count (bgCnt=%d): %v", bgCnt, tt.Texts())
 	}
 
 	// Notification gating: when Notifications.Enabled = true, backgrounded Blocked emits notify.Event.

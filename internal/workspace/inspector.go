@@ -16,21 +16,13 @@ import (
 )
 
 const (
-	rightArtifacts = 3
-	rightInfo      = 4
-	rightState     = 5
+	rightInfo  = 4
+	rightState = 5
 )
 
 // OpenStateDrawer opens the right inspector drawer on the independent AG-UI Shared State tab.
 func (w *Workspace) OpenStateDrawer() {
 	w.rightPage = rightState
-	w.rightOpen = true
-	w.changed()
-}
-
-// OpenArtifactsDrawer opens the right inspector drawer on the Artifacts tab.
-func (w *Workspace) OpenArtifactsDrawer() {
-	w.rightPage = rightArtifacts
 	w.rightOpen = true
 	w.changed()
 }
@@ -43,7 +35,7 @@ func (w *Workspace) OpenInfoDrawer() {
 }
 
 // rightInspector renders Delta's flush right workbench drawer hosting Files,
-// Git source control, Artifacts, Shared State, and active session Info
+// Git source control, Shared State, and active session Info
 // cleanly on a single unified surface with a hairline divider.
 func (w *Workspace) rightInspector(c *ui.Context, u *ui.Theme) {
 	if w.git != nil && w.rightPage != rightGit {
@@ -57,8 +49,6 @@ func (w *Workspace) rightInspector(c *ui.Context, u *ui.Theme) {
 			switch w.rightPage {
 			case rightGit:
 				w.gitView(c, u)
-			case rightArtifacts:
-				renderArtifactsDrawer(c, w, *u)
 			case rightState:
 				w.renderStateDrawer(c, u)
 			case rightInfo:
@@ -94,7 +84,6 @@ func (w *Workspace) rightInspectorHeader(c *ui.Context, u *ui.Theme) {
 		ui.Spacer(c)
 		ui.Box(c).Width(1).Height(14).Background(theme.ChromeDivider(u)).Shrink(0)
 		ui.Row(c).Height(paneHeaderHeight).Gap(1).AlignItems(ui.Center).Shrink(0).Children(func() {
-			w.inspectorIconTab(c, u, icons.Bookmark, i18n.T("gotta.inspector.tab_artifacts"), rightArtifacts, 0)
 			w.inspectorIconTab(c, u, icons.Brain, i18n.T("gotta.inspector.tab_state"), rightState, stateBadge)
 			w.inspectorIconTab(c, u, icons.Monitor, i18n.T("gotta.inspector.tab_info"), rightInfo, 0)
 		})

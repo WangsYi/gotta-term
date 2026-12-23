@@ -61,6 +61,8 @@ var glyphFiles = map[string]**ui.SVG{
 	"globe.svg":             &Globe,
 	"settings.svg":          &Settings,
 	"sparkles.svg":          &Sparkles,
+	"sun.svg":               &Sun,
+	"moon.svg":              &Moon,
 }
 
 var (
@@ -104,6 +106,8 @@ var (
 	Globe          *ui.SVG
 	Settings       *ui.SVG
 	Sparkles       *ui.SVG
+	Sun            *ui.SVG
+	Moon           *ui.SVG
 )
 
 var parsed sync.Map // pack/name → *ui.SVG

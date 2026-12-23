@@ -486,7 +486,7 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 					hubBtn = hubBtn.Background(theme.PillHover(u))
 				}
 				hubBtn.OnClick(func() {
-					w.OpenAgentsPage("")
+					w.OpenMachinesSettings("")
 				}).Children(func() {
 					ui.Icon(c, icons.Monitor).Size(13, 13).TextColor(u.TextMuted)
 					ui.Text(c, i18n.T("gotta.env.sidebar_hub")).FontSize(fonts.Scale(fonts.SizeCaption)).
@@ -725,7 +725,7 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 							hub = hub.Background(theme.PillHover(u))
 						}
 						hub.OnClick(func() {
-							w.OpenAgentsPage("")
+							w.OpenMachinesSettings("")
 						}).Children(func() {
 							ui.Text(c, i18n.T("gotta.env.sidebar_hub")).FontSize(fonts.Scale(fonts.SizeBadge)).
 								TextColor(u.Text).SingleLine()

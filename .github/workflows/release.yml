@@ -187,13 +187,15 @@ jobs:
 
           ### 特性与说明
           - 基于 Go、MyGo 原生 UI 与内置 Windows Terminal ConPTY（\`conpty.dll\` / \`OpenConsole.exe\`）及 \`libghostty-vt\` 构建的 Windows 10/11 原生终端。
-          - **结构化多代理工作台**：统一接入 ACP / Pi RPC / Claude Stream-JSON / Codex RPC，内置 Artifacts 产物与 MCP 服务中心；支持项目-会话层级侧栏（可选按机器分组）、悬浮毛玻璃设置弹窗与平滑过渡动画。
+          - **结构化多代理工作台**：统一接入 ACP / Pi RPC / Claude Stream-JSON / Codex RPC，支持项目-会话层级侧栏（可选按机器分组）、悬浮毛玻璃设置弹窗与平滑过渡动画。
           - **AG-UI 原生交互卡片与共享状态**：内置按会话 \`gotta-ui\` MCP 桥接（默认开启），支持 8 类原生 MyGo 组件、阻塞式交互表单、可编辑 HITL 命令审批，以及右侧独立 \`状态\`（RFC 6902 Patch 双向同步）抽屉。
           - **代理环境与 Token 优化**：支持本机 / WSL / SSH 代理安装方式识别、最新版本检测（npm 优先规避 GitHub 限流）与一键升级，过滤 POSIX shell 内建命令误报；补齐 \`agy\` 原始 CLI 的 \`--resume\` / \`--continue\`。
           - 兼顾结构化命令块与全屏 TUI / 备用屏体验，内置编码 Agent 检测规则及 OSC 7501 状态协议。
           - **内置自动更新**：设置 → 关于页内置 **Stable / Beta** 双渠道切换、ETag 缓存、Atom 降级、断点续传、可选 HTTPS 镜像、下载就绪后手动重启安装，并基于 \`SHA256SUMS.txt\` 强制校验。
           - **多套设计系统主题包**：内置 8 套深浅双色设计系统主题包（Sunbeam、Fluent 2、Frostyard、Material 3、shadcn、Nuxt UI、Mint、Tern，共 16 套且全部通过 WCAG AA 对比度校验），支持在「设置 → 外观」一键切换深浅外观模式，并将经典与自定义主题折叠收纳。
           - **Codex 0.179.0 与全代理能力增强**：全面支持 Codex \`thread/compact/start\`、\`turn/steer\`、\`/btw\`（临时只读分叉 \`excludeTurns: true\`）、原生 \`/fork\`、\`/review\`、\`/goal\`、\`/revert\`、\`/rename\`、\`/shell\`、\`/skills\`、\`/plugins\` 及 \`$\` 技能/插件/应用结构化补全；移除 \`/\` 弹窗 7 条截断限制（完整展示 \`agy\` \`/swarm\`、\`/teamwork\` 等全部 25 个命令并支持滚动），支持 ACP \`session/fork\`、Claude \`parent_tool_use_id\` 嵌套子代理步骤及 Pi \`extension\`/\`skill\` 来源徽章；升级子代理、\`BTW\`、代码审查、钩子卡片与目标胶囊 UI。
+          - **侧栏与设置结构精简**：移除无用的「产物（Artifacts）」功能与侧栏底部「代理」抽屉；清理侧栏顶部 4 条文字入口（「新建会话」复用顶部 \`+\` 按钮、「概览」移至顶部带实时角标的图标按钮、「MCP 服务」与「代理与机器」内嵌至设置弹窗，其中「代理与机器」采用单行分组下拉选择器适配多台 SSH 主机）。
+          - **状态栏图标化与视觉统一**：底部状态栏及侧栏页脚改为紧凑图标优先布局，项目分组标题新增「仅显示活动会话」筛选按钮；文件管理器与 Git 选择器的文件夹图标统一为侧栏同款实心风格并补充明暗切换图标；修复 \`TestGitPanelNotRepo\` 与 \`TestSettingsThemeGridRendersAdeberryFullWidth\` 两项 CI 测试。
           - **交互修复**：修复会话面板及终端块视图在贴底滚动模式下右键菜单弹出到窗口顶部的问题（规避 MyGo \`scrollY\` 未钳制问题），以及 \`SyncWithOS\` 在无窗口测试环境下死锁的问题。
           - 窗格顶部中央悬停才显示的无遮挡控制条、可自定义分屏分割线（\`[appearance.panes]\`），以及联动本地 / WSL / 复用 SSH·SSHFS 的文件浏览器（\`Alt+1\`）、代码编辑器与 Git 面板（\`Alt+2\`）。
           - 安装完成页默认**不勾选**创建桌面快捷方式。
@@ -211,13 +213,15 @@ jobs:
 
           ### Highlights (English)
           - Native Windows 10/11 ConPTY terminal built in Go on MyGo (\`libghostty-vt\`, bundled \`conpty.dll\` & \`OpenConsole.exe\`).
-          - **Structured agent workbench**: Unified ACP / Pi RPC / Claude Stream-JSON / Codex RPC sessions, Artifacts, and MCP Hub; Project-Session sidebar (optional machine grouping), floating blurred Settings modal, and smooth transitions.
+          - **Structured agent workbench**: Unified ACP / Pi RPC / Claude Stream-JSON / Codex RPC sessions; Project-Session sidebar (optional machine grouping), floating blurred Settings modal, and smooth transitions.
           - **AG-UI native Generative UI & Shared State**: Per-session \`gotta-ui\` MCP bridge (enabled by default) powering 8 native MyGo widget primitives, blocking interactive forms, Editable HITL command approvals, and an independent right-side \`State\` drawer with RFC 6902 patch sync.
           - **Agent tooling & token efficiency**: Local / WSL / SSH install-method detection, latest-version checks (npm-first to avoid GitHub rate limits), one-click upgrades, POSIX shell builtin filtering, and \`agy\` raw-CLI \`--resume\` / \`--continue\` flags.
           - Structured command blocks alongside full-screen TUI & alt-screen compatibility, plus coding-agent rules and OSC 7501 detection.
           - **Built-in auto-updater**: Settings → About inline **Stable / Beta** channels, ETag caching, Atom fallback, resumable Range downloads, optional HTTPS mirror, download-then-restart staging, and mandatory \`SHA256SUMS.txt\` verification.
           - **Switchable design-system theme packs**: 8 paired Dark+Light packs (Sunbeam, Fluent 2, Frostyard, Material 3, shadcn, Nuxt UI, Mint, Tern — 16 themes, all WCAG AA contrast verified) with a split-swatch picker and Light/Dark/Auto mode toggle in Settings → Appearance.
           - **Codex 0.179.0 & multi-agent parity**: Full Codex support for \`thread/compact/start\`, \`turn/steer\`, \`/btw\` (ephemeral read-only fork with \`excludeTurns: true\`), native \`/fork\`, \`/review\`, \`/goal\`, \`/revert\`, \`/rename\`, \`/shell\`, \`/skills\`, \`/plugins\`, and structured \`$\` skill/plugin/app mentions; removed the 7-item cap in the \`/\` popup (scrollable list showing all 25 \`agy\` commands including \`/swarm\` and \`/teamwork\`); added ACP \`session/fork\` & subagent cards, Claude \`parent_tool_use_id\` nested subagent steps, Pi command \`source\` badges, and rich Subagent/BTW/Review/Hook cards with an active Goal pill.
+          - **Streamlined sidebar & Settings integration**: Removed the unused Artifacts feature and bottom Agents drawer; cleared the 4 top sidebar text rows (New Session reuses the header \`+\` button, Overview moved to a header icon with a live badge, and MCP Hub & Agents/Machines moved into Settings with a single-row grouped machine dropdown that scales cleanly to 20+ SSH hosts).
+          - **Icon-first chrome & unified icons**: Iconified the status bar and sidebar footer, added an active-sessions-only filter toggle to the Projects header, unified Explorer/Git folder icons with the sidebar's solid filled style (plus Sun/Moon icons), and fixed \`TestGitPanelNotRepo\` & \`TestSettingsThemeGridRendersAdeberryFullWidth\`.
           - **Fixes**: Fixed chat and terminal right-click context menus jumping to the top edge when pinned to the bottom (working around MyGo's unclamped \`scrollY\`), and guarded \`mygo.Theme.IsDark()\` when running without a live window.
           - Unobtrusive hover-only pane controls, customizable split dividers (\`[appearance.panes]\`), Explorer (\`Alt+1\`), Code Editor, and Git panel (\`Alt+2\`) over Local, WSL, and multiplexed SSH/SSHFS.
           - Installer keeps desktop shortcut **unchecked by default**.

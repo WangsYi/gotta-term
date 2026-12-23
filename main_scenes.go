@@ -298,12 +298,8 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		ws.OpenMCPHubPage()
 	case a == "mcp-demo":
 		ws.OpenMCPDemo()
-	case a == "artifacts-demo":
-		ws.OpenArtifactsDemo()
 	case a == "agentshub" || a == "agents-hub":
 		ws.OpenAgentsPage("")
-	case a == "inspector:artifacts":
-		ws.OpenArtifactsDrawer()
 	case a == "inspector:info":
 		ws.OpenInfoDrawer()
 	case a == "right-files" || a == "rightopen":
@@ -422,6 +418,11 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		ws.OpenAGUIDemo()
 	case a == "codex-features-demo":
 		ws.OpenCodexFeaturesDemo()
+	case a == "projects-active-only":
+		ws.ToggleProjectsActiveOnlyForScene(true)
+	case a == "projects-active-demo":
+		ws.OpenCodexFeaturesDemo()
+		ws.MarkActiveAgentWorkingForScene()
 	case a == "about-update-beta-demo":
 		updater.Default().SetSnapshotForScene(updater.Snapshot{
 			Status:         updater.StatusAvailable,

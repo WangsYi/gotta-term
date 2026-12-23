@@ -5,7 +5,6 @@
 package workspace
 
 import (
-	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,8 +19,6 @@ import (
 
 	"gotta/internal/agentproto"
 	"gotta/internal/agentrules"
-	"gotta/internal/artifacts"
-	"gotta/internal/config"
 	"gotta/internal/editorpane"
 	"gotta/internal/gitcmd"
 	"gotta/internal/i18n"
@@ -198,9 +195,11 @@ type Workspace struct {
 	outlineCollapsed map[*Tab]bool
 	// outlineQuery filters the navigator; outlineFold remembers which
 	// blocks, machines and spaces are folded.
-	outlineQuery     string
-	sideInputFocused bool
-	outlineFold      map[string]bool
+	outlineQuery       string
+	sideInputFocused   bool
+	outlineFold        map[string]bool
+	outlineScroll      ui.ScrollState
+	projectsActiveOnly bool
 	// treePct is the share of the navigator the tree takes under its
 	// draggable divider; 0 until the outline first shows. Dragging the
 	// divider up grows the agent list beneath it.
@@ -254,12 +253,10 @@ type Workspace struct {
 	navCursor   int
 	navSuppress bool
 
-	// Built-in Loopback MCP Hub & Artifacts store.
-	mcpMu         sync.Mutex
-	mcpStore      *mcphub.Store
-	mcpHub        *mcphub.Server
-	artifacts     *artifacts.Store
-	artifactsOnce sync.Once
+	// Built-in Loopback MCP Hub.
+	mcpMu    sync.Mutex
+	mcpStore *mcphub.Store
+	mcpHub   *mcphub.Server
 
 	// AG-UI Shared State right inspector tab view state.
 	stateViewMode string
@@ -1165,44 +1162,6 @@ func (w *Workspace) MarkTabUnread(i int) {
 	w.changed()
 }
 
-// Artifacts returns the lazily initialized persistent artifacts store.
-func (w *Workspace) Artifacts() *artifacts.Store {
-	w.artifactsOnce.Do(func() {
-		path := ""
-		if dir, err := config.Dir(); err == nil && dir != "" {
-			path = filepath.Join(dir, "artifacts.json")
-		}
-		st := artifacts.NewStore(path)
-		if path != "" {
-			_ = st.Load()
-		}
-		w.artifacts = st
-	})
-	return w.artifacts
-}
-
-// OpenArtifactsPage opens or focuses the singleton Artifacts page tab.
-func (w *Workspace) OpenArtifactsPage() {
-	w.Artifacts()
-	for i, t := range w.Tabs {
-		if t == nil {
-			continue
-		}
-		for _, n := range t.Leaves() {
-			if _, ok := n.Leaf.(*ArtifactsPane); ok {
-				t.Focused = n
-				w.Activate(i)
-				return
-			}
-		}
-	}
-	ap := newArtifactsPane(w)
-	t := NewTabWith(ap)
-	t.Space = w.spaceForTab(w.curSpaceKey(), t)
-	w.Tabs = append(w.Tabs, t)
-	w.Activate(len(w.Tabs) - 1)
-}
-
 // ForkAgentSession builds fork context from src up to upToEntryID and launches
 // a new structured agent session tab with ParentSessionID and seeded context.
 func (w *Workspace) ForkAgentSession(src *AgentSessionPane, upToEntryID string) {
@@ -1232,64 +1191,6 @@ func (w *Workspace) ForkAgentSession(src *AgentSessionPane, upToEntryID string) 
 		DraftPrompt:     "",
 		Placement:       "tab",
 	})
-}
-
-// SendArtifactFeedback sends feedback text to the most recent active
-// AgentSessionPane (preferring the active tab), or opens NewSession prefilled
-// with it when no structured agent session is open.
-func (w *Workspace) SendArtifactFeedback(text string) {
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return
-	}
-	var target *AgentSessionPane
-	var targetIdx = -1
-	if at := w.ActiveTab(); at != nil {
-		for _, n := range at.Leaves() {
-			if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap != nil && ap.Sess != nil {
-				target = ap
-				targetIdx = w.Active
-				break
-			}
-		}
-	}
-	if target == nil {
-		for i := len(w.Tabs) - 1; i >= 0; i-- {
-			t := w.Tabs[i]
-			if t == nil {
-				continue
-			}
-			for _, n := range t.Leaves() {
-				if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap != nil && ap.Sess != nil {
-					target = ap
-					targetIdx = i
-					break
-				}
-			}
-			if target != nil {
-				break
-			}
-		}
-	}
-	if target != nil {
-		if targetIdx >= 0 {
-			w.Activate(targetIdx)
-		}
-		sess := target.Sess
-		go func() {
-			if err := sess.SendPrompt(context.Background(), text); err != nil {
-				w.post(func() { w.say(err.Error()) })
-			}
-		}()
-		return
-	}
-	w.OpenNewSession("", "")
-	if at := w.ActiveTab(); at != nil && at.Focused != nil {
-		if ns, ok := at.Focused.Leaf.(*NewSessionPane); ok {
-			ns.Prompt = text
-			w.changed()
-		}
-	}
 }
 
 // stripInlineBackticks removes markdown inline backtick delimiters from
@@ -1647,7 +1548,7 @@ const (
 	rightGit   = 1
 )
 
-// ToggleRightDrawer opens or collapses the right inspector drawer (Files | Git | Artifacts | State | Info).
+// ToggleRightDrawer opens or collapses the right inspector drawer (Files | Git | State | Info).
 func (w *Workspace) ToggleRightDrawer() {
 	w.rightOpen = !w.rightOpen
 	w.changed()

@@ -243,7 +243,11 @@ func (g *gitPanel) pickerPanel(c *ui.Context, u *ui.Theme) {
 					if colored {
 						ui.Image(c, svg).Width(14).Height(14)
 					} else {
-						ui.Icon(c, svg).Width(14).TextColor(u.TextMuted)
+						tint := u.TextMuted
+						if ent.Dir {
+							tint = theme.StatusWorking(u).Alpha(0.82)
+						}
+						ui.Icon(c, svg).Width(14).Height(14).TextColor(tint)
 					}
 					col := u.Text
 					if !ent.Dir {
