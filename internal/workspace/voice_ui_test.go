@@ -72,4 +72,23 @@ func TestVoiceSettingsPageAllProvidersAndHUD(t *testing.T) {
 	if !vc.HandleRemoteConfirm() || vc.state != "idle" {
 		t.Fatalf("expected RC003 confirm key to submit active preview")
 	}
+
+	// Verify voice i18n formatting uses {0} placeholders (no raw %s / %.0f leaks).
+	dlMsg := i18n.T("gotta.voice.local_downloading", "SenseVoiceSmall INT8 42%")
+	instMsg := i18n.T("gotta.voice.local_installed", "238")
+	if dlMsg == "" || containsRawPrintf(dlMsg) || instMsg == "" || containsRawPrintf(instMsg) {
+		t.Fatalf("voice i18n leaked raw printf placeholders: dl=%q inst=%q", dlMsg, instMsg)
+	}
+	if i18n.T("gotta.voice.remote_needs_asr") == "gotta.voice.remote_needs_asr" {
+		t.Fatal("missing gotta.voice.remote_needs_asr translation")
+	}
+}
+
+func containsRawPrintf(s string) bool {
+	for i := 0; i+1 < len(s); i++ {
+		if s[i] == '%' && (s[i+1] == 's' || s[i+1] == '.' || s[i+1] == 'd' || s[i+1] == 'f') {
+			return true
+		}
+	}
+	return false
 }

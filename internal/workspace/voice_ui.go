@@ -190,6 +190,13 @@ func (vc *voiceController) transcribeClipAsync(clip voice.AudioClip, target *Age
 			vc.w.post(func() { vc.state = "idle" })
 			return
 		}
+		if cfg.Provider == voice.ProviderSystem {
+			vc.w.post(func() {
+				vc.state = "error"
+				vc.errMsg = i18n.T("gotta.voice.remote_needs_asr")
+			})
+			return
+		}
 		tr, err := voice.NewTranscriber(cfg)
 		if err != nil {
 			vc.w.post(func() {
@@ -423,11 +430,21 @@ func (vc *voiceController) StartLocalDownload() {
 	}
 	mirror := v.UpdateMirror
 	go func() {
+		var lastStage string
+		lastPct := -1
+		var lastPost time.Time
 		err := voice.DownloadLocalRuntime(context.Background(), dir, mirror, func(stage string, done, total int64) {
 			pct := 0
 			if total > 0 {
 				pct = int(done * 100 / total)
 			}
+			now := time.Now()
+			if stage == lastStage && pct == lastPct && now.Sub(lastPost) < 150*time.Millisecond {
+				return
+			}
+			lastStage = stage
+			lastPct = pct
+			lastPost = now
 			vc.w.post(func() {
 				vc.dlStage = stage
 				vc.dlPct = pct
@@ -726,26 +743,39 @@ func (s *SettingsPane) voiceWidgets(v settings.Values) []widget {
 					}
 					info := voice.LocalStatus(dir)
 					desc := info.MissingHint
+					downloading := vc != nil && vc.dlBusy.Load()
 					if info.Installed {
-						desc = i18n.T("gotta.voice.local_installed", float64(info.TotalBytes)/(1024*1024))
-					} else if vc != nil && vc.dlBusy.Load() {
-						desc = i18n.T("gotta.voice.local_downloading", fmt.Sprintf("%s %d%%", vc.dlStage, vc.dlPct))
+						desc = i18n.T("gotta.voice.local_installed", fmt.Sprintf("%.0f", float64(info.TotalBytes)/(1024*1024)))
+					} else if downloading {
+						stage := vc.dlStage
+						if stage == "" {
+							stage = "sherpa-onnx"
+						}
+						desc = i18n.T("gotta.voice.local_downloading", fmt.Sprintf("%s %d%%", stage, vc.dlPct))
 					} else if vc != nil && vc.dlErr != "" {
 						desc = vc.dlErr
 					}
 					settingRow(c, t, i18n.T("gotta.voice.local_status"), "", func() {
 						ui.Text(c, desc).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(t.TextMuted).
-							MaxWidth(220).SingleLine().Ellipsis("…").Tooltip(desc)
+							MaxWidth(240).SingleLine().Ellipsis("…").Tooltip(desc)
 						if !info.Installed {
-							btn := ui.Row(c).Height(26).Padding(0, 10).Radius(theme.CurrentStyle().ControlRadius).
-								Background(t.Accent).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-							btn.OnClick(func() {
-								if vc != nil {
-									vc.StartLocalDownload()
-								}
-							}).Children(func() {
-								ui.Text(c, i18n.T("gotta.voice.local_download")).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(t.AccentText).SingleLine()
-							})
+							if downloading {
+								ui.Row(c).Height(26).Padding(0, 10).Gap(6).Radius(theme.CurrentStyle().ControlRadius).
+									Background(theme.PillHover(t)).AlignItems(ui.Center).Shrink(0).Children(func() {
+									ui.Spinner(c).Size(12, 12).TextColor(t.Accent)
+									ui.Text(c, i18n.T("gotta.voice.local_downloading_btn")).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(t.TextMuted).SingleLine()
+								})
+							} else {
+								btn := ui.Row(c).Height(26).Padding(0, 10).Radius(theme.CurrentStyle().ControlRadius).
+									Background(t.Accent).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+								btn.OnClick(func() {
+									if vc != nil {
+										vc.StartLocalDownload()
+									}
+								}).Children(func() {
+									ui.Text(c, i18n.T("gotta.voice.local_download")).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(t.AccentText).SingleLine()
+								})
+							}
 						}
 					})
 					rowDivider(c, t)

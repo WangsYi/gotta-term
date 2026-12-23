@@ -197,6 +197,10 @@ func TestLocalStatusAndParseOutput(t *testing.T) {
 	if got != "修复 sidepane.go 渲染" {
 		t.Fatalf("ParseSherpaOutput got %q", got)
 	}
+	stderrSample := "Creating recognizer ...\nStarted\nDone!\n\nC:\\tmp\\a.wav\n{\"lang\": \"<|zh|>\", \"text\": \"检查 \\\"driver_codex.go\\\"\", \"words\": []}\n----\nnum threads: 4\ndecoding method: greedy_search\nElapsed seconds: 0.156 s\nReal time factor (RTF): 0.022\n"
+	if got2 := ParseSherpaOutput(stderrSample); got2 != `检查 "driver_codex.go"` {
+		t.Fatalf("ParseSherpaOutput stderr JSON got %q", got2)
+	}
 }
 
 func TestPolishSuccessAndFallback(t *testing.T) {
@@ -290,5 +294,34 @@ func TestLiveRC003ProbeWhenRequested(t *testing.T) {
 	}
 	if err := l.Close(); err != nil {
 		t.Fatalf("Close: %v", err)
+	}
+}
+
+func TestLiveLocalSenseVoiceWhenRequested(t *testing.T) {
+	if os.Getenv("GOTTA_LIVE_SHERPA") != "1" {
+		t.Skip("set GOTTA_LIVE_SHERPA=1 to test installed sherpa-onnx SenseVoice runtime")
+	}
+	dir := filepath.Join(os.Getenv("APPDATA"), "gotta", "voice")
+	tr, err := NewLocalTranscriber(dir, 4, true, "auto")
+	if err != nil {
+		t.Fatalf("NewLocalTranscriber: %v", err)
+	}
+	wavPath := filepath.Join(dir, DefaultLocalModelDirName, "test_wavs", "en.wav")
+	data, err := os.ReadFile(wavPath)
+	if err != nil {
+		t.Fatalf("read en.wav: %v", err)
+	}
+	// Strip 44-byte RIFF header to construct PCM16 AudioClip at 16kHz.
+	pcm := make([]int16, (len(data)-44)/2)
+	for i := range pcm {
+		pcm[i] = int16(binary.LittleEndian.Uint16(data[44+i*2:]))
+	}
+	got, err := tr.Transcribe(context.Background(), AudioClip{PCM: pcm, SampleRate: 16000}, "", nil)
+	if err != nil {
+		t.Fatalf("Transcribe: %v", err)
+	}
+	t.Logf("SenseVoice transcript: %q", got)
+	if !strings.Contains(strings.ToLower(got), "tribal chieftain") {
+		t.Fatalf("unexpected transcript: %q", got)
 	}
 }

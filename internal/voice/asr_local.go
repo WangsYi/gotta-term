@@ -3,6 +3,7 @@ package voice
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -167,15 +168,37 @@ func (l *LocalTranscriber) Transcribe(ctx context.Context, clip AudioClip, _ str
 		}
 		return "", fmt.Errorf("sherpa-onnx failed: %s", msg)
 	}
-	return ParseSherpaOutput(out.String()), nil
+	// sherpa-onnx-offline prints its JSON transcript to stderr (stdout is often empty).
+	if txt := ParseSherpaOutput(out.String()); txt != "" {
+		return txt, nil
+	}
+	return ParseSherpaOutput(stderr.String()), nil
 }
 
-// ParseSherpaOutput extracts the recognized text from sherpa-onnx-offline output.
+// ParseSherpaOutput extracts the recognized text from sherpa-onnx-offline stdout or stderr.
 func ParseSherpaOutput(raw string) string {
 	lines := strings.Split(raw, "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
 		line := strings.TrimSpace(lines[i])
-		if line == "" || strings.HasPrefix(line, "----") || strings.HasPrefix(line, "num_") || strings.HasPrefix(line, "elapsed") || strings.HasPrefix(line, "Real time") {
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "{") && strings.Contains(line, "\"text\"") {
+			var obj struct {
+				Text string `json:"text"`
+			}
+			if err := json.Unmarshal([]byte(line), &obj); err == nil {
+				return strings.TrimSpace(obj.Text)
+			}
+		}
+	}
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.TrimSpace(lines[i])
+		low := strings.ToLower(line)
+		if line == "" || strings.HasPrefix(line, "----") || strings.HasPrefix(low, "num ") ||
+			strings.HasPrefix(low, "num_") || strings.HasPrefix(low, "elapsed") ||
+			strings.HasPrefix(low, "real time") || strings.HasPrefix(low, "decoding method") ||
+			low == "started" || low == "done!" || strings.HasPrefix(low, "creating recognizer") {
 			continue
 		}
 		if idx := strings.Index(line, "\"text\""); idx >= 0 {
