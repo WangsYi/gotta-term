@@ -32,6 +32,7 @@ type Session struct {
 	queue               []QueuedPrompt
 	allowAlways         map[string]map[string]bool
 	lastRuleCwd         string
+	metrics             turnTracker
 }
 
 // NewSession spawns the agent binary via SpawnTransport and connects using the
@@ -145,6 +146,7 @@ func (s *Session) Snapshot() Snapshot {
 	defer s.mu.Unlock()
 	cp := s.snap
 	cp.Entries = cloneEntries(s.snap.Entries)
+	cp.Metrics = s.snap.Metrics.clone()
 	if s.snap.SharedState != nil {
 		cp.SharedState = DeepCloneJSONMap(s.snap.SharedState)
 	}
@@ -516,9 +518,12 @@ func (s *Session) prepareDispatchLocked(text string, images []ImageBlock) (Drive
 	s.snap.Entries = append(s.snap.Entries, ent)
 	s.snap.State = StateWorking
 	s.snap.Activity = ""
-	s.snap.TurnStartedAt = time.Now()
+	now := time.Now()
+	s.snap.TurnStartedAt = now
 	s.snap.Err = ""
 	s.activeTurn = true
+	s.metrics.start(now)
+	s.snap.Metrics = s.metrics.snapshot(now, false)
 	drv := s.driver
 	var rec *SavedSession
 	if s.snap.SessionID != "" && !s.recordedHistory {
@@ -792,6 +797,7 @@ func (s *Session) markApprovalResolvedLocked(approvalID, chosenLabel string, all
 		}
 	}
 	if s.snap.State == StateBlocked {
+		s.metrics.onApprovalResolved(time.Now())
 		if allow {
 			s.snap.State = StateWorking
 		} else {
@@ -1793,6 +1799,9 @@ func (s *Session) applyEvent(ev Event) {
 			if ev.Usage.CacheReadTokens > 0 {
 				s.snap.Usage.CacheReadTokens = ev.Usage.CacheReadTokens
 			}
+			if ev.Usage.CacheWriteTokens > 0 {
+				s.snap.Usage.CacheWriteTokens = ev.Usage.CacheWriteTokens
+			}
 			if ev.Usage.ContextPct > 0 {
 				s.snap.Usage.ContextPct = ev.Usage.ContextPct
 			} else if s.snap.ContextWindow > 0 && s.snap.Usage.ContextTokens > 0 {
@@ -1805,6 +1814,11 @@ func (s *Session) applyEvent(ev Event) {
 			if ev.Usage.Model != "" {
 				s.snap.Usage.Model = ev.Usage.Model
 			}
+		}
+		if s.metrics.onUsage(ev, s.snap.Metrics) {
+			s.snap.Metrics = s.metrics.upgradeCompleted(s.snap.Metrics)
+		} else if s.activeTurn {
+			s.snap.Metrics = s.metrics.snapshot(time.Now(), false)
 		}
 	case "state":
 		if s.snap.State != StateExited {
@@ -1846,18 +1860,25 @@ func (s *Session) applyEvent(ev Event) {
 		if s.runningToolNameLocked() == "" {
 			s.snap.Activity = "__responding__"
 		}
+		now := time.Now()
+		s.metrics.onDelta(now, ev.Text, true)
+		s.snap.Metrics = s.metrics.snapshot(now, false)
 		s.appendTextDeltaLocked(EntryAssistant, ev.Text)
 	case "thought_delta":
 		s.snap.State = StateWorking
 		if s.runningToolNameLocked() == "" {
 			s.snap.Activity = "__thinking__"
 		}
+		now := time.Now()
+		s.metrics.onDelta(now, ev.Text, false)
+		s.snap.Metrics = s.metrics.snapshot(now, false)
 		s.appendTextDeltaLocked(EntryThought, ev.Text)
 	case "tool_start":
 		s.snap.State = StateWorking
 		if ev.ToolName != "" {
 			s.snap.Activity = ev.ToolName
 		}
+		s.metrics.onToolStart(time.Now(), ev.ToolID)
 		s.upsertToolLocked(ev)
 	case "tool_update":
 		s.upsertToolLocked(ev)
@@ -1865,6 +1886,7 @@ func (s *Session) applyEvent(ev Event) {
 		if ev.ToolStatus == "" {
 			ev.ToolStatus = "completed"
 		}
+		s.metrics.onToolEnd(time.Now(), ev.ToolID)
 		s.upsertToolLocked(ev)
 		s.snap.Activity = s.runningToolNameLocked()
 	case "plan":
@@ -1918,6 +1940,7 @@ func (s *Session) applyEvent(ev Event) {
 			autoApproveID = ev.ApprovalID
 			autoApproveOpt = pickAllowOptionID(ev.Options)
 		} else {
+			s.metrics.onApprovalRequest(time.Now())
 			s.snap.State = StateBlocked
 			s.snap.Activity = ev.Text
 			s.snap.Entries = append(s.snap.Entries, ent)
@@ -1935,6 +1958,9 @@ func (s *Session) applyEvent(ev Event) {
 			}
 		}
 		s.activeTurn = false
+		if m := s.metrics.finish(time.Now(), true); m != nil {
+			s.snap.Metrics = m
+		}
 		if s.snap.State != StateExited {
 			s.snap.State = StateDone
 		}
@@ -1953,6 +1979,9 @@ func (s *Session) applyEvent(ev Event) {
 	case "error":
 		if ev.State != StateIdle {
 			s.activeTurn = false
+			if m := s.metrics.finish(time.Now(), false); m != nil {
+				s.snap.Metrics = m
+			}
 		}
 		if s.snap.State != StateExited {
 			if ev.State == StateIdle && s.activeTurn {

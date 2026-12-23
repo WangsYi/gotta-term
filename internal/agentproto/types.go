@@ -173,8 +173,9 @@ type Usage struct {
 	InputTokens     int    `json:"input_tokens,omitempty"`
 	OutputTokens    int    `json:"output_tokens,omitempty"`
 	ContextTokens   int    `json:"context_tokens,omitempty"`
-	CacheReadTokens int    `json:"cache_read_tokens,omitempty"`
-	ContextPct      int    `json:"context_pct,omitempty"`
+	CacheReadTokens  int    `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int    `json:"cache_write_tokens,omitempty"`
+	ContextPct       int    `json:"context_pct,omitempty"`
 	Model           string `json:"model,omitempty"`
 }
 
@@ -224,8 +225,9 @@ type Snapshot struct {
 	ClientStatePatch  []JSONPatchOp     `json:"client_state_patch,omitempty"`
 	SideThreads       []SideThreadState `json:"side_threads,omitempty"`
 	Err               string            `json:"err,omitempty"`
-	StartedAt         time.Time      `json:"started_at"`
-	TurnStartedAt     time.Time      `json:"turn_started_at,omitempty"`
+	StartedAt         time.Time    `json:"started_at"`
+	TurnStartedAt     time.Time    `json:"turn_started_at,omitempty"`
+	Metrics           *TurnMetrics `json:"metrics,omitempty"`
 }
 
 // EffectiveCapabilities returns the normalized feature capabilities for this
@@ -383,6 +385,10 @@ type Event struct {
 	TargetPath       string
 	Options          []ApprovalOption
 	Usage            *Usage
+	UsagePerTurn     bool  // true when Usage holds per-step/per-turn deltas rather than cumulative session totals
+	UsageCacheInInput bool // true when Usage.InputTokens already includes CacheReadTokens (OpenAI/Codex convention)
+	APIDurationMs    int64 // optional provider-reported API duration (e.g. Claude duration_api_ms)
+	TurnDurationMs   int64 // optional provider-reported wall duration (e.g. Claude duration_ms)
 	Commands         []SlashCommand
 	Mentions         []SlashCommand
 	Activity         *ActivityCard

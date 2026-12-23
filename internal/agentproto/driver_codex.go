@@ -1300,8 +1300,9 @@ func (d *codexDriver) readLoop() {
 					ctxTok = intVal(last, "inputTokens") + intVal(last, "outputTokens")
 				}
 				d.emit(Event{
-					Kind:          "usage",
-					ContextWindow: ctxWin,
+					Kind:              "usage",
+					ContextWindow:     ctxWin,
+					UsageCacheInInput: true,
 					Usage: &Usage{
 						InputTokens:     intVal(tot, "inputTokens"),
 						OutputTokens:    intVal(tot, "outputTokens"),

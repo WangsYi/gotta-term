@@ -2125,6 +2125,13 @@ func (p *AgentSessionPane) renderStatusStrip(c *ui.Context, u *ui.Theme, snap ag
 			ui.Box(c).Size(0, 0)
 		}
 
+		if mLbl, mTip := formatTurnMetricsSummary(snap.Metrics); mLbl != "" {
+			ui.Text(c, mLbl).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+				TextColor(u.TextMuted).SingleLine().Shrink(0).Tooltip(mTip)
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
+
 		if snap.SessionID != "" {
 			shortSID := snap.SessionID
 			if len(shortSID) > 8 {
@@ -6280,6 +6287,75 @@ func trimToolOutput(s string, maxRunes int) string {
 	return string(r[:maxRunes]) + "\n…"
 }
 
+func formatTurnMetricsSummary(m *agentproto.TurnMetrics) (label, tooltip string) {
+	if m == nil {
+		return "", ""
+	}
+	var parts []string
+	if m.TTFTMs > 0 {
+		parts = append(parts, formatMetricDuration(m.TTFTMs))
+	}
+	if m.TPS > 0 {
+		prefix := ""
+		if m.TPSEstimated {
+			prefix = "~"
+		}
+		parts = append(parts, fmt.Sprintf("%s%.0f t/s", prefix, m.TPS))
+	}
+	if len(parts) == 0 {
+		return "", ""
+	}
+	label = strings.Join(parts, " · ")
+
+	var lines []string
+	if m.TTFTMs > 0 {
+		lines = append(lines, fmt.Sprintf("%s: %s", i18n.T("gotta.metrics.ttft"), formatMetricDuration(m.TTFTMs)))
+	}
+	if m.FirstTextMs > 0 && m.FirstTextMs != m.TTFTMs {
+		lines = append(lines, fmt.Sprintf("%s: %s", i18n.T("gotta.metrics.first_text"), formatMetricDuration(m.FirstTextMs)))
+	}
+	if m.TPS > 0 {
+		if m.TPSEstimated {
+			lines = append(lines, fmt.Sprintf("%s: ~%.1f tok/s (%s)", i18n.T("gotta.metrics.tps"), m.TPS, i18n.T("gotta.metrics.tps_est")))
+		} else {
+			lines = append(lines, fmt.Sprintf("%s: %.1f tok/s", i18n.T("gotta.metrics.tps"), m.TPS))
+		}
+	}
+	if m.OutputTokens > 0 {
+		lines = append(lines, fmt.Sprintf("%s: %s tok", i18n.T("gotta.metrics.output"), formatTokens(m.OutputTokens)))
+	}
+	if m.DurationMs > 0 {
+		lines = append(lines, fmt.Sprintf("%s: %s", i18n.T("gotta.metrics.duration"), formatMetricDuration(m.DurationMs)))
+	}
+	if m.GenDurationMs > 0 {
+		lines = append(lines, fmt.Sprintf("%s: %s", i18n.T("gotta.metrics.gen_time"), formatMetricDuration(m.GenDurationMs)))
+	}
+	if m.ToolDurationMs > 0 {
+		lines = append(lines, fmt.Sprintf("%s: %s", i18n.T("gotta.metrics.tool_time"), formatMetricDuration(m.ToolDurationMs)))
+	}
+	if m.APIDurationMs > 0 {
+		lines = append(lines, fmt.Sprintf("%s: %s", i18n.T("gotta.metrics.api_time"), formatMetricDuration(m.APIDurationMs)))
+	}
+	if m.HasCacheStats {
+		lines = append(lines, fmt.Sprintf("%s: %d%%", i18n.T("gotta.metrics.cache_hit"), m.CacheHitPct))
+	}
+	if m.SampleTurns > 1 && m.AvgTPS > 0 {
+		lines = append(lines, fmt.Sprintf("%s: %.1f tok/s (%d %s)", i18n.T("gotta.metrics.avg_tps"), m.AvgTPS, m.SampleTurns, i18n.T("gotta.metrics.turns")))
+	}
+	return label, strings.Join(lines, "\n")
+}
+
+func formatMetricDuration(ms int64) string {
+	if ms < 1000 {
+		return fmt.Sprintf("%dms", ms)
+	}
+	if ms < 60_000 {
+		return fmt.Sprintf("%.1fs", float64(ms)/1000.0)
+	}
+	sec := ms / 1000
+	return fmt.Sprintf("%dm%ds", sec/60, sec%60)
+}
+
 func formatTokens(n int) string {
 	if n >= 1000 {
 		return fmt.Sprintf("%.1fk", float64(n)/1000)
@@ -6325,6 +6401,22 @@ func (w *Workspace) OpenAgentDemo() {
 			CacheReadTokens: 8200,
 			ContextPct:      18,
 			Model:           "gemini-2.5-pro",
+		},
+		Metrics: &agentproto.TurnMetrics{
+			TTFTMs:         820,
+			FirstTextMs:    1240,
+			DurationMs:     9400,
+			GenDurationMs:  6200,
+			ToolDurationMs: 3200,
+			InputTokens:    4100,
+			OutputTokens:   310,
+			CacheReadTok:   2800,
+			TPS:            50.0,
+			CacheHitPct:    68,
+			HasCacheStats:  true,
+			AvgTPS:         47.5,
+			SampleTurns:    3,
+			Completed:      true,
 		},
 		Entries: []agentproto.Entry{
 			{

@@ -506,13 +506,17 @@ func (d *claudeDriver) readLoop() {
 				cacheCreate := intVal(u, "cache_creation_input_tokens")
 				ctxTok := inTok + cacheRead + cacheCreate
 				d.emit(Event{
-					Kind:          "usage",
-					ContextWindow: ctxWin,
+					Kind:           "usage",
+					ContextWindow:  ctxWin,
+					UsagePerTurn:   true,
+					APIDurationMs:  int64(intVal(m, "duration_api_ms")),
+					TurnDurationMs: int64(intVal(m, "duration_ms")),
 					Usage: &Usage{
-						InputTokens:     inTok,
-						OutputTokens:    outTok,
-						ContextTokens:   ctxTok,
-						CacheReadTokens: cacheRead,
+						InputTokens:      inTok,
+						OutputTokens:     outTok,
+						ContextTokens:    ctxTok,
+						CacheReadTokens:  cacheRead,
+						CacheWriteTokens: cacheCreate,
 					},
 				})
 			}

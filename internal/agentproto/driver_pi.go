@@ -413,11 +413,12 @@ func (d *piDriver) handleResponse(m map[string]any) {
 				Kind:          "usage",
 				ContextWindow: intVal(cu, "contextWindow"),
 				Usage: &Usage{
-					InputTokens:     intVal(tok, "input"),
-					OutputTokens:    intVal(tok, "output"),
-					ContextTokens:   intVal(cu, "tokens"),
-					CacheReadTokens: intVal(tok, "cacheRead"),
-					ContextPct:      intVal(cu, "percent"),
+					InputTokens:      intVal(tok, "input"),
+					OutputTokens:     intVal(tok, "output"),
+					ContextTokens:    intVal(cu, "tokens"),
+					CacheReadTokens:  intVal(tok, "cacheRead"),
+					CacheWriteTokens: intVal(tok, "cacheWrite"),
+					ContextPct:       intVal(cu, "percent"),
 				},
 			})
 		}
@@ -577,10 +578,13 @@ func (d *piDriver) readLoop() {
 			if msg := mapVal(m, "message"); msg != nil {
 				if u := mapVal(msg, "usage"); u != nil {
 					d.emit(Event{
-						Kind: "usage",
+						Kind:         "usage",
+						UsagePerTurn: true,
 						Usage: &Usage{
-							InputTokens:  intVal(u, "input"),
-							OutputTokens: intVal(u, "output"),
+							InputTokens:      intVal(u, "input"),
+							OutputTokens:     intVal(u, "output"),
+							CacheReadTokens:  intVal(u, "cacheRead"),
+							CacheWriteTokens: intVal(u, "cacheWrite"),
 						},
 					})
 				}
