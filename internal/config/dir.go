@@ -10,7 +10,7 @@ import (
 
 // Version is the fallback app release version (mygo.json "version").
 // Built release binaries may override this via -ldflags "-X gotta/internal/config.Version=...".
-var Version = "0.2.6"
+var Version = "0.2.7"
 
 // Repo is the GitHub repository slug used for release checks and links.
 const Repo = "WangsYi/gotta-term"

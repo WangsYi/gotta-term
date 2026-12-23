@@ -219,105 +219,21 @@ func (p *SideThreadPane) View(c *ui.Context) ui.Element {
 	}
 
 	return ui.Column(c).Fill().Background(theme.PaneCardBg(u)).Children(func() {
-		// Compact header
-		ui.Row(c).FillWidth().Height(36).Padding(0, 12).Gap(7).
+		// Compact header (for BTW sessions, the tab switcher lives directly inside
+		// this single row so the active title is never shown twice).
+		ui.Row(c).FillWidth().Height(36).Padding(0, 10).Gap(6).
 			Background(theme.ChromeBg(u)).AlignItems(ui.Center).Children(func() {
-			if ts.Status == "working" {
-				ui.Spinner(c).Size(12, 12).TextColor(badgeFg)
-			} else {
-				ui.Icon(c, headIcon).Size(13, 13).TextColor(badgeFg).Shrink(0)
-			}
-			ui.Row(c).Padding(1, 6).Radius(st.BadgeRadius).Background(badgeBg).Shrink(0).Children(func() {
-				ui.Text(c, badgeLbl).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(700).TextColor(badgeFg).SingleLine()
-			})
-			ui.Text(c, ts.Title).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).
-				TextColor(u.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(48)
-			if !ts.CanSend {
-				ui.Row(c).Padding(1, 6).Radius(st.BadgeRadius).Background(u.Text.Alpha(0.06)).Shrink(0).Children(func() {
-					ui.Text(c, i18n.T("gotta.activity.read_only")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
-				})
-			}
-			if ts.Model != "" || ts.Effort != "" {
-				me := ts.Model
-				if ts.Effort != "" {
-					if me != "" {
-						me += " · " + ts.Effort
+			if isBTW {
+				teal := theme.BadgeTeal(u)
+				iconWrap := ui.Row(c).Size(20, 20).AlignItems(ui.Center).Justify(ui.Center).Shrink(0).
+					Tooltip(i18n.T("gotta.activity.btw"))
+				iconWrap.Children(func() {
+					if ts.Status == "working" {
+						ui.Spinner(c).Size(12, 12).TextColor(teal)
 					} else {
-						me = ts.Effort
+						ui.Icon(c, headIcon).Size(13, 13).TextColor(teal)
 					}
-				}
-				ui.Row(c).Padding(1, 6).Radius(st.BadgeRadius).Background(u.Text.Alpha(0.06)).Shrink(0).Children(func() {
-					ui.Text(c, me).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
 				})
-			}
-			if isBTW && p.W != nil && p.Parent != nil {
-				nb := ui.Row(c).Size(24, 24).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
-					Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.activity.btw_new"))
-				if nb.Hovered() {
-					nb = nb.Background(theme.PillHover(u))
-				}
-				nb.OnClick(func() { p.W.OpenBTWChat(p.Parent, "") }).Children(func() {
-					ui.Icon(c, icons.Plus).Size(12, 12).TextColor(u.TextMuted)
-				})
-				if len(btwList) > 1 {
-					sb := ui.Row(c).Size(24, 24).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
-						Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.activity.btw_popout"))
-					if sb.Hovered() {
-						sb = sb.Background(theme.PillHover(u))
-					}
-					sb.OnClick(func() {
-						popKey := ts.ID
-						for _, bt := range btwList {
-							if bt.ID != popKey {
-								p.ThreadKey = bt.ID
-								break
-							}
-						}
-						p.W.OpenSideThreadPaneSplit(p.Parent, popKey)
-					}).Children(func() {
-						ui.Icon(c, icons.PiP).Size(11, 11).TextColor(u.TextMuted)
-					})
-				}
-			}
-			if !isBTW && ts.ThreadID != "" {
-				rb := ui.Row(c).Size(24, 24).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
-					Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.activity.refresh_thread"))
-				if rb.Hovered() {
-					rb = rb.Background(theme.PillHover(u))
-				}
-				rb.OnClick(func() { p.refreshTranscript() }).Children(func() {
-					ui.Icon(c, icons.Refresh).Size(12, 12).TextColor(u.TextMuted)
-				})
-			}
-			if !isBTW && p.W != nil && p.Parent != nil {
-				bb := ui.Row(c).Height(24).Padding(0, 7).Gap(4).Radius(st.ControlRadius).
-					AlignItems(ui.Center).Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.activity.open_board"))
-				if bb.Hovered() {
-					bb = bb.Background(theme.PillHover(u))
-				}
-				bb.OnClick(func() { p.W.OpenSubagentsBoardPane(p.Parent, false) }).Children(func() {
-					ui.Icon(c, icons.ListTree).Size(11, 11).TextColor(u.TextMuted)
-				})
-			}
-			if p.Parent != nil && p.W != nil {
-				pb := ui.Row(c).Height(24).Padding(0, 7).Gap(4).Radius(st.ControlRadius).
-					AlignItems(ui.Center).Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.activity.back_parent"))
-				if pb.Hovered() {
-					pb = pb.Background(theme.PillHover(u))
-				}
-				pb.OnClick(func() { p.W.focusPaneLeaf(p.Parent) }).Children(func() {
-					ui.Text(c, i18n.T("gotta.activity.back_parent")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
-				})
-			}
-		})
-		ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
-
-		// Multi-BTW session switcher bar (keeps multiple BTW threads organized without
-		// crushing the main chat into narrow columns; users can also pop out side-by-side).
-		if isBTW && len(btwList) > 0 {
-			teal := theme.BadgeTeal(u)
-			ui.Row(c).FillWidth().Height(30).Padding(0, 8).Gap(4).
-				Background(theme.ChromeBg(u)).AlignItems(ui.Center).Children(func() {
 				ui.ScrollHorizontal(c).Grow(1).Shrink(1).MinWidth(0).AlignItems(ui.Center).Children(func() {
 					ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
 						for idx, bt := range btwList {
@@ -327,7 +243,7 @@ func (p *SideThreadPane) View(c *ui.Context) ui.Element {
 							if lbl == "" || lbl == "BTW" {
 								lbl = fmt.Sprintf("BTW %d", idx+1)
 							}
-							chip := ui.Row(c).Key("btwtab:"+bt.ID).Height(22).Padding(0, 3, 0, 7).Gap(4).
+							chip := ui.Row(c).Key("btwtab:"+bt.ID).Height(24).Padding(0, 3, 0, 7).Gap(4).
 								Radius(st.BadgeRadius).AlignItems(ui.Center).Shrink(0)
 							fg := u.TextMuted
 							wgt := 400
@@ -362,7 +278,7 @@ func (p *SideThreadPane) View(c *ui.Context) ui.Element {
 										ui.Box(c).Size(5, 5).Radius(3).Background(teal).Shrink(0)
 									}
 									ui.Text(c, lbl).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
-										FontWeight(wgt).TextColor(fg).MaxWidth(148).SingleLine().Ellipsis("…")
+										FontWeight(wgt).TextColor(fg).MaxWidth(156).SingleLine().Ellipsis("…")
 								})
 								cb := ui.Row(c).Size(16, 16).Radius(st.BadgeRadius).Justify(ui.Center).AlignItems(ui.Center).
 									Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.activity.btw_close"))
@@ -376,9 +292,113 @@ func (p *SideThreadPane) View(c *ui.Context) ui.Element {
 						}
 					})
 				})
+				if !ts.CanSend {
+					ui.Row(c).Padding(1, 5).Radius(st.BadgeRadius).Background(u.Text.Alpha(0.06)).Shrink(0).Children(func() {
+						ui.Text(c, i18n.T("gotta.activity.read_only")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
+					})
+				}
+				if p.W != nil && p.Parent != nil {
+					nb := ui.Row(c).Size(22, 22).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
+						Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.activity.btw_new"))
+					if nb.Hovered() {
+						nb = nb.Background(theme.PillHover(u))
+					}
+					nb.OnClick(func() { p.W.OpenBTWChat(p.Parent, "") }).Children(func() {
+						ui.Icon(c, icons.Plus).Size(12, 12).TextColor(u.TextMuted)
+					})
+					if len(btwList) > 1 {
+						sb := ui.Row(c).Size(22, 22).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
+							Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.activity.btw_popout"))
+						if sb.Hovered() {
+							sb = sb.Background(theme.PillHover(u))
+						}
+						sb.OnClick(func() {
+							popKey := ts.ID
+							for _, bt := range btwList {
+								if bt.ID != popKey {
+									p.ThreadKey = bt.ID
+									break
+								}
+							}
+							p.W.OpenSideThreadPaneSplit(p.Parent, popKey)
+						}).Children(func() {
+							ui.Icon(c, icons.PiP).Size(11, 11).TextColor(u.TextMuted)
+						})
+					}
+				}
+				if p.Parent != nil && p.W != nil {
+					pb := ui.Row(c).Height(22).Padding(0, 6).Radius(st.ControlRadius).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.activity.back_parent"))
+					if pb.Hovered() {
+						pb = pb.Background(theme.PillHover(u))
+					}
+					pb.OnClick(func() { p.W.focusPaneLeaf(p.Parent) }).Children(func() {
+						ui.Text(c, i18n.T("gotta.activity.back_parent")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
+					})
+				}
+				return
+			}
+
+			if ts.Status == "working" {
+				ui.Spinner(c).Size(12, 12).TextColor(badgeFg)
+			} else {
+				ui.Icon(c, headIcon).Size(13, 13).TextColor(badgeFg).Shrink(0)
+			}
+			ui.Row(c).Padding(1, 6).Radius(st.BadgeRadius).Background(badgeBg).Shrink(0).Children(func() {
+				ui.Text(c, badgeLbl).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(700).TextColor(badgeFg).SingleLine()
 			})
-			ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
-		}
+			ui.Text(c, ts.Title).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).
+				TextColor(u.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(48)
+			if !ts.CanSend {
+				ui.Row(c).Padding(1, 6).Radius(st.BadgeRadius).Background(u.Text.Alpha(0.06)).Shrink(0).Children(func() {
+					ui.Text(c, i18n.T("gotta.activity.read_only")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
+				})
+			}
+			if ts.Model != "" || ts.Effort != "" {
+				me := ts.Model
+				if ts.Effort != "" {
+					if me != "" {
+						me += " · " + ts.Effort
+					} else {
+						me = ts.Effort
+					}
+				}
+				ui.Row(c).Padding(1, 6).Radius(st.BadgeRadius).Background(u.Text.Alpha(0.06)).Shrink(0).Children(func() {
+					ui.Text(c, me).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
+				})
+			}
+			if ts.ThreadID != "" {
+				rb := ui.Row(c).Size(24, 24).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.activity.refresh_thread"))
+				if rb.Hovered() {
+					rb = rb.Background(theme.PillHover(u))
+				}
+				rb.OnClick(func() { p.refreshTranscript() }).Children(func() {
+					ui.Icon(c, icons.Refresh).Size(12, 12).TextColor(u.TextMuted)
+				})
+			}
+			if p.W != nil && p.Parent != nil {
+				bb := ui.Row(c).Height(24).Padding(0, 7).Gap(4).Radius(st.ControlRadius).
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.activity.open_board"))
+				if bb.Hovered() {
+					bb = bb.Background(theme.PillHover(u))
+				}
+				bb.OnClick(func() { p.W.OpenSubagentsBoardPane(p.Parent, false) }).Children(func() {
+					ui.Icon(c, icons.ListTree).Size(11, 11).TextColor(u.TextMuted)
+				})
+			}
+			if p.Parent != nil && p.W != nil {
+				pb := ui.Row(c).Height(24).Padding(0, 7).Gap(4).Radius(st.ControlRadius).
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.activity.back_parent"))
+				if pb.Hovered() {
+					pb = pb.Background(theme.PillHover(u))
+				}
+				pb.OnClick(func() { p.W.focusPaneLeaf(p.Parent) }).Children(func() {
+					ui.Text(c, i18n.T("gotta.activity.back_parent")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
+				})
+			}
+		})
+		ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
 
 		// Conversation body
 		ui.Scroll(c).TrackScroll(&p.scroll).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
