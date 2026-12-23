@@ -54,6 +54,48 @@ func cloneSideThreadState(st *SideThreadState) SideThreadState {
 	return cp
 }
 
+func (s *Session) sideThreadsSnapshotLocked() []SideThreadState {
+	if len(s.sideThreads) == 0 {
+		return nil
+	}
+	out := make([]SideThreadState, 0, len(s.sideThreads))
+	for _, st := range s.sideThreads {
+		out = append(out, cloneSideThreadState(st))
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Kind != out[j].Kind {
+			return out[i].Kind < out[j].Kind
+		}
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func (s *Session) syncSideThreadsFromSnapshotLocked(list []SideThreadState) {
+	if len(list) == 0 {
+		s.sideThreads = map[string]*SideThreadState{}
+		return
+	}
+	next := make(map[string]*SideThreadState, len(list))
+	for i := range list {
+		cp := cloneSideThreadState(&list[i])
+		if cp.ID != "" {
+			next[cp.ID] = &cp
+		}
+	}
+	s.sideThreads = next
+}
+
+func wrapOldDaemonSideErr(err error) error {
+	if err != nil && strings.Contains(err.Error(), "unknown agent action") {
+		return fmt.Errorf("当前后台守护进程（gotta-daemon）版本过旧，请重启守护进程以启用独立 BTW/子代理对话 (%w)", err)
+	}
+	return err
+}
+
 // SideThreads returns cloned snapshots of all detached BTW and subagent threads.
 func (s *Session) SideThreads() []SideThreadState {
 	if s == nil {
@@ -377,7 +419,29 @@ func (s *Session) OpenBTWThread(ctx context.Context, initialQ string) (SideThrea
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	// OpenBTWThread starts a persistent multi-turn /btw side conversation thread
+	// (proxied to gotta-daemon when running in a daemon-backed session).
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		res, err := pr.Action(ctx, ProxyActionRequest{Action: "side_open", Text: initialQ})
+		if err != nil {
+			return SideThreadState{}, wrapOldDaemonSideErr(err)
+		}
+		if res == nil || res.SideThread == nil {
+			return SideThreadState{}, fmt.Errorf("daemon returned empty BTW thread")
+		}
+		cp := cloneSideThreadState(res.SideThread)
+		s.mu.Lock()
+		if s.sideThreads == nil {
+			s.sideThreads = map[string]*SideThreadState{}
+		}
+		s.sideThreads[cp.ID] = &cp
+		s.mu.Unlock()
+		s.notifyChange()
+		return cloneSideThreadState(&cp), nil
+	}
 	drv := s.driver
 	caps := s.snap.Capabilities
 	s.mu.Unlock()
@@ -460,6 +524,30 @@ func (s *Session) SendBTWMessage(ctx context.Context, key, text string) error {
 		ctx = context.Background()
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		if cur, ok := s.sideThreads[key]; ok {
+			cur.Status = "working"
+			cur.Err = ""
+			cur.Streaming = ""
+			cur.UpdatedAt = time.Now()
+		}
+		s.mu.Unlock()
+		s.notifyChange()
+		_, err := pr.Action(ctx, ProxyActionRequest{Action: "side_send", StrVal: key, Text: text})
+		if err != nil {
+			err = wrapOldDaemonSideErr(err)
+			s.mu.Lock()
+			if cur, ok := s.sideThreads[key]; ok {
+				cur.Status = "error"
+				cur.Err = err.Error()
+				cur.UpdatedAt = time.Now()
+			}
+			s.mu.Unlock()
+			s.notifyChange()
+		}
+		return err
+	}
 	st, ok := s.sideThreads[key]
 	if !ok {
 		s.mu.Unlock()
@@ -578,6 +666,12 @@ func (s *Session) RefreshSubagentThread(ctx context.Context, key string) error {
 		ctx = context.Background()
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		_, err := pr.Action(ctx, ProxyActionRequest{Action: "sub_refresh", StrVal: key})
+		return wrapOldDaemonSideErr(err)
+	}
 	st, ok := s.sideThreads[key]
 	if !ok {
 		s.mu.Unlock()
@@ -619,6 +713,34 @@ func (s *Session) SendSubagentMessage(ctx context.Context, key, text string) err
 		ctx = context.Background()
 	}
 	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		if cur, ok := s.sideThreads[key]; ok {
+			if !cur.CanSend || cur.ThreadID == "" {
+				s.mu.Unlock()
+				return fmt.Errorf("this agent does not support direct messaging to subagents")
+			}
+			cur.Status = "working"
+			cur.Err = ""
+			cur.Streaming = ""
+			cur.UpdatedAt = time.Now()
+		}
+		s.mu.Unlock()
+		s.notifyChange()
+		_, err := pr.Action(ctx, ProxyActionRequest{Action: "sub_send", StrVal: key, Text: text})
+		if err != nil {
+			err = wrapOldDaemonSideErr(err)
+			s.mu.Lock()
+			if cur, ok := s.sideThreads[key]; ok {
+				cur.Status = "error"
+				cur.Err = err.Error()
+				cur.UpdatedAt = time.Now()
+			}
+			s.mu.Unlock()
+			s.notifyChange()
+		}
+		return err
+	}
 	st, ok := s.sideThreads[key]
 	if !ok {
 		s.mu.Unlock()
@@ -696,6 +818,7 @@ func (s *Session) CloseSideThread(key string) {
 		return
 	}
 	s.mu.Lock()
+	pr := s.proxy
 	st, ok := s.sideThreads[key]
 	if !ok || st.Kind != "btw" {
 		s.mu.Unlock()
@@ -705,6 +828,14 @@ func (s *Session) CloseSideThread(key string) {
 	drv := s.driver
 	delete(s.sideThreads, key)
 	s.mu.Unlock()
+	if pr != nil {
+		go func() {
+			_, _ = pr.Action(context.Background(), ProxyActionRequest{Action: "side_close", StrVal: key})
+		}()
+		s.DismissActivity(key)
+		s.notifyChange()
+		return
+	}
 	if std, ok := drv.(SideThreadDriver); ok && tid != "" {
 		std.CloseSideThread(context.Background(), tid)
 	}

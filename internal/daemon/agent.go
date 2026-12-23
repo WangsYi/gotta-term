@@ -405,6 +405,25 @@ func (s *Server) agentAction(req AgentActionRequest) (*AgentActionResult, error)
 		res.StrVal, err = sess.Fork(ctx, r.StrVal)
 	case "btw":
 		res.StrVal, err = sess.AskSideQuestion(ctx, r.Text)
+	case "side_open":
+		var st agentproto.SideThreadState
+		st, err = sess.OpenBTWThread(ctx, r.Text)
+		if err == nil {
+			res.SideThread = &st
+		}
+	case "side_send":
+		err = sess.SendBTWMessage(ctx, r.StrVal, r.Text)
+	case "side_close":
+		sess.CloseSideThread(r.StrVal)
+	case "sub_open":
+		if r.Activity != nil {
+			st := sess.OpenSubagentView(*r.Activity, r.StrVal)
+			res.SideThread = &st
+		}
+	case "sub_refresh":
+		err = sess.RefreshSubagentThread(ctx, r.StrVal)
+	case "sub_send":
+		err = sess.SendSubagentMessage(ctx, r.StrVal, r.Text)
 	case "review":
 		err = sess.StartReview(ctx, r.StrVal)
 	case "set_goal":

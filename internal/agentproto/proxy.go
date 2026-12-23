@@ -36,8 +36,9 @@ type ProxyActionRequest struct {
 type ProxyActionResult struct {
 	StrVal         string         `json:"str_val,omitempty"`
 	IntVal         int            `json:"int_val,omitempty"`
-	BoolVal        bool           `json:"bool_val,omitempty"`
-	RemoteSessions []SavedSession `json:"remote_sessions,omitempty"`
+	BoolVal        bool             `json:"bool_val,omitempty"`
+	RemoteSessions []SavedSession   `json:"remote_sessions,omitempty"`
+	SideThread     *SideThreadState `json:"side_thread,omitempty"`
 }
 
 // ProxyBackend abstracts a remote daemon RPC + detach-safe stream backing a
@@ -55,14 +56,17 @@ func NewProxySession(initial Snapshot, backend ProxyBackend) *Session {
 	initial.Capabilities = caps
 	initial.SupportsApproval = caps.Permission != PermissionNone
 	initial.SupportsFastMode = caps.FastMode
-	return &Session{
+	s := &Session{
 		proxy:       backend,
 		snap:        initial,
 		activeTurn:  initial.State == StateWorking || initial.State == StateBlocked || initial.State == StateStarting,
 		toolIdx:     map[string]int{},
 		widgetIdx:   map[string]int{},
 		activityIdx: map[string]int{},
+		sideThreads: map[string]*SideThreadState{},
 	}
+	s.syncSideThreadsFromSnapshotLocked(initial.SideThreads)
+	return s
 }
 
 // IsDaemonBacked reports whether this Session is proxied to a persistent
@@ -95,6 +99,7 @@ func (s *Session) ApplyRemoteSnapshot(snap Snapshot) {
 	}
 	wasExited := s.remoteExited || s.snap.State == StateExited
 	s.snap = snap
+	s.syncSideThreadsFromSnapshotLocked(snap.SideThreads)
 	s.activeTurn = snap.State == StateWorking || snap.State == StateBlocked || snap.State == StateStarting
 	s.queue = append([]QueuedPrompt(nil), snap.QueuedPrompts...)
 	nowExited := snap.State == StateExited

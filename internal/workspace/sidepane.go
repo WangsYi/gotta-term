@@ -477,9 +477,13 @@ func (p *SideThreadPane) View(c *ui.Context) ui.Element {
 				})
 			})
 		} else {
+			roHint := i18n.T("gotta.activity.read_only_hint")
+			if isBTW {
+				roHint = i18n.T("gotta.activity.btw_read_only_hint")
+			}
 			ui.Row(c).FillWidth().Padding(8, 14).Gap(6).AlignItems(ui.Center).Background(theme.ChromeBg(u)).Children(func() {
 				ui.Icon(c, icons.Lock).Size(11, 11).TextColor(u.TextMuted).Shrink(0)
-				ui.Text(c, i18n.T("gotta.activity.read_only_hint")).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).Wrap()
+				ui.Text(c, roHint).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).Wrap()
 			})
 		}
 	})

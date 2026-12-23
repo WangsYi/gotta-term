@@ -220,9 +220,10 @@ type Snapshot struct {
 	PendingApproval   *Entry         `json:"pending_approval,omitempty"`
 	SharedState       map[string]any `json:"shared_state,omitempty"`
 	StateVersion      int            `json:"state_version,omitempty"`
-	StateChanges      []StateChange  `json:"state_changes,omitempty"`
-	ClientStatePatch  []JSONPatchOp  `json:"client_state_patch,omitempty"`
-	Err               string         `json:"err,omitempty"`
+	StateChanges      []StateChange     `json:"state_changes,omitempty"`
+	ClientStatePatch  []JSONPatchOp     `json:"client_state_patch,omitempty"`
+	SideThreads       []SideThreadState `json:"side_threads,omitempty"`
+	Err               string            `json:"err,omitempty"`
 	StartedAt         time.Time      `json:"started_at"`
 	TurnStartedAt     time.Time      `json:"turn_started_at,omitempty"`
 }

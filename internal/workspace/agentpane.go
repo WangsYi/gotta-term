@@ -671,7 +671,7 @@ func (p *AgentSessionPane) View(c *ui.Context) ui.Element {
 		ui.Box(c).Grow(1).FillWidth().Children(func() {
 			ui.Scroll(c).TrackScroll(&p.scroll).Fill().Children(func() {
 				ui.Column(c).FillWidth().AlignItems(ui.Center).Children(func() {
-					ui.Column(c).FillWidth().MaxWidth(780).Padding(16, 28, 18, 28).Gap(14).Children(func() {
+					applyChatWidth(ui.Column(c).FillWidth(), chatMaxWidth()).Padding(16, 28, 18, 28).Gap(14).Children(func() {
 						if len(snap.Entries) == 0 {
 							p.renderEmptyState(c, u, snap, brandCol)
 						} else {
@@ -2151,12 +2151,88 @@ func (p *AgentSessionPane) renderStatusStrip(c *ui.Context, u *ui.Theme, snap ag
 			ui.Box(c).Size(0, 0)
 		}
 
+		widthLbl, widthID := chatWidthLabel()
+		wBtn := ui.Row(c).Height(20).Padding(0, 5).Radius(4).Background(u.Text.Alpha(0.05)).
+			AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+			Tooltip(i18n.T("gotta.settings.chat_width") + ": " + widthLbl)
+		if wBtn.Hovered() {
+			wBtn = wBtn.Background(theme.PillHover(u))
+		}
+		wBtn.OnClick(func() {
+			next := nextChatWidth(widthID)
+			settings.Current().Set(func(vv *settings.Values) { vv.ChatWidth = next })
+			if p.W != nil {
+				p.W.changed()
+			}
+		}).Children(func() {
+			ui.Text(c, widthLbl).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+				TextColor(u.TextMuted).SingleLine()
+		})
+
 		ui.Row(c).Height(20).Padding(0, 7).Radius(theme.CurrentStyle().BadgeRadius).Background(theme.BadgeTeal(u)).
 			AlignItems(ui.Center).Shrink(0).Children(func() {
 			ui.Text(c, p.ProtocolBadge()).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
 				TextColor(theme.BadgeTealText(u)).SingleLine()
 		})
 	})
+}
+
+var chatWidthLevels = []struct {
+	id    string
+	maxW  float32
+	label string
+}{
+	{"narrow", 680, "680"},
+	{"normal", 780, "780"},
+	{"wide", 960, "960"},
+	{"wider", 1200, "1200"},
+	{"full", 0, "100%"},
+}
+
+func currentChatWidthID() string {
+	id := strings.ToLower(strings.TrimSpace(settings.Current().Values().ChatWidth))
+	for _, lv := range chatWidthLevels {
+		if lv.id == id {
+			return lv.id
+		}
+	}
+	return "normal"
+}
+
+func chatMaxWidth() float32 {
+	id := currentChatWidthID()
+	for _, lv := range chatWidthLevels {
+		if lv.id == id {
+			return lv.maxW
+		}
+	}
+	return 780
+}
+
+func chatWidthLabel() (label, id string) {
+	id = currentChatWidthID()
+	for _, lv := range chatWidthLevels {
+		if lv.id == id {
+			return lv.label, lv.id
+		}
+	}
+	return "780", "normal"
+}
+
+func nextChatWidth(cur string) string {
+	for i, lv := range chatWidthLevels {
+		if lv.id == cur {
+			return chatWidthLevels[(i+1)%len(chatWidthLevels)].id
+		}
+	}
+	return "normal"
+}
+
+func applyChatWidth(el ui.Element, maxW float32) ui.Element {
+	if maxW > 0 {
+		return el.MaxWidth(maxW)
+	}
+	return el
 }
 
 func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agentproto.Snapshot, brandCol ui.Color) {
@@ -2174,8 +2250,12 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 
 		// 1b. Active thread goal pill (Codex thread/goal/*)
 		if strings.TrimSpace(snap.Goal) != "" {
-			ui.Row(c).FillWidth().MaxWidth(780).Padding(0, 4, 4, 4).Gap(6).AlignItems(ui.Center).Children(func() {
-				ui.Row(c).MaxWidth(760).Padding(2, 8).Gap(6).Radius(6).
+			applyChatWidth(ui.Row(c).FillWidth(), chatMaxWidth()).Padding(0, 4, 4, 4).Gap(6).AlignItems(ui.Center).Children(func() {
+				innerMax := chatMaxWidth()
+				if innerMax > 20 {
+					innerMax -= 20
+				}
+				applyChatWidth(ui.Row(c), innerMax).Padding(2, 8).Gap(6).Radius(6).
 					Background(u.Accent.Alpha(0.1)).Border(1, u.Accent.Alpha(0.28)).
 					AlignItems(ui.Center).Children(func() {
 					ui.Icon(c, icons.Sparkles).Size(11, 11).TextColor(u.Accent).Shrink(0)
@@ -2217,7 +2297,7 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 
 		// 2b2. Pending SharedState edits chip (AG-UI bidirectional sync)
 		if len(snap.ClientStatePatch) > 0 {
-			ui.Row(c).FillWidth().MaxWidth(780).Padding(2, 4).Gap(6).AlignItems(ui.Center).Children(func() {
+			applyChatWidth(ui.Row(c).FillWidth(), chatMaxWidth()).Padding(2, 4).Gap(6).AlignItems(ui.Center).Children(func() {
 				chip := ui.Row(c).Height(20).Padding(0, 8).Gap(5).Radius(5).
 					Background(theme.BadgeTeal(u).Alpha(0.14)).Border(1, theme.BadgeTeal(u).Alpha(0.32)).
 					AlignItems(ui.Center).Cursor(ui.CursorPointer)
@@ -2245,7 +2325,7 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 
 		// 2c. Editing-queued-prompt indicator
 		if p.queueEditingID != "" {
-			ui.Row(c).FillWidth().MaxWidth(780).Padding(2, 8).Gap(6).AlignItems(ui.Center).Children(func() {
+			applyChatWidth(ui.Row(c).FillWidth(), chatMaxWidth()).Padding(2, 8).Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, i18n.T("gotta.agent.queue_edit")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
 					FontWeight(600).TextColor(u.Accent).SingleLine()
 				ui.Spacer(c)
@@ -2270,7 +2350,7 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 		var mdlBtn ui.Element
 		st := theme.CurrentStyle()
 		cardBorder := theme.ComposerBorder(u)
-		card := ui.Column(c).FillWidth().MaxWidth(780).Padding(5, 10, 5, 10).Gap(2)
+		card := applyChatWidth(ui.Column(c).FillWidth(), chatMaxWidth()).Padding(5, 10, 5, 10).Gap(2)
 		card = card.Radius(st.CardRadius).Background(theme.ComposerBg(u))
 		if st.CardBorderWidth > 0 {
 			card = card.Border(st.CardBorderWidth, cardBorder)
@@ -2758,7 +2838,7 @@ func (p *AgentSessionPane) hasUploadingAttachments() bool {
 func (p *AgentSessionPane) renderQueuedPromptsStrip(c *ui.Context, u *ui.Theme, snap agentproto.Snapshot) {
 	caps := snap.EffectiveCapabilities()
 	queueFull := len(snap.QueuedPrompts) >= agentproto.MaxQueuedPrompts
-	ui.Column(c).FillWidth().MaxWidth(780).Margin(0, 0, 4, 0).Padding(6, 10).Gap(4).Radius(8).
+	applyChatWidth(ui.Column(c).FillWidth(), chatMaxWidth()).Margin(0, 0, 4, 0).Padding(6, 10).Gap(4).Radius(8).
 		Background(theme.ComposerBg(u)).Border(1, theme.CardBorder(u)).Children(func() {
 		if p.queueErr != "" || queueFull {
 			errMsg := p.queueErr
@@ -3055,7 +3135,7 @@ func (p *AgentSessionPane) renderResumePicker(c *ui.Context, u *ui.Theme, snap a
 		p.resumeIdx = totalRows - 1
 	}
 
-	ui.Column(c).FillWidth().MaxWidth(780).Margin(0, 0, 6, 0).Padding(8, 10).Gap(5).Radius(10).
+	applyChatWidth(ui.Column(c).FillWidth(), chatMaxWidth()).Margin(0, 0, 6, 0).Padding(8, 10).Gap(5).Radius(10).
 		Background(theme.ComposerBg(u)).Border(1, theme.CardBorder(u)).Children(func() {
 		// Header row: [History] Title + [Current folder | All folders] toggle + [X]
 		ui.Row(c).FillWidth().Height(24).Gap(6).AlignItems(ui.Center).Children(func() {
@@ -3808,7 +3888,7 @@ func (p *AgentSessionPane) renderSlashPopup(c *ui.Context, u *ui.Theme, snap age
 	if p.slashIdx < 0 || p.slashIdx >= len(hits) {
 		p.slashIdx = 0
 	}
-	ui.Column(c).FillWidth().MaxWidth(780).Margin(0, 0, 6, 0).Padding(6, 6).Gap(2).Radius(10).
+	applyChatWidth(ui.Column(c).FillWidth(), chatMaxWidth()).Margin(0, 0, 6, 0).Padding(6, 6).Gap(2).Radius(10).
 		Background(theme.ComposerBg(u)).Border(1, theme.CardBorder(u)).Children(func() {
 		ui.Scroll(c).TrackScroll(&p.slashScroll).FillWidth().MaxHeight(260).Children(func() {
 			ui.Column(c).FillWidth().Gap(2).Padding(0, 2).Children(func() {
@@ -3868,7 +3948,7 @@ func (p *AgentSessionPane) renderMentionPopup(c *ui.Context, u *ui.Theme, snap a
 		p.mentionIdx = 0
 	}
 	startIdx, _, _ := dollarTokenAtEnd(p.Prompt)
-	ui.Column(c).FillWidth().MaxWidth(780).Margin(0, 0, 6, 0).Padding(6, 6).Gap(2).Radius(10).
+	applyChatWidth(ui.Column(c).FillWidth(), chatMaxWidth()).Margin(0, 0, 6, 0).Padding(6, 6).Gap(2).Radius(10).
 		Background(theme.ComposerBg(u)).Border(1, theme.BadgeTeal(u).Alpha(0.4)).Children(func() {
 		ui.Scroll(c).TrackScroll(&p.mentionScroll).FillWidth().MaxHeight(240).Children(func() {
 			ui.Column(c).FillWidth().Gap(2).Padding(0, 2).Children(func() {

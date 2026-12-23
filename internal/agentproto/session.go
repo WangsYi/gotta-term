@@ -154,6 +154,7 @@ func (s *Session) Snapshot() Snapshot {
 	if len(s.snap.ClientStatePatch) > 0 {
 		cp.ClientStatePatch = append([]JSONPatchOp(nil), s.snap.ClientStatePatch...)
 	}
+	cp.SideThreads = s.sideThreadsSnapshotLocked()
 	cp.AvailableModes = append([]ModeOption(nil), s.snap.AvailableModes...)
 	cp.AvailableThinking = append([]string(nil), s.snap.AvailableThinking...)
 	cp.AvailableModels = cloneModelOptions(s.snap.AvailableModels)

@@ -532,7 +532,21 @@ func TestCodex0179Features(t *testing.T) {
 		"method": "hook/started",
 		"params": map[string]any{
 			"threadId": "th-main",
-			"run":      map[string]any{"id": "hk-1", "eventName": "PreToolUse", "source": "repo"},
+			"run":      map[string]any{"id": "hk-ok", "eventName": "PreToolUse", "source": "repo"},
+		},
+	})
+	tr2.sendJSON(map[string]any{
+		"method": "hook/completed",
+		"params": map[string]any{
+			"threadId": "th-main",
+			"run":      map[string]any{"id": "hk-ok", "eventName": "PreToolUse", "source": "repo", "status": "completed"},
+		},
+	})
+	tr2.sendJSON(map[string]any{
+		"method": "hook/completed",
+		"params": map[string]any{
+			"threadId": "th-main",
+			"run":      map[string]any{"id": "hk-fail", "eventName": "PreToolUse", "source": "repo", "status": "failed", "statusMessage": "lint failed"},
 		},
 	})
 	tr2.sendJSON(map[string]any{
@@ -552,7 +566,10 @@ func TestCodex0179Features(t *testing.T) {
 			case "subagent":
 				sawSub = e.Activity.Model == "glm-5.3-flash" && e.Activity.Effort == "high" && len(e.Activity.ThreadIDs) == 1
 			case "hook":
-				sawHook = true
+				if e.Activity.ID == "hook-hk-ok" {
+					t.Fatalf("routine successful hook should be suppressed from timeline: %+v", e.Activity)
+				}
+				sawHook = e.Activity.ID == "hook-hk-fail" && (e.Activity.Status == "error" || e.Activity.Status == "failed")
 			case "review":
 				sawRev = true
 			}

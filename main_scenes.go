@@ -573,6 +573,8 @@ func applySceneKV(v *settings.Values, k, val string) {
 		}
 	case "ui_font":
 		v.UIFontName = val
+	case "chat_width":
+		v.ChatWidth = val
 	case "editor_font":
 		v.EditorFontName = val
 	case "editor_font_size":

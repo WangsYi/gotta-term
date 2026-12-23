@@ -64,6 +64,9 @@ type Values struct {
 	// (1 by default, clamped to 1–8 when drawn).
 	PaneDividerColor string  `key:"appearance.panes.divider_color"`
 	PaneDividerWidth float32 `key:"appearance.panes.divider_width"`
+	// ChatWidth controls structured agent conversation max width:
+	// "narrow" (680), "normal" (780, default), "wide" (960), "wider" (1200), "full" (100%).
+	ChatWidth        string  `key:"appearance.chat.width"`
 	CursorBlink      bool    `key:"appearance.cursor.cursor_blink"`
 	// WindowOpacity is appearance.window.override_opacity (0-100);
 	// WindowBlur > 0 requests the acrylic window material.
@@ -138,6 +141,7 @@ func Default() Values {
 		UIZoom:                fonts.DefaultUIZoom,
 		DimInactivePanes:      true,
 		PaneDividerWidth:      1,
+		ChatWidth:             "normal",
 		CursorBlink:           true,
 		WindowOpacity:         100,
 		RestoreSession:        true,
@@ -413,6 +417,7 @@ func applyParsed(v *Values, m map[string]string) {
 	b("appearance.panes.should_dim_inactive_panes", &v.DimInactivePanes)
 	s("appearance.panes.divider_color", &v.PaneDividerColor)
 	f("appearance.panes.divider_width", &v.PaneDividerWidth)
+	s("appearance.chat.width", &v.ChatWidth)
 	b("appearance.cursor.cursor_blink", &v.CursorBlink)
 	s("appearance.language", &v.Language)
 	f("appearance.window.override_opacity", &v.WindowOpacity)
@@ -518,6 +523,10 @@ func (s *Store) marshal() string {
 		w("", "divider_color", q(v.PaneDividerColor))
 	}
 	w("", "divider_width", strconv.FormatFloat(float64(v.PaneDividerWidth), 'g', -1, 32))
+	b.WriteString("\n[appearance.chat]\n")
+	if v.ChatWidth != "" {
+		w("", "width", q(v.ChatWidth))
+	}
 	b.WriteString("\n[appearance.cursor]\n")
 	w("", "cursor_blink", strconv.FormatBool(v.CursorBlink))
 	b.WriteString("\n[appearance]\n")

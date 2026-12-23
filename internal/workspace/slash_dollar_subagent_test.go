@@ -7,6 +7,7 @@ import (
 
 	"gotta/internal/agentproto"
 	"gotta/internal/i18n"
+	"gotta/internal/settings"
 )
 
 func TestSlashPopupScrollableAll25AgyCommands(t *testing.T) {
@@ -340,5 +341,37 @@ func TestMultiBTWSwitcherAndPopout(t *testing.T) {
 	}
 	if _, ok := sess.SideThread(b1.ID); !ok {
 		t.Fatalf("expected b1 to remain open in the popped-out pane")
+	}
+}
+
+func TestChatWidthLevelsAndFullPane(t *testing.T) {
+	testStore(t)
+	want := []struct {
+		id    string
+		maxW  float32
+		label string
+	}{
+		{"narrow", 680, "680"},
+		{"normal", 780, "780"},
+		{"wide", 960, "960"},
+		{"wider", 1200, "1200"},
+		{"full", 0, "100%"},
+	}
+	cur := "narrow"
+	for _, tc := range want {
+		if cur != tc.id {
+			t.Fatalf("cycle got %q, want %q", cur, tc.id)
+		}
+		settings.Current().Set(func(v *settings.Values) { v.ChatWidth = tc.id })
+		if got := chatMaxWidth(); got != tc.maxW {
+			t.Fatalf("chatMaxWidth(%q) = %v, want %v", tc.id, got, tc.maxW)
+		}
+		if lbl, id := chatWidthLabel(); lbl != tc.label || id != tc.id {
+			t.Fatalf("chatWidthLabel(%q) = (%q,%q), want (%q,%q)", tc.id, lbl, id, tc.label, tc.id)
+		}
+		cur = nextChatWidth(cur)
+	}
+	if cur != "narrow" {
+		t.Fatalf("expected full to wrap back to narrow, got %q", cur)
 	}
 }

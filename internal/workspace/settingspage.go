@@ -674,6 +674,7 @@ func (s *SettingsPane) resetCurrentPage() {
 			v.DimInactivePanes = def.DimInactivePanes
 			v.PaneDividerColor = def.PaneDividerColor
 			v.PaneDividerWidth = def.PaneDividerWidth
+			v.ChatWidth = def.ChatWidth
 			v.CursorBlink = def.CursorBlink
 			v.WindowOpacity = def.WindowOpacity
 			v.WindowBlur = def.WindowBlur
@@ -802,7 +803,7 @@ func (s *SettingsPane) appearanceWidgets(v settings.Values) []widget {
 			render: s.textSection,
 		},
 		{
-			terms:  "appearance panes dim inactive divider color width thickness cursor blink window opacity transparency blur acrylic 分隔线 光标 不透明度 亚克力",
+			terms:  "appearance panes dim inactive divider color width thickness chat width narrow normal wide full cursor blink window opacity transparency blur acrylic 分隔线 聊天宽度 宽度 铺满 光标 不透明度 亚克力",
 			header: i18n.T("gotta.settings.cat_panes"),
 			render: s.panesAndWindowSection,
 		},
@@ -1213,6 +1214,31 @@ func (s *SettingsPane) panesAndWindowSection(c *ui.Context) {
 	settingRow(c, t, i18n.T("settings.appearance.panes.divider_width"), "", func() {
 		ui.NumberInput(c, &s.divWidBuf, 1, 8, 1).Width(110).OnChange(func() {
 			settings.Current().Set(func(vv *settings.Values) { vv.PaneDividerWidth = float32(s.divWidBuf) })
+		})
+	})
+	rowDivider(c, t)
+	settingRow(c, t, i18n.T("gotta.settings.chat_width"), i18n.T("gotta.settings.chat_width_desc"), func() {
+		ids := []string{"narrow", "normal", "wide", "wider", "full"}
+		labels := []string{
+			i18n.T("gotta.settings.chat_width_narrow"),
+			i18n.T("gotta.settings.chat_width_normal"),
+			i18n.T("gotta.settings.chat_width_wide"),
+			i18n.T("gotta.settings.chat_width_wider"),
+			i18n.T("gotta.settings.chat_width_full"),
+		}
+		curIdx := 1
+		curW := strings.ToLower(strings.TrimSpace(v.ChatWidth))
+		for i, id := range ids {
+			if id == curW {
+				curIdx = i
+				break
+			}
+		}
+		styledSegment(c, t, labels, curIdx, func(idx int) {
+			if idx >= 0 && idx < len(ids) {
+				picked := ids[idx]
+				settings.Current().Set(func(vv *settings.Values) { vv.ChatWidth = picked })
+			}
 		})
 	})
 	rowDivider(c, t)

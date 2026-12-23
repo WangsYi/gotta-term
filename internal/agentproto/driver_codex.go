@@ -1108,7 +1108,17 @@ func (d *codexDriver) readLoop() {
 			}
 
 		case "item/completed":
-			if d.sideStreamFor(evTID) != nil {
+			if ss := d.sideStreamFor(evTID); ss != nil {
+				if ss.buf.Len() == 0 {
+					if item := mapVal(params, "item"); item != nil && strVal(item, "type") == "agentMessage" {
+						if txt := strings.TrimSpace(strVal(item, "text")); txt != "" {
+							ss.buf.WriteString(txt)
+							if ss.onDelta != nil {
+								ss.onDelta(txt)
+							}
+						}
+					}
+				}
 				return
 			}
 			if item := mapVal(params, "item"); item != nil {
@@ -1185,8 +1195,24 @@ func (d *codexDriver) readLoop() {
 				d.emit(Event{Kind: "diff", DiffText: diff})
 			}
 
-		case "hook/started", "hook/completed":
+		case "hook/started":
+			// Routine hook starts (PreToolUse/PostToolUse/etc.) fire constantly per turn;
+			// keep the chat timeline quiet and only surface hook failures on completion.
+			return
+
+		case "hook/completed":
+			if d.sideStreamFor(evTID) != nil {
+				return
+			}
 			if run := mapVal(params, "run"); run != nil {
+				rawSt := strings.ToLower(strings.TrimSpace(strVal(run, "status")))
+				st := normalizeActivityStatus(rawSt)
+				if st != "error" && st != "failed" && !strings.Contains(rawSt, "block") && !strings.Contains(rawSt, "deny") {
+					return
+				}
+				if st == "running" {
+					st = "error"
+				}
 				hid := "hook-" + strVal(run, "id")
 				title := strVal(run, "eventName")
 				if src := strVal(run, "source"); src != "" {
@@ -1198,13 +1224,6 @@ func (d *codexDriver) readLoop() {
 				}
 				if title == "" {
 					title = "Hook"
-				}
-				st := "running"
-				if env.Method == "hook/completed" {
-					st = normalizeActivityStatus(strVal(run, "status"))
-					if st == "running" {
-						st = "done"
-					}
 				}
 				detail := strVal(run, "statusMessage")
 				if ms := intVal(run, "durationMs"); ms > 0 {
