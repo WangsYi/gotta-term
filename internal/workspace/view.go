@@ -917,6 +917,17 @@ func (w *Workspace) topTabPill(c *ui.Context, th *theme.Theme, i int, width floa
 						ic = icons.Settings
 					case *AgentsPane:
 						ic = icons.Monitor
+					case *SubagentsBoardPane:
+						ic = icons.ListTree
+						icCol = t.Accent
+					case *SideThreadPane:
+						ic = icons.GitBranch
+						if strings.HasPrefix(lp.ThreadKey, "btw-") {
+							ic = icons.Sparkles
+							icCol = theme.BadgeTeal(t)
+						} else {
+							icCol = t.Accent
+						}
 					}
 				}
 				ui.Icon(c, ic).Size(13, 13).TextColor(icCol)
@@ -1107,6 +1118,17 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 					ic = icons.Settings
 				case *AgentsPane:
 					ic = icons.Monitor
+				case *SubagentsBoardPane:
+					ic = icons.ListTree
+					icCol = t.Accent
+				case *SideThreadPane:
+					ic = icons.GitBranch
+					if strings.HasPrefix(lp.ThreadKey, "btw-") {
+						ic = icons.Sparkles
+						icCol = theme.BadgeTeal(t)
+					} else {
+						icCol = t.Accent
+					}
 				}
 			}
 			ui.Icon(c, ic).Size(13, 13).TextColor(icCol)

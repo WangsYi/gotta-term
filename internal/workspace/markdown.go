@@ -543,39 +543,85 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 						maxCols = len(row)
 					}
 				}
-				minColW := float32(80)
-				if maxCols >= 4 {
-					minColW = 120
-				} else if maxCols == 3 {
-					minColW = 100
+				if maxCols == 0 {
+					break
 				}
-				ui.Box(c).FillWidth().Radius(7).Background(theme.InputBg(u).Alpha(0.55)).
-					Border(1, theme.CardBorder(u)).Clip().Children(func() {
-					ui.ScrollHorizontal(c).FillWidth().Children(func() {
-						ui.Column(c).MinWidth(float32(maxCols)*minColW + float32(max(0, maxCols-1))*8 + 20).FillWidth().Children(func() {
-							for rIdx, row := range blk.rows {
-								rowBg := ui.Transparent
-								weight := 400
-								fg := u.Text
-								if rIdx == 0 {
-									rowBg = u.Text.Alpha(0.05)
-									weight = 600
-								} else if rIdx%2 == 0 {
-									rowBg = u.Text.Alpha(0.02)
-								}
-								ui.Row(c).FillWidth().Background(rowBg).Padding(6, 10).Gap(8).AlignItems(ui.Start).Children(func() {
-									for _, cell := range row {
-										cell := cell
-										ui.Column(c).Grow(1).MinWidth(minColW).Children(func() {
-											renderInlineMarkdown(c, u, cell, fonts.Scale(fonts.SizeCaption), weight, fg, cb)
-										})
-									}
-								})
-								if rIdx < len(blk.rows)-1 {
-									ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
-								}
+				cellSize := fonts.Scale(fonts.SizeCaption)
+				padX := float32(10)
+				padY := float32(7)
+				minColW := float32(56)
+				maxColW := float32(280)
+				colWidths := make([]float32, maxCols)
+				for rIdx, row := range blk.rows {
+					weight := 400
+					if rIdx == 0 {
+						weight = 600
+					}
+					for k, cell := range row {
+						if k >= maxCols {
+							break
+						}
+						cw := mdCellNaturalWidth(c, cell, cellSize, weight) + 2*padX + 2
+						if cw < minColW {
+							cw = minColW
+						}
+						if cw > maxColW {
+							cw = maxColW
+						}
+						if cw > colWidths[k] {
+							colWidths[k] = cw
+						}
+					}
+				}
+				totalW := float32(0)
+				for k, cw := range colWidths {
+					totalW += cw
+					if k > 0 {
+						totalW++ // 1px vertical divider
+					}
+				}
+				st := theme.CurrentStyle()
+				tblRad := st.CardRadius
+				if tblRad > 10 {
+					tblRad = 10
+				}
+				ui.ScrollHorizontal(c).AlignSelf(ui.Stretch).AlignItems(ui.Start).Padding(0, 0, 2, 0).Children(func() {
+					grid := ui.Column(c).Width(totalW).Radius(tblRad).
+						Background(theme.InputBg(u).Alpha(0.55)).Shrink(0).Clip().Role(ui.RoleTable)
+					if st.CardBorderWidth > 0 {
+						grid = grid.Border(st.CardBorderWidth, theme.CardBorder(u))
+					}
+					grid.Children(func() {
+						for rIdx, row := range blk.rows {
+							rowBg := ui.Transparent
+							weight := 400
+							fg := u.Text
+							if rIdx == 0 {
+								rowBg = u.Text.Alpha(0.06)
+								weight = 600
+							} else if rIdx%2 == 0 {
+								rowBg = u.Text.Alpha(0.025)
 							}
-						})
+							rowEl := ui.Row(c).Width(totalW).Background(rowBg).AlignItems(ui.Stretch).Role(ui.RoleRow)
+							if rIdx > 0 {
+								rowEl = rowEl.BorderWidth(1, 0, 0, 0).BorderColor(theme.ChromeDivider(u))
+							}
+							rowEl.Children(func() {
+								for k := 0; k < maxCols; k++ {
+									cell := ""
+									if k < len(row) {
+										cell = row[k]
+									}
+									cellBox := ui.Column(c).Width(colWidths[k]).Padding(padY, padX).Shrink(0)
+									if k > 0 {
+										cellBox = cellBox.BorderWidth(0, 0, 0, 1).BorderColor(theme.ChromeDivider(u))
+									}
+									cellBox.Children(func() {
+										renderInlineMarkdown(c, u, cell, cellSize, weight, fg, cb)
+									})
+								}
+							})
+						}
 					})
 				})
 
@@ -584,6 +630,30 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 			}
 		}
 	})
+}
+
+func mdCellNaturalWidth(c *ui.Context, cell string, size float32, weight int) float32 {
+	runs := parseInlineRuns(cell)
+	if len(runs) == 0 {
+		return 0
+	}
+	spans := make([]ui.Span, len(runs))
+	for i, r := range runs {
+		sp := ui.Span{Text: r.text, Size: size, Weight: weight}
+		if r.bold {
+			sp.Weight = 700
+		}
+		if r.italic {
+			sp.Italic = true
+		}
+		if r.code {
+			sp.Font = fonts.Family
+			sp.Weight = 500
+		}
+		spans[i] = sp
+	}
+	w, _ := c.MeasureText(0, spans...)
+	return w
 }
 
 func parseMarkdownBlocks(text string) []mdBlock {

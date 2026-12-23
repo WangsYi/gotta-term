@@ -101,7 +101,7 @@ func StyleForPack(pack string) Style {
 			ScrollbarWidth:   5,
 			SwitchWidth:      40,
 			SwitchHeight:     20,
-			UIFont:           "Segoe UI Variable Text, Inter",
+			UIFont:           "Segoe UI Variable Text, Geist",
 			Switch:           SwitchFluent,
 			Tab:              TabUnderline,
 			Segment:          SegmentLine,

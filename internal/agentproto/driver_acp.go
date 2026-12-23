@@ -989,8 +989,10 @@ func (d *acpDriver) emitCapabilities() {
 		ListSessions:    d.canListSessions,
 		Resume:          true,
 		Subagents:       true,
+		SubagentInspect: true,
 		Fork:            d.canForkSessions,
 		SideQuestion:    d.canForkSessions,
+		SideChat:        d.canForkSessions,
 	}
 	d.emit(Event{Kind: "capabilities", Capabilities: &caps})
 }
@@ -1223,4 +1225,34 @@ func (d *acpDriver) AskSideQuestion(ctx context.Context, question string, onDelt
 		"prompt":    []map[string]any{{"type": "text", "text": question}},
 	})
 	return strings.TrimSpace(ss.buf.String()), err
+}
+
+func (d *acpDriver) OpenSideThread(ctx context.Context) (string, error) {
+	return d.ForkSession(ctx, "", true)
+}
+
+func (d *acpDriver) SendSideTurn(ctx context.Context, forkID, text string, onDelta func(string)) (string, error) {
+	ss := &acpSideStream{onDelta: onDelta}
+	d.mu.Lock()
+	d.sideStreams[forkID] = ss
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		delete(d.sideStreams, forkID)
+		d.mu.Unlock()
+	}()
+	_, err := d.call(ctx, "session/prompt", map[string]any{
+		"sessionId": forkID,
+		"prompt":    []map[string]any{{"type": "text", "text": text}},
+	})
+	return strings.TrimSpace(ss.buf.String()), err
+}
+
+func (d *acpDriver) CloseSideThread(_ context.Context, forkID string) {
+	d.mu.Lock()
+	delete(d.sideStreams, forkID)
+	d.mu.Unlock()
+	if forkID != "" {
+		_, _ = d.call(context.Background(), "session/close", map[string]any{"sessionId": forkID})
+	}
 }

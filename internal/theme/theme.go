@@ -669,7 +669,7 @@ func (t *Theme) UI() *ui.Theme {
 	}
 	// The UI's own face follows the user override when set, otherwise the
 	// active design-system pack's preferred font (e.g. Segoe UI Variable on
-	// Fluent 2) or bundled Inter with native CJK fallback.
+	// Fluent 2) or bundled Geist with refined CJK fallback.
 	if t.UIFont != "" {
 		u.Font = fonts.UIStack(t.UIFont)
 	} else if st.UIFont != "" {

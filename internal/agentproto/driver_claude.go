@@ -43,6 +43,7 @@ func init() {
 			ListSessions:    true,
 			Resume:          true,
 			Subagents:       true,
+			SubagentInspect: true,
 		},
 		NewDriver: func() Driver { return &claudeDriver{} },
 	})

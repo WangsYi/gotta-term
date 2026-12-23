@@ -806,11 +806,29 @@ func (w *Workspace) navProjectSessionRow(c *ui.Context, u *ui.Theme, s sidebarSe
 					ui.Icon(c, icons.ForAgent(s.agentID)).Size(14, 14).
 						TextColor(agentBrandColor(u, s.agentID)).Shrink(0)
 				} else {
+					ic := icons.Terminal
 					icCol := u.TextMuted
 					if active {
 						icCol = u.Text
 					}
-					ui.Icon(c, icons.Terminal).Size(13, 13).TextColor(icCol).Shrink(0)
+					if s.tabIdx >= 0 && s.tabIdx < len(w.Tabs) && w.Tabs[s.tabIdx] != nil && w.Tabs[s.tabIdx].Focused != nil {
+						switch lp := w.Tabs[s.tabIdx].Focused.Leaf.(type) {
+						case *SubagentsBoardPane:
+							ic = icons.ListTree
+							icCol = u.Accent
+						case *SideThreadPane:
+							ic = icons.GitBranch
+							icCol = u.Accent
+							if strings.HasPrefix(lp.ThreadKey, "btw-") {
+								ic = icons.Sparkles
+								icCol = theme.BadgeTeal(u)
+							}
+						case *AgentSessionPane:
+							ic = icons.ForAgent(lp.AgentID)
+							icCol = agentBrandColor(u, lp.AgentID)
+						}
+					}
+					ui.Icon(c, ic).Size(13, 13).TextColor(icCol).Shrink(0)
 				}
 				fg := u.TextMuted
 				weight := 400

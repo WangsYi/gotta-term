@@ -25,10 +25,10 @@ See `internal/pty/conpty/LICENSE-WINDOWS-TERMINAL`.
 Terminal emulation used via MyGo's terminal plugin.
 
 --------------------------------------------------------------------------------
-4. Inter Typeface (`internal/fonts/Inter-*.ttf`) — SIL OFL 1.1
+4. Geist Typeface (`internal/fonts/Geist-*.ttf`) — SIL OFL 1.1
 --------------------------------------------------------------------------------
-Copyright (c) 2016 The Inter Project Authors (SIL Open Font License 1.1).
-See `internal/fonts/LICENSE-INTER.md` for the full license text.
+Copyright (c) 2023 Vercel, Inc. (SIL Open Font License 1.1).
+See `internal/fonts/LICENSE-GEIST.md` for the full license text.
 
 --------------------------------------------------------------------------------
 5. Hack Typeface (`internal/fonts/Hack-*.ttf`) — MIT + Bitstream Vera License

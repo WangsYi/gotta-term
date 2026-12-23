@@ -449,6 +449,21 @@ type SideQuestionDriver interface {
 	AskSideQuestion(ctx context.Context, question string, onDelta func(string)) (string, error)
 }
 
+// SideThreadDriver is an optional interface for persistent multi-turn /btw side
+// conversations that keep an isolated forked thread open until closed.
+type SideThreadDriver interface {
+	OpenSideThread(ctx context.Context) (threadID string, err error)
+	SendSideTurn(ctx context.Context, threadID, text string, onDelta func(string)) (string, error)
+	CloseSideThread(ctx context.Context, threadID string)
+}
+
+// SubagentDriver is an optional interface for inspecting a subagent's real
+// conversation transcript and/or sending direct follow-up turns to it.
+type SubagentDriver interface {
+	ReadSubagentThread(ctx context.Context, threadID string) ([]SideMessage, error)
+	SendSubagentTurn(ctx context.Context, threadID, text string, onDelta func(string)) (string, error)
+}
+
 // ReviewDriver is an optional interface for native code review turns (e.g. Codex review/start).
 type ReviewDriver interface {
 	StartReview(ctx context.Context, target string) error

@@ -23,6 +23,7 @@ type Session struct {
 	toolIdx             map[string]int
 	widgetIdx           map[string]int
 	activityIdx         map[string]int
+	sideThreads         map[string]*SideThreadState
 	stateUndoStack      []map[string]any
 	pendingHandoff      string
 	recordedHistory     bool
@@ -2324,6 +2325,7 @@ func (s *Session) upsertActivityLocked(act ActivityCard) string {
 			}
 			s.snap.Entries[idx].Activity = &cp
 			s.snap.Entries[idx].SubagentRunID = cp.ID
+			s.syncSubagentFromActivityLocked(cp)
 			return cp.ID
 		}
 	}
@@ -2343,6 +2345,7 @@ func (s *Session) upsertActivityLocked(act ActivityCard) string {
 	}
 	s.activityIdx[cp.ID] = len(s.snap.Entries)
 	s.snap.Entries = append(s.snap.Entries, ent)
+	s.syncSubagentFromActivityLocked(cp)
 	return cp.ID
 }
 

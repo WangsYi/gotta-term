@@ -105,12 +105,15 @@ func init() {
 			ModelsTrackThinking: true,
 			Steer:               true,
 			Subagents:           true,
+			SubagentInspect:     true,
+			SubagentChat:        true,
 			Fork:                true,
 			Review:              true,
 			Goal:                true,
 			Revert:              true,
 			ShellCmd:            true,
 			SideQuestion:        true,
+			SideChat:            true,
 			Skills:              true,
 			Plugins:             true,
 		},
@@ -507,6 +510,142 @@ func (d *codexDriver) AskSideQuestion(ctx context.Context, question string, onDe
 	case <-ctx.Done():
 		return strings.TrimSpace(ss.buf.String()), ctx.Err()
 	}
+}
+
+func (d *codexDriver) OpenSideThread(ctx context.Context) (string, error) {
+	return d.ForkSession(ctx, "", true)
+}
+
+func (d *codexDriver) SendSideTurn(ctx context.Context, threadID, text string, onDelta func(string)) (string, error) {
+	return d.runStreamedThreadTurn(ctx, threadID, text, true, onDelta)
+}
+
+func (d *codexDriver) CloseSideThread(_ context.Context, threadID string) {
+	d.mu.Lock()
+	if ss, ok := d.sideStreams[threadID]; ok {
+		ss.finish()
+		delete(d.sideStreams, threadID)
+	}
+	d.mu.Unlock()
+}
+
+func (d *codexDriver) SendSubagentTurn(ctx context.Context, threadID, text string, onDelta func(string)) (string, error) {
+	return d.runStreamedThreadTurn(ctx, threadID, text, false, onDelta)
+}
+
+func (d *codexDriver) runStreamedThreadTurn(ctx context.Context, threadID, text string, readOnly bool, onDelta func(string)) (string, error) {
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return "", fmt.Errorf("missing codex thread id")
+	}
+	ss := &codexSideStream{
+		onDelta: onDelta,
+		done:    make(chan struct{}),
+	}
+	d.mu.Lock()
+	d.sideStreams[threadID] = ss
+	mdl := strings.TrimSpace(d.opts.Model)
+	effort := strings.TrimSpace(d.opts.ThinkingLevel)
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		delete(d.sideStreams, threadID)
+		d.mu.Unlock()
+	}()
+	params := map[string]any{
+		"threadId": threadID,
+		"input":    d.buildInputs(text, nil),
+	}
+	if readOnly {
+		params["approvalPolicy"] = "never"
+		params["sandboxPolicy"] = map[string]any{"type": "readOnly"}
+	}
+	if mdl != "" {
+		params["model"] = mdl
+	}
+	if effort != "" && effort != "off" {
+		params["effort"] = effort
+	}
+	if _, err := d.call(ctx, "turn/start", params); err != nil {
+		return "", err
+	}
+	select {
+	case <-ss.done:
+		return strings.TrimSpace(ss.buf.String()), nil
+	case <-ctx.Done():
+		return strings.TrimSpace(ss.buf.String()), ctx.Err()
+	}
+}
+
+func (d *codexDriver) ReadSubagentThread(ctx context.Context, threadID string) ([]SideMessage, error) {
+	threadID = strings.TrimSpace(threadID)
+	if threadID == "" {
+		return nil, nil
+	}
+	res, err := d.call(ctx, "thread/read", map[string]any{
+		"threadId":     threadID,
+		"includeTurns": true,
+	})
+	if err != nil {
+		return nil, err
+	}
+	var root map[string]any
+	if err := json.Unmarshal(res, &root); err != nil {
+		return nil, err
+	}
+	thread := mapVal(root, "thread")
+	if thread == nil {
+		thread = root
+	}
+	var msgs []SideMessage
+	for _, rawTurn := range sliceVal(thread, "turns") {
+		tm, ok := rawTurn.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, rawItem := range sliceVal(tm, "items") {
+			im, ok := rawItem.(map[string]any)
+			if !ok {
+				continue
+			}
+			typ := strVal(im, "type")
+			id := "srv-" + strVal(im, "id")
+			switch typ {
+			case "userMessage":
+				var parts []string
+				for _, c := range sliceVal(im, "content") {
+					if cm, ok := c.(map[string]any); ok {
+						if t := strVal(cm, "text"); t != "" {
+							parts = append(parts, t)
+						}
+					}
+				}
+				if txt := strings.TrimSpace(strings.Join(parts, "\n")); txt != "" {
+					msgs = append(msgs, SideMessage{ID: id, Role: "user", Text: txt})
+				}
+			case "agentMessage":
+				if txt := strings.TrimSpace(strVal(im, "text")); txt != "" {
+					msgs = append(msgs, SideMessage{ID: id, Role: "assistant", Text: txt})
+				}
+			case "commandExecution":
+				cmd := strVal(im, "command")
+				out := strVal(im, "aggregatedOutput", "output")
+				txt := cmd
+				if out != "" {
+					if len(out) > 400 {
+						out = out[:400] + "…"
+					}
+					txt += "\n" + out
+				}
+				if strings.TrimSpace(txt) != "" {
+					msgs = append(msgs, SideMessage{ID: id, Role: "tool", ToolName: "shell", Text: txt, Status: strVal(im, "status")})
+				}
+			case "fileChange":
+				msgs = append(msgs, SideMessage{ID: id, Role: "tool", ToolName: "fileChange", Text: strVal(im, "path", "summary"), Status: strVal(im, "status")})
+			}
+		}
+	}
+	return msgs, nil
 }
 
 func (d *codexDriver) StartReview(ctx context.Context, target string) error {

@@ -758,31 +758,113 @@ func (p *AgentSessionPane) renderPaneActionBar(c *ui.Context, u *ui.Theme, snap 
 		})
 		ui.Spacer(c)
 
-		actionPill := func(ic *ui.SVG, lbl string, fn func()) {
-			btn := ui.Row(c).Height(22).Padding(0, 8).Gap(4).Radius(5).
-				AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(lbl)
+		barW := p.composerHandle.Bounds(c).W
+		compactBar := barW > 0 && barW < 540
+		actionPill := func(ic *ui.SVG, lbl, tip string, fn func()) {
+			showLbl := lbl != "" && !compactBar
+			padX := float32(7)
+			if !showLbl {
+				padX = 6
+			}
+			btn := ui.Row(c).Height(22).Padding(0, padX).Gap(4).Radius(5).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip)
 			if btn.Hovered() {
 				btn = btn.Background(theme.PillHover(u))
 			}
 			btn.OnClick(fn).Children(func() {
-				ui.Icon(c, ic).Size(11, 11).TextColor(u.TextMuted).Shrink(0)
-				ui.Text(c, lbl).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(500).
-					TextColor(u.TextMuted).SingleLine()
+				ui.Icon(c, ic).Size(12, 12).TextColor(u.TextMuted).Shrink(0)
+				if showLbl {
+					ui.Text(c, lbl).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(500).
+						TextColor(u.TextMuted).SingleLine()
+				}
 			})
 		}
 
-		actionPill(icons.GitBranch, i18n.T("gotta.agent.fork"), func() {
+		subCnt := 0
+		if p.Sess != nil {
+			subCnt = p.Sess.SubagentCount()
+		}
+		if subCnt > 0 {
+			cntStr := fmt.Sprintf("%d", subCnt)
+			tip := fmt.Sprintf("%s (%d)", i18n.T("gotta.activity.open_board"), subCnt)
+			btn := ui.Row(c).Height(22).Padding(0, 7).Gap(4).Radius(5).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip)
+			if btn.Hovered() {
+				btn = btn.Background(theme.PillHover(u))
+			}
+			btn.OnClick(func() {
+				if p.W != nil {
+					p.W.OpenSubagentsBoardPane(p, true)
+				}
+			}).Children(func() {
+				ui.Icon(c, icons.ListTree).Size(12, 12).TextColor(u.TextMuted).Shrink(0)
+				ui.Text(c, cntStr).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).
+					TextColor(u.TextMuted).SingleLine()
+			})
+		}
+		if caps := snap.EffectiveCapabilities(); caps.SideChat || caps.SideQuestion {
+			btwCnt := 0
+			if p.Sess != nil {
+				btwCnt = p.Sess.BTWCount()
+			}
+			if btwCnt == 0 {
+				actionPill(icons.Sparkles, i18n.T("gotta.activity.btw"), i18n.T("gotta.activity.btw_new"), func() {
+					if p.W != nil {
+						p.W.OpenBTWChat(p, "")
+					}
+				})
+			} else {
+				cntStr := fmt.Sprintf("%d", btwCnt)
+				tip := fmt.Sprintf("%s (%d)", i18n.T("gotta.activity.btw_threads"), btwCnt)
+				btwBtn := ui.Row(c).Height(22).Padding(0, 7).Gap(4).Radius(5).
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip)
+				if btwBtn.Hovered() {
+					btwBtn = btwBtn.Background(theme.PillHover(u))
+				}
+				btwBtn.PopoverMenuButton(func(m *ui.Menu) {
+					if m.Item("+ " + i18n.T("gotta.activity.btw_new")).Chosen() {
+						if p.W != nil {
+							p.W.OpenBTWChat(p, "")
+						}
+					}
+					m.Separator()
+					for idx, bt := range p.Sess.BTWThreads() {
+						bt := bt
+						lbl := strings.TrimSpace(bt.Title)
+						if lbl == "" || lbl == "BTW" {
+							lbl = fmt.Sprintf("BTW %d", idx+1)
+						}
+						switch bt.Status {
+						case "working":
+							lbl = "◌ " + lbl
+						case "error":
+							lbl = "! " + lbl
+						}
+						if m.Item(lbl).Chosen() {
+							if p.W != nil {
+								p.W.OpenSideThreadPane(p, bt.ID, true)
+							}
+						}
+					}
+				}).Children(func() {
+					ui.Icon(c, icons.Sparkles).Size(12, 12).TextColor(theme.BadgeTeal(u)).Shrink(0)
+					ui.Text(c, cntStr).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).
+						TextColor(u.TextMuted).SingleLine()
+				})
+			}
+		}
+		actionPill(icons.GitBranch, i18n.T("gotta.agent.fork"), i18n.T("gotta.agent.fork"), func() {
 			if p.W != nil {
 				p.W.ForkAgentSession(p, "")
 			}
 		})
-		actionPill(icons.ChevEnd, i18n.T("gotta.agent.handoff"), func() {
+		actionPill(icons.ChevEnd, i18n.T("gotta.agent.handoff"), i18n.T("gotta.agent.handoff"), func() {
 			p.openModelPicker(snap)
 			if p.W != nil {
 				p.W.changed()
 			}
 		})
-		actionPill(icons.Terminal, i18n.T("gotta.agent.raw_terminal"), func() {
+		actionPill(icons.Terminal, i18n.T("gotta.agent.raw_terminal"), i18n.T("gotta.agent.raw_terminal"), func() {
 			p.openCLIFallback()
 		})
 	})
@@ -4532,13 +4614,18 @@ func (p *AgentSessionPane) tryHostSlash(name string, args []string) bool {
 			return true
 		}
 		if p.Sess != nil {
-			if !p.Sess.Snapshot().EffectiveCapabilities().SideQuestion {
+			caps := p.Sess.Snapshot().EffectiveCapabilities()
+			if !caps.SideChat && !caps.SideQuestion {
 				if p.W != nil {
 					p.W.say(i18n.T("gotta.composer.btw_unsupported"))
 				}
 				return true
 			}
-			go func() { _, _ = p.Sess.AskSideQuestion(context.Background(), q) }()
+			if p.W != nil {
+				p.W.OpenBTWChat(p, q)
+			} else {
+				go func() { _, _ = p.Sess.AskSideQuestion(context.Background(), q) }()
+			}
 		}
 		return true
 	case "review":

@@ -6,6 +6,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/agentproto"
+	"gotta/internal/i18n"
 )
 
 func TestSlashPopupScrollableAll25AgyCommands(t *testing.T) {
@@ -221,17 +222,123 @@ func TestSubagentBTWReviewHookAndGoalCardsRender(t *testing.T) {
 		"spawnAgent",
 		"glm-5.3-flash · high",
 		"2/2",
-		"Verify RPC schema coverage",
-		"Found 2 edge cases and fixed both.",
-		"123456",
 		"Is thread/compact/start experimental?",
-		"Yes, enabled via experimentalApi: true.",
 		"Reviewing branch main",
 		"PreToolUse · repo",
 		"Finish all slash & skill commands",
 	} {
 		if !tt.HasText(want) {
-			t.Fatalf("expected rendered text %q not found", want)
+			t.Fatalf("expected compact inline text %q not found: %v", want, tt.Texts())
 		}
+	}
+	// Full subagent/BTW transcripts must NOT bloat the main inline timeline.
+	if tt.HasText("Verify RPC schema coverage") || tt.HasText("Yes, enabled via experimentalApi: true.") {
+		t.Fatalf("subagent/BTW details should live in detached pane, not embedded inline: %v", tt.Texts())
+	}
+	// Open detached SideThreadPane for the subagent -> full prompt, steps & output render.
+	ts := sess.OpenSubagentView(*snap.Entries[0].Activity, "thr-abcdef123456")
+	w.OpenSideThreadPane(pane, ts.ID, true)
+	tt2 := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
+	tt2.Frame()
+	for _, want := range []string{
+		"Verify RPC schema coverage",
+		"Inspect ClientRequest.json",
+		"Found 2 edge cases and fixed both.",
+	} {
+		if !tt2.HasText(want) {
+			t.Fatalf("detached SideThreadPane missing %q: %v", want, tt2.Texts())
+		}
+	}
+	// Open detached SideThreadPane for the BTW activity card -> prompt & answer render.
+	btw := sess.OpenBTWView(*snap.Entries[1].Activity)
+	w.OpenSideThreadPane(pane, btw.ID, true)
+	tt2.Frame()
+	if !tt2.HasText("Yes, enabled via experimentalApi: true.") {
+		t.Fatalf("detached BTW SideThreadPane missing answer: %v", tt2.Texts())
+	}
+	// Open Multi-Subagent Board -> shows subagent card cleanly.
+	w.OpenSubagentsBoardPane(pane, false)
+	tt2.Frame()
+	if !tt2.HasText(i18n.T("gotta.activity.board_title")) || !tt2.HasText("Audit driver_codex.go") {
+		t.Fatalf("SubagentsBoardPane missing content: %v", tt2.Texts())
+	}
+}
+
+func TestMultiBTWSwitcherAndPopout(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	defer w.CloseSources()
+	snap := agentproto.Snapshot{
+		AgentID:   "codex",
+		AgentName: "Codex",
+		Protocol:  "codex-rpc",
+		Capabilities: agentproto.Capabilities{
+			SideChat:     true,
+			SideQuestion: true,
+		},
+	}
+	sess := agentproto.NewDemoSession(snap)
+	pane := NewAgentSessionPane(w, sess, LaunchAgentRequest{AgentID: "codex", TargetID: "local", Cwd: "."})
+	w.pushTabIn(pane, "Codex", w.curSpaceKey())
+
+	b1 := sess.OpenBTWView(agentproto.ActivityCard{
+		ID: "btw-m1", Kind: "btw", Title: "First BTW", Prompt: "Q1", Output: "A1", Status: "done", ThreadIDs: []string{"thr-1"},
+	})
+	b2 := sess.OpenBTWView(agentproto.ActivityCard{
+		ID: "btw-m2", Kind: "btw", Title: "Second BTW", Prompt: "Q2", Output: "A2", Status: "done", ThreadIDs: []string{"thr-2"},
+	})
+	if sess.BTWCount() != 2 {
+		t.Fatalf("expected BTWCount=2, got %d", sess.BTWCount())
+	}
+
+	// Opening b1 then b2 reuses the single BTW SideThreadPane and switches active key.
+	w.OpenSideThreadPane(pane, b1.ID, true)
+	w.OpenSideThreadPane(pane, b2.ID, true)
+	tb := w.ActiveTab()
+	btwPanes := 0
+	var sp *SideThreadPane
+	for _, n := range tb.Leaves() {
+		if p, ok := n.Leaf.(*SideThreadPane); ok {
+			btwPanes++
+			sp = p
+		}
+	}
+	if btwPanes != 1 || sp == nil || sp.ThreadKey != b2.ID {
+		t.Fatalf("expected 1 reused BTW pane on b2, got %d active=%v", btwPanes, sp)
+	}
+	*sp.draftPtr(b2.ID) = "draft-for-b2"
+	*sp.draftPtr(b1.ID) = "draft-for-b1"
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
+	tt.Frame()
+	if !tt.HasText("First BTW") || !tt.HasText("Second BTW") || !tt.HasText("A2") {
+		t.Fatalf("expected both BTW chips and active answer A2: %v", tt.Texts())
+	}
+	if *sp.draftPtr(b1.ID) != "draft-for-b1" || *sp.draftPtr(b2.ID) != "draft-for-b2" {
+		t.Fatalf("expected independent drafts preserved")
+	}
+
+	// Pop-out opens a 2nd independent BTW pane side-by-side simultaneously.
+	w.OpenSideThreadPaneSplit(pane, b1.ID)
+	tt.Frame()
+	btwPanes = 0
+	for _, n := range tb.Leaves() {
+		if _, ok := n.Leaf.(*SideThreadPane); ok {
+			btwPanes++
+		}
+	}
+	if btwPanes != 2 {
+		t.Fatalf("expected 2 side-by-side BTW panes after pop-out, got %d", btwPanes)
+	}
+	if !tt.HasText("A1") || !tt.HasText("A2") {
+		t.Fatalf("expected both A1 and A2 visible simultaneously: %v", tt.Texts())
+	}
+
+	// Closing one BTW pane removes its thread cleanly while keeping the other thread intact.
+	sp.Close()
+	if sess.BTWCount() != 1 {
+		t.Fatalf("expected BTWCount=1 after closing b2 pane, got %d", sess.BTWCount())
+	}
+	if _, ok := sess.SideThread(b1.ID); !ok {
+		t.Fatalf("expected b1 to remain open in the popped-out pane")
 	}
 }

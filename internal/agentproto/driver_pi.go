@@ -46,6 +46,7 @@ func init() {
 			ModelsTrackThinking: true,
 			Steer:               true,
 			Subagents:           true,
+			SubagentInspect:     true,
 		},
 		NewDriver: func() Driver { return &piDriver{} },
 	})
