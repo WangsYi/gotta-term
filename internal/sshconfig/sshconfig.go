@@ -6,7 +6,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
+	"time"
 )
 
 // Host is one usable ssh target: the alias to connect to, plus the
@@ -48,15 +51,54 @@ func ConfigFile() string {
 	return filepath.Join(home, ".ssh", "config")
 }
 
+type cachedHosts struct {
+	modTime time.Time
+	size    int64
+	hosts   []Host
+}
+
+var (
+	hostsCacheMu sync.Mutex
+	hostsCache   = map[string]cachedHosts{}
+)
+
 // Hosts parses the config at path: each Host pattern line starts a block
 // whose HostName/User/Port apply. Wildcard and negated patterns
 // (Host *, Host !jump) configure groups and never launch.
+// Results are cached by (modTime, size) so unchanged configs are never re-read
+// or re-parsed on UI frames while edits take effect immediately.
 func Hosts(path string) []Host {
+	if path == "" {
+		return nil
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		hostsCacheMu.Lock()
+		delete(hostsCache, path)
+		hostsCacheMu.Unlock()
+		return nil
+	}
+	hostsCacheMu.Lock()
+	if ent, ok := hostsCache[path]; ok && fi.ModTime().Equal(ent.modTime) && fi.Size() == ent.size {
+		out := slices.Clone(ent.hosts)
+		hostsCacheMu.Unlock()
+		return out
+	}
+	hostsCacheMu.Unlock()
+
 	b, err := os.ReadFile(path)
 	if err != nil {
 		return nil
 	}
-	return Parse(string(b))
+	parsed := Parse(string(b))
+	hostsCacheMu.Lock()
+	hostsCache[path] = cachedHosts{
+		modTime: fi.ModTime(),
+		size:    fi.Size(),
+		hosts:   parsed,
+	}
+	hostsCacheMu.Unlock()
+	return slices.Clone(parsed)
 }
 
 // Parse is Hosts on config text (tests).

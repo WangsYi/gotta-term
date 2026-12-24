@@ -9,6 +9,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/agentcli"
+	"gotta/internal/config"
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
@@ -539,6 +540,43 @@ func (w *Workspace) navMachineGroup(c *ui.Context, u *ui.Theme, mg machineProjec
 				ui.Icon(c, mIcon).Size(12, 12).TextColor(icCol).Shrink(0)
 				ui.Text(c, mg.label).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).
 					TextColor(lblCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(36)
+				if strings.HasPrefix(mg.targetID, "ssh:") {
+					host := strings.TrimPrefix(mg.targetID, "ssh:")
+					snap := w.daemonMgrFor().snaps[host]
+					if snap.UpgradePending {
+						wantVer := config.CurrentVersion()
+						tip := i18n.T("gotta.daemon.upgrade_tip", snap.Info.Version, wantVer)
+						upBtn := ui.Row(c).Size(18, 18).Radius(4).Justify(ui.Center).AlignItems(ui.Center).
+							Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip).Label(tip)
+						upFg := theme.StatusWorking(u)
+						if upBtn.Hovered() {
+							upBtn = upBtn.Background(upFg.Alpha(0.16))
+						}
+						activeCnt := len(snap.Panes) + len(snap.Agents)
+						curVer := snap.Info.Version
+						upBtn.OnClick(func() {
+							if activeCnt == 0 {
+								w.RestartRemoteDaemon(host)
+								return
+							}
+							w.ask = &confirmAsk{
+								open:    true,
+								title:   i18n.T("gotta.daemon.upgrade_title", host),
+								message: i18n.T("gotta.daemon.upgrade_msg", curVer, wantVer, activeCnt),
+								confirm: i18n.T("gotta.daemon.upgrade_confirm"),
+								danger:  true,
+								onYes:   func() { w.RestartRemoteDaemon(host) },
+							}
+							w.changed()
+						}).Children(func() {
+							ui.Icon(c, icons.ArrowUp).Size(11, 11).TextColor(upFg)
+						})
+					} else {
+						ui.Box(c).Size(0, 0)
+					}
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
 				ui.Text(c, fmt.Sprintf("%d", len(mg.projects))).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
 					TextColor(u.TextMuted.Alpha(0.7)).SingleLine().Shrink(0)
 				plusCol := u.TextMuted.Alpha(0.0)

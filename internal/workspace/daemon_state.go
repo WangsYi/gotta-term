@@ -448,6 +448,32 @@ func (w *Workspace) DisconnectRemoteDaemon(host string) {
 	w.changed()
 }
 
+// RestartRemoteDaemon shuts down an outdated remote gotta-daemon and reconnects
+// so the newly uploaded binary takes effect.
+func (w *Workspace) RestartRemoteDaemon(host string) {
+	host = strings.TrimSpace(host)
+	if host == "" || host == "local" {
+		return
+	}
+	cli := w.daemonClient(host)
+	w.say(i18n.T("gotta.daemon.restarting", host))
+	go func() {
+		if cli != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = cli.Shutdown(ctx)
+			cancel()
+			_ = cli.Close()
+		}
+		w.post(func() {
+			w.DisconnectRemoteDaemon(host)
+		})
+		time.Sleep(350 * time.Millisecond)
+		w.post(func() {
+			w.ReconnectRemoteDaemon(host)
+		})
+	}()
+}
+
 var daemonReconnectBackoffs = []time.Duration{
 	1500 * time.Millisecond,
 	4 * time.Second,
@@ -727,6 +753,18 @@ type envTarget struct {
 	Probe   agentcli.EnvProbeResult
 }
 
+var (
+	localHomeOnce sync.Once
+	localHomeDir  string
+)
+
+func cachedLocalHomeDir() string {
+	localHomeOnce.Do(func() {
+		localHomeDir, _ = os.UserHomeDir()
+	})
+	return localHomeDir
+}
+
 // ListEnvTargets discovers Local PC, installed WSL distros, and known/connected SSH hosts.
 func (w *Workspace) ListEnvTargets() []envTarget {
 	dm := w.daemonMgrFor()
@@ -736,7 +774,7 @@ func (w *Workspace) ListEnvTargets() []envTarget {
 	localSnap := dm.snaps["local"]
 	localHome := localProbe.HomeDir
 	if localHome == "" {
-		localHome, _ = os.UserHomeDir()
+		localHome = cachedLocalHomeDir()
 	}
 	out = append(out, envTarget{
 		ID:      "local",

@@ -110,3 +110,44 @@ func TestQuickLaunchModalScratchDefaultAndOneClickLaunch(t *testing.T) {
 		t.Fatal("expected modal closed after clicking Pi CLI chip")
 	}
 }
+
+func TestQuickLaunchProjectDropdownCleanAndMachineSearch(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	defer w.CloseSources()
+
+	// Seed several remote hosts to ensure all 3 columns stay mounted simultaneously
+	// with zero "Browse folder (host)" clutter and instant live machine filtering.
+	dm := w.daemonMgrFor()
+	dm.mu.Lock()
+	dm.hosts = append(dm.hosts, "dgx-head", "archlinux", "oracle-1")
+	dm.mu.Unlock()
+	w.AddProject("ssh:dgx-head", "/home/wangs/llm")
+
+	w.OpenNewSession("ssh:dgx-head", "/home/wangs/llm")
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 800)
+	tt.Frame()
+
+	// Machine, directory/project, and launch columns are all visible at once.
+	for _, want := range []string{"dgx-head", "archlinux", "llm", i18n.T("gotta.quicklaunch.terminal")} {
+		if !tt.HasText(want) {
+			t.Fatalf("expected %q visible in 3-column Quick Launch: %v", want, tt.Texts())
+		}
+	}
+	browseLbl := i18n.T("gotta.quicklaunch.other_folder")
+	for _, txt := range tt.Texts() {
+		if strings.Contains(txt, browseLbl+"  (") {
+			t.Fatalf("unexpected per-host browse row %q in %v", txt, tt.Texts())
+		}
+	}
+
+	// Filtering machines narrows Column 1 in place while keeping Launch column visible.
+	w.quickLaunch.machineQuery = "dgx"
+	tt.Frame()
+	if !tt.HasText("dgx-head") || !tt.HasText(i18n.T("gotta.quicklaunch.terminal")) {
+		t.Fatalf("expected dgx-head and launch column visible while filtering: %v", tt.Texts())
+	}
+	if tt.HasText("archlinux") || tt.HasText("oracle-1") {
+		t.Fatalf("expected non-matching hosts filtered out: %v", tt.Texts())
+	}
+}

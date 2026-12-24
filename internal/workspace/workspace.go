@@ -528,6 +528,10 @@ func (w *Workspace) pruneSSHClients() {
 // splitting or opening another tab to the same host reuses it with no second
 // password prompt.
 func (w *Workspace) makeSSHPane(host string, args []string) (PaneContent, error) {
+	return w.makeSSHPaneIn(host, args, "")
+}
+
+func (w *Workspace) makeSSHPaneIn(host string, args []string, initCwd string) (PaneContent, error) {
 	client, reused := w.pool().Acquire(host, sshPath(), args)
 	stream := sshconn.NewShellStream(client, 120, 32, !reused, func() {
 		w.post(w.pruneSSHClients)
@@ -541,6 +545,9 @@ func (w *Workspace) makeSSHPane(host string, args []string) (PaneContent, error)
 	sess.SSHHost = host
 	sess.SSHArgs = append([]string(nil), args...)
 	sess.SSHFS = fsys
+	if d := strings.TrimSpace(initCwd); d != "" {
+		sess.SetInitialCWD(d)
+	}
 	// Pasted files go to the remote's /tmp over the same shared SSH connection.
 	sess.PasteDest = &session.PasteDest{
 		FS:     fsys,
@@ -555,7 +562,7 @@ func (w *Workspace) makeSSHPane(host string, args []string) (PaneContent, error)
 		return nil, err
 	}
 	w.wireTerminalPane(p)
-	go sshIntegrate(sess, "", nil)
+	go sshIntegrateIn(sess, "", initCwd, nil)
 	return p, nil
 }
 
@@ -580,6 +587,10 @@ func osc7Bootstrap(nonce string) string {
 // for the remote's and type bash into it — so callers pass a liveness
 // probe (nil for dedicated ssh panes, sshUnder for inline).
 func sshIntegrate(s *session.Session, seenCWD string, alive func() bool) {
+	sshIntegrateIn(s, seenCWD, "", alive)
+}
+
+func sshIntegrateIn(s *session.Session, seenCWD, initCwd string, alive func() bool) {
 	// Wait for shared SSH authentication to finish before starting the prompt
 	// poll so typing a password or 2FA code never eats into the timeout.
 	if s.SSHFS != nil && s.SSHFS.Backend != nil {
@@ -587,6 +598,10 @@ func sshIntegrate(s *session.Session, seenCWD string, alive func() bool) {
 		if s.SSHFS.Backend.Err() != nil {
 			return
 		}
+	}
+	cdCmd := ""
+	if d := strings.TrimSpace(initCwd); d != "" && d != "~" && strings.HasPrefix(d, "/") {
+		cdCmd = "cd -- '" + strings.ReplaceAll(d, "'", `'\''`) + "' 2>/dev/null;"
 	}
 	for i := 0; i < 150; i++ {
 		time.Sleep(300 * time.Millisecond)
@@ -600,7 +615,7 @@ func sshIntegrate(s *session.Session, seenCWD string, alive func() bool) {
 			// prompt remain.
 			s.SendInput([]byte(" stty -echo\r"))
 			time.Sleep(350 * time.Millisecond)
-			s.SendInput([]byte(osc7Bootstrap(s.Nonce()) + `;stty echo;printf '\033[2K\033[1A\033[2K\033[1A\033[2K\r'` + "\r"))
+			s.SendInput([]byte(cdCmd + osc7Bootstrap(s.Nonce()) + `;stty echo;printf '\033[2K\033[1A\033[2K\033[1A\033[2K\r'` + "\r"))
 			return
 		}
 	}
@@ -1512,44 +1527,69 @@ func (w *Workspace) splitPane(t *Tab, dir int, second bool) {
 	_ = t.Split(w, dir, second)
 }
 
-// Split opens a new pane in t alongside t.Focused.
+// Split opens a new pane in t alongside t.Focused, matching the focused
+// pane's environment (local shell, WSL distro, or shared SSH host).
 func (t *Tab) Split(w *Workspace, dir int, second bool) error {
 	if t.Focused == nil || t.Focused.Leaf == nil {
 		return nil
 	}
 	var pane PaneContent
 	var err error
-	if tp, ok := t.Focused.Leaf.(*termview.Pane); ok && tp.Sess.SSHHost != "" {
-		pane, err = w.makeSSHPane(tp.Sess.SSHHost, tp.Sess.SSHArgs)
-	} else {
-		sh := w.Shell
-		if tp, ok := t.Focused.Leaf.(*termview.Pane); ok {
-			if id := tp.Sess.ShellID(); id != "" {
+	switch leaf := t.Focused.Leaf.(type) {
+	case *termview.Pane:
+		if leaf.Sess.SSHHost != "" {
+			pane, err = w.makeSSHPaneIn(leaf.Sess.SSHHost, leaf.Sess.SSHArgs, leaf.CWD())
+		} else {
+			sh := w.Shell
+			if id := leaf.Sess.ShellID(); id != "" {
 				sh = id
 			}
+			pane, err = w.newPaneIn(sh, t.FocusedCWD())
 		}
-		pane, err = w.newPaneIn(sh, t.FocusedCWD())
+	case *AgentSessionPane:
+		tID := strings.TrimSpace(leaf.TargetID)
+		cwd := strings.TrimSpace(leaf.CWD())
+		switch {
+		case strings.HasPrefix(tID, "ssh:"):
+			pane, err = w.makeSSHPaneIn(strings.TrimPrefix(tID, "ssh:"), nil, cwd)
+		case strings.HasPrefix(tID, "wsl:"):
+			pane, err = w.newPaneIn(tID, cwd)
+		default:
+			pane, err = w.newPaneIn(w.Shell, cwd)
+		}
+	default:
+		cwd := t.FocusedCWD()
+		if strings.HasPrefix(cwd, "/") && !strings.HasPrefix(cwd, "//wsl") {
+			cwd = ""
+		}
+		pane, err = w.newPaneIn(w.Shell, cwd)
 	}
 	if err != nil {
+		w.say(err.Error())
 		return err
 	}
-	newLeaf := &PaneNode{Leaf: pane}
-	old := *t.Focused
-	old.hnd = ui.Handle{}
-	old.dragH = ui.Handle{}
-	old.confKey = ""
-	*t.Focused = PaneNode{Dir: dir, Percent: 50}
-	if second {
-		t.Focused.Ch[0] = &old
-		t.Focused.Ch[1] = newLeaf
-	} else {
-		t.Focused.Ch[0] = newLeaf
-		t.Focused.Ch[1] = &old
-	}
-	pane.OnExit(func() { w.post(func() { w.paneExited(t, pane) }) })
-	t.Focused = newLeaf
-	w.changed()
+	w.insertLeafBeside(t, t.Focused, dir, second, pane)
 	return nil
+}
+
+// splitTerminalForPane focuses the leaf hosting content and splits its tab
+// horizontally with a matching shell terminal.
+func (w *Workspace) splitTerminalForPane(content PaneContent, dir int) {
+	if w == nil || content == nil {
+		return
+	}
+	for _, tb := range w.Tabs {
+		if tb == nil {
+			continue
+		}
+		for _, n := range tb.Leaves() {
+			if n.Leaf == content {
+				tb.Focused = n
+				_ = tb.Split(w, dir, true)
+				return
+			}
+		}
+	}
 }
 
 const (

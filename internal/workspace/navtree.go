@@ -91,7 +91,7 @@ func navRow(c *ui.Context, s navRowSpec) {
 	}
 	st.hover = row.Hovered()
 	dbl := s.dbl != nil && row.DoubleClicked()
-	row = row.Background(s.bg(st))
+	row = row.Background(row.AnimateColor("bg", s.bg(st), animHover))
 	if s.click != nil {
 		row.OnClick(s.click)
 	}
@@ -111,7 +111,8 @@ func navRow(c *ui.Context, s navRowSpec) {
 			if h < 4 {
 				h = 4
 			}
-			ui.Box(c).Width(3).Height(h).Radius(2).Background(col)
+			bar := ui.Box(c).Width(3).Height(h).Radius(2)
+			bar.Background(bar.AnimateColor("bar", col, animHover))
 		}
 		s.build(st)
 	})

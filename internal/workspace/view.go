@@ -3,7 +3,9 @@ package workspace
 import (
 	"fmt"
 	"math"
+	"os"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -86,9 +88,26 @@ type ShellItem struct {
 	ID, Name string
 }
 
+var (
+	debugFrames   = os.Getenv("GOTTA_DEBUG") == "1"
+	lastSlowLogNs atomic.Int64
+)
+
 // View builds the window's content: the tab bar over the active tab's
 // pane tree.
 func (w *Workspace) View(c *ui.Context) ui.Element {
+	if debugFrames {
+		frameStart := time.Now()
+		defer func() {
+			if d := time.Since(frameStart); d > 8*time.Millisecond {
+				nowNs := time.Now().UnixNano()
+				prev := lastSlowLogNs.Load()
+				if nowNs-prev > int64(250*time.Millisecond) && lastSlowLogNs.CompareAndSwap(prev, nowNs) {
+					fmt.Printf("perf: View took %.2fms\n", float64(d.Microseconds())/1000.0)
+				}
+			}
+		}()
+	}
 	if d := w.paneDrag; d != nil {
 		if d.ended {
 			w.paneDrag = nil
@@ -126,17 +145,16 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 		})
 	} else if w.quickLaunch != nil && w.quickLaunch.open {
 		c.OnWindowShortcut(0, ui.KeyEscape, func() {
-			if ql := w.quickLaunch; ql != nil && ql.browsing {
-				if ql.picker != nil && strings.TrimSpace(ql.picker.dirQuery) != "" {
-					ql.picker.dirQuery = ""
-					ql.picker.dirErr = ""
+			if ql := w.quickLaunch; ql != nil {
+				if ql.picker != nil && (ql.picker.dirCreating || ql.picker.dirEditPath || strings.TrimSpace(ql.picker.dirQuery) != "") {
+					ql.picker.closeOrBack()
+					return
+				}
+				if strings.TrimSpace(ql.machineQuery) != "" {
+					ql.machineQuery = ""
 					w.changed()
 					return
 				}
-				ql.browsing = false
-				ql.picker = nil
-				w.changed()
-				return
 			}
 			w.CloseNewSessionModal()
 		})

@@ -787,10 +787,12 @@ func (p *AgentSessionPane) renderPaneActionBar(c *ui.Context, u *ui.Theme, snap 
 		st := theme.CurrentStyle()
 		actionPill := func(ic *ui.SVG, tip string, fn func()) {
 			btn := ui.Row(c).Size(24, 24).Radius(st.ControlRadius).
-				Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip)
+				Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip).Label(tip)
+			btnBg := ui.Transparent
 			if btn.Hovered() {
-				btn = btn.Background(theme.PillHover(u))
+				btnBg = theme.PillHover(u)
 			}
+			btn = animHoverBg(btn, "bg", btnBg)
 			btn.OnClick(fn).Children(func() {
 				ui.Icon(c, ic).Size(12, 12).TextColor(u.TextMuted).Shrink(0)
 			})
@@ -874,14 +876,13 @@ func (p *AgentSessionPane) renderPaneActionBar(c *ui.Context, u *ui.Theme, snap 
 				p.W.ForkAgentSession(p, "")
 			}
 		})
-		actionPill(icons.ChevEnd, i18n.T("gotta.agent.handoff"), func() {
-			p.openModelPicker(snap)
-			if p.W != nil {
-				p.W.changed()
-			}
-		})
 		actionPill(icons.Terminal, i18n.T("gotta.agent.raw_terminal"), func() {
 			p.openCLIFallback()
+		})
+		actionPill(icons.PanelRight, i18n.T("gotta.agent.open_terminal_split"), func() {
+			if p.W != nil {
+				p.W.splitTerminalForPane(p, DirH)
+			}
 		})
 	})
 	ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))

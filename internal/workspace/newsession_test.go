@@ -317,8 +317,20 @@ func TestNewSessionRemoteTargetCwdAndFolderBrowser(t *testing.T) {
 	}, "remote folder browser did not load llm and work")
 
 	// Navigate into "work".
+	// Enter remote folder 'work' via the standard right-click Open action (single-click selects).
 	if err := tt.Click("work"); err != nil {
 		t.Fatalf("click remote folder 'work': %v", err)
+	}
+	tt.Frame()
+	if ns.dirSelected != "work" || ns.browseDir != "/home/wangs" {
+		t.Fatalf("single-click should select 'work' without entering: sel=%q dir=%q", ns.dirSelected, ns.browseDir)
+	}
+	if err := tt.RightClick("work"); err != nil {
+		t.Fatalf("right-click remote folder 'work': %v", err)
+	}
+	tt.Frame()
+	if err := tt.Click(i18n.T("gotta.newsession.browse_open_dir")); err != nil {
+		t.Fatalf("click open folder: %v", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -574,23 +586,44 @@ func TestNewSessionUnifiedDirPickerFlow(t *testing.T) {
 		return !ns.browseLoading && ns.browseDir == "/home/wangs/workspace" && tt.HasText("hg") && tt.HasText("llm")
 	}, "breadcrumb jump did not load /home/wangs/workspace")
 
-	// Live filter narrows subfolder list.
+	// Filter input strictly filters list and clears first on closeOrBack.
 	ns.dirQuery = "hg"
 	tt.Frame()
 	if !tt.HasText("hg") || tt.HasText("llm") {
 		t.Fatalf("expected filter 'hg' to hide 'llm': texts=%v", tt.Texts())
 	}
-
-	// closeOrBack clears dirQuery first while keeping picker open.
 	ns.closeOrBack()
 	tt.Frame()
 	if ns.dirQuery != "" || !ns.browsingDir {
 		t.Fatalf("closeOrBack should clear dirQuery only: dirQuery=%q browsingDir=%v", ns.dirQuery, ns.browsingDir)
 	}
 
-	// Validation error on invalid relative path.
-	ns.dirQuery = "../escape"
-	ns.submitDirOmnibox(sel)
+	// History Back / Forward works after breadcrumb jump.
+	ns.dirGoBack(sel)
+	waitFor(t, tt, func() bool {
+		w.drainWork()
+		return !ns.browseLoading && ns.browseDir == "/home/wangs/workspace/sub"
+	}, "dirGoBack did not return to /home/wangs/workspace/sub")
+	ns.dirGoForward(sel)
+	waitFor(t, tt, func() bool {
+		w.drainWork()
+		return !ns.browseLoading && ns.browseDir == "/home/wangs/workspace"
+	}, "dirGoForward did not return to /home/wangs/workspace")
+
+	// Hidden dotfiles are hidden by default and shown when toggled.
+	ns.browseEntries = append(ns.browseEntries, ".hidden")
+	tt.Frame()
+	if tt.HasText(".hidden") {
+		t.Fatalf("expected dotfiles hidden by default: %v", tt.Texts())
+	}
+	ns.dirShowHidden = true
+	tt.Frame()
+	if !tt.HasText(".hidden") {
+		t.Fatalf("expected .hidden shown when dirShowHidden=true: %v", tt.Texts())
+	}
+
+	// Validation error on invalid folder name via explicit createDirIn.
+	ns.createDirIn(sel, ns.browseDir, "../escape", true)
 	tt.Frame()
 	if !ns.browsingDir || ns.dirErr != i18n.T("gotta.newsession.browse_mkdir_invalid") {
 		t.Fatalf("expected invalid error, got browsingDir=%v err=%q", ns.browsingDir, ns.dirErr)
@@ -598,8 +631,7 @@ func TestNewSessionUnifiedDirPickerFlow(t *testing.T) {
 
 	// Remote mkdir failure keeps picker open and surfaces error.
 	failNext = true
-	ns.dirQuery = "blocked-dir"
-	ns.submitDirOmnibox(sel)
+	ns.createDirIn(sel, ns.browseDir, "blocked-dir", true)
 	waitFor(t, tt, func() bool {
 		w.drainWork()
 		return !ns.browseBusy && ns.dirErr == "permission denied"
@@ -608,25 +640,12 @@ func TestNewSessionUnifiedDirPickerFlow(t *testing.T) {
 		t.Fatalf("expected picker open with error, browsingDir=%v texts=%v", ns.browsingDir, tt.Texts())
 	}
 
-	// Pasting an absolute path offers Use and Browse actions.
-	ns.dirQuery = "/opt/data"
-	tt.Frame()
-	if !tt.HasText(i18n.T("gotta.newsession.browse_use_path", "/opt/data")) ||
-		!tt.HasText(i18n.T("gotta.newsession.browse_open_path", "/opt/data")) {
-		t.Fatalf("expected absolute path actions in omnibox: %v", tt.Texts())
-	}
-
-	// 1-step Create & Select for a new subfolder name closes picker immediately.
-	ns.dirQuery = "new-app"
-	tt.Frame()
-	createLbl := i18n.T("gotta.newsession.browse_create_use", "new-app")
-	if err := tt.Click(createLbl); err != nil {
-		t.Fatalf("click %q: %v (texts=%v)", createLbl, err, tt.Texts())
-	}
+	// Explicit createDirIn succeeds and navigates into the new folder.
+	ns.createDirIn(sel, ns.browseDir, "new-app", true)
 	waitFor(t, tt, func() bool {
 		w.drainWork()
-		return !ns.browseBusy && !ns.browsingDir && ns.Cwd == "/home/wangs/workspace/new-app"
-	}, "expected 1-step create & select to close picker and update Cwd")
+		return !ns.browseBusy && !ns.browseLoading && ns.browseDir == "/home/wangs/workspace/new-app"
+	}, "expected explicit createDirIn to enter new-app")
 	if len(created) != 1 || created[0] != "/home/wangs/workspace/new-app" {
 		t.Fatalf("created = %v, want [/home/wangs/workspace/new-app]", created)
 	}

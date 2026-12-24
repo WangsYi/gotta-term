@@ -60,8 +60,11 @@ func sheetTransition() ui.ElementTransition {
 	}
 }
 
+// animHoverBg smoothly interpolates an element's background fill between rest,
+// hover, and active states so controls glide rather than snapping in 1 frame.
+func animHoverBg(el ui.Element, key string, target ui.Color) ui.Element {
+	return el.Background(el.AnimateColor(key, target, animHover))
+}
+
 // Keep motion presets referenced cleanly as interactive sites adopt them.
-var (
-	_ = animPress
-	_ = animHover
-)
+var _ = animPress

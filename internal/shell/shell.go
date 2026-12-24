@@ -248,29 +248,38 @@ type Shell struct {
 	Path string
 }
 
+var (
+	availOnce  sync.Once
+	availCache []Shell
+)
+
 // Available returns the shells on this machine that take our integration
-// (cmd.exe cannot do blocks and is out).
+// (cmd.exe cannot do blocks and is out). Memoized so UI frames never walk PATH.
 func Available() []Shell {
-	var out []Shell
-	if runtime.GOOS != "windows" {
-		if sh := os.Getenv("SHELL"); sh != "" {
-			out = append(out, Shell{ID: filepath.Base(sh), Name: filepath.Base(sh), Path: sh})
+	availOnce.Do(func() {
+		var out []Shell
+		if runtime.GOOS != "windows" {
+			if sh := os.Getenv("SHELL"); sh != "" {
+				out = append(out, Shell{ID: filepath.Base(sh), Name: filepath.Base(sh), Path: sh})
+			}
+			availCache = out
+			return
 		}
-		return out
-	}
-	if p, err := pwshPath(); err == nil && p != "" {
-		out = append(out, Shell{ID: "pwsh", Name: "PowerShell 7", Path: p})
-	}
-	if p, err := exec.LookPath("powershell.exe"); err == nil {
-		out = append(out, Shell{ID: "powershell", Name: "Windows PowerShell", Path: p})
-	}
-	if p := cachedGitBash(); p != "" {
-		out = append(out, Shell{ID: "gitbash", Name: "Git Bash", Path: p})
-	}
-	for _, d := range cachedWslDistros() {
-		out = append(out, Shell{ID: "wsl:" + d, Name: "WSL " + d, Path: "wsl.exe"})
-	}
-	return out
+		if p, err := pwshPath(); err == nil && p != "" {
+			out = append(out, Shell{ID: "pwsh", Name: "PowerShell 7", Path: p})
+		}
+		if p, err := exec.LookPath("powershell.exe"); err == nil {
+			out = append(out, Shell{ID: "powershell", Name: "Windows PowerShell", Path: p})
+		}
+		if p := cachedGitBash(); p != "" {
+			out = append(out, Shell{ID: "gitbash", Name: "Git Bash", Path: p})
+		}
+		for _, d := range cachedWslDistros() {
+			out = append(out, Shell{ID: "wsl:" + d, Name: "WSL " + d, Path: "wsl.exe"})
+		}
+		availCache = out
+	})
+	return append([]Shell(nil), availCache...)
 }
 
 func pwshPath() (string, error) {

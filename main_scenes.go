@@ -198,6 +198,10 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		ws.OpenNewSession("", "")
 	case strings.HasPrefix(a, "newsession:"):
 		ws.OpenNewSession(strings.TrimPrefix(a, "newsession:"), "")
+	case a == "newsession-machines-demo":
+		ws.OpenQuickLaunchMachinesDemo()
+	case a == "newsession-picker-demo":
+		ws.OpenQuickLaunchPickerDemo()
 	case a == "newsession-mkdir-demo":
 		ws.OpenNewSession("ssh:dgx-head", "/home/wangs/workspace")
 		if tb := ws.ActiveTab(); tb != nil && tb.Focused != nil {

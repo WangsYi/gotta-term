@@ -656,7 +656,42 @@ func mdCellNaturalWidth(c *ui.Context, cell string, size float32, weight int) fl
 	return w
 }
 
+const maxMDBlockCacheEntries = 512
+
+var (
+	mdBlockCacheMu sync.Mutex
+	mdBlockCache   = map[string][]mdBlock{}
+	mdBlockOrder   []string
+)
+
 func parseMarkdownBlocks(text string) []mdBlock {
+	if text == "" {
+		return nil
+	}
+	mdBlockCacheMu.Lock()
+	if cached, ok := mdBlockCache[text]; ok {
+		mdBlockCacheMu.Unlock()
+		return cached
+	}
+	mdBlockCacheMu.Unlock()
+
+	parsed := parseMarkdownBlocksUncached(text)
+
+	mdBlockCacheMu.Lock()
+	if _, exists := mdBlockCache[text]; !exists {
+		if len(mdBlockOrder) >= maxMDBlockCacheEntries {
+			evict := mdBlockOrder[0]
+			mdBlockOrder = mdBlockOrder[1:]
+			delete(mdBlockCache, evict)
+		}
+		mdBlockOrder = append(mdBlockOrder, text)
+		mdBlockCache[text] = parsed
+	}
+	mdBlockCacheMu.Unlock()
+	return parsed
+}
+
+func parseMarkdownBlocksUncached(text string) []mdBlock {
 	lines := strings.Split(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
 	var out []mdBlock
 	var para []string
