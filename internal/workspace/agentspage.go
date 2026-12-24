@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/agentcli"
+	"gotta/internal/config"
 	"gotta/internal/editorpane"
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
@@ -772,6 +773,49 @@ func (a *AgentsPane) envSummaryCard(c *ui.Context, u *ui.Theme, sel envTarget) {
 				TextColor(u.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(80)
 
 			ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+				if sel.Kind == agentcli.EnvSSH && sel.Snap != nil && sel.Snap.UpgradePending {
+					wantVer := config.CurrentVersion()
+					curVer := sel.Snap.Info.Version
+					activeCnt := len(sel.Snap.Panes) + len(sel.Snap.Agents)
+					host := sel.Name
+					tip := i18n.T("gotta.daemon.upgrade_tip", curVer, wantVer)
+					upFg := theme.StatusBlocked(u)
+					upBtn := ui.Row(c).Height(24).Padding(0, 8).Gap(4).Radius(12).Justify(ui.Center).AlignItems(ui.Center).
+						Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip).Label(tip)
+					upContent := upFg
+					if upBtn.Hovered() {
+						upBtn = upBtn.Background(upFg).Border(1, upFg)
+						if u.Dark {
+							upContent = ui.Hex("#111111")
+						} else {
+							upContent = ui.Hex("#FFFFFF")
+						}
+					} else {
+						upBtn = upBtn.Background(upFg.Alpha(0.22)).Border(1, upFg.Alpha(0.65))
+					}
+					upBtn.OnClick(func() {
+						if activeCnt == 0 {
+							w.RestartRemoteDaemon(host)
+							return
+						}
+						w.ask = &confirmAsk{
+							open:    true,
+							title:   i18n.T("gotta.daemon.upgrade_title", host),
+							message: i18n.T("gotta.daemon.upgrade_msg", curVer, wantVer, activeCnt),
+							confirm: i18n.T("gotta.daemon.upgrade_confirm"),
+							danger:  true,
+							onYes:   func() { w.RestartRemoteDaemon(host) },
+						}
+						w.changed()
+					}).Children(func() {
+						ui.Icon(c, icons.ArrowUp).Size(11, 11).TextColor(upContent)
+						ui.Text(c, i18n.T("gotta.daemon.upgrade_badge")).
+							FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+							TextColor(upContent).SingleLine()
+					})
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
 				if sel.Kind == agentcli.EnvSSH && (sel.Snap == nil || !sel.Snap.Connected) {
 					deltaGhostBtn(c, u, i18n.T("gotta.env.connect_daemon"), false, func() {
 						w.ConnectRemoteDaemon(sel.Name)
@@ -1026,45 +1070,44 @@ func (a *AgentsPane) envAgentCard(c *ui.Context, u *ui.Theme, sel envTarget, ag 
 				}
 
 				// One-click Upgrade control
+				upLabel := i18n.T("gotta.env.upgrade") + " " + ag.Preset.Name
 				if up != nil && up.Running {
 					ui.Row(c).Height(20).Padding(0, 6).Radius(5).Background(u.Accent.Alpha(0.12)).
 						AlignItems(ui.Center).Shrink(0).Tooltip(up.Command).Children(func() {
 						ui.Text(c, i18n.T("gotta.env.upgrading")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
 							FontWeight(600).TextColor(u.Accent).SingleLine()
 					})
-				} else if plan.Supported {
-					if hasUpdate {
-						ub := ui.Row(c).Height(20).Padding(0, 7).Gap(3).Radius(5).
-							Background(u.Accent).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
-							Tooltip(plan.DisplayCmd)
-						if ub.Hovered() {
-							ub = ub.Background(u.Accent.Alpha(0.86))
-						}
-						ub.OnClick(func() {
-							a.W.UpgradeAgent(sel.ID, ag)
-						}).Children(func() {
-							ui.Icon(c, icons.ArrowUp).Size(10, 10).TextColor(u.AccentText).Shrink(0)
-							ui.Text(c, i18n.T("gotta.env.upgrade")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
-								FontWeight(600).TextColor(u.AccentText).SingleLine()
-						})
-					} else {
-						ub := ui.Row(c).Size(20, 20).Radius(5).Background(theme.InputBg(u)).
-							Border(1, theme.CardBorder(u)).Justify(ui.Center).AlignItems(ui.Center).
-							Cursor(ui.CursorPointer).Shrink(0).
-							Tooltip(i18n.T("gotta.env.upgrade") + ": " + plan.DisplayCmd)
-						icFg := u.TextMuted
-						if ub.Hovered() {
-							ub = ub.Background(theme.PillHover(u))
-							icFg = u.Text
-						}
-						ub.OnClick(func() {
-							a.W.UpgradeAgent(sel.ID, ag)
-						}).Children(func() {
-							ui.Icon(c, icons.ArrowUp).Size(11, 11).TextColor(icFg).Shrink(0)
-						})
+				} else if plan.Supported && hasUpdate {
+					ub := ui.Row(c).Height(20).Padding(0, 7).Gap(3).Radius(5).
+						Background(u.Accent).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+						Tooltip(plan.DisplayCmd).Label(upLabel)
+					if ub.Hovered() {
+						ub = ub.Background(u.Accent.Alpha(0.86))
 					}
+					ub.OnClick(func() {
+						a.W.UpgradeAgent(sel.ID, ag)
+					}).Children(func() {
+						ui.Icon(c, icons.ArrowUp).Size(10, 10).TextColor(u.AccentText).Shrink(0)
+						ui.Text(c, i18n.T("gotta.env.upgrade")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+							FontWeight(600).TextColor(u.AccentText).SingleLine()
+					})
+				} else if plan.Supported && hasLatest && latest.Version == "" && latest.Err == "" {
+					ub := ui.Row(c).Size(20, 20).Radius(5).Background(theme.InputBg(u)).
+						Border(1, theme.CardBorder(u)).Justify(ui.Center).AlignItems(ui.Center).
+						Cursor(ui.CursorPointer).Shrink(0).
+						Tooltip(i18n.T("gotta.env.upgrade") + ": " + plan.DisplayCmd).Label(upLabel)
+					icFg := u.TextMuted
+					if ub.Hovered() {
+						ub = ub.Background(theme.PillHover(u))
+						icFg = u.Text
+					}
+					ub.OnClick(func() {
+						a.W.UpgradeAgent(sel.ID, ag)
+					}).Children(func() {
+						ui.Icon(c, icons.ArrowUp).Size(11, 11).TextColor(icFg).Shrink(0)
+					})
 				} else {
-					ui.Box(c).Size(0, 0).Tooltip(i18n.T("gotta.env.upgrade_unsupported"))
+					ui.Box(c).Size(0, 0)
 				}
 			} else {
 				ui.Box(c).Size(0, 0)

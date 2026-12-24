@@ -97,3 +97,77 @@ func TestAgentsPaneShowsInstallMethodUpdateBadgeAndUpgradeStates(t *testing.T) {
 		t.Fatal("expected retry action to disappear after DismissAgentUpgrade")
 	}
 }
+
+func TestAgentsPaneHidesUpgradeForUpToDateAndClickStartsImmediately(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	dm := w.daemonMgrFor()
+	dm.disableProbes = true
+
+	opencode, _ := agentcli.FindPreset("opencode")
+	pi, _ := agentcli.FindPreset("pi")
+
+	agOC := agentcli.DetectedAgent{
+		Preset:         opencode,
+		Installed:      true,
+		Path:           "/home/wangs/.opencode/bin/opencode",
+		Version:        "2.6.7",
+		InstallMethod:  agentcli.InstallNative,
+		InstallPackage: "@opencode/cli",
+	}
+	agPi := agentcli.DetectedAgent{
+		Preset:         pi,
+		Installed:      true,
+		Path:           "/home/wangs/.local/share/pi-node/node-v22.23.2-linux-arm64/bin/pi",
+		Version:        "1.10.0",
+		InstallMethod:  agentcli.InstallNPM,
+		InstallPackage: "@earendil-works/pi-coding-agent",
+	}
+
+	dm.recordHost("test-host.invalid")
+	dm.envProbes["ssh:test-host.invalid"] = agentcli.EnvProbeResult{
+		TargetID: "ssh:test-host.invalid",
+		Kind:     agentcli.EnvSSH,
+		OS:       "linux",
+		Arch:     "arm64",
+		ProbedAt: time.Now(),
+		Agents:   []agentcli.DetectedAgent{agOC, agPi},
+	}
+	dm.latestVersions[agentcli.LatestCacheKey(agOC)] = agentcli.LatestInfo{
+		Version:   "2.6.7",
+		Source:    "npm",
+		Package:   "@opencode/cli",
+		CheckedAt: time.Now(),
+	}
+	dm.latestVersions[agentcli.LatestCacheKey(agPi)] = agentcli.LatestInfo{
+		Version:   "1.11.0",
+		Source:    "npm",
+		Package:   "@earendil-works/pi-coding-agent",
+		CheckedAt: time.Now(),
+	}
+
+	ap := NewAgentsPane(w, "ssh:test-host.invalid")
+	defer w.CloseSources()
+	tt := ui.NewTester(func(c *ui.Context) { ap.View(c) }, 1100, 820)
+	tt.Frame()
+
+	ocUpgradeLabel := i18n.T("gotta.env.upgrade") + " " + agOC.Preset.Name
+	piUpgradeLabel := i18n.T("gotta.env.upgrade") + " " + agPi.Preset.Name
+	if _, ok := tt.Find(ocUpgradeLabel); ok {
+		t.Fatalf("expected up-to-date OpenCode card to hide upgrade button %q", ocUpgradeLabel)
+	}
+	if _, ok := tt.Find(piUpgradeLabel); !ok {
+		t.Fatalf("expected outdated Pi card to show upgrade button %q, texts=%v", piUpgradeLabel, tt.Texts())
+	}
+
+	if err := tt.Click(piUpgradeLabel); err != nil {
+		t.Fatalf("click %q: %v", piUpgradeLabel, err)
+	}
+	st := w.AgentUpgradeState("ssh:test-host.invalid", "pi")
+	if st == nil || !st.Running {
+		t.Fatalf("expected Pi upgrade to enter Running immediately on click, got %+v", st)
+	}
+	if !tt.HasText(i18n.T("gotta.env.upgrading")) {
+		t.Fatalf("expected UI to show %q immediately after click, texts=%v", i18n.T("gotta.env.upgrading"), tt.Texts())
+	}
+}

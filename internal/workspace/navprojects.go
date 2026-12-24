@@ -546,11 +546,19 @@ func (w *Workspace) navMachineGroup(c *ui.Context, u *ui.Theme, mg machineProjec
 					if snap.UpgradePending {
 						wantVer := config.CurrentVersion()
 						tip := i18n.T("gotta.daemon.upgrade_tip", snap.Info.Version, wantVer)
-						upBtn := ui.Row(c).Size(18, 18).Radius(4).Justify(ui.Center).AlignItems(ui.Center).
+						upFg := theme.StatusBlocked(u)
+						upBtn := ui.Row(c).Height(18).Padding(0, 6).Gap(3).Radius(9).Justify(ui.Center).AlignItems(ui.Center).
 							Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip).Label(tip)
-						upFg := theme.StatusWorking(u)
+						upContent := upFg
 						if upBtn.Hovered() {
-							upBtn = upBtn.Background(upFg.Alpha(0.16))
+							upBtn = upBtn.Background(upFg).Border(1, upFg)
+							if u.Dark {
+								upContent = ui.Hex("#111111")
+							} else {
+								upContent = ui.Hex("#FFFFFF")
+							}
+						} else {
+							upBtn = upBtn.Background(upFg.Alpha(0.22)).Border(1, upFg.Alpha(0.65))
 						}
 						activeCnt := len(snap.Panes) + len(snap.Agents)
 						curVer := snap.Info.Version
@@ -569,7 +577,10 @@ func (w *Workspace) navMachineGroup(c *ui.Context, u *ui.Theme, mg machineProjec
 							}
 							w.changed()
 						}).Children(func() {
-							ui.Icon(c, icons.ArrowUp).Size(11, 11).TextColor(upFg)
+							ui.Icon(c, icons.ArrowUp).Size(10, 10).TextColor(upContent)
+							ui.Text(c, i18n.T("gotta.daemon.upgrade_badge")).
+								FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).
+								TextColor(upContent).SingleLine()
 						})
 					} else {
 						ui.Box(c).Size(0, 0)

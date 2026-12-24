@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -147,6 +149,17 @@ func shellQuoteSingle(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+func posixBinDirPrefix(binPath string) string {
+	if !strings.HasPrefix(binPath, "/") {
+		return ""
+	}
+	dir := path.Dir(binPath)
+	if dir == "" || dir == "/" || dir == "." {
+		return ""
+	}
+	return "PATH=" + shellQuoteSingle(dir) + `:"$PATH"; export PATH; `
+}
+
 // UpgradeLocal executes ag's upgrade plan on the local machine without flashing
 // a console window, streaming trimmed output lines to onLine.
 func UpgradeLocal(ctx context.Context, ag DetectedAgent, onLine func(string)) UpgradeResult {
@@ -164,6 +177,25 @@ func UpgradeLocal(ctx context.Context, ag DetectedAgent, onLine func(string)) Up
 	}
 
 	cmd := buildLocalUpgradeCmd(ctx, plan.Command)
+	if ag.Path != "" {
+		dir := filepath.Dir(ag.Path)
+		if dir != "" && dir != "." {
+			env := os.Environ()
+			found := false
+			for i, kv := range env {
+				k, v, ok := strings.Cut(kv, "=")
+				if ok && strings.EqualFold(k, "PATH") {
+					env[i] = k + "=" + dir + string(os.PathListSeparator) + v
+					found = true
+					break
+				}
+			}
+			if !found {
+				env = append(env, "PATH="+dir)
+			}
+			cmd.Env = env
+		}
+	}
 	hideWindow(cmd)
 	out, err := runStreamingCmd(cmd, onLine)
 	return UpgradeResult{
@@ -228,7 +260,7 @@ func UpgradeWSL(ctx context.Context, distro string, ag DetectedAgent, onLine fun
 	}
 
 	cmd := exec.CommandContext(ctx, "wsl.exe", "-d", strings.TrimSpace(distro), "--", "sh", "-s")
-	cmd.Stdin = strings.NewReader(PosixPathSetupScript() + plan.ShellCmd + "\n")
+	cmd.Stdin = strings.NewReader(PosixPathSetupScript() + posixBinDirPrefix(ag.Path) + plan.ShellCmd + "\n")
 	hideWindow(cmd)
 	out, err := runStreamingCmd(cmd, onLine)
 	return UpgradeResult{
@@ -255,7 +287,7 @@ func UpgradeSSH(ctx context.Context, execer SSHExecer, ag DetectedAgent) Upgrade
 			}
 		}
 	}
-	out, err := execer.Exec(PosixPathSetupScript()+plan.ShellCmd, timeout)
+	out, err := execer.Exec(PosixPathSetupScript()+posixBinDirPrefix(ag.Path)+plan.ShellCmd, timeout)
 	text := trimTailBytes(stripANSI(string(out)), maxUpgradeOutputBytes)
 	return UpgradeResult{
 		Command: plan.DisplayCmd,

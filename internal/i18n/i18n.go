@@ -501,6 +501,7 @@ var messages = map[string][2]string{
 	"gotta.daemon.reattach":                {"Reattach in new tab", "在新标签中接回"},
 	"gotta.daemon.kill_bg":                 {"Stop & remove", "停止并移除"},
 	"gotta.daemon.reconnecting_ssh":        {"SSH disconnected — reconnecting to {0}…", "SSH 连接已断开，正在重连 {0}…"},
+	"gotta.daemon.upgrade_badge":           {"Update", "升级"},
 	"gotta.daemon.upgrade_tip":             {"Remote daemon {0} → {1} (click to restart & upgrade)", "远端守护进程 {0} → {1}（点击重启以升级）"},
 	"gotta.daemon.upgrade_title":           {"Restart remote daemon on {0}?", "重启 {0} 上的远端守护进程？"},
 	"gotta.daemon.upgrade_msg":             {"Running daemon {0} is outdated (new {1} is already installed). Restarting will close {2} active remote pane(s)/agent(s) on {0} so metrics and new features work.", "当前运行的守护进程为旧版 {0}（新版 {1} 已上传就绪）。重启会关闭 {0} 上 {2} 个活动会话，重启后即可启用 TTFT/TPS 与全部新特性。"},

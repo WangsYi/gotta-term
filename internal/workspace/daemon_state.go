@@ -3,6 +3,7 @@ package workspace
 import (
 	"context"
 	"flag"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -52,10 +53,11 @@ type agentUpgradeState struct {
 
 type daemonMgr struct {
 	mu      sync.Mutex
-	local      *daemon.Client
-	remotes    map[string]*daemon.Client
-	cancels    map[string]context.CancelFunc
-	connecting map[string]bool
+	local        *daemon.Client
+	remotes      map[string]*daemon.Client
+	cancels      map[string]context.CancelFunc
+	connecting   map[string]bool
+	connectingCh map[string]chan struct{}
 
 	// Snapshot caches owned by UI thread (updated via w.post).
 	hosts          []string // stable display order ("local", then remote hosts)
@@ -103,6 +105,7 @@ func (w *Workspace) daemonMgrFor() *daemonMgr {
 			remotes:        map[string]*daemon.Client{},
 			cancels:        map[string]context.CancelFunc{},
 			connecting:     map[string]bool{},
+			connectingCh:   map[string]chan struct{}{},
 			snaps:          map[string]daemonHostSnap{},
 			envProbes:      map[string]agentcli.EnvProbeResult{},
 			envProbing:     map[string]bool{},
@@ -324,7 +327,9 @@ func isSSHDisconnectedErr(err error) bool {
 	return strings.Contains(low, "ssh: not connected") ||
 		strings.Contains(low, "use of closed network connection") ||
 		strings.Contains(low, "broken pipe") ||
-		strings.Contains(low, "connection reset")
+		strings.Contains(low, "connection reset") ||
+		strings.Contains(low, "daemon client closed") ||
+		strings.Contains(low, "daemon connection unavailable")
 }
 
 // ConnectRemoteDaemon tunnels via sshconn pool to host's gotta-daemon.
@@ -348,11 +353,16 @@ func (w *Workspace) connectRemoteDaemonOpt(host string, force bool) {
 	if dm.connecting == nil {
 		dm.connecting = map[string]bool{}
 	}
+	if dm.connectingCh == nil {
+		dm.connectingCh = map[string]chan struct{}{}
+	}
 	if dm.connecting[host] || (!force && dm.clientLocked(host) != nil) {
 		dm.mu.Unlock()
 		return
 	}
+	ch := make(chan struct{})
 	dm.connecting[host] = true
+	dm.connectingCh[host] = ch
 	dm.mu.Unlock()
 	dm.recordHost(host)
 	w.post(func() {
@@ -363,6 +373,10 @@ func (w *Workspace) connectRemoteDaemonOpt(host string, force bool) {
 		defer func() {
 			dm.mu.Lock()
 			delete(dm.connecting, host)
+			if dm.connectingCh[host] == ch {
+				delete(dm.connectingCh, host)
+			}
+			close(ch)
 			dm.mu.Unlock()
 		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -448,30 +462,111 @@ func (w *Workspace) DisconnectRemoteDaemon(host string) {
 	w.changed()
 }
 
-// RestartRemoteDaemon shuts down an outdated remote gotta-daemon and reconnects
-// so the newly uploaded binary takes effect.
+// waitOrConnectRemoteDaemon returns the live remote daemon client for host,
+// initiating or joining an in-flight ConnectRemoteDaemon singleflight dial and
+// waiting until it finishes or ctx expires.
+func (w *Workspace) waitOrConnectRemoteDaemon(ctx context.Context, host string) *daemon.Client {
+	host = strings.TrimSpace(host)
+	if host == "" || host == "local" {
+		return nil
+	}
+	if cli := w.daemonClient(host); cli != nil {
+		return cli
+	}
+	w.ConnectRemoteDaemon(host)
+	dm := w.daemonMgrFor()
+	dm.mu.Lock()
+	ch := dm.connectingCh[host]
+	dm.mu.Unlock()
+	if ch != nil {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+		}
+	}
+	return w.daemonClient(host)
+}
+
+// RestartRemoteDaemon shuts down an outdated remote gotta-daemon, waits until
+// it actually stops listening and exits, and then reconnects so the newly
+// uploaded binary takes effect on the first try.
 func (w *Workspace) RestartRemoteDaemon(host string) {
 	host = strings.TrimSpace(host)
 	if host == "" || host == "local" {
 		return
 	}
 	cli := w.daemonClient(host)
+	oldPID := w.daemonMgrFor().snaps[host].Info.PID
 	w.say(i18n.T("gotta.daemon.restarting", host))
 	go func() {
 		if cli != nil {
+			if oldPID <= 0 {
+				ictx, icancel := context.WithTimeout(context.Background(), 2*time.Second)
+				if info, err := cli.ServerInfo(ictx); err == nil && info != nil {
+					oldPID = info.PID
+				}
+				icancel()
+			}
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			_ = cli.Shutdown(ctx)
 			cancel()
+			deadline := time.Now().Add(4 * time.Second)
+			for time.Now().Before(deadline) {
+				pctx, pcancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+				err := cli.Ping(pctx)
+				pcancel()
+				if err != nil {
+					break
+				}
+				time.Sleep(150 * time.Millisecond)
+			}
 			_ = cli.Close()
 		}
 		w.post(func() {
 			w.DisconnectRemoteDaemon(host)
 		})
-		time.Sleep(350 * time.Millisecond)
+		if oldPID > 0 {
+			if sc, _ := w.pool().Acquire(host, "", nil); sc != nil && sc.Alive() {
+				// Wait for the exact recorded PID to exit; only SIGTERM that PID if it lingers.
+				script := fmt.Sprintf(`pid=%d
+i=0
+while [ $i -lt 13 ] && kill -0 "$pid" 2>/dev/null; do
+  sleep 0.15
+  i=$((i+1))
+done
+if kill -0 "$pid" 2>/dev/null; then
+  kill "$pid" 2>/dev/null || true
+  sleep 0.3
+fi
+state="$HOME/.local/state/gotta/daemon/daemon.json"
+if ! kill -0 "$pid" 2>/dev/null && [ -f "$state" ] && grep -q '"pid"[[:space:]]*:[[:space:]]*%d[,}]' "$state" 2>/dev/null; then
+  rm -f "$state"
+fi`, oldPID, oldPID)
+				_, _ = sc.Exec(script, 6*time.Second)
+			}
+		}
 		w.post(func() {
 			w.ReconnectRemoteDaemon(host)
 		})
 	}()
+}
+
+// DaemonUpgradeBadgeDemo marks a remote host as having an outdated daemon for
+// scene/visual verification builds.
+func (w *Workspace) DaemonUpgradeBadgeDemo(host string) {
+	host = strings.TrimSpace(host)
+	if host == "" {
+		host = "dgx-head"
+	}
+	dm := w.daemonMgrFor()
+	dm.recordHost(host)
+	snap := dm.snaps[host]
+	snap.Host = host
+	snap.Connected = true
+	snap.Info.Version = "0.2.15"
+	snap.UpgradePending = true
+	dm.snaps[host] = snap
+	w.changed()
 }
 
 var daemonReconnectBackoffs = []time.Duration{
@@ -879,7 +974,11 @@ func (w *Workspace) ProbeEnvironment(targetID string) {
 			res = agentcli.ProbeWSL(ctx, distro)
 		case strings.HasPrefix(targetID, "ssh:"):
 			host := strings.TrimPrefix(targetID, "ssh:")
-			sc, _ := w.pool().Acquire(host, "", nil)
+			sc, reused := w.pool().Acquire(host, "", nil)
+			if reused && !sc.Connecting() && (!sc.Alive() || sc.Err() != nil) {
+				_ = sc.Close()
+				sc, _ = w.pool().Acquire(host, "", nil)
+			}
 			if err := sc.Dial(ctx, nil); err != nil {
 				res = agentcli.EnvProbeResult{
 					TargetID: targetID,
@@ -1133,7 +1232,11 @@ func (w *Workspace) runOneAgentUpgrade(targetID string, ag agentcli.DetectedAgen
 	case strings.HasPrefix(targetID, "ssh:"):
 		host := strings.TrimPrefix(targetID, "ssh:")
 		dctx, dcancel := context.WithTimeout(ctx, 15*time.Second)
-		sc, _ := w.pool().Acquire(host, "", nil)
+		sc, reused := w.pool().Acquire(host, "", nil)
+		if reused && !sc.Connecting() && (!sc.Alive() || sc.Err() != nil) {
+			_ = sc.Close()
+			sc, _ = w.pool().Acquire(host, "", nil)
+		}
 		err := sc.Dial(dctx, nil)
 		dcancel()
 		if err != nil {
@@ -1200,6 +1303,12 @@ func (w *Workspace) UpgradeAgent(targetID string, ag agentcli.DetectedAgent) {
 		w.changed()
 		return
 	}
+	dm.agentUpgrades[key] = &agentUpgradeState{
+		Running:   true,
+		Command:   plan.DisplayCmd,
+		UpdatedAt: time.Now(),
+	}
+	w.changed()
 	go func() {
 		if w.runOneAgentUpgrade(targetID, ag) {
 			w.post(func() { w.ProbeEnvironment(targetID) })
@@ -2691,6 +2800,56 @@ func (w *Workspace) reattachPendingAgentLeafOpt(host string, cli *daemon.Client,
 				entries := loadAgentTranscript(pr.AgentSnapshotID)
 				w.resumeRestoredAgentLeaf(n, pr, entries)
 				return
+			}
+			if replaceLive {
+				if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap.Sess != nil {
+					snap := ap.Sess.Snapshot()
+					agID := strings.TrimSpace(ap.AgentID)
+					if agID == "" {
+						agID = strings.TrimSpace(snap.AgentID)
+					}
+					if agID != "" {
+						tok := ""
+						if pre, ok := agentcli.FindPreset(agID); ok && pre.ResumeByFile && strings.TrimSpace(snap.SessionFile) != "" {
+							tok = strings.TrimSpace(snap.SessionFile)
+						} else if strings.TrimSpace(snap.SessionID) != "" {
+							tok = strings.TrimSpace(snap.SessionID)
+						}
+						targetID := strings.TrimSpace(ap.TargetID)
+						if targetID == "" {
+							targetID = strings.TrimSpace(n.TargetID)
+						}
+						if targetID == "" {
+							if host != "" && host != "local" {
+								targetID = "ssh:" + host
+							} else {
+								targetID = "local"
+							}
+						}
+						cwd := strings.TrimSpace(ap.CWD())
+						if cwd == "" {
+							cwd = strings.TrimSpace(n.DaemonCwd)
+						}
+						lbl := strings.TrimSpace(ap.CustomLabel)
+						if lbl == "" {
+							lbl = strings.TrimSpace(n.DaemonLabel)
+						}
+						liveNS := &NodeState{
+							TargetID:         targetID,
+							DaemonHost:       host,
+							DaemonLabel:      lbl,
+							Cwd:              cwd,
+							AgentID:          agID,
+							AgentResumeToken: tok,
+							AgentModel:       snap.Usage.Model,
+							AgentThinking:    snap.ThinkingLevel,
+							AgentYolo:        snap.Yolo,
+						}
+						n.DaemonAgentID = ""
+						w.resumeRestoredAgentLeaf(n, liveNS, snap.Entries)
+						return
+					}
+				}
 			}
 			if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap.Sess != nil {
 				ap.Sess.MarkRemoteExited(err.Error())

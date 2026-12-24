@@ -21,7 +21,6 @@ import (
 
 	"gotta/internal/agentcli"
 	"gotta/internal/agentproto"
-	"gotta/internal/config"
 	"gotta/internal/daemon"
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
@@ -564,7 +563,30 @@ func (p *AgentSessionPane) submitPromptWithSteer(wantSteer bool) {
 					msg := i18n.T("gotta.daemon.reconnecting_ssh", host)
 					p.queueErr = msg
 					w.say(msg)
-					w.ReconnectRemoteDaemon(host)
+					reattaching := false
+					if liveCli := w.daemonClient(host); liveCli != nil && p.Sess != nil && p.Sess.IsDaemonBacked() {
+						for _, tb := range w.Tabs {
+							if tb == nil {
+								continue
+							}
+							for _, n := range tb.Leaves() {
+								if n.Leaf == p && n.DaemonAgentID != "" {
+									if !n.reattaching {
+										n.reattaching = true
+										go w.reattachPendingAgentLeafOpt(host, liveCli, n, true)
+									}
+									reattaching = true
+									break
+								}
+							}
+							if reattaching {
+								break
+							}
+						}
+					}
+					if !reattaching {
+						w.ReconnectRemoteDaemon(host)
+					}
 				} else {
 					p.setQueueOrSendErr(err)
 					w.say(err.Error())
@@ -6336,20 +6358,10 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 					dCli = c
 				}
 				dCancel()
-			} else if dCli == nil && dHost != "local" && sshStarter != nil {
-				if sc, ok := sshStarter.(*sshconn.Client); ok {
-					dCtx, dCancel := context.WithTimeout(context.Background(), 20*time.Second)
-					if c, cerr := daemon.ConnectSSH(dCtx, sc, daemon.RemoteOptions{
-						Host:       dHost,
-						AutoDeploy: sv.RemoteDaemonAutoDeploy,
-						AutoResume: sv.DaemonAutoResume,
-						Version:    config.CurrentVersion(),
-					}); cerr == nil {
-						w.AttachDaemonClient(dHost, c)
-						dCli = c
-					}
-					dCancel()
-				}
+			} else if dCli == nil && dHost != "local" {
+				dCtx, dCancel := context.WithTimeout(context.Background(), 20*time.Second)
+				dCli = w.waitOrConnectRemoteDaemon(dCtx, dHost)
+				dCancel()
 			}
 			if dCli != nil {
 				cCtx, cCancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -6374,12 +6386,24 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 				})
 				if cerr == nil && created != nil {
 					attached, _, aerr := dCli.AttachAgent(cCtx, created.Info.ID)
+					if aerr != nil {
+						if curCli := w.daemonClient(dHost); curCli != nil && curCli != dCli {
+							attached, _, aerr = curCli.AttachAgent(cCtx, created.Info.ID)
+							if aerr == nil && attached != nil {
+								dCli = curCli
+							}
+						}
+					}
 					if aerr == nil && attached != nil {
 						sess = attached
 						daemonHost = dHost
 						daemonAgentID = created.Info.ID
 					} else {
-						_ = dCli.KillAgent(cCtx, created.Info.ID)
+						killCli := w.daemonClient(dHost)
+						if killCli == nil {
+							killCli = dCli
+						}
+						_ = killCli.KillAgent(cCtx, created.Info.ID)
 					}
 				}
 				cCancel()

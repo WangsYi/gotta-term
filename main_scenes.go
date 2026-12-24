@@ -580,6 +580,8 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		if p := focusedTerm(ws); p != nil {
 			p.Sess.Submit("exit")
 		}
+	case a == "daemon-upgrade-badge-demo":
+		ws.DaemonUpgradeBadgeDemo("dgx-head")
 	case strings.HasPrefix(a, "set:"):
 		kv := strings.TrimPrefix(a, "set:")
 		if k, v, ok := strings.Cut(kv, "="); ok {
