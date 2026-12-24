@@ -134,6 +134,7 @@ type Workspace struct {
 	invalidate      func()
 	setSubbed       bool
 	updateSubbed    bool
+	histSubbed      bool
 	updateModalOpen bool
 	paletteOpen     bool
 	pal             paletteState

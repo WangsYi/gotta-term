@@ -240,7 +240,7 @@ func (w *Workspace) AttachDaemonClient(host string, cli *daemon.Client) {
 					continue
 				}
 				if n.DaemonAgentID != "" {
-					if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap.Sess != nil && !ap.Sess.IsDaemonBacked() && ap.Sess.Snapshot().State == agentproto.StateStarting {
+					if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap.Sess != nil && !ap.Sess.IsDaemonBacked() && ap.Sess.Meta().State == agentproto.StateStarting {
 						n.reattaching = true
 						go w.reattachPendingAgentLeaf(host, cli, n)
 					}

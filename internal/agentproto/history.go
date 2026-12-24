@@ -42,9 +42,68 @@ func (s SavedSession) ResumeToken() string {
 // HistoryStore records and discovers resumable coding-agent sessions across Gotta
 // and native agent session directories (~/.claude, ~/.pi, ~/.codex).
 type HistoryStore struct {
-	mu       sync.Mutex
-	path     string
-	sessions []SavedSession
+	mu           sync.Mutex
+	path         string
+	sessions     []SavedSession
+	scanCache    map[string]*historyScanEntry
+	statCache    map[string]cachedFileStat
+	onScanUpdate []func()
+}
+
+type historyScanEntry struct {
+	sessions   []SavedSession
+	fetchedAt  time.Time
+	refreshing bool
+}
+
+type cachedFileStat struct {
+	exists    bool
+	checkedAt time.Time
+}
+
+type cachedFileScan struct {
+	modUnixNano int64
+	size        int64
+	valid       bool
+	sess        SavedSession
+}
+
+var (
+	scanFileCacheMu sync.Mutex
+	scanFileCache   = map[string]cachedFileScan{}
+)
+
+const (
+	historyScanTTL    = 10 * time.Second
+	historyStatTTL    = 5 * time.Second
+	maxScanCacheItems = 512
+)
+
+func lookupCachedFileScan(agentID string, fe fileEntry) (SavedSession, bool, bool) {
+	key := agentID + "|" + fe.path
+	modNano := fe.mod.UnixNano()
+	scanFileCacheMu.Lock()
+	ent, ok := scanFileCache[key]
+	scanFileCacheMu.Unlock()
+	if !ok || ent.modUnixNano != modNano || ent.size != fe.size {
+		return SavedSession{}, false, false
+	}
+	return ent.sess, ent.valid, true
+}
+
+func storeCachedFileScan(agentID string, fe fileEntry, sess SavedSession, valid bool) {
+	key := agentID + "|" + fe.path
+	scanFileCacheMu.Lock()
+	if len(scanFileCache) >= maxScanCacheItems {
+		clear(scanFileCache)
+	}
+	scanFileCache[key] = cachedFileScan{
+		modUnixNano: fe.mod.UnixNano(),
+		size:        fe.size,
+		valid:       valid,
+		sess:        sess,
+	}
+	scanFileCacheMu.Unlock()
 }
 
 var (
@@ -158,7 +217,109 @@ func (h *HistoryStore) Record(rec SavedSession) {
 	if len(h.sessions) > 120 {
 		h.sessions = h.sessions[:120]
 	}
+	for _, ent := range h.scanCache {
+		if ent != nil {
+			ent.fetchedAt = time.Time{}
+		}
+	}
+	clear(h.statCache)
 	h.saveLocked()
+}
+
+// OnScanUpdate registers a callback invoked on a background goroutine when an
+// asynchronous local session scan finishes and updates the cache.
+func (h *HistoryStore) OnScanUpdate(fn func()) {
+	if h == nil || fn == nil {
+		return
+	}
+	h.mu.Lock()
+	h.onScanUpdate = append(h.onScanUpdate, fn)
+	h.mu.Unlock()
+}
+
+// WarmLocalAsync triggers a non-blocking background refresh of the local
+// session directory scan cache for agentID when stale or cold.
+func (h *HistoryStore) WarmLocalAsync(agentID string) {
+	if h == nil || testing.Testing() {
+		return
+	}
+	home, _ := os.UserHomeDir()
+	if home == "" {
+		return
+	}
+	_ = h.cachedLocalScanned(agentID, home)
+}
+
+func (h *HistoryStore) fileExistsCached(path string, useCache bool) bool {
+	if !useCache {
+		_, err := os.Stat(path)
+		return err == nil
+	}
+	now := time.Now()
+	h.mu.Lock()
+	if ent, ok := h.statCache[path]; ok && now.Sub(ent.checkedAt) < historyStatTTL {
+		h.mu.Unlock()
+		return ent.exists
+	}
+	h.mu.Unlock()
+
+	_, err := os.Stat(path)
+	exists := err == nil
+
+	h.mu.Lock()
+	if h.statCache == nil {
+		h.statCache = map[string]cachedFileStat{}
+	}
+	if len(h.statCache) >= maxScanCacheItems {
+		clear(h.statCache)
+	}
+	h.statCache[path] = cachedFileStat{exists: exists, checkedAt: now}
+	h.mu.Unlock()
+	return exists
+}
+
+func (h *HistoryStore) cachedLocalScanned(agentID, home string) []SavedSession {
+	if h == nil || home == "" {
+		return nil
+	}
+	key := strings.ToLower(strings.TrimSpace(agentID)) + "|" + home
+	now := time.Now()
+	h.mu.Lock()
+	if h.scanCache == nil {
+		h.scanCache = map[string]*historyScanEntry{}
+	}
+	ent := h.scanCache[key]
+	if ent == nil {
+		ent = &historyScanEntry{}
+		h.scanCache[key] = ent
+	}
+	cached := ent.sessions
+	fresh := !ent.fetchedAt.IsZero() && now.Sub(ent.fetchedAt) < historyScanTTL
+	needRefresh := !fresh && !ent.refreshing
+	if needRefresh {
+		ent.refreshing = true
+	}
+	h.mu.Unlock()
+
+	if needRefresh {
+		go func() {
+			scanned := runSessionScanners(agentID, home)
+			h.mu.Lock()
+			if cur := h.scanCache[key]; cur != nil {
+				cur.sessions = scanned
+				cur.fetchedAt = time.Now()
+				cur.refreshing = false
+			}
+			cbs := append([]func(){}, h.onScanUpdate...)
+			h.mu.Unlock()
+			for _, fn := range cbs {
+				if fn != nil {
+					fn()
+				}
+			}
+		}()
+	}
+	return cached
 }
 
 // ListFor returns recent resumable sessions for agentID (or all agents if ""),
@@ -177,7 +338,10 @@ func (h *HistoryStore) ListResumable(agentID, targetID, cwd, excludeSessionID st
 // optionally restricted to cwd when onlyCwd is true.
 func (h *HistoryStore) ListResumableInScope(agentID, targetID, cwd, excludeSessionID string, onlyCwd bool, limit int) []SavedSession {
 	home, _ := os.UserHomeDir()
-	return h.listWithHomeOpts(agentID, targetID, cwd, home, excludeSessionID, onlyCwd, limit)
+	if testing.Testing() {
+		return h.listWithHomeOpts(agentID, targetID, cwd, home, excludeSessionID, onlyCwd, limit)
+	}
+	return h.listWithHomeCached(agentID, targetID, cwd, home, excludeSessionID, onlyCwd, limit)
 }
 
 func (h *HistoryStore) listWithHome(agentID, targetID, cwd, home string, limit int) []SavedSession {
@@ -185,6 +349,14 @@ func (h *HistoryStore) listWithHome(agentID, targetID, cwd, home string, limit i
 }
 
 func (h *HistoryStore) listWithHomeOpts(agentID, targetID, cwd, home, excludeSessionID string, onlyCwd bool, limit int) []SavedSession {
+	return h.listWithHomeImpl(agentID, targetID, cwd, home, excludeSessionID, onlyCwd, limit, false)
+}
+
+func (h *HistoryStore) listWithHomeCached(agentID, targetID, cwd, home, excludeSessionID string, onlyCwd bool, limit int) []SavedSession {
+	return h.listWithHomeImpl(agentID, targetID, cwd, home, excludeSessionID, onlyCwd, limit, true)
+}
+
+func (h *HistoryStore) listWithHomeImpl(agentID, targetID, cwd, home, excludeSessionID string, onlyCwd bool, limit int, useCache bool) []SavedSession {
 	if limit <= 0 {
 		limit = 20
 	}
@@ -206,7 +378,7 @@ func (h *HistoryStore) listWithHomeOpts(agentID, targetID, cwd, home, excludeSes
 			if strings.TrimSpace(s.SessionFile) == "" {
 				return
 			}
-			if _, err := os.Stat(s.SessionFile); err != nil {
+			if !h.fileExistsCached(s.SessionFile, useCache) {
 				return
 			}
 		}
@@ -254,7 +426,13 @@ func (h *HistoryStore) listWithHomeOpts(agentID, targetID, cwd, home, excludeSes
 	}
 
 	if home != "" && (targetID == "" || targetID == "local") {
-		for _, s := range runSessionScanners(agentID, home) {
+		var scanned []SavedSession
+		if useCache {
+			scanned = h.cachedLocalScanned(agentID, home)
+		} else {
+			scanned = runSessionScanners(agentID, home)
+		}
+		for _, s := range scanned {
 			add(s)
 		}
 	}
@@ -288,6 +466,7 @@ func normSessPath(p string) string {
 type fileEntry struct {
 	path string
 	mod  time.Time
+	size int64
 }
 
 func newestJSONLFiles(root string, maxFiles int) []fileEntry {
@@ -298,7 +477,7 @@ func newestJSONLFiles(root string, maxFiles int) []fileEntry {
 		}
 		if !d.IsDir() && strings.HasSuffix(strings.ToLower(d.Name()), ".jsonl") {
 			if info, err := d.Info(); err == nil {
-				files = append(files, fileEntry{path: p, mod: info.ModTime()})
+				files = append(files, fileEntry{path: p, mod: info.ModTime(), size: info.Size()})
 			}
 		}
 		return nil
@@ -330,6 +509,12 @@ func readHeadLines(path string, maxLines int) []string {
 func scanClaudeSessions(root string, maxFiles int) []SavedSession {
 	var out []SavedSession
 	for _, fe := range newestJSONLFiles(root, maxFiles) {
+		if cached, valid, hit := lookupCachedFileScan("claude", fe); hit {
+			if valid {
+				out = append(out, cached)
+			}
+			continue
+		}
 		sid := strings.TrimSuffix(filepath.Base(fe.path), filepath.Ext(fe.path))
 		var cwd, title, model string
 		msgCount := 0
@@ -360,7 +545,7 @@ func scanClaudeSessions(root string, maxFiles int) []SavedSession {
 			}
 		}
 		if sid != "" && (msgCount > 0 || title != "") {
-			out = append(out, SavedSession{
+			ss := SavedSession{
 				AgentID:      "claude",
 				SessionID:    sid,
 				SessionFile:  fe.path,
@@ -371,7 +556,11 @@ func scanClaudeSessions(root string, maxFiles int) []SavedSession {
 				MessageCount: msgCount,
 				UpdatedAt:    fe.mod,
 				Source:       "claude",
-			})
+			}
+			storeCachedFileScan("claude", fe, ss, true)
+			out = append(out, ss)
+		} else {
+			storeCachedFileScan("claude", fe, SavedSession{}, false)
 		}
 	}
 	return out
@@ -380,6 +569,12 @@ func scanClaudeSessions(root string, maxFiles int) []SavedSession {
 func scanPiSessions(root string, maxFiles int) []SavedSession {
 	var out []SavedSession
 	for _, fe := range newestJSONLFiles(root, maxFiles) {
+		if cached, valid, hit := lookupCachedFileScan("pi", fe); hit {
+			if valid {
+				out = append(out, cached)
+			}
+			continue
+		}
 		sid := strings.TrimSuffix(filepath.Base(fe.path), filepath.Ext(fe.path))
 		var cwd, title, model string
 		msgCount := 0
@@ -423,7 +618,7 @@ func scanPiSessions(root string, maxFiles int) []SavedSession {
 			}
 		}
 		if sid != "" && (msgCount > 0 || title != "") {
-			out = append(out, SavedSession{
+			ss := SavedSession{
 				AgentID:      "pi",
 				SessionID:    sid,
 				SessionFile:  fe.path,
@@ -434,7 +629,11 @@ func scanPiSessions(root string, maxFiles int) []SavedSession {
 				MessageCount: msgCount,
 				UpdatedAt:    fe.mod,
 				Source:       "pi",
-			})
+			}
+			storeCachedFileScan("pi", fe, ss, true)
+			out = append(out, ss)
+		} else {
+			storeCachedFileScan("pi", fe, SavedSession{}, false)
 		}
 	}
 	return out
@@ -443,6 +642,12 @@ func scanPiSessions(root string, maxFiles int) []SavedSession {
 func scanCodexSessions(root string, maxFiles int) []SavedSession {
 	var out []SavedSession
 	for _, fe := range newestJSONLFiles(root, maxFiles) {
+		if cached, valid, hit := lookupCachedFileScan("codex", fe); hit {
+			if valid {
+				out = append(out, cached)
+			}
+			continue
+		}
 		sid := strings.TrimSuffix(filepath.Base(fe.path), filepath.Ext(fe.path))
 		var cwd, title, model string
 		msgCount := 0
@@ -482,7 +687,7 @@ func scanCodexSessions(root string, maxFiles int) []SavedSession {
 			}
 		}
 		if sid != "" && (msgCount > 0 || title != "") {
-			out = append(out, SavedSession{
+			ss := SavedSession{
 				AgentID:      "codex",
 				SessionID:    sid,
 				SessionFile:  fe.path,
@@ -493,7 +698,11 @@ func scanCodexSessions(root string, maxFiles int) []SavedSession {
 				MessageCount: msgCount,
 				UpdatedAt:    fe.mod,
 				Source:       "codex",
-			})
+			}
+			storeCachedFileScan("codex", fe, ss, true)
+			out = append(out, ss)
+		} else {
+			storeCachedFileScan("codex", fe, SavedSession{}, false)
 		}
 	}
 	return out

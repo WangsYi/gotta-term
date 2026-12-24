@@ -28,6 +28,11 @@ func TestPerfPanelTabSortAndRestore(t *testing.T) {
 	w.PerfDemo()
 	tt.Advance(250 * time.Millisecond)
 
+	// The Brain/State icon tab stays hidden when no session has shared state.
+	if tt.HasText(i18n.T("gotta.inspector.tab_state")) {
+		t.Fatalf("expected %q tab to stay hidden when no shared state exists", i18n.T("gotta.inspector.tab_state"))
+	}
+
 	for _, want := range []string{
 		i18n.T("gotta.inspector.files"),
 		i18n.T("gotta.inspector.git"),

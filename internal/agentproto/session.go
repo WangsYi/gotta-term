@@ -5,13 +5,34 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
+
+// SessionMeta is a lightweight, allocation-free snapshot of scalar session
+// metadata and collection counts for hot UI paths (sidebar rows, headers,
+// status bars, explorer/git target resolution).
+type SessionMeta struct {
+	AgentID               string
+	AgentName             string
+	Protocol              string
+	TargetID              string
+	Cwd                   string
+	SessionID             string
+	State                 State
+	Activity              string
+	Err                   string
+	ActivityOrApproval    string
+	SharedStateCount      int
+	ClientStatePatchCount int
+	QueuedPromptCount     int
+}
 
 // Session owns the lifecycle and timeline state of one native structured coding
 // agent session (ACP, Pi RPC, Claude Stream-JSON, or Codex App-Server).
 type Session struct {
 	mu              sync.Mutex
+	rev             atomic.Uint64
 	driver          Driver
 	proxy           ProxyBackend
 	remoteExited    bool
@@ -118,6 +139,7 @@ func NewSessionWithTransport(ctx context.Context, tr Transport, opts SessionOpts
 	if prompt := strings.TrimSpace(opts.InitialPrompt); prompt != "" {
 		_ = s.SendPrompt(ctx, prompt)
 	}
+	s.rev.Add(1)
 	return s, nil
 }
 
@@ -128,11 +150,47 @@ func NewDemoSession(snap Snapshot) *Session {
 	snap.Capabilities = caps
 	snap.SupportsApproval = caps.Permission != PermissionNone
 	snap.SupportsFastMode = caps.FastMode
-	return &Session{
+	s := &Session{
 		snap:        snap,
 		toolIdx:     map[string]int{},
 		widgetIdx:   map[string]int{},
 		activityIdx: map[string]int{},
+	}
+	s.rev.Store(1)
+	return s
+}
+
+// Rev returns a monotonically increasing revision counter that advances on any
+// mutation to the session's snapshot state.
+func (s *Session) Rev() uint64 {
+	if s == nil {
+		return 0
+	}
+	return s.rev.Load()
+}
+
+// Meta returns scalar metadata and counts from the session without cloning
+// timeline entries, attachments, commands, or shared state maps.
+func (s *Session) Meta() SessionMeta {
+	if s == nil {
+		return SessionMeta{}
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return SessionMeta{
+		AgentID:               s.snap.AgentID,
+		AgentName:             s.snap.AgentName,
+		Protocol:              s.snap.Protocol,
+		TargetID:              s.snap.TargetID,
+		Cwd:                   s.snap.Cwd,
+		SessionID:             s.snap.SessionID,
+		State:                 s.snap.State,
+		Activity:              s.snap.Activity,
+		Err:                   s.snap.Err,
+		ActivityOrApproval:    s.snap.ActivityOrApproval(),
+		SharedStateCount:      len(s.snap.SharedState),
+		ClientStatePatchCount: len(s.snap.ClientStatePatch),
+		QueuedPromptCount:     len(s.snap.QueuedPrompts),
 	}
 }
 
@@ -618,6 +676,9 @@ func (s *Session) SetCwd(cwd string) {
 		s.lastRuleCwd = norm
 		s.allowAlways = nil
 		changed = true
+	}
+	if changed {
+		s.rev.Add(1)
 	}
 	s.mu.Unlock()
 	if changed {
@@ -1574,6 +1635,7 @@ func (s *Session) Close() {
 		s.snap.State = StateExited
 	}
 	exits := append([]func(){}, s.onExit...)
+	s.rev.Add(1)
 	s.mu.Unlock()
 	if drv != nil {
 		_ = drv.Close()
@@ -1626,6 +1688,7 @@ func (s *Session) OnExit(fn func()) {
 }
 
 func (s *Session) notifyChange() {
+	s.rev.Add(1)
 	s.mu.Lock()
 	cbs := append([]func(){}, s.onChg...)
 	s.mu.Unlock()
@@ -2015,6 +2078,7 @@ func (s *Session) applyEvent(ev Event) {
 		fireExits = append([]func(){}, s.onExit...)
 		s.onExit = nil
 	}
+	s.rev.Add(1)
 	s.mu.Unlock()
 	if recordSess != nil {
 		DefaultHistory().Record(*recordSess)
@@ -2402,6 +2466,7 @@ func (s *Session) SetSharedStateSnapshot(state map[string]any) {
 	s.snap.StateChanges = []StateChange{{Path: "/", Op: "replace", NewValue: DeepCloneJSONMap(state)}}
 	s.snap.ClientStatePatch = nil
 	s.stateUndoStack = nil
+	s.rev.Add(1)
 	s.mu.Unlock()
 	s.notifyChange()
 }
@@ -2538,6 +2603,7 @@ func (s *Session) ConsumeClientStateContext() string {
 	st := DeepCloneJSONMap(s.snap.SharedState)
 	s.snap.ClientStatePatch = nil
 	s.stateUndoStack = nil
+	s.rev.Add(1)
 	s.mu.Unlock()
 	s.notifyChange()
 	return FormatStatePatchContext(ops, st)

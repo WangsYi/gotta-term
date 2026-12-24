@@ -11,6 +11,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"gotta/internal/agentproto"
 	"gotta/internal/editorpane"
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
@@ -134,6 +135,10 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 	if !w.updateSubbed {
 		w.updateSubbed = true
 		updater.Default().Subscribe(func(updater.Snapshot) { w.changed() })
+	}
+	if !w.histSubbed {
+		w.histSubbed = true
+		agentproto.DefaultHistory().OnScanUpdate(func() { w.changed() })
 	}
 	w.shortcuts(c)
 	if w.paletteOpen {

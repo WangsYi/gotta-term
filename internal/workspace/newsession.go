@@ -2592,7 +2592,8 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 									ns.submitLaunchWithOpts(sel, agentID, "", true)
 								}
 								m.Separator()
-								saved := agentproto.DefaultHistory().ListResumableInScope(agentID, sel.ID, ns.Cwd, "", true, 12)
+								allSaved := agentproto.DefaultHistory().ListResumableInScope(agentID, sel.ID, ns.Cwd, "", false, 15)
+								saved := filterSessionsByCwd(allSaved, ns.Cwd)
 								if len(saved) == 0 {
 									m.Item(i18n.T("gotta.composer.no_sessions_dir")).Disabled(true)
 								} else {
@@ -2610,7 +2611,6 @@ func (ns *NewSessionPane) View(c *ui.Context) ui.Element {
 										}
 									}
 								}
-								allSaved := agentproto.DefaultHistory().ListResumableInScope(agentID, sel.ID, ns.Cwd, "", false, 15)
 								if len(allSaved) > len(saved) {
 									m.Separator()
 									m.Submenu(i18n.T("gotta.composer.all_dirs"), func(sm *ui.Menu) {

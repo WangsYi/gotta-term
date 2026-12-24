@@ -338,7 +338,7 @@ func (w *Workspace) followFocusedPaneMode(e *explorer, jump bool) {
 		case *AgentSessionPane:
 			targetID := lp.TargetID
 			if targetID == "" && lp.Sess != nil {
-				targetID = lp.Sess.Snapshot().TargetID
+				targetID = lp.Sess.Meta().TargetID
 			}
 			if targetID == "" {
 				targetID = n.TargetID

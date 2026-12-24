@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -247,4 +248,116 @@ func TestBuildStructuredCommandResumeFlags(t *testing.T) {
 func jsonQuote(s string) string {
 	b, _ := json.Marshal(s)
 	return string(b)
+}
+
+func TestScanFileCacheAndHistoryAsyncRefresh(t *testing.T) {
+	home := t.TempDir()
+	piDir := filepath.Join(home, ".pi", "agent", "sessions", "proj")
+	if err := os.MkdirAll(piDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fp := filepath.Join(piDir, "pi-cache-1.jsonl")
+	write := func(title string) {
+		body := `{"type":"session","id":"pi-cache-1","cwd":"E:/repo"}` + "\n" +
+			`{"type":"message","message":{"role":"user","content":` + jsonQuote(title) + `}}` + "\n"
+		if err := os.WriteFile(fp, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("Initial title")
+
+	// First scan populates scanFileCache.
+	got := scanPiSessions(piDir, 10)
+	if len(got) != 1 || got[0].Title != "Initial title" {
+		t.Fatalf("initial scan = %+v, want Initial title", got)
+	}
+	// Second scan reuses cached entry with identical mtime+size.
+	got2 := scanPiSessions(piDir, 10)
+	if len(got2) != 1 || got2[0].Title != "Initial title" {
+		t.Fatalf("cached scan = %+v, want Initial title", got2)
+	}
+
+	// Updating file size/mtime immediately invalidates the per-file cache.
+	write("Updated much longer title for cache invalidation")
+	future := time.Now().Add(2 * time.Second)
+	_ = os.Chtimes(fp, future, future)
+	got3 := scanPiSessions(piDir, 10)
+	if len(got3) != 1 || !strings.Contains(got3[0].Title, "Updated much longer title") {
+		t.Fatalf("post-update scan = %+v, want updated title", got3)
+	}
+
+	// Async TTL cache on HistoryStore triggers OnScanUpdate and serves cached results.
+	hs := NewHistoryStore(filepath.Join(t.TempDir(), "agent-sessions.json"))
+	updated := make(chan struct{}, 2)
+	hs.OnScanUpdate(func() {
+		select {
+		case updated <- struct{}{}:
+		default:
+		}
+	})
+	if cold := hs.cachedLocalScanned("pi", home); len(cold) != 0 {
+		t.Fatalf("expected cold async cache miss to return empty immediately, got %+v", cold)
+	}
+	select {
+	case <-updated:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for async local session scan callback")
+	}
+	warm := hs.cachedLocalScanned("pi", home)
+	if len(warm) != 1 || warm[0].SessionID != "pi-cache-1" {
+		t.Fatalf("warm cachedLocalScanned = %+v, want pi-cache-1", warm)
+	}
+}
+
+func TestSessionMetaAndRev(t *testing.T) {
+	sess := NewDemoSession(Snapshot{
+		AgentID:   "pi",
+		AgentName: "Pi",
+		Protocol:  "pi-rpc",
+		TargetID:  "local",
+		Cwd:       `E:\work\warp-go`,
+		SessionID: "sess-meta-1",
+		State:     StateIdle,
+		Activity:  "ready",
+	})
+	r0 := sess.Rev()
+	if r0 == 0 {
+		t.Fatal("expected non-zero initial Rev")
+	}
+	if sess.Rev() != r0 {
+		t.Fatal("expected Rev to stay constant when idle")
+	}
+	m0 := sess.Meta()
+	if m0.AgentID != "pi" || m0.AgentName != "Pi" || m0.Protocol != "pi-rpc" || m0.TargetID != "local" || m0.State != StateIdle || m0.SharedStateCount != 0 {
+		t.Fatalf("unexpected initial Meta: %+v", m0)
+	}
+
+	sess.SetCwd(`E:\other`)
+	r1 := sess.Rev()
+	if r1 <= r0 {
+		t.Fatalf("expected Rev to advance after SetCwd: %d -> %d", r0, r1)
+	}
+	if got := sess.Meta().Cwd; got != `E:\other` {
+		t.Fatalf("Meta().Cwd = %q, want E:\\other", got)
+	}
+
+	sess.SetSharedStateSnapshot(map[string]any{"progress": 50, "phase": "build"})
+	r2 := sess.Rev()
+	if r2 <= r1 {
+		t.Fatalf("expected Rev to advance after SetSharedStateSnapshot: %d -> %d", r1, r2)
+	}
+	if got := sess.Meta().SharedStateCount; got != 2 {
+		t.Fatalf("Meta().SharedStateCount = %d, want 2", got)
+	}
+
+	if _, err := sess.PatchSharedState([]JSONPatchOp{{Op: "replace", Path: "/phase", Value: "test"}}, true); err != nil {
+		t.Fatalf("PatchSharedState: %v", err)
+	}
+	r3 := sess.Rev()
+	if r3 <= r2 {
+		t.Fatalf("expected Rev to advance after PatchSharedState: %d -> %d", r2, r3)
+	}
+	if got := sess.Meta().ClientStatePatchCount; got != 1 {
+		t.Fatalf("Meta().ClientStatePatchCount = %d, want 1", got)
+	}
 }

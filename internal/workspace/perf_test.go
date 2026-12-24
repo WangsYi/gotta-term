@@ -4,11 +4,13 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/agentproto"
+	"gotta/internal/i18n"
 	"gotta/internal/settings"
 	"gotta/internal/sshconfig"
 )
@@ -85,4 +87,58 @@ func TestTimelineVirtualizationAndModalBlurToggle(t *testing.T) {
 	})
 	ap.Sess = demoDup
 	tt.Frame()
+}
+
+func TestViewSnapshotCacheAndPlusMenu(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	defer w.CloseSources()
+
+	longDesc := strings.Repeat("Very long command description text ", 6)
+	sess := agentproto.NewDemoSession(agentproto.Snapshot{
+		AgentID:   "pi",
+		AgentName: "Pi",
+		Protocol:  "pi-rpc",
+		TargetID:  "local",
+		Cwd:       t.TempDir(),
+		State:     agentproto.StateIdle,
+		Entries: []agentproto.Entry{
+			{ID: "u-1", Kind: agentproto.EntryUser, Text: "Hello"},
+			{ID: "a-1", Kind: agentproto.EntryAssistant, Text: "Hi there"},
+		},
+		AvailableCommands: []agentproto.SlashCommand{
+			{Name: "longcmd", Description: longDesc, Kind: "agent"},
+		},
+	})
+	ap := NewAgentSessionPane(w, sess, LaunchAgentRequest{AgentID: "pi", TargetID: "local"})
+	w.ActiveTab().Root = &PaneNode{Leaf: ap}
+	w.ActiveTab().Focused = w.ActiveTab().Root
+
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1000, 640)
+	tt.Frame()
+	s1 := ap.cachedSnap
+	if len(s1.Entries) != 2 {
+		t.Fatalf("expected 2 cached entries, got %d", len(s1.Entries))
+	}
+	tt.Frame()
+	s2 := ap.cachedSnap
+	if &s1.Entries[0] != &s2.Entries[0] {
+		t.Fatal("expected viewSnapshot to reuse cached Entries slice when Sess.Rev() is unchanged")
+	}
+
+	// Mutating the session advances Rev and invalidates the pane snapshot cache.
+	sess.SetCwd(t.TempDir())
+	tt.Frame()
+	if &ap.cachedSnap.Entries[0] == &s1.Entries[0] {
+		t.Fatal("expected viewSnapshot to refresh after Sess.Rev() advanced")
+	}
+
+	// Verify + menu opens and displays truncated slash command labels cleanly.
+	if err := tt.Click(i18n.T("gotta.composer.attach")); err != nil {
+		t.Fatalf("click attach/+ menu failed: %v", err)
+	}
+	tt.Frame()
+	if !tt.HasText(i18n.T("gotta.composer.commands")) {
+		t.Fatalf("expected %q submenu item in + menu, texts=%v", i18n.T("gotta.composer.commands"), tt.Texts())
+	}
 }

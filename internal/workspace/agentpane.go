@@ -135,6 +135,9 @@ type AgentSessionPane struct {
 	prevNotifyErr    string
 	prevSessionID    string
 	composerHandle   ui.Handle
+	cachedSnapSess   *agentproto.Session
+	cachedSnapRev    uint64
+	cachedSnap       agentproto.Snapshot
 }
 
 // NewAgentSessionPane constructs a UI pane bound to a live agentproto.Session.
@@ -181,16 +184,19 @@ func NewAgentSessionPane(w *Workspace, sess *agentproto.Session, opts LaunchAgen
 		}
 	}
 	if p.TargetID == "" && sess != nil {
-		p.TargetID = sess.Snapshot().TargetID
+		p.TargetID = sess.Meta().TargetID
 	}
 	if p.TargetID == "" {
 		p.TargetID = "local"
 	}
 	if p.AgentID == "" && sess != nil {
-		p.AgentID = sess.Snapshot().AgentID
+		p.AgentID = sess.Meta().AgentID
 	}
 	if p.CwdDir == "" && sess != nil {
-		p.CwdDir = sess.Snapshot().Cwd
+		p.CwdDir = sess.Meta().Cwd
+	}
+	if p.TargetID == "" || p.TargetID == "local" {
+		agentproto.DefaultHistory().WarmLocalAsync(p.AgentID)
 	}
 	if sess != nil {
 		sess.OnChange(func() {
@@ -205,17 +211,32 @@ func NewAgentSessionPane(w *Workspace, sess *agentproto.Session, opts LaunchAgen
 	return p
 }
 
+func (p *AgentSessionPane) viewSnapshot() agentproto.Snapshot {
+	if p == nil || p.Sess == nil {
+		return agentproto.Snapshot{}
+	}
+	rev := p.Sess.Rev()
+	if rev != 0 && p.cachedSnapSess == p.Sess && p.cachedSnapRev == rev {
+		return p.cachedSnap
+	}
+	snap := p.Sess.Snapshot()
+	p.cachedSnapSess = p.Sess
+	p.cachedSnapRev = rev
+	p.cachedSnap = snap
+	return snap
+}
+
 func (p *AgentSessionPane) Title() string {
 	if p.CustomLabel != "" {
 		return p.CustomLabel
 	}
 	if p.Sess != nil {
-		snap := p.Sess.Snapshot()
-		if snap.AgentName != "" {
-			return snap.AgentName
+		meta := p.Sess.Meta()
+		if meta.AgentName != "" {
+			return meta.AgentName
 		}
-		if snap.AgentID != "" {
-			return snap.AgentID
+		if meta.AgentID != "" {
+			return meta.AgentID
 		}
 	}
 	if p.AgentID != "" {
@@ -232,7 +253,7 @@ func (p *AgentSessionPane) CWD() string {
 		return p.CwdDir
 	}
 	if p.Sess != nil {
-		return p.Sess.Snapshot().Cwd
+		return p.Sess.Meta().Cwd
 	}
 	return ""
 }
@@ -423,7 +444,7 @@ func (p *AgentSessionPane) OnExit(fn func()) {
 // ProtocolBadge returns the short badge label of the active structured protocol.
 func (p *AgentSessionPane) ProtocolBadge() string {
 	if p.Sess != nil {
-		if proto := strings.TrimSpace(p.Sess.Snapshot().Protocol); proto != "" {
+		if proto := strings.TrimSpace(p.Sess.Meta().Protocol); proto != "" {
 			return agentproto.ProtocolBadge(proto)
 		}
 	}
@@ -446,19 +467,19 @@ func (p *AgentSessionPane) NavAgent() *navAgent {
 	if p == nil || p.Sess == nil {
 		return nil
 	}
-	snap := p.Sess.Snapshot()
-	name := snap.AgentName
+	meta := p.Sess.Meta()
+	name := meta.AgentName
 	if name == "" {
 		name = p.Title()
 	}
-	state := string(snap.State)
+	state := string(meta.State)
 	if state == string(agentproto.StateStarting) {
 		state = "working"
 	}
 	if state == string(agentproto.StateExited) {
 		state = "done"
 	}
-	msg := stripInlineBackticks(formatLiveActivity(snap.ActivityOrApproval(), snap.State))
+	msg := stripInlineBackticks(formatLiveActivity(meta.ActivityOrApproval, meta.State))
 	return &navAgent{
 		name:  name,
 		state: state,
@@ -646,10 +667,7 @@ func (p *AgentSessionPane) openCLIFallback() {
 // View renders the Kettu structured agent timeline, status footer, and composer.
 func (p *AgentSessionPane) View(c *ui.Context) ui.Element {
 	u := c.Theme()
-	snap := agentproto.Snapshot{}
-	if p.Sess != nil {
-		snap = p.Sess.Snapshot()
-	}
+	snap := p.viewSnapshot()
 	agentID := p.AgentID
 	if agentID == "" {
 		agentID = snap.AgentID
@@ -2852,7 +2870,8 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 				// 1. [+] Unified ghost menu: Attach/Upload @file / Commands (/) / Resume / CLI split
 				attBtn := ui.Row(c).Size(24, 24).Radius(theme.CurrentStyle().ControlRadius).
 					Justify(ui.Center).AlignItems(ui.Center).
-					Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.composer.attach"))
+					Cursor(ui.CursorPointer).Shrink(0).
+					Label(i18n.T("gotta.composer.attach")).Tooltip(i18n.T("gotta.composer.attach"))
 				if attBtn.Hovered() {
 					attBtn = attBtn.Background(theme.PillHover(u))
 				}
@@ -2880,8 +2899,8 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 						for _, cmd := range p.allSlashCommands(snap) {
 							cmd := cmd
 							lbl := "/" + cmd.Name
-							if cmd.Description != "" {
-								lbl += "  ·  " + cmd.Description
+							if desc := singleLinePreview(cmd.Description, 44); desc != "" {
+								lbl += "  ·  " + desc
 							}
 							if sm.Item(lbl).Chosen() {
 								p.executeSlashCommand(cmd.Name)
@@ -2896,8 +2915,8 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 								if mt.Kind != "" {
 									lbl += " [" + mt.Kind + "]"
 								}
-								if mt.Description != "" {
-									lbl += "  ·  " + mt.Description
+								if desc := singleLinePreview(mt.Description, 44); desc != "" {
+									lbl += "  ·  " + desc
 								}
 								if sm.Item(lbl).Chosen() {
 									if p.Prompt != "" && !strings.HasSuffix(p.Prompt, " ") {
@@ -2918,7 +2937,8 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 							p.resumeWith("", true)
 						}
 						sm.Separator()
-						saved := p.mergedResumableSessions(snap, false)
+						allSaved := p.mergedResumableSessions(snap, true)
+						saved := filterSessionsByCwd(allSaved, p.CWD())
 						if len(saved) == 0 {
 							sm.Item(i18n.T("gotta.composer.no_sessions_dir")).Disabled(true)
 						} else {
@@ -2930,7 +2950,6 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 								}
 							}
 						}
-						allSaved := p.mergedResumableSessions(snap, true)
 						if len(allSaved) > len(saved) {
 							sm.Separator()
 							sm.Submenu(i18n.T("gotta.composer.all_dirs"), func(am *ui.Menu) {
@@ -2964,7 +2983,8 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 						p.resumeWith("", true)
 					}
 					m.Separator()
-					saved := p.mergedResumableSessions(snap, false)
+					allSaved := p.mergedResumableSessions(snap, true)
+					saved := filterSessionsByCwd(allSaved, p.CWD())
 					if len(saved) == 0 {
 						m.Item(i18n.T("gotta.composer.no_sessions_dir")).Disabled(true)
 					} else {
@@ -2975,7 +2995,6 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 							}
 						}
 					}
-					allSaved := p.mergedResumableSessions(snap, true)
 					if len(allSaved) > len(saved) {
 						m.Separator()
 						m.Submenu(i18n.T("gotta.composer.all_dirs"), func(sm *ui.Menu) {
@@ -3092,8 +3111,8 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 						for _, md := range snap.AvailableModes {
 							md := md
 							lbl := md.DisplayName()
-							if md.Description != "" {
-								lbl += "  ·  " + md.Description
+							if desc := singleLinePreview(md.Description, 44); desc != "" {
+								lbl += "  ·  " + desc
 							}
 							if m.Item(lbl).Checked(strings.EqualFold(snap.Mode, md.ID)).Chosen() && p.Sess != nil {
 								go func() { _ = p.Sess.SetMode(context.Background(), md.ID) }()
@@ -3287,7 +3306,7 @@ func (p *AgentSessionPane) renderQueuedPromptsStrip(c *ui.Context, u *ui.Theme, 
 						if p.queueEditingID == qp.ID {
 							p.queueEditingID = ""
 						}
-						if len(p.Sess.Snapshot().QueuedPrompts) < agentproto.MaxQueuedPrompts {
+						if p.Sess.Meta().QueuedPromptCount < agentproto.MaxQueuedPrompts {
 							p.queueErr = ""
 						}
 					}
@@ -5863,6 +5882,21 @@ func (p *AgentSessionPane) resumeWith(resumeID string, contLatest bool) {
 		ReplaceTab:      repTab,
 		ReplaceNode:     repNode,
 	})
+}
+
+func filterSessionsByCwd(all []agentproto.SavedSession, cwd string) []agentproto.SavedSession {
+	normCwd := strings.TrimRight(strings.ToLower(strings.ReplaceAll(strings.TrimSpace(cwd), `\`, `/`)), "/")
+	if normCwd == "" {
+		return all
+	}
+	var out []agentproto.SavedSession
+	for _, ss := range all {
+		rc := strings.TrimRight(strings.ToLower(strings.ReplaceAll(strings.TrimSpace(ss.Cwd), `\`, `/`)), "/")
+		if rc == normCwd {
+			out = append(out, ss)
+		}
+	}
+	return out
 }
 
 func (p *AgentSessionPane) mergedResumableSessions(snap agentproto.Snapshot, allDirs bool) []agentproto.SavedSession {

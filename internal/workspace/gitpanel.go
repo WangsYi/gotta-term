@@ -253,7 +253,7 @@ func (w *Workspace) gitTarget() *gitTarget {
 	case *AgentSessionPane:
 		targetID := p.TargetID
 		if targetID == "" && p.Sess != nil {
-			targetID = p.Sess.Snapshot().TargetID
+			targetID = p.Sess.Meta().TargetID
 		}
 		if targetID == "" {
 			targetID = n.TargetID

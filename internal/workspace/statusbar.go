@@ -137,7 +137,7 @@ func (w *Workspace) statusEnv(u *ui.Theme) (ic *ui.SVG, text, tip string, col ui
 		case *AgentSessionPane:
 			targetID := strings.TrimSpace(p.TargetID)
 			if targetID == "" && p.Sess != nil {
-				targetID = strings.TrimSpace(p.Sess.Snapshot().TargetID)
+				targetID = strings.TrimSpace(p.Sess.Meta().TargetID)
 			}
 			return statusEnvForTarget(u, targetID, p.CWD())
 		case *NewSessionPane:

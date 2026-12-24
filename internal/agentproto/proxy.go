@@ -66,6 +66,7 @@ func NewProxySession(initial Snapshot, backend ProxyBackend) *Session {
 		sideThreads: map[string]*SideThreadState{},
 	}
 	s.syncSideThreadsFromSnapshotLocked(initial.SideThreads)
+	s.rev.Store(1)
 	return s
 }
 
@@ -110,6 +111,7 @@ func (s *Session) ApplyRemoteSnapshot(snap Snapshot) {
 	if nowExited && !wasExited {
 		exits = append([]func(){}, s.onExit...)
 	}
+	s.rev.Add(1)
 	s.mu.Unlock()
 
 	s.notifyChange()
@@ -142,6 +144,7 @@ func (s *Session) MarkRemoteExited(errMsg string) {
 	if !wasExited {
 		exits = append([]func(){}, s.onExit...)
 	}
+	s.rev.Add(1)
 	s.mu.Unlock()
 
 	s.notifyChange()

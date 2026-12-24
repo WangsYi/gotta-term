@@ -72,13 +72,14 @@ func (w *Workspace) rightInspectorHeader(c *ui.Context, u *ui.Theme) {
 	}
 	stateBadge := 0
 	if ap := w.focusedAgentPane(); ap != nil && ap.Sess != nil {
-		snap := ap.Sess.Snapshot()
-		if len(snap.ClientStatePatch) > 0 {
-			stateBadge = len(snap.ClientStatePatch)
-		} else if len(snap.SharedState) > 0 {
-			stateBadge = len(snap.SharedState)
+		meta := ap.Sess.Meta()
+		if meta.ClientStatePatchCount > 0 {
+			stateBadge = meta.ClientStatePatchCount
+		} else if meta.SharedStateCount > 0 {
+			stateBadge = meta.SharedStateCount
 		}
 	}
+	showStateTab := stateBadge > 0 || w.rightPage == rightState
 	ui.Row(c).Height(paneHeaderHeight).FillWidth().Padding(0, 4, 0, 4).Gap(2).AlignItems(ui.Center).Children(func() {
 		// Primary project companion tabs (Files, Git, Perf) stay prominently labeled;
 		// niche inspector views tuck quietly to the right behind a hairline divider.
@@ -90,7 +91,11 @@ func (w *Workspace) rightInspectorHeader(c *ui.Context, u *ui.Theme) {
 		ui.Spacer(c)
 		ui.Box(c).Width(1).Height(14).Background(theme.ChromeDivider(u)).Shrink(0)
 		ui.Row(c).Height(paneHeaderHeight).Gap(1).AlignItems(ui.Center).Shrink(0).Children(func() {
-			w.inspectorIconTab(c, u, icons.Brain, i18n.T("gotta.inspector.tab_state"), rightState, stateBadge)
+			if showStateTab {
+				w.inspectorIconTab(c, u, icons.Brain, i18n.T("gotta.inspector.tab_state"), rightState, stateBadge)
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
 			w.inspectorIconTab(c, u, icons.Monitor, i18n.T("gotta.inspector.tab_info"), rightInfo, 0)
 		})
 		closeBtn := ui.Row(c).Size(20, 20).Radius(theme.CurrentStyle().ControlRadius).Justify(ui.Center).AlignItems(ui.Center).Shrink(0).
