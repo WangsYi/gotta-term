@@ -52,9 +52,10 @@ type agentUpgradeState struct {
 
 type daemonMgr struct {
 	mu      sync.Mutex
-	local   *daemon.Client
-	remotes map[string]*daemon.Client
-	cancels map[string]context.CancelFunc
+	local      *daemon.Client
+	remotes    map[string]*daemon.Client
+	cancels    map[string]context.CancelFunc
+	connecting map[string]bool
 
 	// Snapshot caches owned by UI thread (updated via w.post).
 	hosts          []string // stable display order ("local", then remote hosts)
@@ -101,6 +102,7 @@ func (w *Workspace) daemonMgrFor() *daemonMgr {
 		w.daemon = &daemonMgr{
 			remotes:        map[string]*daemon.Client{},
 			cancels:        map[string]context.CancelFunc{},
+			connecting:     map[string]bool{},
 			snaps:          map[string]daemonHostSnap{},
 			envProbes:      map[string]agentcli.EnvProbeResult{},
 			envProbing:     map[string]bool{},
@@ -219,30 +221,35 @@ func (w *Workspace) AttachDaemonClient(host string, cli *daemon.Client) {
 	dm.recordHost(host)
 	w.refreshDaemonHost(host)
 	go w.watchDaemonEvents(ctx, host, cli)
-	// Reattach any restored placeholder native agent or CLI leaves waiting for this host.
-	for _, tb := range w.Tabs {
-		if tb == nil {
-			continue
-		}
-		for _, n := range tb.Leaves() {
-			nh := n.DaemonHost
-			if nh == "" {
-				nh = "local"
-			}
-			if nh != host {
+	// Reattach any restored placeholder native agent or CLI leaves waiting for this host
+	// on the UI thread (avoiding races on w.Tabs and duplicate concurrent reattaches).
+	w.post(func() {
+		for _, tb := range w.Tabs {
+			if tb == nil {
 				continue
 			}
-			if n.DaemonAgentID != "" {
-				if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap.Sess != nil && !ap.Sess.IsDaemonBacked() && ap.Sess.Snapshot().State == agentproto.StateStarting {
-					go w.reattachPendingAgentLeaf(host, cli, n)
+			for _, n := range tb.Leaves() {
+				nh := n.DaemonHost
+				if nh == "" {
+					nh = "local"
 				}
-			} else if n.DaemonPaneID != "" {
-				if _, ok := n.Leaf.(*reconnectingPane); ok {
-					go w.reattachPendingPaneLeaf(host, cli, n)
+				if nh != host || n.reattaching {
+					continue
+				}
+				if n.DaemonAgentID != "" {
+					if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap.Sess != nil && !ap.Sess.IsDaemonBacked() && ap.Sess.Snapshot().State == agentproto.StateStarting {
+						n.reattaching = true
+						go w.reattachPendingAgentLeaf(host, cli, n)
+					}
+				} else if n.DaemonPaneID != "" {
+					if _, ok := n.Leaf.(*reconnectingPane); ok {
+						n.reattaching = true
+						go w.reattachPendingPaneLeaf(host, cli, n)
+					}
 				}
 			}
 		}
-	}
+	})
 }
 
 func (dm *daemonMgr) clientLocked(host string) *daemon.Client {
@@ -309,22 +316,62 @@ func (w *Workspace) ShutdownLocalDaemon(ctx context.Context) {
 	}
 }
 
+func isSSHDisconnectedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "ssh: not connected") ||
+		strings.Contains(low, "use of closed network connection") ||
+		strings.Contains(low, "broken pipe") ||
+		strings.Contains(low, "connection reset")
+}
+
 // ConnectRemoteDaemon tunnels via sshconn pool to host's gotta-daemon.
 func (w *Workspace) ConnectRemoteDaemon(host string) {
+	w.connectRemoteDaemonOpt(host, false)
+}
+
+// ReconnectRemoteDaemon forces a fresh SSH daemon tunnel even when a stale client handle exists
+// (e.g. after sleep/network drop causing "ssh: not connected").
+func (w *Workspace) ReconnectRemoteDaemon(host string) {
+	w.connectRemoteDaemonOpt(host, true)
+}
+
+func (w *Workspace) connectRemoteDaemonOpt(host string, force bool) {
 	host = strings.TrimSpace(host)
 	if host == "" {
 		return
 	}
 	dm := w.daemonMgrFor()
+	dm.mu.Lock()
+	if dm.connecting == nil {
+		dm.connecting = map[string]bool{}
+	}
+	if dm.connecting[host] || (!force && dm.clientLocked(host) != nil) {
+		dm.mu.Unlock()
+		return
+	}
+	dm.connecting[host] = true
+	dm.mu.Unlock()
 	dm.recordHost(host)
 	w.post(func() {
 		dm.snaps[host] = daemonHostSnap{Host: host, Connecting: true}
 		w.changed()
 	})
 	go func() {
+		defer func() {
+			dm.mu.Lock()
+			delete(dm.connecting, host)
+			dm.mu.Unlock()
+		}()
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		sc, _ := w.pool().Acquire(host, "", nil)
+		sc, reused := w.pool().Acquire(host, "", nil)
+		if force && reused && !sc.Connecting() && (!sc.Alive() || sc.Err() != nil) {
+			_ = sc.Close()
+			sc, _ = w.pool().Acquire(host, "", nil)
+		}
 		if err := sc.Dial(ctx, nil); err != nil {
 			w.post(func() {
 				dm.snaps[host] = daemonHostSnap{Host: host, Err: err.Error()}
@@ -349,6 +396,23 @@ func (w *Workspace) ConnectRemoteDaemon(host string) {
 			return
 		}
 		w.AttachDaemonClient(host, cli)
+		if force {
+			w.post(func() {
+				for _, tb := range w.Tabs {
+					if tb == nil {
+						continue
+					}
+					for _, n := range tb.Leaves() {
+						if n.DaemonHost == host && n.DaemonAgentID != "" && !n.reattaching {
+							if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap.Sess != nil && ap.Sess.IsDaemonBacked() {
+								n.reattaching = true
+								go w.reattachPendingAgentLeafOpt(host, cli, n, true)
+							}
+						}
+					}
+				}
+			})
+		}
 		w.post(func() {
 			w.say(i18n.T("gotta.daemon.connected_notice", host))
 		})
@@ -2054,6 +2118,8 @@ func (w *Workspace) mountLaunchedPane(pane PaneContent, host, paneID string, opt
 		opts.replaceNode.DaemonLabel = opts.label
 		opts.replaceNode.DaemonCwd = opts.projectDir
 		opts.replaceNode.TargetID = opts.targetID
+		opts.replaceNode.pendingRestore = nil
+		opts.replaceNode.reattaching = false
 		opts.replaceNode.confKey = ""
 		opts.replaceNode.entered = false
 		tab := opts.replaceTab
@@ -2473,13 +2539,20 @@ func (w *Workspace) resumeRestoredAgentLeaf(n *PaneNode, ns *NodeState, prior []
 
 func (w *Workspace) reattachPendingPaneLeaf(host string, cli *daemon.Client, n *PaneNode) {
 	if cli == nil || n == nil || n.DaemonPaneID == "" {
+		if n != nil {
+			w.post(func() { n.reattaching = false })
+		}
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	st, info, err := cli.Attach(ctx, n.DaemonPaneID, 120, 32, true)
 	cancel()
 	if err != nil {
-		// Remote host may have rebooted: spawn a fresh remote daemon pane in the same cwd.
+		if !isDaemonNotFoundErr(err) {
+			w.post(func() { n.reattaching = false })
+			return
+		}
+		// Remote host confirmed pane is gone: spawn a fresh remote daemon pane in the same cwd.
 		sctx, scancel := context.WithTimeout(context.Background(), 10*time.Second)
 		created, cerr := cli.CreatePane(sctx, daemon.CreatePaneRequest{
 			Label: n.DaemonLabel,
@@ -2489,17 +2562,20 @@ func (w *Workspace) reattachPendingPaneLeaf(host string, cli *daemon.Client, n *
 		})
 		if cerr != nil {
 			scancel()
+			w.post(func() { n.reattaching = false })
 			return
 		}
 		st, info, err = cli.Attach(sctx, created.ID, 120, 32, true)
 		scancel()
 		if err != nil {
+			w.post(func() { n.reattaching = false })
 			return
 		}
 	}
 	sess, serr := session.NewStream(st, 120, 32)
 	if serr != nil {
 		_ = st.Close()
+		w.post(func() { n.reattaching = false })
 		return
 	}
 	if host != "local" {
@@ -2516,6 +2592,7 @@ func (w *Workspace) reattachPendingPaneLeaf(host string, cli *daemon.Client, n *
 	tp, terr := termview.NewOn(sess, w.CurrentTheme())
 	if terr != nil {
 		sess.Close()
+		w.post(func() { n.reattaching = false })
 		return
 	}
 	w.wireTerminalPane(tp)
@@ -2529,12 +2606,24 @@ func (w *Workspace) reattachPendingPaneLeaf(host string, cli *daemon.Client, n *
 		}
 		n.DaemonCwd = initCwd
 		n.pendingRestore = nil
+		n.reattaching = false
 		w.changed()
 	})
 }
 
+func isDaemonNotFoundErr(err error) bool {
+	return err != nil && strings.Contains(strings.ToLower(err.Error()), "not found")
+}
+
 func (w *Workspace) reattachPendingAgentLeaf(host string, cli *daemon.Client, n *PaneNode) {
+	w.reattachPendingAgentLeafOpt(host, cli, n, false)
+}
+
+func (w *Workspace) reattachPendingAgentLeafOpt(host string, cli *daemon.Client, n *PaneNode, replaceLive bool) {
 	if cli == nil || n == nil || n.DaemonAgentID == "" {
+		if n != nil {
+			w.post(func() { n.reattaching = false })
+		}
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
@@ -2542,9 +2631,27 @@ func (w *Workspace) reattachPendingAgentLeaf(host string, cli *daemon.Client, n 
 	cancel()
 	if err != nil {
 		w.post(func() {
-			if n.pendingRestore != nil && strings.TrimSpace(n.pendingRestore.AgentID) != "" {
-				pr := loadAgentTranscript(n.pendingRestore.AgentSnapshotID)
-				w.resumeRestoredAgentLeaf(n, n.pendingRestore, pr)
+			n.reattaching = false
+			// Only spawn a replacement session when the daemon confirms the old agent
+			// is gone. Transient disconnects/timeouts/replaced clients must never spawn
+			// duplicate remote agent instances.
+			if !isDaemonNotFoundErr(err) {
+				if curCli := w.daemonClient(host); curCli != nil && curCli != cli && n.DaemonAgentID != "" {
+					n.reattaching = true
+					go w.reattachPendingAgentLeafOpt(host, curCli, n, replaceLive)
+					return
+				}
+				if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap.Sess != nil {
+					ap.Sess.MarkRemoteExited("Reconnect failed: " + err.Error())
+				}
+				w.changed()
+				return
+			}
+			if pr := n.pendingRestore; pr != nil && strings.TrimSpace(pr.AgentID) != "" {
+				n.pendingRestore = nil
+				n.DaemonAgentID = ""
+				entries := loadAgentTranscript(pr.AgentSnapshotID)
+				w.resumeRestoredAgentLeaf(n, pr, entries)
 				return
 			}
 			if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap.Sess != nil {
@@ -2555,6 +2662,15 @@ func (w *Workspace) reattachPendingAgentLeaf(host string, cli *daemon.Client, n 
 		return
 	}
 	w.post(func() {
+		n.reattaching = false
+		var oldSess *agentproto.Session
+		if cur, ok := n.Leaf.(*AgentSessionPane); ok && cur.Sess != nil && cur.Sess.IsDaemonBacked() {
+			if !replaceLive {
+				sess.Close()
+				return
+			}
+			oldSess = cur.Sess
+		}
 		targetID := n.TargetID
 		if targetID == "" {
 			targetID = "ssh:" + host
@@ -2581,6 +2697,9 @@ func (w *Workspace) reattachPendingAgentLeaf(host string, cli *daemon.Client, n 
 		n.DaemonLabel = lbl
 		n.DaemonCwd = cwd
 		n.pendingRestore = nil
+		if oldSess != nil {
+			oldSess.Close()
+		}
 		w.changed()
 	})
 }

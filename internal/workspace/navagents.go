@@ -409,12 +409,30 @@ func (w *Workspace) navAgentRow(c *ui.Context, u *ui.Theme, r navAgentEntry) {
 	if r.msg == "" {
 		stateLbl = agentStateLabel(r.state)
 	}
+	var menu func(*ui.Menu)
+	if r.daemonAgentID != "" || r.daemonPaneID != "" {
+		row := r
+		menu = func(m *ui.Menu) {
+			if m.Item(i18n.T("gotta.daemon.reattach")).Chosen() {
+				activate()
+			}
+			m.Separator()
+			if m.Item(i18n.T("gotta.daemon.kill_bg")).Chosen() {
+				if row.daemonAgentID != "" {
+					w.KillBackgroundAgent(row.daemonHost, row.daemonAgentID)
+				} else if row.daemonPaneID != "" {
+					w.KillBackgroundPane(row.daemonHost, row.daemonPaneID)
+				}
+			}
+		}
+	}
 	ui.Box(c).FillWidth().Padding(1, 6, 1, 6).Children(func() {
 		ui.Box(c).FillWidth().Radius(7).Clip().Children(func() {
 			navRow(c, navRowSpec{
 				height: 28,
 				indent: 6,
 				click:  activate,
+				menu:   menu,
 				tip:    navAgentTooltip(r.name, r.state, r.where, r.msg),
 				bg: func(s navRowState) ui.Color {
 					if s.hover {

@@ -546,8 +546,16 @@ func (p *AgentSessionPane) submitPromptWithSteer(wantSteer bool) {
 	go func() {
 		if err := sess.SendPromptWithOptions(context.Background(), wireText, imgs, wantSteer); err != nil && w != nil {
 			w.post(func() {
-				p.setQueueOrSendErr(err)
-				w.say(err.Error())
+				if isSSHDisconnectedErr(err) && strings.HasPrefix(p.TargetID, "ssh:") {
+					host := strings.TrimPrefix(p.TargetID, "ssh:")
+					msg := i18n.T("gotta.daemon.reconnecting_ssh", host)
+					p.queueErr = msg
+					w.say(msg)
+					w.ReconnectRemoteDaemon(host)
+				} else {
+					p.setQueueOrSendErr(err)
+					w.say(err.Error())
+				}
 				w.changed()
 			})
 		}

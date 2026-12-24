@@ -491,9 +491,39 @@ func (w *Workspace) Apply(s *WinState) {
 		}
 		return spaceKey("", localSpaceID)
 	}
+	seenAgents := map[string]bool{}
+	seenResumes := map[string]bool{}
 	for _, ts := range s.Tabs {
 		if ts.Root == nil {
 			continue
+		}
+		// Deduplicate single-leaf tabs pointing to the exact same daemon agent or resume file
+		// (e.g. saved by an earlier build whose concurrent reconnects spawned duplicate tabs).
+		if ts.Root.Ch[0] == nil && ts.Root.Ch[1] == nil {
+			if id := strings.TrimSpace(ts.Root.DaemonAgentID); id != "" {
+				host := strings.TrimSpace(ts.Root.DaemonHost)
+				if host == "" {
+					host = "local"
+				}
+				k := host + "\x00" + id
+				if seenAgents[k] {
+					restoreLog("  skip duplicate daemon agent tab %q (%s)", ts.Rename, k)
+					continue
+				}
+				seenAgents[k] = true
+			}
+			if tok := strings.TrimSpace(ts.Root.AgentResumeToken); tok != "" && strings.TrimSpace(ts.Root.AgentID) != "" {
+				tgt := strings.TrimSpace(ts.Root.TargetID)
+				if tgt == "" {
+					tgt = "local"
+				}
+				k := tgt + "\x00" + strings.TrimSpace(ts.Root.AgentID) + "\x00" + tok
+				if seenResumes[k] {
+					restoreLog("  skip duplicate resumed agent tab %q (%s)", ts.Rename, k)
+					continue
+				}
+				seenResumes[k] = true
+			}
 		}
 		ts.Space = migrateSpace(ts.Space)
 		root, err := w.rebuild(ts.Root)

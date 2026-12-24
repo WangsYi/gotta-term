@@ -65,6 +65,7 @@ type PaneNode struct {
 	DaemonCwd      string // launched project directory when TUI agent emits no OSC 7
 	TargetID       string // "local", "wsl:<distro>", "ssh:<host>"
 	pendingRestore *NodeState
+	reattaching    bool
 	detachOnly     bool   // internal flag: DetachPaneToBackground skips KillPane
 	menuOpen     bool
 	split        splitState

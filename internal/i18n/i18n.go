@@ -499,6 +499,8 @@ var messages = map[string][2]string{
 	"gotta.daemon.label_hint":              {"label (e.g. tests, dev, codex)", "标签名（如 tests、dev、codex）"},
 	"gotta.daemon.background_title":        {"BACKGROUND", "后台会话"},
 	"gotta.daemon.reattach":                {"Reattach in new tab", "在新标签中接回"},
+	"gotta.daemon.kill_bg":                 {"Stop & remove", "停止并移除"},
+	"gotta.daemon.reconnecting_ssh":        {"SSH disconnected — reconnecting to {0}…", "SSH 连接已断开，正在重连 {0}…"},
 	"gotta.daemon.set_label":               {"Set label…", "设置标签…"},
 	"gotta.daemon.detach":                  {"Detach to background", "分离到后台运行"},
 	"gotta.daemon.remotes_title":           {"REMOTE DAEMONS", "远端守护进程"},
