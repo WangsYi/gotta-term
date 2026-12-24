@@ -911,6 +911,11 @@ func (p *AgentSessionPane) renderPaneActionBar(c *ui.Context, u *ui.Theme, snap 
 				p.W.ForkAgentSession(p, "")
 			}
 		})
+		actionPill(icons.Refresh, i18n.T("gotta.agent.restart_session"), func() {
+			if p.W != nil {
+				p.W.RestartAgentSession(p)
+			}
+		})
 		actionPill(icons.Terminal, i18n.T("gotta.agent.raw_terminal"), func() {
 			p.openCLIFallback()
 		})
@@ -4802,6 +4807,7 @@ func (p *AgentSessionPane) allSlashCommands(snap agentproto.Snapshot) []agentpro
 	}
 	cmds = append(cmds,
 		agentproto.SlashCommand{Name: "fork", Description: i18n.T("gotta.agent.fork"), Kind: "host"},
+		agentproto.SlashCommand{Name: "restart", Description: i18n.T("gotta.agent.restart_session"), Kind: "host"},
 		agentproto.SlashCommand{Name: "handoff", Description: i18n.T("gotta.agent.handoff"), Kind: "host"},
 		agentproto.SlashCommand{Name: "cli", Description: i18n.T("gotta.composer.cmd_cli"), Kind: "host"},
 	)
@@ -5274,6 +5280,11 @@ func (p *AgentSessionPane) tryHostSlash(name string, args []string) bool {
 					p.W.say(i18n.T("gotta.composer.fast_off"))
 				}
 			}
+		}
+		return true
+	case "restart":
+		if p.W != nil {
+			p.W.RestartAgentSession(p)
 		}
 		return true
 	case "cli":
@@ -6032,6 +6043,103 @@ func (p *AgentSessionPane) targetAgents() (installed, missing []agentcli.Detecte
 	return installed, missing
 }
 
+// RestartAgentSession stops the current structured agent process (killing its
+// daemon entry if any), clears cached models for that target/agent, and spawns
+// a fresh replacement in-place so updated agent config files take effect.
+func (w *Workspace) RestartAgentSession(p *AgentSessionPane) {
+	if w == nil || p == nil || p.resuming {
+		return
+	}
+	var repTab *Tab
+	var repNode *PaneNode
+	for _, tb := range w.Tabs {
+		if tb == nil {
+			continue
+		}
+		for _, l := range tb.Leaves() {
+			if l.Leaf == p {
+				repTab = tb
+				repNode = l
+				break
+			}
+		}
+		if repNode != nil {
+			break
+		}
+	}
+	if repTab == nil || repNode == nil {
+		return
+	}
+	var prev agentproto.Snapshot
+	if p.Sess != nil {
+		prev = p.Sess.Snapshot()
+	}
+	agentID := strings.TrimSpace(p.AgentID)
+	if agentID == "" {
+		agentID = strings.TrimSpace(prev.AgentID)
+	}
+	if agentID == "" {
+		return
+	}
+	targetID := strings.TrimSpace(p.TargetID)
+	if targetID == "" {
+		targetID = strings.TrimSpace(repNode.TargetID)
+	}
+	if targetID == "" {
+		targetID = "local"
+	}
+	cwd := strings.TrimSpace(p.CWD())
+	if cwd == "" {
+		cwd = strings.TrimSpace(repNode.DaemonCwd)
+	}
+	if cwd == "" {
+		cwd = strings.TrimSpace(prev.Cwd)
+	}
+	tok := ""
+	if pre, ok := agentcli.FindPreset(agentID); ok && pre.ResumeByFile && strings.TrimSpace(prev.SessionFile) != "" {
+		tok = strings.TrimSpace(prev.SessionFile)
+	} else {
+		tok = strings.TrimSpace(prev.SessionID)
+	}
+	handoff := ""
+	if tok == "" && len(prev.Entries) > 0 && p.Sess != nil {
+		handoff = p.Sess.BuildForkContext("")
+	}
+	w.ClearCachedAgentModels(targetID, agentID)
+	oldHost, oldAgentID := repNode.DaemonHost, repNode.DaemonAgentID
+	repNode.DaemonAgentID = ""
+	p.resuming = true
+	p.showModelPicker = false
+	p.showResumePicker = false
+	w.say(i18n.T("gotta.agent.restarting", p.Title()))
+	w.changed()
+	req := LaunchAgentRequest{
+		TargetID:                 targetID,
+		AgentID:                  agentID,
+		BinaryPath:               p.BinPath,
+		Cwd:                      cwd,
+		Label:                    p.CustomLabel,
+		Yolo:                     prev.Yolo,
+		ResumeSessionID:          tok,
+		Model:                    prev.Usage.Model,
+		ThinkingLevel:            prev.ThinkingLevel,
+		PriorEntries:             prev.Entries,
+		HandoffContext:           handoff,
+		DraftPrompt:              p.Prompt,
+		DraftFiles:               p.attachmentPaths(),
+		Placement:                "replace",
+		ReplaceTab:               repTab,
+		ReplaceNode:              repNode,
+		ReplaceKillDaemonHost:    oldHost,
+		ReplaceKillDaemonAgentID: oldAgentID,
+	}
+	if w.resumeAgentHook != nil {
+		w.resumeAgentHook(req)
+		return
+	}
+	w.LaunchStructuredAgent(req)
+}
+
 func (p *AgentSessionPane) switchAgent(agentID, binPath, targetModel string) {
 	if p.W == nil || strings.TrimSpace(agentID) == "" {
 		return
@@ -6296,7 +6404,11 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 		var sshStarter agentproto.SSHExecStarter
 		if strings.HasPrefix(targetID, "ssh:") {
 			host := strings.TrimPrefix(targetID, "ssh:")
-			sc, _ := w.pool().Acquire(host, "", nil)
+			sc, reused := w.pool().Acquire(host, "", nil)
+			if reused && !sc.Connecting() && (!sc.Alive() || sc.Err() != nil) {
+				_ = sc.Close()
+				sc, _ = w.pool().Acquire(host, "", nil)
+			}
 			dialCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 			derr := sc.Dial(dialCtx, nil)
 			cancel()
@@ -6329,6 +6441,18 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 		reqCopy := req
 		if cwd != "" {
 			reqCopy.Cwd = cwd
+		}
+
+		if oldID := strings.TrimSpace(req.ReplaceKillDaemonAgentID); oldID != "" {
+			kHost := strings.TrimSpace(req.ReplaceKillDaemonHost)
+			if kHost == "" {
+				kHost = "local"
+			}
+			if killCli := w.daemonClient(kHost); killCli != nil {
+				kCtx, kCancel := context.WithTimeout(context.Background(), 3*time.Second)
+				_ = killCli.KillAgent(kCtx, oldID)
+				kCancel()
+			}
 		}
 
 		// Try launching via persistent gotta-daemon when enabled (local, WSL, or SSH),

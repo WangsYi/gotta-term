@@ -381,23 +381,60 @@ func (w *Workspace) AddTabShell(sh, dir string) error {
 	return nil
 }
 
+// activeProjectTargetAndDir resolves the target environment and concrete project
+// directory for opening a new terminal or split alongside n.
+func (w *Workspace) activeProjectTargetAndDir(n *PaneNode) (targetID, dir string) {
+	isConcrete := func(d string) bool {
+		d = strings.TrimSpace(d)
+		return d != "" && d != "." && d != "~"
+	}
+	if n != nil && n.Leaf != nil && !isUtilityLeaf(n.Leaf) {
+		tID, d := w.leafTargetAndDir(n)
+		if isConcrete(d) {
+			return tID, d
+		}
+	}
+	if at := w.ActiveTab(); at != nil {
+		for _, l := range at.Leaves() {
+			if l == nil || l.Leaf == nil || isUtilityLeaf(l.Leaf) {
+				continue
+			}
+			tID, d := w.leafTargetAndDir(l)
+			if isConcrete(d) {
+				return tID, d
+			}
+		}
+	}
+	return w.focusedEnvAndCwd()
+}
+
 // addTabLike opens a tab in the focused pane's context within the current space.
 func (w *Workspace) addTabLike(n *PaneNode) error {
-	if tp, ok := leafTerm(n); ok && tp.Sess.SSHHost != "" {
-		p, err := w.makeSSHPane(tp.Sess.SSHHost, tp.Sess.SSHArgs)
+	targetID, dir := w.activeProjectTargetAndDir(n)
+	if strings.HasPrefix(targetID, "ssh:") {
+		host := strings.TrimPrefix(targetID, "ssh:")
+		var args []string
+		if tp, ok := leafTerm(n); ok && tp.Sess != nil && tp.Sess.SSHHost == host {
+			args = tp.Sess.SSHArgs
+		}
+		p, err := w.makeSSHPaneIn(host, args, dir)
 		if err != nil {
 			return err
 		}
-		w.pushTab(p, "ssh "+tp.Sess.SSHHost)
+		w.pushTab(p, "ssh "+host)
+		if at := w.ActiveTab(); at != nil && at.Focused != nil {
+			at.Focused.TargetID = targetID
+			at.Focused.DaemonCwd = dir
+		}
 		return nil
 	}
-	sh, dir := w.Shell, ""
-	if n != nil && n.Leaf != nil {
-		dir = n.Leaf.CWD()
-		if tp, ok := n.Leaf.(*termview.Pane); ok {
-			if id := tp.Sess.ShellID(); id != "" {
-				sh = id
-			}
+	if strings.HasPrefix(targetID, "wsl:") {
+		return w.addTab(targetID, dir)
+	}
+	sh := w.Shell
+	if tp, ok := leafTerm(n); ok && tp.Sess != nil && tp.Sess.SSHHost == "" {
+		if id := tp.Sess.ShellID(); id != "" {
+			sh = id
 		}
 	}
 	return w.addTab(sh, dir)
@@ -416,11 +453,25 @@ func leafTerm(n *PaneNode) (*termview.Pane, bool) {
 // itself — a raw terminal with no blocks and no input editor. The
 // session ends when ssh exits; there is no local shell to fall back to.
 func (w *Workspace) AddTabSSH(h sshconfig.Host) {
-	p, err := w.makeSSHPane(h.Alias, nil)
+	initCwd := ""
+	var foc *PaneNode
+	if at := w.ActiveTab(); at != nil {
+		foc = at.Focused
+	}
+	if tID, dir := w.activeProjectTargetAndDir(foc); tID == "ssh:"+h.Alias && dir != "" && dir != "." && dir != "~" {
+		initCwd = dir
+	}
+	p, err := w.makeSSHPaneIn(h.Alias, nil, initCwd)
 	if err != nil {
 		return
 	}
 	w.pushTabIn(p, "ssh "+h.Alias, w.curSpaceKey())
+	if at := w.ActiveTab(); at != nil && at.Focused != nil {
+		at.Focused.TargetID = "ssh:" + h.Alias
+		if initCwd != "" {
+			at.Focused.DaemonCwd = initCwd
+		}
+	}
 }
 
 // ConnectSSH opens an SSH tab on a typed target: spec is the single
@@ -562,7 +613,7 @@ func (w *Workspace) makeSSHPaneIn(host string, args []string, initCwd string) (P
 		return nil, err
 	}
 	w.wireTerminalPane(p)
-	go sshIntegrateIn(sess, "", initCwd, nil)
+	go sshIntegrateIn(sess, sess.CWD(), initCwd, nil)
 	return p, nil
 }
 
@@ -590,6 +641,20 @@ func sshIntegrate(s *session.Session, seenCWD string, alive func() bool) {
 	sshIntegrateIn(s, seenCWD, "", alive)
 }
 
+func sshCDCommand(initCwd string) string {
+	d := strings.TrimSpace(initCwd)
+	if d == "" || d == "~" {
+		return ""
+	}
+	if strings.HasPrefix(d, "/") {
+		return "cd -- '" + strings.ReplaceAll(d, "'", `'\''`) + "' 2>/dev/null;"
+	}
+	if strings.HasPrefix(d, "~/") {
+		return `cd -- "$HOME/"'` + strings.ReplaceAll(strings.TrimPrefix(d, "~/"), "'", `'\''`) + "' 2>/dev/null;"
+	}
+	return ""
+}
+
 func sshIntegrateIn(s *session.Session, seenCWD, initCwd string, alive func() bool) {
 	// Wait for shared SSH authentication to finish before starting the prompt
 	// poll so typing a password or 2FA code never eats into the timeout.
@@ -599,13 +664,11 @@ func sshIntegrateIn(s *session.Session, seenCWD, initCwd string, alive func() bo
 			return
 		}
 	}
-	cdCmd := ""
-	if d := strings.TrimSpace(initCwd); d != "" && d != "~" && strings.HasPrefix(d, "/") {
-		cdCmd = "cd -- '" + strings.ReplaceAll(d, "'", `'\''`) + "' 2>/dev/null;"
-	}
+	cdCmd := sshCDCommand(initCwd)
 	for i := 0; i < 150; i++ {
 		time.Sleep(300 * time.Millisecond)
-		if s.Exited() || s.CWD() != seenCWD || (alive != nil && !alive()) {
+		osc7Native := s.CWD() != seenCWD
+		if s.Exited() || (osc7Native && cdCmd == "") || (alive != nil && !alive()) {
 			return
 		}
 		if t := s.InitTerm(); t != nil && sshAtPrompt(t.Text()) {
@@ -613,9 +676,13 @@ func sshIntegrateIn(s *session.Session, seenCWD, initCwd string, alive func() bo
 			// erase the two lines it made — the echoed 'stty -echo'
 			// and the fresh prompt — so only the MOTD and one clean
 			// prompt remain.
+			payload := cdCmd
+			if !osc7Native {
+				payload += osc7Bootstrap(s.Nonce())
+			}
 			s.SendInput([]byte(" stty -echo\r"))
 			time.Sleep(350 * time.Millisecond)
-			s.SendInput([]byte(cdCmd + osc7Bootstrap(s.Nonce()) + `;stty echo;printf '\033[2K\033[1A\033[2K\033[1A\033[2K\r'` + "\r"))
+			s.SendInput([]byte(payload + `;stty echo;printf '\033[2K\033[1A\033[2K\033[1A\033[2K\r'` + "\r"))
 			return
 		}
 	}
@@ -1535,40 +1602,81 @@ func (t *Tab) Split(w *Workspace, dir int, second bool) error {
 	}
 	var pane PaneContent
 	var err error
+	var targetID, cwd string
 	switch leaf := t.Focused.Leaf.(type) {
 	case *termview.Pane:
 		if leaf.Sess.SSHHost != "" {
-			pane, err = w.makeSSHPaneIn(leaf.Sess.SSHHost, leaf.Sess.SSHArgs, leaf.CWD())
+			targetID = "ssh:" + leaf.Sess.SSHHost
+			cwd = strings.TrimSpace(leaf.CWD())
+			if cwd == "" || cwd == "~" || cwd == "." {
+				if pTarget, pDir := w.activeProjectTargetAndDir(t.Focused); pTarget == targetID && pDir != "" {
+					cwd = pDir
+				}
+			}
+			pane, err = w.makeSSHPaneIn(leaf.Sess.SSHHost, leaf.Sess.SSHArgs, cwd)
 		} else {
 			sh := w.Shell
 			if id := leaf.Sess.ShellID(); id != "" {
 				sh = id
 			}
-			pane, err = w.newPaneIn(sh, t.FocusedCWD())
+			targetID = "local"
+			if strings.HasPrefix(sh, "wsl:") {
+				targetID = sh
+			}
+			cwd = strings.TrimSpace(t.FocusedCWD())
+			if cwd == "" || cwd == "~" || cwd == "." {
+				if _, pDir := w.activeProjectTargetAndDir(t.Focused); pDir != "" {
+					cwd = pDir
+				}
+			}
+			pane, err = w.newPaneIn(sh, cwd)
 		}
 	case *AgentSessionPane:
-		tID := strings.TrimSpace(leaf.TargetID)
-		cwd := strings.TrimSpace(leaf.CWD())
+		targetID = strings.TrimSpace(leaf.TargetID)
+		cwd = strings.TrimSpace(leaf.CWD())
+		if cwd == "" || cwd == "~" || cwd == "." {
+			if pTarget, pDir := w.activeProjectTargetAndDir(t.Focused); pDir != "" && (targetID == "" || pTarget == targetID) {
+				if targetID == "" {
+					targetID = pTarget
+				}
+				cwd = pDir
+			}
+		}
 		switch {
-		case strings.HasPrefix(tID, "ssh:"):
-			pane, err = w.makeSSHPaneIn(strings.TrimPrefix(tID, "ssh:"), nil, cwd)
-		case strings.HasPrefix(tID, "wsl:"):
-			pane, err = w.newPaneIn(tID, cwd)
+		case strings.HasPrefix(targetID, "ssh:"):
+			pane, err = w.makeSSHPaneIn(strings.TrimPrefix(targetID, "ssh:"), nil, cwd)
+		case strings.HasPrefix(targetID, "wsl:"):
+			pane, err = w.newPaneIn(targetID, cwd)
 		default:
 			pane, err = w.newPaneIn(w.Shell, cwd)
 		}
 	default:
-		cwd := t.FocusedCWD()
-		if strings.HasPrefix(cwd, "/") && !strings.HasPrefix(cwd, "//wsl") {
-			cwd = ""
+		targetID, cwd = w.activeProjectTargetAndDir(t.Focused)
+		switch {
+		case strings.HasPrefix(targetID, "ssh:"):
+			pane, err = w.makeSSHPaneIn(strings.TrimPrefix(targetID, "ssh:"), nil, cwd)
+		case strings.HasPrefix(targetID, "wsl:"):
+			pane, err = w.newPaneIn(targetID, cwd)
+		default:
+			if strings.HasPrefix(cwd, "/") && !strings.HasPrefix(cwd, "//wsl") {
+				cwd = ""
+			}
+			pane, err = w.newPaneIn(w.Shell, cwd)
 		}
-		pane, err = w.newPaneIn(w.Shell, cwd)
 	}
 	if err != nil {
 		w.say(err.Error())
 		return err
 	}
 	w.insertLeafBeside(t, t.Focused, dir, second, pane)
+	if t.Focused != nil {
+		if targetID != "" {
+			t.Focused.TargetID = targetID
+		}
+		if cwd != "" {
+			t.Focused.DaemonCwd = cwd
+		}
+	}
 	return nil
 }
 
@@ -1913,6 +2021,21 @@ func (w *Workspace) CacheAgentModels(targetID, agentID string, models []agentpro
 		}
 	}
 	w.agentModelCache[agentModelCacheKey(targetID, agentID)] = cp
+}
+
+// ClearCachedAgentModels drops cached live model options for (targetID, agentID)
+// so restarting a session reloads updated config files cleanly.
+func (w *Workspace) ClearCachedAgentModels(targetID, agentID string) {
+	if w == nil || strings.TrimSpace(agentID) == "" {
+		return
+	}
+	key := agentModelCacheKey(targetID, agentID)
+	if w.agentModelCache != nil {
+		delete(w.agentModelCache, key)
+	}
+	if w.daemon != nil && w.daemon.modelProbed != nil {
+		delete(w.daemon.modelProbed, key)
+	}
 }
 
 // CachedAgentModels returns a copy of previously cached live models for (targetID, agentID).

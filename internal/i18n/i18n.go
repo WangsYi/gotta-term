@@ -1022,9 +1022,11 @@ var messages = map[string][2]string{
 	"gotta.agent.approval_failed":    {"Approval failed: {0}", "审批操作失败：{0}"},
 
 	// Chat / Composer
-	"gotta.agent.fork":            {"Fork", "分叉"},
-	"gotta.agent.fork_from_here":  {"Fork from here", "从此处分叉"},
-	"gotta.agent.handoff":         {"Hand off", "移交"},
+	"gotta.agent.fork":                {"Fork", "分叉"},
+	"gotta.agent.fork_from_here":      {"Fork from here", "从此处分叉"},
+	"gotta.agent.restart_session":     {"Restart session (reload config)", "重启会话（重新加载配置）"},
+	"gotta.agent.restarting":          {"Restarting {0}…", "正在重启 {0}…"},
+	"gotta.agent.handoff":             {"Hand off", "移交"},
 	"gotta.agent.raw_terminal":       {"Raw terminal", "原始终端"},
 	"gotta.agent.open_terminal_split": {"Open terminal in split", "分屏打开终端"},
 	"gotta.agent.structured_view": {"Structured view", "结构化视图"},

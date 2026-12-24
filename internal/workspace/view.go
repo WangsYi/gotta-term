@@ -1351,6 +1351,14 @@ func (w *Workspace) tabMenu(m *ui.Menu, i int) {
 		w.DetachTab(i)
 	}
 	m.Separator()
+	if t.Focused != nil {
+		if ap, ok := t.Focused.Leaf.(*AgentSessionPane); ok {
+			if m.Item(i18n.T("gotta.agent.restart_session")).Chosen() {
+				w.RestartAgentSession(ap)
+			}
+			m.Separator()
+		}
+	}
 	if m.Item(i18n.T("terminal.menu.split_pane_right")).Chosen() {
 		_ = t.Split(w, DirH, true)
 	}
@@ -1427,8 +1435,15 @@ func (w *Workspace) newTabButtons(c *ui.Context, th *theme.Theme) {
 func (w *Workspace) newSessionMenu(m *ui.Menu) {
 	for _, sh := range shell.Available() {
 		if m.Item(sh.Name).Chosen() {
-			dir := ""
+			var foc *PaneNode
 			if at := w.ActiveTab(); at != nil {
+				foc = at.Focused
+			}
+			tID, pDir := w.activeProjectTargetAndDir(foc)
+			dir := ""
+			if tID == "local" || tID == sh.ID {
+				dir = pDir
+			} else if at := w.ActiveTab(); at != nil {
 				dir = at.FocusedCWD()
 			}
 			_ = w.AddTabShell(sh.ID, dir)
@@ -1605,6 +1620,12 @@ func (w *Workspace) Run(action string) {
 		}
 	case "session:reopen":
 		w.ReopenClosedSession()
+	case "agent:restart":
+		if t != nil && t.Focused != nil {
+			if ap, ok := t.Focused.Leaf.(*AgentSessionPane); ok {
+				w.RestartAgentSession(ap)
+			}
+		}
 	case "tab:next":
 		w.ActivateDelta(1)
 	case "tab:prev":

@@ -1688,9 +1688,11 @@ type LaunchAgentRequest struct {
 	HandoffNotice   string
 	DraftPrompt     string
 	DraftFiles      []string
-	Placement       string    // "replace", "tab", "split-right", "split-below"
-	ReplaceTab      *Tab      // when Placement == "replace", target tab holding ReplaceNode
-	ReplaceNode     *PaneNode // when Placement == "replace", leaf to morph in-place
+	Placement                string    // "replace", "tab", "split-right", "split-below"
+	ReplaceTab               *Tab      // when Placement == "replace", target tab holding ReplaceNode
+	ReplaceNode              *PaneNode // when Placement == "replace", leaf to morph in-place
+	ReplaceKillDaemonHost    string    // optional old daemon host to kill before creating replacement
+	ReplaceKillDaemonAgentID string    // optional old daemon agent ID to kill before creating replacement
 }
 
 // LaunchAgent starts the requested agent (or plain shell when AgentID=="") on
@@ -1895,26 +1897,12 @@ func (w *Workspace) LaunchAgent(req LaunchAgentRequest) {
 			cli := w.daemonClient(host)
 			if cli == nil {
 				ctxDial, cancelDial := context.WithTimeout(context.Background(), 30*time.Second)
-				sc, _ := w.pool().Acquire(host, "", nil)
-				if err := sc.Dial(ctxDial, nil); err != nil {
-					cancelDial()
-					w.post(func() { w.say(i18n.T("gotta.daemon.connect_fail", host, err)) })
-					return
-				}
-				sv := settings.Current().Values()
-				c, err := daemon.ConnectSSH(ctxDial, sc, daemon.RemoteOptions{
-					Host:       host,
-					AutoDeploy: sv.RemoteDaemonAutoDeploy,
-					AutoResume: sv.DaemonAutoResume,
-					Version:    config.CurrentVersion(),
-				})
+				cli = w.waitOrConnectRemoteDaemon(ctxDial, host)
 				cancelDial()
-				if err != nil {
-					w.post(func() { w.say(i18n.T("gotta.daemon.connect_fail", host, err)) })
+				if cli == nil {
+					w.post(func() { w.say(i18n.T("gotta.daemon.not_connected", host)) })
 					return
 				}
-				w.AttachDaemonClient(host, c)
-				cli = c
 			}
 			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 			defer cancel()

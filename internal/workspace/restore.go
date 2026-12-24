@@ -621,7 +621,7 @@ func (w *Workspace) rebuild(n *NodeState) (*PaneNode, error) {
 			}
 		}
 		if n.SSHHost != "" {
-			pane, err := w.makeSSHPane(n.SSHHost, n.SSHArgs)
+			pane, err := w.makeSSHPaneIn(n.SSHHost, n.SSHArgs, n.Cwd)
 			if err != nil {
 				return nil, err
 			}
