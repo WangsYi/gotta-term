@@ -60,6 +60,7 @@ type daemonPane struct {
 	cols     int
 	rows     int
 	running  bool
+	killed   bool
 	exitCode int
 	exitedAt *time.Time
 	epoch    uint64
@@ -181,6 +182,10 @@ func spawnDaemonPane(srv *Server, p spawnPaneParams) (*daemonPane, error) {
 		},
 		onResume: func(spec *ResumeInfo) {
 			dp.mu.Lock()
+			if dp.killed {
+				dp.mu.Unlock()
+				return
+			}
 			if spec == nil {
 				dp.resume = nil
 			} else {

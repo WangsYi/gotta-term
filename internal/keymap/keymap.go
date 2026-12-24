@@ -87,6 +87,7 @@ var Defaults = []Binding{
 	// Alt+1 is Warp's Windows/Linux toggle (util/bindings.rs:402-407).
 	{Action: "explorer:toggle", Desc: "Toggle project explorer", Win: "Alt+1", I18N: "workspace.binding.toggle_project_explorer", Group: GroupGeneral},
 	{Action: "git:toggle", Desc: "Toggle git panel", Win: "Alt+2", I18N: "gotta.git.toggle", Group: GroupGeneral},
+	{Action: "perf:toggle", Desc: "Toggle performance panel", Win: "Alt+3", I18N: "gotta.perf.toggle", Group: GroupGeneral},
 	// Ctrl+S saves the editor's file (Warp's code editor save).
 	{Action: "editor:save", Desc: "Save file", Win: "Ctrl+S", I18N: "gotta.editor.save", Group: GroupEditor},
 	// Batch B: terminal actions (util/bindings.rs keystrokes).

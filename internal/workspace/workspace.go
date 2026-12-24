@@ -187,6 +187,7 @@ type Workspace struct {
 	// one-field modal it shares. gitClientFor is the tests' fake
 	// runner seam (nil → real git).
 	git          *gitPanel
+	perf         *perfPanel
 	askText      *textAsk
 	quickLaunch  *quickLaunchState
 	gitClientFor func(t *gitTarget) *gitcmd.Client
@@ -1020,6 +1021,9 @@ func (w *Workspace) CloseSources() {
 	if w.voice != nil {
 		w.voice.Close()
 	}
+	if w.perf != nil {
+		w.perf.close()
+	}
 	w.daemon.closeProbes()
 	if w.sshPool != nil {
 		w.sshPool.CloseAll()
@@ -1703,11 +1707,15 @@ func (w *Workspace) splitTerminalForPane(content PaneContent, dir int) {
 const (
 	rightFiles = 0
 	rightGit   = 1
+	rightPerf  = 2
 )
 
-// ToggleRightDrawer opens or collapses the right inspector drawer (Files | Git | State | Info).
+// ToggleRightDrawer opens or collapses the right inspector drawer (Files | Git | Perf | State | Info).
 func (w *Workspace) ToggleRightDrawer() {
 	w.rightOpen = !w.rightOpen
+	if !w.rightOpen && w.perf != nil {
+		w.perf.stopTimer()
+	}
 	w.changed()
 }
 
@@ -1722,6 +1730,34 @@ func (w *Workspace) OpenFilesDrawer() {
 func (w *Workspace) OpenGitDrawer() {
 	w.rightPage = rightGit
 	w.rightOpen = true
+	w.changed()
+}
+
+// OpenPerfDrawer opens the right inspector drawer on the Performance tab.
+func (w *Workspace) OpenPerfDrawer() {
+	w.rightPage = rightPerf
+	w.rightOpen = true
+	if p := w.perfPanelFor(); p != nil {
+		p.triggerNow()
+	}
+	w.changed()
+}
+
+// TogglePerf shows the right inspector drawer on the Performance tab (Alt+3),
+// hiding it when already open on Performance.
+func (w *Workspace) TogglePerf() {
+	if w.rightOpen && w.rightPage == rightPerf {
+		w.rightOpen = false
+		if w.perf != nil {
+			w.perf.stopTimer()
+		}
+	} else {
+		w.rightPage = rightPerf
+		w.rightOpen = true
+		if p := w.perfPanelFor(); p != nil {
+			p.triggerNow()
+		}
+	}
 	w.changed()
 }
 

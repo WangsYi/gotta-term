@@ -865,6 +865,12 @@ func (s *Server) killPane(target string) error {
 	}
 	s.mu.Unlock()
 
+	dp.mu.Lock()
+	dp.killed = true
+	dp.resume = nil
+	dp.mu.Unlock()
+	s.resumes.Delete(dp.id)
+
 	_ = dp.Kill()
 	s.emit(Event{Type: "pane.killed", Host: s.host, SessionID: dp.sessionID, PaneID: dp.id})
 	return nil
@@ -879,11 +885,18 @@ func (s *Server) restoreResumes(req RestoreResumeRequest) ([]PaneInfo, error) {
 	} else {
 		return nil, fmt.Errorf("resume record %q not found", req.ID)
 	}
+	seen := make(map[string]bool, len(targets))
 	out := make([]PaneInfo, 0, len(targets))
 	for _, r := range targets {
 		if len(r.Argv) == 0 {
 			continue
 		}
+		dedupKey := strings.ToLower(strings.TrimSpace(r.Cwd)) + "\x00" + strings.Join(r.Argv, "\x00")
+		if seen[dedupKey] {
+			s.resumes.Delete(r.ID)
+			continue
+		}
+		seen[dedupKey] = true
 		sess := req.Session
 		if sess == "" {
 			sess = r.SessionID

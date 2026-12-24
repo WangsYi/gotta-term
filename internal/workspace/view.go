@@ -1682,6 +1682,8 @@ func (w *Workspace) Run(action string) {
 		w.ToggleExplorer()
 	case "git:toggle":
 		w.ToggleGit()
+	case "perf:toggle":
+		w.TogglePerf()
 	case "editor:save":
 		if t != nil && t.Focused != nil {
 			if ep, ok := t.Focused.Leaf.(*editorpane.Pane); ok {

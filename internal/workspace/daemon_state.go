@@ -2108,6 +2108,7 @@ func (w *Workspace) KillBackgroundPane(host, paneID string) {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = cli.KillPane(ctx, paneID)
+		_ = cli.ClearResume(ctx, paneID)
 		w.refreshDaemonHost(host)
 	}()
 }
@@ -2927,6 +2928,7 @@ func (w *Workspace) killDaemonLeaf(n *PaneNode) {
 		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
 		defer cancel()
 		_ = cli.KillPane(ctx, paneID)
+		_ = cli.ClearResume(ctx, paneID)
 		w.refreshDaemonHost(host)
 	}()
 }

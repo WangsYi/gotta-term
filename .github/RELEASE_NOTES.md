@@ -9,8 +9,8 @@
 - **`release-manifest.json`** — 版本与更新渠道清单。
 
 ### 本次更新
-- **新开与分屏终端默认进入当前激活项目目录**：修复 SSH `makeSSHPaneIn` / `sshIntegrateIn` 因 `seenCWD=""` 误判提前返回、跳过 `cd` 和 OSC 7 注入的 bug，新增 `sshCDCommand` 支持 `/` 绝对路径与 `~/` 家目录相对路径；在 `addTabLike`、`Tab.Split`、`AddTabSSH`、`newSessionMenu` 及会话恢复中统一按当前激活项目目录启动，并在 `LaunchAgent` SSH 分支复用 `waitOrConnectRemoteDaemon`。
-- **支持重启 Agent 会话以重新加载配置**：新增 `RestartAgentSession`，自动结束旧 daemon 进程并清除 `(targetID, agentID)` 模型缓存后原位续传会话历史、模型/thinking/yolo 与草稿附件；提供窗格顶栏 `Refresh` 图标按钮、`/restart` 斜杠命令及标签/侧栏右键菜单入口。
+- **新增右侧栏 btop 风格「性能」面板**：与「文件」「Git」同级显示在右侧检视面板（快捷键 `Alt+3`，支持布局持久化），自动跟随当前窗格主机并支持手动切换 / 定位跟随 / `2s` 暂停恢复与手动刷新（隐藏或切离时自动停用轮询）。基于全新零 CGO 的 `internal/sysmon` 包实现本机 Windows 纯 Win32 零闪烁采集及 WSL/SSH 单次脚本采集，展示 CPU 历史柱图与 4 列多核微条、内存/交换分段条、NVIDIA GPU（兼容 GB10 统一内存 `[N/A]` 字段显示「统一内存」）、上下行网络速率与双 sparkline、磁盘用量及可按 `CPU / MEM / PID` 排序的进程表。
+- **修复已关闭后台窗格/代理重启后复活**：`daemon.killPane` 立即标记 `killed` 并删除 `resume.json` 中的对应记录（`onResume` 不再回写已 kill 窗格），`KillBackgroundPane` 与 `killDaemonLeaf` 同步调用 `ClearResume` 兼容旧版运行中的 daemon，且 `restoreResumes` 按 `(cwd, argv)` 去重并清理重复项。
 
 ---
 
@@ -24,8 +24,8 @@
 - **`release-manifest.json`** — Version and channel manifest.
 
 ### What's New
-- **Default terminal directory follows the active project**: Fixed a bug where `makeSSHPaneIn` passed `seenCWD=""` to `sshIntegrateIn`, causing `s.CWD() != seenCWD` to return immediately without sending `cd` or installing the OSC 7 hook. Added `sshCDCommand` (supporting `/` and `~/` paths) and updated `addTabLike`, `Tab.Split`, `AddTabSSH`, `newSessionMenu`, and session restore to inherit the active project's target and directory; `LaunchAgent` SSH now reuses `waitOrConnectRemoteDaemon`.
-- **Restart Agent session to reload config**: Added `RestartAgentSession`, which kills any previous daemon agent entry, clears cached models for `(targetID, agentID)`, and replaces the pane in place while preserving resume token, model/thinking/yolo settings, transcript, and draft prompt/attachments. Trigger it from the pane header `Refresh` icon button, `/restart` slash command, or the tab/sidebar context menu.
+- **btop-style Performance panel**: Added a primary **Perf** tab alongside **Files** and **Git** in the right inspector drawer (`Alt+3`, persisted across restarts). It auto-follows the focused pane's host with a target switcher, follow-lock toggle, `2s` pause/resume pill, and manual refresh (polling stops automatically when hidden). Powered by the new zero-CGO `internal/sysmon` package using pure Win32 syscalls on Windows (zero console flashing) and a single POSIX script over WSL/SSH, displaying CPU sparklines and 4-column per-core micro-bars, segmented RAM/Swap bars, NVIDIA GPU stats (gracefully handling GB10 unified-memory `[N/A]` fields with a `Unified` badge), dual network sparklines, disk usage bars, and a sortable `CPU / MEM / PID` process list.
+- **Fixed killed background panes resurrecting on restart**: `daemon.killPane` now marks the pane `killed` and deletes its `resume.json` record immediately (preventing late `onResume` writes). `KillBackgroundPane` and `killDaemonLeaf` also call `ClearResume` for compatibility with older running daemons, and `restoreResumes` deduplicates entries by `(cwd, argv)`.
 
 ### SHA-256 校验和 / Checksums
 ```

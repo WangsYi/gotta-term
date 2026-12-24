@@ -355,6 +355,72 @@ func TestDaemonResumeRestoreEndToEnd(t *testing.T) {
 	}
 }
 
+func TestKillPaneClearsResumeAndRestoreDeduplicates(t *testing.T) {
+	dir := t.TempDir()
+	srv, err := NewServer(Options{StateDir: dir, Host: "local"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cli, err := DialStateDir(ctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	cmd := []string{"cmd.exe", "/c", "ping -n 30 127.0.0.1 >nul"}
+	if runtime.GOOS != "windows" {
+		cmd = []string{"sh", "-c", "sleep 30"}
+	}
+	p, err := cli.CreatePane(ctx, CreatePaneRequest{Label: "bg-pi", Command: cmd})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.resumes.Set(ResumeInfo{
+		ID:         p.ID,
+		SessionID:  p.SessionID,
+		PaneID:     p.ID,
+		Label:      "bg-pi",
+		PID:        p.PID,
+		Time:       time.Now().Unix(),
+		Argv:       []string{"pi", "--session", "sess-kill-test"},
+		Cwd:        dir,
+		VerifiedAt: time.Now().UTC(),
+	})
+
+	if err := cli.KillPane(ctx, p.ID); err != nil {
+		t.Fatalf("KillPane: %v", err)
+	}
+	reloaded := loadResumeStore(dir)
+	if _, ok := reloaded.Get(p.ID); ok {
+		t.Fatalf("KillPane left resume entry %q persisted on disk", p.ID)
+	}
+
+	// Duplicate (cwd, argv) records must restore only one pane and clear both.
+	argv := echoExitCmd("DEDUP_OK", 0)
+	srv.resumes.Set(ResumeInfo{
+		ID: "dup-1", SessionID: "default", PaneID: "dup-1", Label: "pi",
+		Argv: argv, Cwd: dir, VerifiedAt: time.Now().UTC(),
+	})
+	srv.resumes.Set(ResumeInfo{
+		ID: "dup-2", SessionID: "default", PaneID: "dup-2", Label: "pi",
+		Argv: argv, Cwd: strings.ToUpper(dir), VerifiedAt: time.Now().UTC(),
+	})
+	panes, err := cli.RestoreResumes(ctx, RestoreResumeRequest{All: true})
+	if err != nil {
+		t.Fatalf("RestoreResumes: %v", err)
+	}
+	if len(panes) != 1 {
+		t.Fatalf("RestoreResumes spawned %d panes for duplicate records, want 1", len(panes))
+	}
+	if rem := loadResumeStore(dir).List(); len(rem) != 0 {
+		t.Fatalf("expected all duplicate resume records cleared, remaining=%+v", rem)
+	}
+}
+
 func TestEnsureLocalSpawnsDetachedDaemon(t *testing.T) {
 	dir := t.TempDir()
 	binName := "gotta-daemon"

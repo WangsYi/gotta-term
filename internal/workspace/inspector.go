@@ -42,6 +42,9 @@ func (w *Workspace) rightInspector(c *ui.Context, u *ui.Theme) {
 		w.git.svc = c.Services()
 		w.git.sync()
 	}
+	if w.perf != nil && (!w.rightOpen || w.rightPage != rightPerf) {
+		w.perf.stopTimer()
+	}
 	ui.Column(c).Fill().MinWidth(0).Background(theme.SidebarBg(u)).Clip().Children(func() {
 		w.rightInspectorHeader(c, u)
 		ui.Box(c).Height(1).FillWidth().Background(theme.ChromeDivider(u))
@@ -49,6 +52,8 @@ func (w *Workspace) rightInspector(c *ui.Context, u *ui.Theme) {
 			switch w.rightPage {
 			case rightGit:
 				w.gitView(c, u)
+			case rightPerf:
+				w.perfView(c, u)
 			case rightState:
 				w.renderStateDrawer(c, u)
 			case rightInfo:
@@ -74,12 +79,13 @@ func (w *Workspace) rightInspectorHeader(c *ui.Context, u *ui.Theme) {
 			stateBadge = len(snap.SharedState)
 		}
 	}
-	ui.Row(c).Height(paneHeaderHeight).FillWidth().Padding(0, 6, 0, 6).Gap(4).AlignItems(ui.Center).Children(func() {
-		// Primary project companion tabs (Files & Git) stay prominently labeled;
+	ui.Row(c).Height(paneHeaderHeight).FillWidth().Padding(0, 4, 0, 4).Gap(2).AlignItems(ui.Center).Children(func() {
+		// Primary project companion tabs (Files, Git, Perf) stay prominently labeled;
 		// niche inspector views tuck quietly to the right behind a hairline divider.
-		ui.Row(c).Height(paneHeaderHeight).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
+		ui.Row(c).Height(paneHeaderHeight).Gap(1).AlignItems(ui.Center).Shrink(0).Children(func() {
 			w.inspectorPrimaryTab(c, u, icons.FolderOpen, i18n.T("gotta.inspector.files"), rightFiles, 0)
 			w.inspectorPrimaryTab(c, u, icons.GitBranch, i18n.T("gotta.inspector.git"), rightGit, gitCount)
+			w.inspectorPrimaryTab(c, u, icons.Activity, i18n.T("gotta.inspector.perf"), rightPerf, 0)
 		})
 		ui.Spacer(c)
 		ui.Box(c).Width(1).Height(14).Background(theme.ChromeDivider(u)).Shrink(0)
@@ -112,7 +118,7 @@ func (w *Workspace) inspectorPrimaryTab(c *ui.Context, u *ui.Theme, icon *ui.SVG
 		col = u.Text
 		weight = 600
 	}
-	btn := ui.Column(c).Height(paneHeaderHeight).Padding(0, 7).Justify(ui.Center).
+	btn := ui.Column(c).Height(paneHeaderHeight).Padding(0, 3).Justify(ui.Center).
 		Cursor(ui.CursorPointer).Shrink(0).Tooltip(label).Label(label)
 	if !active && btn.Hovered() {
 		col = u.Text
@@ -169,7 +175,7 @@ func (w *Workspace) inspectorPrimaryTab(c *ui.Context, u *ui.Theme, icon *ui.SVG
 			ui.Box(c).FillWidth().Height(2).Background(lineCol)
 			return
 		}
-		pill := ui.Row(c).Height(22).Padding(0, 7).Gap(4).Radius(pillRad).
+		pill := ui.Row(c).Height(22).Padding(0, 5).Gap(3).Radius(pillRad).
 			Background(pillBg).AlignItems(ui.Center).Clip()
 		if pillBd.A > 0 {
 			pill = pill.Border(1, pillBd)

@@ -555,9 +555,10 @@ func (w *Workspace) Apply(s *WinState) {
 		w.AddProject(pr.TargetID, pr.Dir)
 	}
 	w.rightOpen = s.RightOpen
-	if s.RightPage == rightGit {
-		w.rightPage = rightGit
-	} else {
+	switch s.RightPage {
+	case rightGit, rightPerf:
+		w.rightPage = s.RightPage
+	default:
 		w.rightPage = rightFiles
 	}
 	if s.RightW > 10 && s.RightW < 60 {
