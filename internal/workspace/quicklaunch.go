@@ -5,7 +5,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/agentcli"
@@ -207,12 +206,12 @@ func (w *Workspace) launchQuickSession(req LaunchAgentRequest, useCLI, worktree 
 }
 
 func (w *Workspace) quickLaunchActiveDir(ql *quickLaunchState, sel envTarget) string {
-	if ql.picker != nil {
+	dir := strings.TrimSpace(ql.cwd)
+	if ql.picker != nil && (dir == "" || dir == strings.TrimSpace(ql.picker.Cwd)) {
 		if d := strings.TrimSpace(ql.picker.activeTargetDir(sel)); d != "" {
 			return d
 		}
 	}
-	dir := strings.TrimSpace(ql.cwd)
 	if dir == "" || dir == "." {
 		if ql.targetID == "local" {
 			return ensureScratchProjectDir()
@@ -447,6 +446,9 @@ func (w *Workspace) quickLaunchActionColumn(c *ui.Context, u *ui.Theme, st theme
 					row.Children(func() {
 						hit := ui.Row(c).Grow(1).MinWidth(0).FillHeight().Gap(8).
 							AlignItems(ui.Center).Cursor(ui.CursorPointer)
+						if version != "" {
+							hit = hit.Tooltip(pre.Name + " " + version)
+						}
 						hit.OnClick(func() {
 							w.quickLaunchCommit(ql, pre.ID, false)
 						}).Children(func() {
@@ -605,9 +607,9 @@ func (w *Workspace) quickLaunchOverlay(c *ui.Context, _ *theme.Theme) {
 	}
 
 	ui.Overlay(c, func() {
-		ui.Box(c).Fill().Material(glass.Blur{Radius: 2.0}).Children(func() {
+		modalBackdrop(c, func() {
 			ui.Box(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).
-				Background(ui.RGBA(0, 0, 0, 0.36)).
+				Background(ui.RGBA(0, 0, 0, modalScrimAlpha(0.36))).
 				OnClick(func() { w.CloseNewSessionModal() })
 
 			ui.Row(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).

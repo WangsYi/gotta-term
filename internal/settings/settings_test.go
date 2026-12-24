@@ -26,6 +26,7 @@ func TestRoundtrip(t *testing.T) {
 		v.PaneDividerWidth = 3
 		v.ChatFontSize = 17
 		v.PromptSuggestions = "llm"
+		v.ModalBlur = true
 		v.PaletteRecents = []string{"tab:new"}
 	})
 	// rewrite from disk
@@ -54,6 +55,9 @@ func TestRoundtrip(t *testing.T) {
 	}
 	if v.PromptSuggestions != "llm" {
 		t.Fatalf("PromptSuggestions lost: %q, want %q", v.PromptSuggestions, "llm")
+	}
+	if !v.ModalBlur {
+		t.Fatal("ModalBlur lost: want true")
 	}
 }
 

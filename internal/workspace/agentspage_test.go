@@ -98,7 +98,7 @@ func TestRedesignedLaunchModalShowsMachineAgentDirectory(t *testing.T) {
 	for _, want := range []string{
 		i18n.T("gotta.quicklaunch.terminal"),
 		"Claude Code",
-		"2.3.4",
+		"Stream JSON",
 		"CLI",
 		i18n.T("gotta.env.sidebar_hub"),
 	} {

@@ -60,6 +60,19 @@ type AgentSessionPane struct {
 	needSnapBottom       bool
 	lastEntryLen         int
 	prevMaxY             float32
+	timelineHnd          ui.Handle
+	cachedItems          []timelineItem
+	cachedItemsEntryN    int
+	cachedItemsLastID    string
+	cachedItemsLastLen   int
+	cachedItemsState     agentproto.State
+	cachedItemsAt        time.Time
+	itemHeights          map[string]float32
+	itemHnds             map[string]*ui.Handle
+	virtFontSize         float32
+	virtChatWidth        float32
+	virtViewW            float32
+	virtSkippedCount     int
 	expanded             map[string]bool
 	cycleOpen            map[string]bool
 	subGroupOpen         map[string]bool
@@ -695,7 +708,7 @@ func (p *AgentSessionPane) View(c *ui.Context) ui.Element {
 
 		// 1. Scrollable Delta Document-Flow Timeline + floating Jump-to-Bottom pill
 		ui.Box(c).Grow(1).FillWidth().Children(func() {
-			ui.Scroll(c).TrackScroll(&p.scroll).Fill().Children(func() {
+			ui.Scroll(c).TrackScroll(&p.scroll).Fill().Bind(&p.timelineHnd).Children(func() {
 				ui.Column(c).FillWidth().AlignItems(ui.Center).Children(func() {
 					applyChatWidth(ui.Column(c).FillWidth(), chatMaxWidth()).Padding(16, 28, 18, 28).Gap(14).Children(func() {
 						if len(snap.Entries) == 0 {
@@ -1139,17 +1152,164 @@ func toolStepIcon(ent agentproto.Entry) *ui.SVG {
 	}
 }
 
-func (p *AgentSessionPane) renderTimelineBlocks(c *ui.Context, u *ui.Theme, snap agentproto.Snapshot, brandCol ui.Color) {
+func (p *AgentSessionPane) timelineItemsFor(snap agentproto.Snapshot) []timelineItem {
+	n := len(snap.Entries)
+	if n == 0 {
+		p.cachedItems = nil
+		p.cachedItemsEntryN = 0
+		p.cachedItemsLastID = ""
+		p.cachedItemsLastLen = 0
+		p.cachedItemsState = snap.State
+		return nil
+	}
+	last := snap.Entries[n-1]
+	lastLen := len(last.Text)
+	now := time.Now()
+	canReuse := p.cachedItems != nil &&
+		p.cachedItemsEntryN == n &&
+		p.cachedItemsLastID == last.ID &&
+		p.cachedItemsLastLen == lastLen &&
+		p.cachedItemsState == snap.State
+	if canReuse && (snap.State != agentproto.StateWorking || now.Sub(p.cachedItemsAt) < time.Second) {
+		return p.cachedItems
+	}
 	items := groupTimelineItems(snap.Entries, snap.State)
-	for _, it := range items {
-		if it.cycle != nil {
-			p.renderWorkCycleGroup(c, u, *it.cycle)
-			continue
+	p.cachedItems = items
+	p.cachedItemsEntryN = n
+	p.cachedItemsLastID = last.ID
+	p.cachedItemsLastLen = lastLen
+	p.cachedItemsState = snap.State
+	p.cachedItemsAt = now
+	return items
+}
+
+func (p *AgentSessionPane) timelineItemKey(it timelineItem) (baseKey, heightKey string) {
+	if it.cycle != nil {
+		base := it.cycle.id
+		open, set := p.cycleOpen[base]
+		if !set {
+			open = it.cycle.active
 		}
-		if it.entry != nil {
-			p.renderEntry(c, u, *it.entry, brandCol)
+		if open {
+			return base, base + ":o"
+		}
+		return base, base + ":c"
+	}
+	if it.entry != nil {
+		return it.entry.ID, it.entry.ID
+	}
+	return "", ""
+}
+
+func (p *AgentSessionPane) renderTimelineBlocks(c *ui.Context, u *ui.Theme, snap agentproto.Snapshot, brandCol ui.Color) {
+	items := p.timelineItemsFor(snap)
+	if len(items) == 0 {
+		p.virtSkippedCount = 0
+		return
+	}
+	if p.itemHeights == nil {
+		p.itemHeights = map[string]float32{}
+	}
+	if p.itemHnds == nil {
+		p.itemHnds = map[string]*ui.Handle{}
+	}
+	vp := p.timelineHnd.Bounds(c)
+	curFS := fonts.ChatFontSize()
+	curCW := chatMaxWidth()
+	if p.virtFontSize != curFS || p.virtChatWidth != curCW || (vp.W > 0 && p.virtViewW > 0 && absFloat32(vp.W-p.virtViewW) > 8) {
+		clear(p.itemHeights)
+		p.virtFontSize = curFS
+		p.virtChatWidth = curCW
+	}
+	if vp.W > 0 {
+		p.virtViewW = vp.W
+	}
+
+	// Harvest previously laid-out heights from mounted handles.
+	seenHarvest := make(map[string]bool, len(items))
+	nextKey := func(seen map[string]bool, base, h string) (string, string) {
+		if h == "" {
+			return base, h
+		}
+		if !seen[h] {
+			seen[h] = true
+			return base, h
+		}
+		for dup := 1; ; dup++ {
+			candH := fmt.Sprintf("%s#%d", h, dup)
+			if !seen[candH] {
+				seen[candH] = true
+				return fmt.Sprintf("%s#%d", base, dup), candH
+			}
 		}
 	}
+	for _, it := range items {
+		baseKey, hKey := p.timelineItemKey(it)
+		_, hKey = nextKey(seenHarvest, baseKey, hKey)
+		if hKey == "" {
+			continue
+		}
+		if hnd, ok := p.itemHnds[hKey]; ok {
+			if b := hnd.Bounds(c); b.H > 0 {
+				p.itemHeights[hKey] = b.H
+			}
+		}
+	}
+
+	const (
+		virtThreshold = 24
+		timelineGap   = float32(14)
+		overscan      = float32(600)
+	)
+	virtEnabled := len(items) > virtThreshold && vp.H > 0
+	winTop := p.scroll.Y - overscan
+	winBot := p.scroll.Y + vp.H + overscan
+	curY := float32(16)
+	skipped := 0
+	seenHKey := make(map[string]bool, len(items))
+
+	for i, it := range items {
+		baseKey, hKey := p.timelineItemKey(it)
+		baseKey, hKey = nextKey(seenHKey, baseKey, hKey)
+		knownH, hasH := p.itemHeights[hKey]
+		keepLive := !virtEnabled || !hasH || i >= len(items)-4 || (curY+knownH >= winTop && curY <= winBot)
+		if !keepLive {
+			ui.Box(c).Key(baseKey).FillWidth().Height(knownH)
+			curY += knownH + timelineGap
+			skipped++
+			continue
+		}
+		var hnd *ui.Handle
+		if hKey != "" {
+			hnd = p.itemHnds[hKey]
+			if hnd == nil {
+				hnd = &ui.Handle{}
+				p.itemHnds[hKey] = hnd
+			}
+		}
+		wrap := ui.Box(c).Key(baseKey).FillWidth()
+		if hnd != nil {
+			wrap = wrap.Bind(hnd)
+		}
+		wrap.Children(func() {
+			if it.cycle != nil {
+				p.renderWorkCycleGroup(c, u, *it.cycle)
+			} else if it.entry != nil {
+				p.renderEntry(c, u, *it.entry, brandCol)
+			}
+		})
+		if hasH {
+			curY += knownH + timelineGap
+		}
+	}
+	p.virtSkippedCount = skipped
+}
+
+func absFloat32(v float32) float32 {
+	if v < 0 {
+		return -v
+	}
+	return v
 }
 
 func (p *AgentSessionPane) renderWorkCycleGroup(c *ui.Context, u *ui.Theme, cyc workCycle) {

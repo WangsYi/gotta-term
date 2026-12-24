@@ -5,7 +5,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/agentcli"
@@ -277,11 +276,11 @@ func (w *Workspace) settingsOverlay(c *ui.Context, _ *theme.Theme) {
 		return
 	}
 	ui.Overlay(c, func() {
-		// Layer 1 (in-flow): blur ONLY the workspace beneath the modal.
-		ui.Box(c).Fill().Material(glass.Blur{Radius: 2.5}).Children(func() {
+		// Layer 1 (in-flow): optional backdrop blur controlled by appearance.window.modal_blur.
+		modalBackdrop(c, func() {
 			// Layer 2 (Absolute #1): dim scrim + click-outside closes modal.
 			ui.Box(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).
-				Background(ui.RGBA(0, 0, 0, 0.44)).
+				Background(ui.RGBA(0, 0, 0, modalScrimAlpha(0.44))).
 				OnClick(func() {
 					if sp.capturing == "" {
 						w.CloseSettings()
@@ -1326,6 +1325,9 @@ func (s *SettingsPane) panesAndWindowSection(c *ui.Context) {
 				vv.WindowBlur = 0
 			}
 		})
+	rowDivider(c, t)
+	s.switchRow(c, t, i18n.T("gotta.settings.modal_blur"), i18n.T("gotta.settings.modal_blur_desc"), v.ModalBlur, false,
+		func(vv *settings.Values, b bool) { vv.ModalBlur = b })
 }
 
 // --- Terminal ----------------------------------------------------------------
@@ -1821,11 +1823,11 @@ func (s *SettingsPane) captureKeysOverlay(c *ui.Context, t *ui.Theme) {
 		}
 	}
 	ui.Overlay(c, func() {
-		// Layer 1 (in-flow): blur background beneath capture modal.
-		ui.Box(c).Fill().Material(glass.Blur{Radius: 2.5}).Children(func() {
+		// Layer 1 (in-flow): optional backdrop blur controlled by appearance.window.modal_blur.
+		modalBackdrop(c, func() {
 			// Layer 2 (Absolute #1): dim scrim + click-outside cancel.
 			layer := ui.Box(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).
-				Background(ui.RGBA(0, 0, 0, 0.38)).Focusable().
+				Background(ui.RGBA(0, 0, 0, modalScrimAlpha(0.38))).Focusable().
 				OnClick(func() {
 					s.clearCapture()
 				}).

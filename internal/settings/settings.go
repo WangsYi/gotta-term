@@ -77,8 +77,10 @@ type Values struct {
 	CursorBlink      bool    `key:"appearance.cursor.cursor_blink"`
 	// WindowOpacity is appearance.window.override_opacity (0-100);
 	// WindowBlur > 0 requests the acrylic window material.
+	// ModalBlur enables frosted glass.Blur behind floating modals (off by default for lower GPU cost).
 	WindowOpacity       float32 `key:"appearance.window.override_opacity"`
 	WindowBlur          float32 `key:"appearance.window.override_blur"`
+	ModalBlur           bool    `key:"appearance.window.modal_blur"`
 	SchemaVersion       int     `key:"general.settings_version"`
 	RestoreSession      bool    `key:"general.restore_session"`
 	ConfirmQuit          bool    `key:"general.show_warning_before_quitting"`
@@ -179,6 +181,7 @@ func Default() Values {
 		PromptSuggestions:     "auto",
 		CursorBlink:           true,
 		WindowOpacity:         100,
+		ModalBlur:             false,
 		RestoreSession:        true,
 		ConfirmQuit:           false,
 		ConfirmCloseSession:   true,
@@ -466,6 +469,7 @@ func applyParsed(v *Values, m map[string]string) {
 	s("appearance.language", &v.Language)
 	f("appearance.window.override_opacity", &v.WindowOpacity)
 	f("appearance.window.override_blur", &v.WindowBlur)
+	b("appearance.window.modal_blur", &v.ModalBlur)
 	n("general.settings_version", &v.SchemaVersion)
 	b("general.restore_session", &v.RestoreSession)
 	b("general.show_warning_before_quitting", &v.ConfirmQuit)
@@ -614,6 +618,7 @@ func (s *Store) marshal() string {
 	b.WriteString("\n[appearance.window]\n")
 	w("", "override_opacity", strconv.FormatFloat(float64(v.WindowOpacity), 'g', -1, 32))
 	w("", "override_blur", strconv.FormatFloat(float64(v.WindowBlur), 'g', -1, 32))
+	w("", "modal_blur", strconv.FormatBool(v.ModalBlur))
 	b.WriteString("\n[general]\n")
 	w("", "settings_version", strconv.Itoa(v.SchemaVersion))
 	w("", "restore_session", strconv.FormatBool(v.RestoreSession))

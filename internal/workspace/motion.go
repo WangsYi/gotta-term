@@ -3,7 +3,10 @@ package workspace
 import (
 	"time"
 
+	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
+
+	"gotta/internal/settings"
 )
 
 // Motion tokens modeled directly on Tern's Geist motion system
@@ -58,6 +61,28 @@ func sheetTransition() ui.ElementTransition {
 		Enter:     &ui.Motion{Collapse: true, Opacity: 0, Y: -6},
 		Exit:      &ui.Motion{Collapse: true, Opacity: 0, Y: -6},
 	}
+}
+
+// modalBackdrop renders the full-overlay backdrop container with optional
+// frosted glass blur controlled by appearance.window.modal_blur (off by default
+// to avoid full-screen Gaussian blur overhead on every animation frame).
+func modalBackdrop(c *ui.Context, children func()) {
+	box := ui.Box(c).Fill()
+	if settings.Current().Values().ModalBlur {
+		box = box.Material(glass.Blur{Radius: 2.0})
+	}
+	box.Children(children)
+}
+
+func modalScrimAlpha(withBlur float32) float32 {
+	if settings.Current().Values().ModalBlur {
+		return withBlur
+	}
+	a := withBlur + 0.12
+	if a > 0.58 {
+		a = 0.58
+	}
+	return a
 }
 
 // animHoverBg smoothly interpolates an element's background fill between rest,

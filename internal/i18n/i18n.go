@@ -1166,6 +1166,8 @@ var messages = map[string][2]string{
 	"gotta.settings.ui_mcp_desc":         {"Expose gotta-ui MCP tools for native interactive cards", "暴露 gotta-ui MCP 工具以渲染原生交互卡片"},
 	"gotta.settings.working_send_desc":   {"Choose whether prompts wait or interrupt while agent works", "代理运行期间发送新消息时的默认行为"},
 	"gotta.settings.backdrop_desc":       {"Enable native acrylic backdrop blur behind transparent windows", "窗口透明时启用系统亚克力毛玻璃背景"},
+	"gotta.settings.modal_blur":          {"Modal backdrop blur", "弹窗背景模糊"},
+	"gotta.settings.modal_blur_desc":     {"Frosted blur behind modals (off by default for smoother frames)", "命令面板、设置与新建弹窗启用毛玻璃模糊（默认关闭以降低 GPU 开销、更流畅）"},
 	"gotta.settings.notify_enable_desc":  {"Master switch for OS desktop notifications", "桌面系统通知总开关"},
 	"gotta.settings.key_capture_hint":    {"Press a shortcut · Backspace to clear · Esc to cancel", "按下快捷键 · Backspace 清除 · Esc 取消"},
 	"gotta.settings.key_unbind_hint":     {"Unbound", "未绑定"},

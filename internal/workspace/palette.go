@@ -74,11 +74,11 @@ func Palette(c *ui.Context, w *Workspace, th *theme.Theme) {
 		st.idx = 0
 	}
 	ui.Overlay(c, func() {
-		// Layer 1 (in-flow): blur ONLY the window contents beneath the overlay.
-		ui.Box(c).Fill().Material(glass.Blur{Radius: 2.5}).Children(func() {
+		// Layer 1 (in-flow): optional backdrop blur controlled by appearance.window.modal_blur.
+		modalBackdrop(c, func() {
 			// Layer 2 (Absolute #1): dim scrim + click-outside-to-close.
 			ui.Box(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).
-				Background(ui.RGBA(0, 0, 0, 0.36)).
+				Background(ui.RGBA(0, 0, 0, modalScrimAlpha(0.36))).
 				HandleInput(func(ev ui.InputEvent) bool {
 					if ev.Kind == ui.InputPointerDown {
 						w.ClosePalette()
