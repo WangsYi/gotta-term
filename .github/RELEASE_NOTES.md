@@ -9,8 +9,8 @@
 - **`release-manifest.json`** — 版本与更新渠道清单。
 
 ### 本次更新
-- **消除 `+` / 斜杠命令 / 恢复会话等弹窗菜单卡顿**：为本地 JSONL 会话扫描新增按 `(agent, path, mtime, size)` 的单文件解析缓存与 10s TTL 异步后台刷新缓存（stale-while-revalidate），彻底消除打开菜单及悬停/滚动时每帧同步遍历磁盘造成的卡顿；新增零分配 `Session.Meta()`、原子递增 `Session.Rev()` 与按版本复用的 `AgentSessionPane` 快照缓存，消除悬停重绘时的重复深拷贝；合并 `+` / 历史 / 新建会话菜单中的重复恢复列表查询，并将斜杠命令、mention 与模式描述统一截断为单行预览。
-- **自动隐藏空的 AG-UI 共享状态入口**：右侧检查器标题栏仅在当前会话存在共享状态数据或已打开状态抽屉时显示共享状态图标，平时保持标题栏精简。
+- **子代理面板支持自动刷新**：`SubagentsBoardPane` 与 `SideThreadPane` 打开或新建子代理后自动拉取转录、运行中每 `2s` 自动轮询刷新并在结束时补拉最终结果（隐藏标签页或关闭窗格自动停刷）；daemon 代理的 `sub_refresh` 同步回传最新线程状态，且对话列表支持粘底自动滚动；新增 `Session.SubagentThreads()` 按创建时间稳定排序并仅在消息/状态变更时触发重绘。
+- **子代理面板支持「子标签页 / 平铺」双视图切换**：标题栏新增图标化分段切换器（`PanelTop` 子标签页视图 / `LayoutGrid` 平铺网格视图）并记忆当前选择；子标签页视图提供横向子标签条与全高专注对话界面，平铺视图按窗口宽度自适应 `1 / 2 / 3` 列卡片并支持独立滚动、单卡刷新、切到子标签页或拆分为独立分屏。
 
 ---
 
@@ -24,8 +24,8 @@
 - **`release-manifest.json`** — Version and channel manifest.
 
 ### What's New
-- **Eliminated `+` / slash-command / resume popover menu lag**: Added per-file `(agent, path, mtime, size)` parse caching and a non-blocking 10s TTL stale-while-revalidate background scan cache in `HistoryStore` (removing per-frame synchronous JSONL disk scans on menu hover/scroll), introduced zero-allocation `Session.Meta()` / `Session.Rev()` and revision-cached `AgentSessionPane` snapshots to avoid repeated deep clones on hover passes, deduplicated resume-session queries in composer/new-session menus, and truncated long command/mention/mode descriptions cleanly.
-- **Auto-hide empty AG-UI Shared State icon**: The right inspector header now hides the Shared State (`Brain`) icon tab unless the focused session has shared state data or the drawer is already on that tab.
+- **Subagents panel auto-refresh**: `SubagentsBoardPane` and `SideThreadPane` now automatically fetch transcripts on open/spawn, poll every `2s` while running, and perform a final refresh on completion (pausing automatically when hidden or closed). Daemon proxy `sub_refresh` returns the updated thread immediately, transcript views auto-follow at the bottom unless scrolled up, and `Session.SubagentThreads()` preserves stable creation order with change-aware refresh notifications.
+- **Sub-Tabs & Tiled Grid view modes**: Added an icon-first segmented view switcher (`PanelTop` sub-tabs / `LayoutGrid` tiled grid) in the subagents panel header remembered per workspace. Sub-tabs mode provides a horizontal sub-tab strip and full-height focused transcript/composer; tiled grid mode adapts across `1 / 2 / 3` responsive columns with per-card scroll, refresh, jump-to-tab, and split pop-out.
 
 ### SHA-256 校验和 / Checksums
 ```

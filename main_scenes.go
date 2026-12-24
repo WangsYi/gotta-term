@@ -242,6 +242,8 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		ws.OpenSidePaneDemo("btw")
 	case a == "subagents-board-demo":
 		ws.OpenSidePaneDemo("board")
+	case a == "subagents-board-grid-demo":
+		ws.OpenSidePaneDemo("board-grid")
 	case a == "acp-resume":
 		ws.OpenAgentDemo()
 		if tb := ws.ActiveTab(); tb != nil && tb.Focused != nil {

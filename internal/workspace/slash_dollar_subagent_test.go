@@ -1,7 +1,14 @@
 package workspace
 
 import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -374,4 +381,179 @@ func TestChatWidthLevelsAndFullPane(t *testing.T) {
 	if cur != "narrow" {
 		t.Fatalf("expected full to wrap back to narrow, got %q", cur)
 	}
+}
+
+func TestSubagentsBoardViewModesAndAutoRefresh(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	defer w.CloseSources()
+
+	origPoll := subagentPollInterval
+	subagentPollInterval = 40 * time.Millisecond
+	defer func() { subagentPollInterval = origPoll }()
+
+	pp := agentproto.NewPipePair()
+	var reads atomic.Int32
+	go func() {
+		br := bufio.NewReaderSize(pp.ServerReader, 64*1024)
+		var wmu sync.Mutex
+		send := func(v any) {
+			b, _ := json.Marshal(v)
+			wmu.Lock()
+			_, _ = pp.ServerWriter.Write(append(b, '\n'))
+			wmu.Unlock()
+		}
+		for {
+			ln, err := br.ReadString('\n')
+			if err != nil {
+				return
+			}
+			var req map[string]any
+			if json.Unmarshal([]byte(strings.TrimSpace(ln)), &req) != nil {
+				continue
+			}
+			id := req["id"]
+			method, _ := req["method"].(string)
+			switch method {
+			case "initialize":
+				send(map[string]any{"id": id, "result": map[string]any{}})
+			case "thread/start":
+				send(map[string]any{"id": id, "result": map[string]any{"thread": map[string]any{"id": "th-main"}}})
+			case "model/list", "collaborationMode/list", "permissionProfile/list", "skills/list":
+				send(map[string]any{"id": id, "result": map[string]any{"data": []any{}}})
+			case "plugin/installed":
+				send(map[string]any{"id": id, "result": map[string]any{"marketplaces": []any{}}})
+			case "app/installed":
+				send(map[string]any{"id": id, "result": map[string]any{"apps": []any{}}})
+			case "thread/read":
+				params, _ := req["params"].(map[string]any)
+				tid, _ := params["threadId"].(string)
+				if tid == "th-live-1" {
+					n := reads.Add(1)
+					items := []any{
+						map[string]any{"id": "m1", "type": "agentMessage", "text": "live-initial"},
+					}
+					if n >= 2 {
+						items = append(items, map[string]any{"id": "m2", "type": "agentMessage", "text": "live-auto-refreshed"})
+					}
+					send(map[string]any{
+						"id": id,
+						"result": map[string]any{
+							"thread": map[string]any{"id": tid, "turns": []any{map[string]any{"id": "t1", "items": items}}},
+						},
+					})
+				} else {
+					send(map[string]any{
+						"id": id,
+						"result": map[string]any{
+							"thread": map[string]any{"id": tid, "turns": []any{map[string]any{"id": "t2", "items": []any{
+								map[string]any{"id": "b1", "type": "agentMessage", "text": "second-sub-output"},
+							}}}},
+						},
+					})
+				}
+			default:
+				if id != nil {
+					send(map[string]any{"id": id, "result": map[string]any{}})
+				}
+			}
+		}
+	}()
+
+	opts := agentproto.SessionOpts{Cwd: "."}
+	opts.Agent.ID = "codex"
+	opts.Agent.StructuredMode = "codex-rpc"
+	sess, err := agentproto.NewSessionWithTransport(context.Background(), pp.Client, opts)
+	if err != nil {
+		t.Fatalf("codex session start failed: %v", err)
+	}
+	defer sess.Close()
+
+	base := time.Now().Add(-5 * time.Second)
+	s1 := sess.OpenSubagentView(agentproto.ActivityCard{
+		ID: "sub-live-1", Kind: "subagent", Title: "Alpha Agent", Role: "Worker",
+		Status: "running", ThreadIDs: []string{"th-live-1"}, StartedAt: base, UpdatedAt: base,
+	}, "th-live-1")
+	s2 := sess.OpenSubagentView(agentproto.ActivityCard{
+		ID: "sub-done-2", Kind: "subagent", Title: "Beta Agent", Role: "Reviewer",
+		Status: "done", ThreadIDs: []string{"th-done-2"}, Output: "second-sub-output", StartedAt: base.Add(time.Second), UpdatedAt: base.Add(time.Second),
+	}, "th-done-2")
+
+	parent := NewAgentSessionPane(w, sess, LaunchAgentRequest{AgentID: "codex", TargetID: "local", Cwd: "."})
+	w.pushTabIn(parent, "Codex", w.curSpaceKey())
+	w.OpenSubagentsBoardPane(parent, false)
+
+	var bp *SubagentsBoardPane
+	for _, n := range w.ActiveTab().Leaves() {
+		if p, ok := n.Leaf.(*SubagentsBoardPane); ok {
+			bp = p
+		}
+	}
+	if bp == nil {
+		t.Fatal("SubagentsBoardPane not opened")
+	}
+	defer bp.Close()
+
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
+	tt.Frame()
+
+	// Default mode is sub-tabs ("tabs"): both tab titles show, active subagent transcript renders.
+	if bp.viewMode != "tabs" {
+		t.Fatalf("default viewMode = %q, want tabs", bp.viewMode)
+	}
+	if !tt.HasText("Alpha Agent") || !tt.HasText("Beta Agent") {
+		t.Fatalf("expected both sub-tab chips visible: %v", tt.Texts())
+	}
+
+	// Wait for auto-refresh polling to fetch the updated transcript without any manual click.
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		tt.Frame()
+		if tt.HasText("live-auto-refreshed") {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !tt.HasText("live-auto-refreshed") {
+		t.Fatalf("expected auto-refresh to show live-auto-refreshed (reads=%d): %v", reads.Load(), tt.Texts())
+	}
+
+	// Switch to second sub-tab via click.
+	if err := tt.Click("Beta Agent"); err != nil {
+		t.Fatalf("click Beta Agent sub-tab: %v", err)
+	}
+	tt.Frame()
+	if bp.activeID != s2.ID || !tt.HasText("second-sub-output") {
+		t.Fatalf("expected activeID=%s with second-sub-output, got %s", s2.ID, bp.activeID)
+	}
+
+	// Switch to tiled grid mode via icon button.
+	if err := tt.Click("subagents-view-grid"); err != nil {
+		t.Fatalf("click subagents-view-grid: %v", err)
+	}
+	tt.Frame()
+	if bp.viewMode != "grid" || w.subagentsViewMode != "grid" {
+		t.Fatalf("expected grid mode saved on pane and workspace, got %q / %q", bp.viewMode, w.subagentsViewMode)
+	}
+	if !tt.HasText("live-auto-refreshed") || !tt.HasText("second-sub-output") {
+		t.Fatalf("expected both subagents visible simultaneously in grid mode: %v", tt.Texts())
+	}
+
+	// Switch back to sub-tabs mode.
+	if err := tt.Click("subagents-view-tabs"); err != nil {
+		t.Fatalf("click subagents-view-tabs: %v", err)
+	}
+	tt.Frame()
+	if bp.viewMode != "tabs" || w.subagentsViewMode != "tabs" {
+		t.Fatalf("expected tabs mode restored, got %q / %q", bp.viewMode, w.subagentsViewMode)
+	}
+
+	// Closing stops auto-refresh polling.
+	bp.Close()
+	afterClose := reads.Load()
+	time.Sleep(120 * time.Millisecond)
+	if got := reads.Load(); got != afterClose {
+		t.Fatalf("expected polling stopped after Close(), reads %d -> %d", afterClose, got)
+	}
+	_ = s1
 }

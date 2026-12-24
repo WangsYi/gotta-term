@@ -204,6 +204,7 @@ type Workspace struct {
 	outlineFold        map[string]bool
 	outlineScroll      ui.ScrollState
 	projectsActiveOnly bool
+	subagentsViewMode  string // "tabs" | "grid"
 	// treePct is the share of the navigator the tree takes under its
 	// draggable divider; 0 until the outline first shows. Dragging the
 	// divider up grows the agent list beneath it.

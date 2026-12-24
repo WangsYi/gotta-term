@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync/atomic"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -14,6 +15,64 @@ import (
 	"gotta/internal/icons"
 	"gotta/internal/theme"
 )
+
+var subagentPollInterval = 2 * time.Second
+
+func (w *Workspace) isPaneVisible(leaf PaneContent) bool {
+	if w == nil || leaf == nil {
+		return false
+	}
+	at := w.ActiveTab()
+	if at == nil {
+		return false
+	}
+	for _, n := range at.Leaves() {
+		if n.Leaf == leaf {
+			return true
+		}
+	}
+	return false
+}
+
+func sideThreadSig(ts agentproto.SideThreadState) string {
+	lastID := ""
+	lastLen := 0
+	if n := len(ts.Messages); n > 0 {
+		lastID = ts.Messages[n-1].ID
+		lastLen = len(ts.Messages[n-1].Text)
+	}
+	return fmt.Sprintf("%s|%d|%s|%d|%d|%d", ts.Status, len(ts.Messages), lastID, lastLen, len(ts.Streaming), len(ts.Err))
+}
+
+func updateSideScroll(sc *ui.ScrollState, sticky *bool, prevMaxY *float32, lastSig *string, sig string) bool {
+	if sc == nil || sticky == nil || prevMaxY == nil || lastSig == nil {
+		return false
+	}
+	if sc.Y > sc.MaxY {
+		sc.Y = sc.MaxY
+	}
+	userScrolledUp := sc.MaxY > 24 &&
+		sc.Y < sc.MaxY-28 &&
+		(*prevMaxY <= 0 || sc.Y < *prevMaxY-28)
+	if !sc.Scrolling() && userScrolledUp {
+		*sticky = false
+	}
+	sigChanged := sig != *lastSig
+	maxChanged := sc.MaxY != *prevMaxY
+	snapNow := false
+	if sigChanged || maxChanged {
+		*lastSig = sig
+		*prevMaxY = sc.MaxY
+		if *sticky && !sc.Scrolling() {
+			sc.Y = sc.MaxY
+			snapNow = true
+		}
+	} else if sc.MaxY > 0 && sc.Y >= sc.MaxY-12 && !sc.Scrolling() {
+		*sticky = true
+		sc.Y = sc.MaxY
+	}
+	return snapNow
+}
 
 // SideThreadPane is a focused, limited-function conversation pane for a
 // detached BTW side thread or an individual subagent thread.
@@ -26,10 +85,17 @@ type SideThreadPane struct {
 	Sess      *agentproto.Session
 	ThreadKey string
 
-	drafts     map[string]*string
-	scroll     ui.ScrollState
-	wantFocus  bool
-	refreshing atomic.Bool
+	drafts        map[string]*string
+	scroll        ui.ScrollState
+	stickyBottom  bool
+	prevMaxY      float32
+	lastSig       string
+	wantFocus     bool
+	refreshing    atomic.Bool
+	pollTimer     *time.Timer
+	closed        bool
+	refreshedOnce bool
+	lastStatus    string
 }
 
 func NewSideThreadPane(w *Workspace, parent *AgentSessionPane, threadKey string) *SideThreadPane {
@@ -38,13 +104,21 @@ func NewSideThreadPane(w *Workspace, parent *AgentSessionPane, threadKey string)
 		sess = parent.Sess
 	}
 	return &SideThreadPane{
-		W:         w,
-		Parent:    parent,
-		Sess:      sess,
-		ThreadKey: threadKey,
-		drafts:    map[string]*string{},
-		wantFocus: true,
+		W:            w,
+		Parent:       parent,
+		Sess:         sess,
+		ThreadKey:    threadKey,
+		drafts:       map[string]*string{},
+		stickyBottom: true,
+		wantFocus:    true,
 	}
+}
+
+func (p *SideThreadPane) sess() *agentproto.Session {
+	if p.Parent != nil && p.Parent.Sess != nil {
+		return p.Parent.Sess
+	}
+	return p.Sess
 }
 
 func (p *SideThreadPane) draftPtr(key string) *string {
@@ -60,8 +134,8 @@ func (p *SideThreadPane) draftPtr(key string) *string {
 }
 
 func (p *SideThreadPane) Title() string {
-	if p.Sess != nil {
-		if st, ok := p.Sess.SideThread(p.ThreadKey); ok {
+	if sess := p.sess(); sess != nil {
+		if st, ok := sess.SideThread(p.ThreadKey); ok {
 			if strings.TrimSpace(st.Title) != "" {
 				return st.Title
 			}
@@ -81,8 +155,18 @@ func (p *SideThreadPane) CWD() string {
 	return ""
 }
 
+func (p *SideThreadPane) stopPollTimer() {
+	if p.pollTimer != nil {
+		p.pollTimer.Stop()
+		p.pollTimer = nil
+	}
+}
+
 func (p *SideThreadPane) Close() {
-	if p.Sess == nil || !strings.HasPrefix(p.ThreadKey, "btw-") {
+	p.closed = true
+	p.stopPollTimer()
+	sess := p.sess()
+	if sess == nil || !strings.HasPrefix(p.ThreadKey, "btw-") {
 		return
 	}
 	// Do not tear down the backend BTW thread if another split pane still shows it.
@@ -92,13 +176,13 @@ func (p *SideThreadPane) Close() {
 				continue
 			}
 			for _, n := range tb.Leaves() {
-				if sp, ok := n.Leaf.(*SideThreadPane); ok && sp != p && sp.Sess == p.Sess && sp.ThreadKey == p.ThreadKey {
+				if sp, ok := n.Leaf.(*SideThreadPane); ok && sp != p && sp.sess() == sess && sp.ThreadKey == p.ThreadKey {
 					return
 				}
 			}
 		}
 	}
-	p.Sess.CloseSideThread(p.ThreadKey)
+	sess.CloseSideThread(p.ThreadKey)
 }
 
 func (p *SideThreadPane) Exited() bool  { return false }
@@ -107,10 +191,11 @@ func (p *SideThreadPane) OnExit(func()) {}
 func (p *SideThreadPane) sendDraft() {
 	dp := p.draftPtr(p.ThreadKey)
 	msg := strings.TrimSpace(*dp)
-	if msg == "" || p.Sess == nil {
+	sess := p.sess()
+	if msg == "" || sess == nil {
 		return
 	}
-	st, ok := p.Sess.SideThread(p.ThreadKey)
+	st, ok := sess.SideThread(p.ThreadKey)
 	if !ok || !st.CanSend || st.Status == "working" {
 		return
 	}
@@ -120,7 +205,6 @@ func (p *SideThreadPane) sendDraft() {
 	}
 	key := p.ThreadKey
 	kind := st.Kind
-	sess := p.Sess
 	go func() {
 		if kind == "btw" {
 			_ = sess.SendBTWMessage(context.Background(), key, msg)
@@ -131,17 +215,18 @@ func (p *SideThreadPane) sendDraft() {
 }
 
 func (p *SideThreadPane) closeBTWTab(id string, remaining []agentproto.SideThreadState) {
-	if p.Sess == nil || id == "" {
+	sess := p.sess()
+	if sess == nil || id == "" {
 		return
 	}
-	p.Sess.CloseSideThread(id)
+	sess.CloseSideThread(id)
 	if p.W != nil {
 		for _, tb := range p.W.Tabs {
 			if tb == nil {
 				continue
 			}
 			for _, n := range tb.Leaves() {
-				if sp, ok := n.Leaf.(*SideThreadPane); ok && sp != p && sp.Sess == p.Sess && sp.ThreadKey == id {
+				if sp, ok := n.Leaf.(*SideThreadPane); ok && sp != p && sp.sess() == sess && sp.ThreadKey == id {
 					p.W.closePaneLeaf(sp)
 				}
 			}
@@ -169,42 +254,86 @@ func (p *SideThreadPane) closeBTWTab(id string, remaining []agentproto.SideThrea
 }
 
 func (p *SideThreadPane) refreshTranscript() {
-	if p.Sess == nil || !p.refreshing.CompareAndSwap(false, true) {
+	sess := p.sess()
+	if sess == nil || !p.refreshing.CompareAndSwap(false, true) {
 		return
 	}
 	if p.W != nil {
 		p.W.changed()
 	}
-	sess := p.Sess
 	key := p.ThreadKey
+	w := p.W
 	go func() {
-		_ = sess.RefreshSubagentThread(context.Background(), key)
+		ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+		_ = sess.RefreshSubagentThread(ctx, key)
+		cancel()
 		p.refreshing.Store(false)
-		if p.W != nil {
-			p.W.changed()
+		if w != nil {
+			w.post(func() {
+				w.changed()
+			})
 		}
 	}()
+}
+
+func (p *SideThreadPane) ensureSubagentAutoRefresh(ts agentproto.SideThreadState) {
+	sess := p.sess()
+	if ts.Kind != "subagent" || ts.ThreadID == "" || p.closed || sess == nil || sess.Exited() {
+		p.stopPollTimer()
+		return
+	}
+	needImmediate := !p.refreshedOnce || (p.lastStatus == "working" && ts.Status != "working")
+	p.refreshedOnce = true
+	p.lastStatus = ts.Status
+	if needImmediate {
+		p.refreshTranscript()
+	}
+	if ts.Status == "working" {
+		if p.pollTimer == nil && p.W != nil {
+			w := p.W
+			p.pollTimer = time.AfterFunc(subagentPollInterval, func() {
+				w.post(func() {
+					p.pollTimer = nil
+					if p.closed || !w.isPaneVisible(p) {
+						return
+					}
+					p.refreshTranscript()
+					w.changed()
+				})
+			})
+		}
+	} else {
+		p.stopPollTimer()
+	}
 }
 
 func (p *SideThreadPane) View(c *ui.Context) ui.Element {
 	u := c.Theme()
 	st := theme.CurrentStyle()
-	if p.Sess == nil {
+	sess := p.sess()
+	if sess == nil {
+		p.stopPollTimer()
 		return ui.Box(c).Fill().Center().Background(theme.PaneCardBg(u)).Children(func() {
 			ui.Text(c, i18n.T("gotta.activity.board_empty")).TextColor(u.TextMuted)
 		})
 	}
-	ts, ok := p.Sess.SideThread(p.ThreadKey)
+	ts, ok := sess.SideThread(p.ThreadKey)
 	if !ok {
+		p.stopPollTimer()
 		return ui.Box(c).Fill().Center().Background(theme.PaneCardBg(u)).Children(func() {
 			ui.Text(c, i18n.T("gotta.activity.board_empty")).TextColor(u.TextMuted)
 		})
 	}
 
 	isBTW := ts.Kind == "btw"
+	if !isBTW {
+		p.ensureSubagentAutoRefresh(ts)
+	} else {
+		p.stopPollTimer()
+	}
 	var btwList []agentproto.SideThreadState
-	if isBTW && p.Sess != nil {
-		btwList = p.Sess.BTWThreads()
+	if isBTW {
+		btwList = sess.BTWThreads()
 	}
 	badgeBg := u.Accent.Alpha(0.14)
 	badgeFg := u.Accent
@@ -374,7 +503,11 @@ func (p *SideThreadPane) View(c *ui.Context) ui.Element {
 					rb = rb.Background(theme.PillHover(u))
 				}
 				rb.OnClick(func() { p.refreshTranscript() }).Children(func() {
-					ui.Icon(c, icons.Refresh).Size(12, 12).TextColor(u.TextMuted)
+					if p.refreshing.Load() {
+						ui.Spinner(c).Size(12, 12).TextColor(u.TextMuted)
+					} else {
+						ui.Icon(c, icons.Refresh).Size(12, 12).TextColor(u.TextMuted)
+					}
 				})
 			}
 			if p.W != nil && p.Parent != nil {
@@ -401,6 +534,7 @@ func (p *SideThreadPane) View(c *ui.Context) ui.Element {
 		ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
 
 		// Conversation body
+		snapNow := updateSideScroll(&p.scroll, &p.stickyBottom, &p.prevMaxY, &p.lastSig, sideThreadSig(ts))
 		ui.Scroll(c).TrackScroll(&p.scroll).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
 			ui.Column(c).FillWidth().Padding(14, 16, 18, 16).Gap(10).Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
 				if len(ts.Messages) == 0 && ts.Streaming == "" && ts.Err == "" {
@@ -427,6 +561,10 @@ func (p *SideThreadPane) View(c *ui.Context) ui.Element {
 						Background(theme.RiskDestructiveBg(u)).Border(1, theme.StatusError(u).Alpha(0.35)).Children(func() {
 						ui.Text(c, ts.Err).FontSize(fonts.ChatScale(fonts.SizeCaption)).TextColor(theme.StatusError(u)).Wrap()
 					})
+				}
+				bottom := ui.Box(c).Size(0, 0)
+				if snapNow {
+					bottom.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollEnd})
 				}
 			})
 		})
@@ -526,18 +664,32 @@ func renderSideMessage(c *ui.Context, u *ui.Theme, st theme.Style, m agentproto.
 	}
 }
 
-// SubagentsBoardPane shows multiple subagents concurrently in a responsive
-// multi-card grid so the user can monitor details and message capable subagents
-// side-by-side without cluttering the main conversation timeline.
+// SubagentsBoardPane shows multiple subagents concurrently in either a focused
+// sub-tabs view ("tabs") or a responsive multi-card tiled grid ("grid"), and
+// auto-refreshes running subagent transcripts without manual clicks.
 type SubagentsBoardPane struct {
 	W      *Workspace
 	Parent *AgentSessionPane
 	Sess   *agentproto.Session
 
-	filter  string // "" | "working" | "done" | "error"
-	drafts  map[string]*string
+	viewMode string // "tabs" | "grid"
+	activeID string
+	filter   string // "" | "working" | "done" | "error"
+	drafts   map[string]*string
+	scrolls  map[string]*ui.ScrollState
+	sticky   map[string]bool
+	prevMaxY map[string]float32
+	lastSig  map[string]string
+	wantFocus bool
+
 	gridHnd ui.Handle
 	scroll  ui.ScrollState
+
+	refreshing    atomic.Bool
+	pollTimer     *time.Timer
+	closed        bool
+	refreshedOnce map[string]bool
+	lastStatus    map[string]string
 }
 
 func NewSubagentsBoardPane(w *Workspace, parent *AgentSessionPane) *SubagentsBoardPane {
@@ -545,12 +697,30 @@ func NewSubagentsBoardPane(w *Workspace, parent *AgentSessionPane) *SubagentsBoa
 	if parent != nil {
 		sess = parent.Sess
 	}
-	return &SubagentsBoardPane{
-		W:      w,
-		Parent: parent,
-		Sess:   sess,
-		drafts: map[string]*string{},
+	mode := "tabs"
+	if w != nil && (w.subagentsViewMode == "tabs" || w.subagentsViewMode == "grid") {
+		mode = w.subagentsViewMode
 	}
+	return &SubagentsBoardPane{
+		W:             w,
+		Parent:        parent,
+		Sess:          sess,
+		viewMode:      mode,
+		drafts:        map[string]*string{},
+		scrolls:       map[string]*ui.ScrollState{},
+		sticky:        map[string]bool{},
+		prevMaxY:      map[string]float32{},
+		lastSig:       map[string]string{},
+		refreshedOnce: map[string]bool{},
+		lastStatus:    map[string]string{},
+	}
+}
+
+func (b *SubagentsBoardPane) sess() *agentproto.Session {
+	if b.Parent != nil && b.Parent.Sess != nil {
+		return b.Parent.Sess
+	}
+	return b.Sess
 }
 
 func (b *SubagentsBoardPane) draftPtr(key string) *string {
@@ -565,6 +735,143 @@ func (b *SubagentsBoardPane) draftPtr(key string) *string {
 	return &s
 }
 
+func (b *SubagentsBoardPane) scrollPtr(key string) *ui.ScrollState {
+	if b.scrolls == nil {
+		b.scrolls = map[string]*ui.ScrollState{}
+	}
+	if s, ok := b.scrolls[key]; ok {
+		return s
+	}
+	s := &ui.ScrollState{}
+	b.scrolls[key] = s
+	return s
+}
+
+func (b *SubagentsBoardPane) updateCardScroll(ts agentproto.SideThreadState) bool {
+	if b.sticky == nil {
+		b.sticky = map[string]bool{}
+	}
+	if b.prevMaxY == nil {
+		b.prevMaxY = map[string]float32{}
+	}
+	if b.lastSig == nil {
+		b.lastSig = map[string]string{}
+	}
+	sticky, ok := b.sticky[ts.ID]
+	if !ok {
+		sticky = true
+	}
+	prevMax := b.prevMaxY[ts.ID]
+	lastSig := b.lastSig[ts.ID]
+	snapNow := updateSideScroll(b.scrollPtr(ts.ID), &sticky, &prevMax, &lastSig, sideThreadSig(ts))
+	b.sticky[ts.ID] = sticky
+	b.prevMaxY[ts.ID] = prevMax
+	b.lastSig[ts.ID] = lastSig
+	return snapNow
+}
+
+func (b *SubagentsBoardPane) stopPollTimer() {
+	if b.pollTimer != nil {
+		b.pollTimer.Stop()
+		b.pollTimer = nil
+	}
+}
+
+func (b *SubagentsBoardPane) refreshSubagents(keys []string) {
+	sess := b.sess()
+	if sess == nil || len(keys) == 0 {
+		return
+	}
+	seen := make(map[string]bool, len(keys))
+	var dedup []string
+	for _, k := range keys {
+		if k != "" && !seen[k] {
+			seen[k] = true
+			dedup = append(dedup, k)
+		}
+	}
+	if len(dedup) == 0 || !b.refreshing.CompareAndSwap(false, true) {
+		return
+	}
+	if b.W != nil {
+		b.W.changed()
+	}
+	w := b.W
+	go func() {
+		for _, k := range dedup {
+			ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
+			_ = sess.RefreshSubagentThread(ctx, k)
+			cancel()
+		}
+		b.refreshing.Store(false)
+		if w != nil {
+			w.post(func() {
+				w.changed()
+			})
+		}
+	}()
+}
+
+func (b *SubagentsBoardPane) ensureAutoRefresh(all []agentproto.SideThreadState) {
+	sess := b.sess()
+	if b.closed || sess == nil || sess.Exited() {
+		b.stopPollTimer()
+		return
+	}
+	if b.refreshedOnce == nil {
+		b.refreshedOnce = map[string]bool{}
+	}
+	if b.lastStatus == nil {
+		b.lastStatus = map[string]string{}
+	}
+	var immediate []string
+	anyWorking := false
+	for _, ts := range all {
+		if ts.Status == "working" {
+			anyWorking = true
+		}
+		if ts.ThreadID != "" {
+			if !b.refreshedOnce[ts.ID] || (b.lastStatus[ts.ID] == "working" && ts.Status != "working") {
+				immediate = append(immediate, ts.ID)
+			}
+			b.refreshedOnce[ts.ID] = true
+		}
+		b.lastStatus[ts.ID] = ts.Status
+	}
+	if len(immediate) > 0 {
+		b.refreshSubagents(immediate)
+	}
+	if anyWorking && b.W != nil {
+		if b.pollTimer == nil {
+			w := b.W
+			b.pollTimer = time.AfterFunc(subagentPollInterval, func() {
+				w.post(func() {
+					b.pollTimer = nil
+					if b.closed || !w.isPaneVisible(b) {
+						return
+					}
+					curSess := b.sess()
+					if curSess == nil || curSess.Exited() {
+						return
+					}
+					var workingKeys []string
+					for _, ts := range curSess.SubagentThreads() {
+						if ts.Status == "working" && ts.ThreadID != "" {
+							workingKeys = append(workingKeys, ts.ID)
+						}
+					}
+					if len(workingKeys) > 0 {
+						b.refreshSubagents(workingKeys)
+					}
+					w.changed()
+				})
+			})
+		}
+	} else {
+		b.stopPollTimer()
+	}
+}
+
 func (b *SubagentsBoardPane) Title() string { return i18n.T("gotta.activity.board_title") }
 func (b *SubagentsBoardPane) CWD() string {
 	if b.Parent != nil {
@@ -572,28 +879,40 @@ func (b *SubagentsBoardPane) CWD() string {
 	}
 	return ""
 }
-func (b *SubagentsBoardPane) Close()        {}
+func (b *SubagentsBoardPane) Close() {
+	b.closed = true
+	b.stopPollTimer()
+}
 func (b *SubagentsBoardPane) Exited() bool  { return false }
 func (b *SubagentsBoardPane) OnExit(func()) {}
 
 func (b *SubagentsBoardPane) View(c *ui.Context) ui.Element {
 	u := c.Theme()
 	st := theme.CurrentStyle()
+	if b.viewMode != "tabs" && b.viewMode != "grid" {
+		if b.W != nil && (b.W.subagentsViewMode == "tabs" || b.W.subagentsViewMode == "grid") {
+			b.viewMode = b.W.subagentsViewMode
+		} else {
+			b.viewMode = "tabs"
+		}
+	}
+	var all []agentproto.SideThreadState
 	var items []agentproto.SideThreadState
-	if b.Sess != nil {
-		for _, ts := range b.Sess.SideThreads() {
-			if ts.Kind != "subagent" {
-				continue
-			}
+	if sess := b.sess(); sess != nil {
+		all = sess.SubagentThreads()
+		b.ensureAutoRefresh(all)
+		for _, ts := range all {
 			if b.filter != "" && ts.Status != b.filter {
 				continue
 			}
 			items = append(items, ts)
 		}
+	} else {
+		b.stopPollTimer()
 	}
 
 	return ui.Column(c).Fill().Background(theme.PaneCardBg(u)).Children(func() {
-		ui.Row(c).FillWidth().Height(36).Padding(0, 12).Gap(8).
+		ui.Row(c).FillWidth().Height(36).Padding(0, 10).Gap(6).
 			Background(theme.ChromeBg(u)).AlignItems(ui.Center).Children(func() {
 			ui.Icon(c, icons.ListTree).Size(13, 13).TextColor(u.Accent).Shrink(0)
 			ui.Text(c, i18n.T("gotta.activity.board_title")).FontSize(fonts.Scale(fonts.SizeCaption)).
@@ -612,7 +931,7 @@ func (b *SubagentsBoardPane) View(c *ui.Context) ui.Element {
 			for _, f := range filters {
 				f := f
 				active := b.filter == f.id
-				pill := ui.Row(c).Height(22).Padding(0, 8).Radius(st.BadgeRadius).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+				pill := ui.Row(c).Height(22).Padding(0, 7).Radius(st.BadgeRadius).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
 				fg := u.TextMuted
 				if active {
 					pill = pill.Background(theme.PillActive(u))
@@ -630,21 +949,112 @@ func (b *SubagentsBoardPane) View(c *ui.Context) ui.Element {
 					ui.Text(c, f.lbl).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).TextColor(fg).SingleLine()
 				})
 			}
+
+			ui.Box(c).Width(1).Height(14).Background(theme.ChromeDivider(u)).Shrink(0)
+
+			// Icon-first segmented view-mode switcher (Sub-tabs | Tiled grid)
+			seg := ui.Row(c).Padding(1, 1).Gap(1).Radius(st.ControlRadius).Background(theme.InputBg(u)).AlignItems(ui.Center).Shrink(0)
+			seg.Children(func() {
+				tabsBtn := ui.Row(c).Size(22, 22).Radius(max(2, st.ControlRadius-1)).Justify(ui.Center).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Label("subagents-view-tabs").Tooltip(i18n.T("gotta.activity.view_tabs"))
+				tabsCol := u.TextMuted
+				if b.viewMode == "tabs" {
+					tabsBtn = tabsBtn.Background(theme.PillActive(u))
+					tabsCol = u.Accent
+				} else if tabsBtn.Hovered() {
+					tabsBtn = tabsBtn.Background(theme.PillHover(u))
+					tabsCol = u.Text
+				}
+				tabsBtn.OnClick(func() {
+					b.viewMode = "tabs"
+					if b.W != nil {
+						b.W.subagentsViewMode = "tabs"
+						b.W.changed()
+					}
+				}).Children(func() {
+					ui.Icon(c, icons.PanelTop).Size(12, 12).TextColor(tabsCol)
+				})
+
+				gridBtn := ui.Row(c).Size(22, 22).Radius(max(2, st.ControlRadius-1)).Justify(ui.Center).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Label("subagents-view-grid").Tooltip(i18n.T("gotta.activity.view_grid"))
+				gridCol := u.TextMuted
+				if b.viewMode == "grid" {
+					gridBtn = gridBtn.Background(theme.PillActive(u))
+					gridCol = u.Accent
+				} else if gridBtn.Hovered() {
+					gridBtn = gridBtn.Background(theme.PillHover(u))
+					gridCol = u.Text
+				}
+				gridBtn.OnClick(func() {
+					b.viewMode = "grid"
+					if b.W != nil {
+						b.W.subagentsViewMode = "grid"
+						b.W.changed()
+					}
+				}).Children(func() {
+					ui.Icon(c, icons.LayoutGrid).Size(12, 12).TextColor(gridCol)
+				})
+			})
+
+			rb := ui.Row(c).Size(22, 22).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
+				Cursor(ui.CursorPointer).Shrink(0).
+				Label(i18n.T("gotta.activity.refresh_thread")).Tooltip(i18n.T("gotta.activity.refresh_all"))
+			if rb.Hovered() {
+				rb = rb.Background(theme.PillHover(u))
+			}
+			rb.OnClick(func() {
+				var keys []string
+				for _, ts := range all {
+					if ts.ThreadID != "" {
+						keys = append(keys, ts.ID)
+					}
+				}
+				b.refreshSubagents(keys)
+			}).Children(func() {
+				if b.refreshing.Load() {
+					ui.Spinner(c).Size(12, 12).TextColor(u.TextMuted)
+				} else {
+					ui.Icon(c, icons.Refresh).Size(12, 12).TextColor(u.TextMuted)
+				}
+			})
+
+			if b.Parent != nil && b.W != nil {
+				pb := ui.Row(c).Size(22, 22).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.activity.back_parent"))
+				if pb.Hovered() {
+					pb = pb.Background(theme.PillHover(u))
+				}
+				pb.OnClick(func() { b.W.focusPaneLeaf(b.Parent) }).Children(func() {
+					ui.Icon(c, icons.ChevStart).Size(12, 12).TextColor(u.TextMuted)
+				})
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
 		})
 		ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
+
+		if len(items) == 0 {
+			ui.Box(c).Grow(1).FillWidth().Center().Children(func() {
+				ui.Text(c, i18n.T("gotta.activity.board_empty")).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted)
+			})
+			return
+		}
+
+		if b.viewMode == "tabs" {
+			b.renderSubagentTabsView(c, u, st, items)
+			return
+		}
 
 		sc := ui.Scroll(c).TrackScroll(&b.scroll).Grow(1).Shrink(1).MinHeight(0).FillWidth().Bind(&b.gridHnd)
 		availW := b.gridHnd.Bounds(c).W
 		cols := 2
 		if availW > 0 && availW < 640 {
 			cols = 1
+		} else if availW >= 1120 {
+			cols = 3
 		}
 		sc.Children(func() {
 			ui.Column(c).FillWidth().Padding(14).Gap(12).Children(func() {
-				if len(items) == 0 {
-					ui.Text(c, i18n.T("gotta.activity.board_empty")).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted)
-					return
-				}
 				for off := 0; off < len(items); off += cols {
 					end := min(off+cols, len(items))
 					ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Stretch).Children(func() {
@@ -661,6 +1071,214 @@ func (b *SubagentsBoardPane) View(c *ui.Context) ui.Element {
 	})
 }
 
+func (b *SubagentsBoardPane) renderSubagentTabsView(c *ui.Context, u *ui.Theme, st theme.Style, items []agentproto.SideThreadState) {
+	activeIdx := 0
+	for i, ts := range items {
+		if ts.ID == b.activeID {
+			activeIdx = i
+			break
+		}
+	}
+	active := items[activeIdx]
+	b.activeID = active.ID
+
+	// Horizontal sub-tab strip
+	ui.ScrollHorizontal(c).FillWidth().Height(34).Padding(0, 10).Background(theme.ChromeBg(u)).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).Gap(4).AlignItems(ui.Center).Children(func() {
+			for _, ts := range items {
+				ts := ts
+				isCur := ts.ID == active.ID
+				dotCol := theme.StatusDone(u)
+				switch ts.Status {
+				case "working":
+					dotCol = theme.StatusWorking(u)
+				case "error":
+					dotCol = theme.StatusError(u)
+				}
+				chip := ui.Row(c).Key("subtab:"+ts.ID).Height(24).Padding(0, 8).Gap(5).
+					Radius(st.BadgeRadius).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(ts.Title)
+				fg := u.TextMuted
+				wgt := 400
+				if isCur {
+					chip = chip.Background(u.Accent.Alpha(0.14))
+					if st.ControlBorderW > 0 {
+						chip = chip.Border(st.ControlBorderW, u.Accent.Alpha(0.42))
+					}
+					fg = u.Text
+					wgt = 600
+				} else {
+					chip = chip.Background(u.Text.Alpha(0.04))
+					if chip.Hovered() {
+						chip = chip.Background(theme.PillHover(u))
+						fg = u.Text
+					}
+				}
+				chip.OnClick(func() {
+					b.activeID = ts.ID
+					b.wantFocus = true
+					if b.W != nil {
+						b.W.changed()
+					}
+				}).Children(func() {
+					if ts.Status == "working" {
+						ui.Spinner(c).Size(9, 9).TextColor(dotCol)
+					} else {
+						ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
+					}
+					ui.Text(c, ts.Title).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+						FontWeight(wgt).TextColor(fg).MaxWidth(160).SingleLine().Ellipsis("…")
+					if isCur && ts.Role != "" {
+						ui.Text(c, ts.Role).FontSize(fonts.Scale(fonts.SizeBadge - 2)).
+							FontWeight(600).TextColor(u.Accent).SingleLine().Shrink(0)
+					}
+				})
+			}
+		})
+	})
+	ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
+
+	// Compact metadata strip for active subagent
+	ui.Row(c).FillWidth().Height(28).Padding(0, 12).Gap(6).AlignItems(ui.Center).Children(func() {
+		if active.Role != "" {
+			ui.Row(c).Padding(1, 6).Radius(st.BadgeRadius).Background(u.Accent.Alpha(0.12)).Shrink(0).Children(func() {
+				ui.Text(c, active.Role).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).TextColor(u.Accent).SingleLine()
+			})
+		}
+		if active.Model != "" || active.Effort != "" {
+			me := active.Model
+			if active.Effort != "" {
+				if me != "" {
+					me += " · " + active.Effort
+				} else {
+					me = active.Effort
+				}
+			}
+			ui.Row(c).Padding(1, 6).Radius(st.BadgeRadius).Background(u.Text.Alpha(0.06)).Shrink(0).Children(func() {
+				ui.Text(c, me).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
+			})
+		}
+		if !active.CanSend {
+			ui.Row(c).Padding(1, 6).Radius(st.BadgeRadius).Background(u.Text.Alpha(0.06)).Shrink(0).Children(func() {
+				ui.Text(c, i18n.T("gotta.activity.read_only")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
+			})
+		}
+		ui.Spacer(c)
+		if b.W != nil && b.Parent != nil {
+			popBtn := ui.Row(c).Size(22, 22).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
+				Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.activity.btw_popout"))
+			if popBtn.Hovered() {
+				popBtn = popBtn.Background(theme.PillHover(u))
+			}
+			popBtn.OnClick(func() {
+				b.W.OpenSideThreadPaneSplit(b.Parent, active.ID)
+			}).Children(func() {
+				ui.Icon(c, icons.PiP).Size(11, 11).TextColor(u.TextMuted)
+			})
+		}
+	})
+	ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
+
+	// Active subagent transcript
+	statusCol := theme.StatusDone(u)
+	switch active.Status {
+	case "working":
+		statusCol = theme.StatusWorking(u)
+	case "error":
+		statusCol = theme.StatusError(u)
+	}
+	snapNow := b.updateCardScroll(active)
+	ui.Scroll(c).TrackScroll(b.scrollPtr(active.ID)).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
+		ui.Column(c).FillWidth().Padding(14, 16, 18, 16).Gap(10).Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
+			if len(active.Messages) == 0 && active.Streaming == "" && active.Err == "" {
+				ui.Text(c, i18n.T("gotta.activity.board_empty")).FontSize(fonts.ChatScale(fonts.SizeCaption)).TextColor(u.TextMuted).Wrap()
+			}
+			for _, m := range active.Messages {
+				renderSideMessage(c, u, st, m, statusCol)
+			}
+			if active.Streaming != "" {
+				ui.Column(c).FillWidth().Gap(4).Children(func() {
+					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+						ui.Spinner(c).Size(10, 10).TextColor(statusCol)
+						ui.Text(c, i18n.T("gotta.activity.subagent")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).TextColor(statusCol).SingleLine()
+					})
+					renderMarkdown(c, u, active.Streaming, nil, mdCallbacks{w: b.W})
+				})
+			}
+			if active.Err != "" {
+				ui.Row(c).FillWidth().Padding(8, 10).Radius(st.ControlRadius).
+					Background(theme.RiskDestructiveBg(u)).Border(1, theme.StatusError(u).Alpha(0.35)).Children(func() {
+					ui.Text(c, active.Err).FontSize(fonts.ChatScale(fonts.SizeCaption)).TextColor(theme.StatusError(u)).Wrap()
+				})
+			}
+			bottom := ui.Box(c).Size(0, 0)
+			if snapNow {
+				bottom.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollEnd})
+			}
+		})
+	})
+
+	ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
+
+	// Capability-gated footer composer
+	if active.CanSend {
+		draftPtr := b.draftPtr(active.ID)
+		key := active.ID
+		sendFn := func() {
+			msg := strings.TrimSpace(*draftPtr)
+			sess := b.sess()
+			if msg == "" || sess == nil || active.Status == "working" {
+				return
+			}
+			*draftPtr = ""
+			if b.W != nil {
+				b.W.changed()
+			}
+			go func() { _ = sess.SendSubagentMessage(context.Background(), key, msg) }()
+		}
+		ui.Row(c).FillWidth().Padding(8, 12).Gap(8).AlignItems(ui.Center).Background(theme.ChromeBg(u)).Children(func() {
+			inpBox := ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(32).Padding(0, 10).AlignItems(ui.Center)
+			inpBox = applyControlChrome(inpBox, u, st, theme.InputBg(u), theme.CardBorder(u))
+			inpBox.Children(func() {
+				ti := ui.TextInput(c.Key("board-tab-in-"+active.ID), draftPtr).Grow(1).FillHeight().
+					Placeholder(i18n.T("gotta.activity.sub_input_hint")).
+					FontSize(fonts.Scale(fonts.SizeCaption)).
+					Background(ui.Transparent).Border(0, ui.Transparent).
+					OnSubmit(sendFn)
+				if b.wantFocus {
+					ti.Focus()
+					b.wantFocus = false
+				}
+			})
+			canGo := strings.TrimSpace(*draftPtr) != "" && active.Status != "working"
+			sb := ui.Row(c).Size(32, 32).Radius(st.ControlRadius).
+				Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Tooltip(i18n.T("gotta.activity.send"))
+			fg := u.TextMuted
+			if canGo {
+				sb = sb.Background(u.Accent).Cursor(ui.CursorPointer)
+				fg = u.AccentText
+				if sb.Hovered() {
+					sb = sb.Background(u.Accent.Alpha(0.88))
+				}
+				sb.OnClick(sendFn)
+			} else {
+				sb = sb.Background(theme.InputBg(u))
+			}
+			sb.Children(func() {
+				if active.Status == "working" {
+					ui.Spinner(c).Size(12, 12).TextColor(fg)
+				} else {
+					ui.Icon(c, icons.ArrowUp).Size(13, 13).TextColor(fg)
+				}
+			})
+		})
+	} else {
+		ui.Row(c).FillWidth().Padding(8, 14).Gap(6).AlignItems(ui.Center).Background(theme.ChromeBg(u)).Children(func() {
+			ui.Icon(c, icons.Lock).Size(11, 11).TextColor(u.TextMuted).Shrink(0)
+			ui.Text(c, i18n.T("gotta.activity.read_only_hint")).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).Wrap()
+		})
+	}
+}
+
 func (b *SubagentsBoardPane) renderSubagentBoardCard(c *ui.Context, u *ui.Theme, st theme.Style, ts agentproto.SideThreadState) {
 	statusCol := theme.StatusDone(u)
 	switch ts.Status {
@@ -672,27 +1290,65 @@ func (b *SubagentsBoardPane) renderSubagentBoardCard(c *ui.Context, u *ui.Theme,
 	card := ui.Column(c).Key("board:" + ts.ID).Grow(1).Shrink(1).MinWidth(0).Height(340).Padding(10, 12).Gap(8)
 	card = applyCardChrome(card, u, st, theme.ComposerBg(u))
 	card.Children(func() {
-		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-			if ts.Status == "working" {
-				ui.Spinner(c).Size(11, 11).TextColor(statusCol)
-			} else {
-				ui.Box(c).Size(7, 7).Radius(4).Background(statusCol).Shrink(0)
-			}
-			ui.Text(c, ts.Title).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).
-				TextColor(u.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(40)
+		ui.Row(c).FillWidth().Gap(5).AlignItems(ui.Center).Children(func() {
+			titleHit := ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Cursor(ui.CursorPointer).
+				Tooltip(i18n.T("gotta.activity.focus_tab"))
+			titleHit.OnClick(func() {
+				b.viewMode = "tabs"
+				b.activeID = ts.ID
+				b.wantFocus = true
+				if b.W != nil {
+					b.W.subagentsViewMode = "tabs"
+					b.W.changed()
+				}
+			}).Children(func() {
+				if ts.Status == "working" {
+					ui.Spinner(c).Size(11, 11).TextColor(statusCol)
+				} else {
+					ui.Box(c).Size(7, 7).Radius(4).Background(statusCol).Shrink(0)
+				}
+				ui.Text(c, ts.Title).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).
+					TextColor(u.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(40)
+			})
 			if ts.Role != "" {
 				ui.Row(c).Padding(1, 5).Radius(st.BadgeRadius).Background(u.Accent.Alpha(0.12)).Shrink(0).Children(func() {
 					ui.Text(c, ts.Role).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).TextColor(u.Accent).SingleLine()
 				})
 			}
-			expBtn := ui.Row(c).Size(22, 22).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
-				Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.activity.open_details"))
+			if ts.ThreadID != "" {
+				rb := ui.Row(c).Size(20, 20).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.activity.refresh_thread"))
+				if rb.Hovered() {
+					rb = rb.Background(theme.PillHover(u))
+				}
+				rb.OnClick(func() { b.refreshSubagents([]string{ts.ID}) }).Children(func() {
+					ui.Icon(c, icons.Refresh).Size(11, 11).TextColor(u.TextMuted)
+				})
+			}
+			tabBtn := ui.Row(c).Size(20, 20).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
+				Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.activity.focus_tab"))
+			if tabBtn.Hovered() {
+				tabBtn = tabBtn.Background(theme.PillHover(u))
+			}
+			tabBtn.OnClick(func() {
+				b.viewMode = "tabs"
+				b.activeID = ts.ID
+				b.wantFocus = true
+				if b.W != nil {
+					b.W.subagentsViewMode = "tabs"
+					b.W.changed()
+				}
+			}).Children(func() {
+				ui.Icon(c, icons.PanelTop).Size(11, 11).TextColor(u.TextMuted)
+			})
+			expBtn := ui.Row(c).Size(20, 20).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
+				Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.activity.btw_popout"))
 			if expBtn.Hovered() {
 				expBtn = expBtn.Background(theme.PillHover(u))
 			}
 			expBtn.OnClick(func() {
 				if b.W != nil && b.Parent != nil {
-					b.W.OpenSideThreadPane(b.Parent, ts.ID, false)
+					b.W.OpenSideThreadPaneSplit(b.Parent, ts.ID)
 				}
 			}).Children(func() {
 				ui.Icon(c, icons.PiP).Size(11, 11).TextColor(u.TextMuted)
@@ -700,7 +1356,8 @@ func (b *SubagentsBoardPane) renderSubagentBoardCard(c *ui.Context, u *ui.Theme,
 		})
 		ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
 
-		ui.Scroll(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
+		snapNow := b.updateCardScroll(ts)
+		ui.Scroll(c).TrackScroll(b.scrollPtr(ts.ID)).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
 			ui.Column(c).FillWidth().Gap(6).Selectable().SelectionColor(u.Accent.Alpha(0.28)).Children(func() {
 				for _, m := range ts.Messages {
 					renderSideMessage(c, u, st, m, statusCol)
@@ -711,6 +1368,10 @@ func (b *SubagentsBoardPane) renderSubagentBoardCard(c *ui.Context, u *ui.Theme,
 				if ts.Err != "" {
 					ui.Text(c, ts.Err).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(theme.StatusError(u)).Wrap()
 				}
+				bottom := ui.Box(c).Size(0, 0)
+				if snapNow {
+					bottom.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollEnd})
+				}
 			})
 		})
 
@@ -719,14 +1380,14 @@ func (b *SubagentsBoardPane) renderSubagentBoardCard(c *ui.Context, u *ui.Theme,
 			key := ts.ID
 			sendFn := func() {
 				msg := strings.TrimSpace(*draftPtr)
-				if msg == "" || b.Sess == nil {
+				sess := b.sess()
+				if msg == "" || sess == nil || ts.Status == "working" {
 					return
 				}
 				*draftPtr = ""
 				if b.W != nil {
 					b.W.changed()
 				}
-				sess := b.Sess
 				go func() { _ = sess.SendSubagentMessage(context.Background(), key, msg) }()
 			}
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
@@ -735,6 +1396,27 @@ func (b *SubagentsBoardPane) renderSubagentBoardCard(c *ui.Context, u *ui.Theme,
 					FontSize(fonts.Scale(fonts.SizeBadge)).
 					Radius(st.ControlRadius).Background(theme.InputBg(u)).Border(st.ControlBorderW, theme.CardBorder(u)).
 					OnSubmit(sendFn)
+				canGo := strings.TrimSpace(*draftPtr) != "" && ts.Status != "working"
+				sb := ui.Row(c).Size(26, 26).Radius(st.ControlRadius).
+					Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Tooltip(i18n.T("gotta.activity.send"))
+				fg := u.TextMuted
+				if canGo {
+					sb = sb.Background(u.Accent).Cursor(ui.CursorPointer)
+					fg = u.AccentText
+					if sb.Hovered() {
+						sb = sb.Background(u.Accent.Alpha(0.88))
+					}
+					sb.OnClick(sendFn)
+				} else {
+					sb = sb.Background(theme.InputBg(u))
+				}
+				sb.Children(func() {
+					if ts.Status == "working" {
+						ui.Spinner(c).Size(10, 10).TextColor(fg)
+					} else {
+						ui.Icon(c, icons.ArrowUp).Size(11, 11).TextColor(fg)
+					}
+				})
 			})
 		} else {
 			ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
@@ -841,7 +1523,7 @@ func (w *Workspace) OpenSubagentsBoardPane(parent *AgentSessionPane, splitRight 
 			continue
 		}
 		for _, n := range tb.Leaves() {
-			if bp, ok := n.Leaf.(*SubagentsBoardPane); ok && bp.Sess == parent.Sess {
+			if bp, ok := n.Leaf.(*SubagentsBoardPane); ok && bp.sess() == parent.Sess {
 				tb.Focused = n
 				w.Activate(i)
 				w.changed()
@@ -1026,6 +1708,10 @@ func (w *Workspace) OpenSidePaneDemo(mode string) {
 	case "btw":
 		w.OpenSideThreadPane(pane, b1.ID, true)
 	case "board":
+		w.subagentsViewMode = "tabs"
+		w.OpenSubagentsBoardPane(pane, false)
+	case "board-grid":
+		w.subagentsViewMode = "grid"
 		w.OpenSubagentsBoardPane(pane, false)
 	default:
 		w.OpenSideThreadPane(pane, s1.ID, true)

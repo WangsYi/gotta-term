@@ -179,6 +179,46 @@ func (s *Session) BTWThreads() []SideThreadState {
 	return out
 }
 
+// SubagentThreads returns cloned snapshots of all subagent threads in stable
+// creation order (oldest first) so sub-tabs and tiled cards do not reorder on
+// status or transcript updates.
+func (s *Session) SubagentThreads() []SideThreadState {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []SideThreadState
+	for _, st := range s.sideThreads {
+		if st.Kind == "subagent" {
+			out = append(out, cloneSideThreadState(st))
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
+}
+
+func sideMessagesEqual(a, b []SideMessage) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].ID != b[i].ID ||
+			a[i].Role != b[i].Role ||
+			a[i].Text != b[i].Text ||
+			a[i].ToolName != b[i].ToolName ||
+			a[i].Status != b[i].Status {
+			return false
+		}
+	}
+	return true
+}
+
 // SideThread returns a cloned snapshot of the keyed BTW or subagent thread.
 func (s *Session) SideThread(key string) (SideThreadState, bool) {
 	if s == nil || key == "" {
@@ -669,7 +709,27 @@ func (s *Session) RefreshSubagentThread(ctx context.Context, key string) error {
 	if s.proxy != nil {
 		pr := s.proxy
 		s.mu.Unlock()
-		_, err := pr.Action(ctx, ProxyActionRequest{Action: "sub_refresh", StrVal: key})
+		res, err := pr.Action(ctx, ProxyActionRequest{Action: "sub_refresh", StrVal: key})
+		if err == nil && res != nil && res.SideThread != nil {
+			cp := cloneSideThreadState(res.SideThread)
+			changed := false
+			s.mu.Lock()
+			if s.sideThreads == nil {
+				s.sideThreads = map[string]*SideThreadState{}
+			}
+			if prev, ok := s.sideThreads[key]; !ok ||
+				!sideMessagesEqual(prev.Messages, cp.Messages) ||
+				prev.Status != cp.Status ||
+				prev.Err != cp.Err ||
+				prev.Streaming != cp.Streaming {
+				s.sideThreads[key] = &cp
+				changed = true
+			}
+			s.mu.Unlock()
+			if changed {
+				s.notifyChange()
+			}
+		}
 		return wrapOldDaemonSideErr(err)
 	}
 	st, ok := s.sideThreads[key]
@@ -685,20 +745,33 @@ func (s *Session) RefreshSubagentThread(ctx context.Context, key string) error {
 		return nil
 	}
 	msgs, err := sd.ReadSubagentThread(ctx, tid)
+	changed := false
 	s.mu.Lock()
 	if cur, ok := s.sideThreads[key]; ok {
-		cur.UpdatedAt = time.Now()
 		if err != nil {
-			cur.Err = err.Error()
+			msg := err.Error()
+			if cur.Err != msg {
+				cur.Err = msg
+				cur.UpdatedAt = time.Now()
+				changed = true
+			}
 		} else {
-			cur.Err = ""
-			if len(msgs) > 0 {
+			if cur.Err != "" {
+				cur.Err = ""
+				cur.UpdatedAt = time.Now()
+				changed = true
+			}
+			if len(msgs) > 0 && !sideMessagesEqual(cur.Messages, msgs) {
 				cur.Messages = msgs
+				cur.UpdatedAt = time.Now()
+				changed = true
 			}
 		}
 	}
 	s.mu.Unlock()
-	s.notifyChange()
+	if changed {
+		s.notifyChange()
+	}
 	return err
 }
 

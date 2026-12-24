@@ -422,6 +422,11 @@ func (s *Server) agentAction(req AgentActionRequest) (*AgentActionResult, error)
 		}
 	case "sub_refresh":
 		err = sess.RefreshSubagentThread(ctx, r.StrVal)
+		if err == nil {
+			if st, ok := sess.SideThread(r.StrVal); ok {
+				res.SideThread = &st
+			}
+		}
 	case "sub_send":
 		err = sess.SendSubagentMessage(ctx, r.StrVal, r.Text)
 	case "review":

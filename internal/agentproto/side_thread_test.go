@@ -4,7 +4,9 @@ import (
 	"context"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 )
 
 func TestCodexPersistentBTWAndSubagentThread(t *testing.T) {
@@ -436,5 +438,109 @@ func TestACPPersistentBTWAndReadOnlySubagentGating(t *testing.T) {
 	err = sess.SendSubagentMessage(context.Background(), sub.ID, "hello?")
 	if err == nil || !strings.Contains(err.Error(), "does not support") {
 		t.Fatalf("expected unsupported error for read-only subagent send, got %v", err)
+	}
+}
+
+func TestSubagentThreadsStableOrderAndChangeAwareRefresh(t *testing.T) {
+	tr := newMockPipeTransport()
+	defer tr.Close()
+
+	var mu sync.Mutex
+	turnStep := 0
+	tr.serve(func(req map[string]any, send func(any)) {
+		id := req["id"]
+		switch strVal(req, "method") {
+		case "initialize":
+			send(map[string]any{"id": id, "result": map[string]any{}})
+		case "thread/start":
+			send(map[string]any{"id": id, "result": map[string]any{"thread": map[string]any{"id": "th-main"}}})
+		case "model/list", "collaborationMode/list", "permissionProfile/list", "skills/list":
+			send(map[string]any{"id": id, "result": map[string]any{"data": []any{}}})
+		case "plugin/installed":
+			send(map[string]any{"id": id, "result": map[string]any{"marketplaces": []any{}}})
+		case "app/installed":
+			send(map[string]any{"id": id, "result": map[string]any{"apps": []any{}}})
+		case "thread/read":
+			mu.Lock()
+			step := turnStep
+			mu.Unlock()
+			items := []any{
+				map[string]any{"id": "i1", "type": "userMessage", "content": []any{map[string]any{"type": "text", "text": "audit"}}},
+			}
+			if step >= 1 {
+				items = append(items, map[string]any{"id": "i2", "type": "agentMessage", "text": "finished audit"})
+			}
+			send(map[string]any{
+				"id": id,
+				"result": map[string]any{
+					"thread": map[string]any{
+						"id":    "th-sub-a",
+						"turns": []any{map[string]any{"id": "t1", "items": items}},
+					},
+				},
+			})
+		default:
+			if id != nil {
+				send(map[string]any{"id": id, "result": map[string]any{}})
+			}
+		}
+	})
+
+	opts := SessionOpts{Cwd: "."}
+	opts.Agent.ID = "codex"
+	opts.Agent.StructuredMode = "codex-rpc"
+	sess, err := NewSessionWithTransport(context.Background(), tr, opts)
+	if err != nil {
+		t.Fatalf("codex start failed: %v", err)
+	}
+	defer sess.Close()
+
+	base := time.Now().Add(-10 * time.Second)
+	s1 := sess.OpenSubagentView(ActivityCard{ID: "a1", Kind: "subagent", Title: "Sub A", Status: "running", ThreadIDs: []string{"th-sub-a"}, StartedAt: base, UpdatedAt: base}, "th-sub-a")
+	s2 := sess.OpenSubagentView(ActivityCard{ID: "a2", Kind: "subagent", Title: "Sub B", Status: "done", ThreadIDs: []string{"th-sub-b"}, StartedAt: base.Add(time.Second), UpdatedAt: base.Add(5 * time.Second)}, "th-sub-b")
+
+	// Even after refreshing Sub A (newer UpdatedAt), SubagentThreads keeps creation order [A, B].
+	var changes atomic.Int32
+	sess.OnChange(func() { changes.Add(1) })
+	if err := sess.RefreshSubagentThread(context.Background(), s1.ID); err != nil {
+		t.Fatalf("first refresh failed: %v", err)
+	}
+	afterFirst, _ := sess.SideThread(s1.ID)
+	if len(afterFirst.Messages) != 1 || afterFirst.Messages[0].Text != "audit" {
+		t.Fatalf("expected 1 message 'audit' after first refresh, got %+v", afterFirst.Messages)
+	}
+	t1 := afterFirst.UpdatedAt
+
+	// Identical transcript must NOT bump UpdatedAt (change-aware refresh).
+	time.Sleep(15 * time.Millisecond)
+	if err := sess.RefreshSubagentThread(context.Background(), s1.ID); err != nil {
+		t.Fatalf("second identical refresh failed: %v", err)
+	}
+	afterSecond, _ := sess.SideThread(s1.ID)
+	if !afterSecond.UpdatedAt.Equal(t1) {
+		t.Fatalf("expected UpdatedAt unchanged on identical transcript refresh: %v -> %v", t1, afterSecond.UpdatedAt)
+	}
+
+	// New message updates transcript, bumps UpdatedAt, fires OnChange, and preserves creation order.
+	beforeThirdChanges := changes.Load()
+	mu.Lock()
+	turnStep = 1
+	mu.Unlock()
+	if err := sess.RefreshSubagentThread(context.Background(), s1.ID); err != nil {
+		t.Fatalf("third refresh failed: %v", err)
+	}
+	afterThird, _ := sess.SideThread(s1.ID)
+	if len(afterThird.Messages) != 2 || afterThird.Messages[1].Text != "finished audit" {
+		t.Fatalf("expected 2 messages after third refresh, got %+v", afterThird.Messages)
+	}
+	if !afterThird.UpdatedAt.After(t1) {
+		t.Fatalf("expected UpdatedAt to advance on new message: %v -> %v", t1, afterThird.UpdatedAt)
+	}
+	if changes.Load() <= beforeThirdChanges {
+		t.Fatalf("expected OnChange on new message, before=%d after=%d", beforeThirdChanges, changes.Load())
+	}
+	list := sess.SubagentThreads()
+	if len(list) != 2 || list[0].ID != s1.ID || list[1].ID != s2.ID {
+		t.Fatalf("expected stable creation order [A, B], got %+v", list)
 	}
 }
