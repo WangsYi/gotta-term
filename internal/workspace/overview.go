@@ -27,13 +27,16 @@ const (
 // needing user attention, active workspace sessions, and persistent background
 // daemon sessions across local/WSL/SSH hosts.
 type OverviewPane struct {
-	W               *Workspace
-	filter          string
-	query           string
-	selectedIdx     int
-	approvalErr     string
-	approvalSending map[string]bool
-	scroll          ui.ScrollState
+	W                 *Workspace
+	filter            string
+	query             string
+	selectedIdx       int
+	approvalErr       string
+	approvalSending   map[string]bool
+	confirmApprovalID string
+	confirmOptKind    string
+	expandedApprovals map[string]bool
+	scroll            ui.ScrollState
 }
 
 func NewOverviewPane(w *Workspace) *OverviewPane {
@@ -226,7 +229,204 @@ func entryApprovalInfo(e navAgentEntry) (*AgentSessionPane, *agentproto.Entry) {
 	if snap.PendingApproval == nil || snap.PendingApproval.Resolved {
 		return nil, nil
 	}
-	return ap, snap.PendingApproval
+	pa := *snap.PendingApproval
+	// Backfill full Command / DiffText / Options from the matching timeline entry
+	// when PendingApproval only carries a summary subset.
+	for i := len(snap.Entries) - 1; i >= 0; i-- {
+		ent := snap.Entries[i]
+		if ent.Kind == agentproto.EntryApproval && ent.ApprovalID == pa.ApprovalID {
+			if pa.Command == "" {
+				pa.Command = ent.Command
+			}
+			if pa.DiffText == "" {
+				pa.DiffText = ent.DiffText
+			}
+			if pa.ToolDetail == "" {
+				pa.ToolDetail = ent.ToolDetail
+			}
+			if len(pa.Options) == 0 {
+				pa.Options = ent.Options
+			}
+			if !pa.Destructive {
+				pa.Destructive = ent.Destructive
+			}
+			if pa.RiskLevel == "" {
+				pa.RiskLevel = ent.RiskLevel
+			}
+			break
+		}
+	}
+	return ap, &pa
+}
+
+func isApprovalEntryDestructive(pa *agentproto.Entry) bool {
+	if pa == nil {
+		return false
+	}
+	if pa.Destructive || pa.RiskLevel == agentproto.RiskDestructive {
+		return true
+	}
+	risk, dest := agentproto.ClassifyApprovalRisk(pa.ToolName, pa.Text, pa.Command+"\n"+pa.ToolDetail)
+	return dest || risk == agentproto.RiskDestructive
+}
+
+func approvalHasOptionKind(pa *agentproto.Entry, kind string) bool {
+	if pa == nil {
+		return false
+	}
+	for _, opt := range pa.Options {
+		if opt.Kind == kind {
+			return true
+		}
+	}
+	return false
+}
+
+type ovBlockingWidget struct {
+	tab    *Tab
+	node   *PaneNode
+	pane   *AgentSessionPane
+	widget *agentproto.WidgetSpec
+	name   string
+	where  string
+}
+
+func collectBlockingWidgets(w *Workspace) []ovBlockingWidget {
+	if w == nil {
+		return nil
+	}
+	var out []ovBlockingWidget
+	for _, tb := range w.Tabs {
+		if tb == nil {
+			continue
+		}
+		for _, n := range tb.Leaves() {
+			ap, ok := n.Leaf.(*AgentSessionPane)
+			if !ok || ap == nil || ap.Sess == nil {
+				continue
+			}
+			snap := ap.Sess.Snapshot()
+			for i := len(snap.Entries) - 1; i >= 0; i-- {
+				ent := snap.Entries[i]
+				if ent.Kind == agentproto.EntryWidget && ent.Widget != nil &&
+					ent.Widget.Blocking && ent.Widget.Status == "active" {
+					lbl := ap.Title()
+					if tTitle := strings.TrimSpace(tb.Title()); tTitle != "" && !strings.EqualFold(tTitle, lbl) {
+						lbl = tTitle
+					}
+					out = append(out, ovBlockingWidget{
+						tab:    tb,
+						node:   n,
+						pane:   ap,
+						widget: ent.Widget,
+						name:   lbl,
+						where:  shortProjectEnvLabel(ap.TargetID),
+					})
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
+type overviewUsageSummary struct {
+	sessions        int
+	inputTokens     int
+	outputTokens    int
+	cacheReadTokens int
+	cacheHitPct     int
+	avgTPS          float64
+	costUSD         float64
+}
+
+func computeOverviewUsage(w *Workspace) overviewUsageSummary {
+	var sum overviewUsageSummary
+	now := time.Now()
+	y, m, d := now.Date()
+	todayStart := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
+	seen := map[string]bool{}
+	var tpsSum float64
+	var tpsCount int
+
+	// 1. Live structured agent tabs in this workspace.
+	if w != nil {
+		for _, tb := range w.Tabs {
+			if tb == nil {
+				continue
+			}
+			for _, n := range tb.Leaves() {
+				ap, ok := n.Leaf.(*AgentSessionPane)
+				if !ok || ap == nil || ap.Sess == nil {
+					continue
+				}
+				snap := ap.Sess.Snapshot()
+				u := snap.Usage
+				if u.InputTokens == 0 && u.OutputTokens == 0 && u.CacheReadTokens == 0 && u.CostUSD == 0 && snap.Metrics == nil {
+					continue
+				}
+				if snap.SessionID != "" {
+					seen[strings.ToLower(snap.AgentID)+"|"+snap.SessionID] = true
+				}
+				sum.sessions++
+				sum.inputTokens += u.InputTokens
+				sum.outputTokens += u.OutputTokens
+				sum.cacheReadTokens += u.CacheReadTokens
+				c := u.CostUSD
+				if c <= 0 {
+					c = agentproto.EstimateTurnCostUSD(u.Model, u)
+				}
+				sum.costUSD += c
+				if snap.Metrics != nil {
+					tps := snap.Metrics.AvgTPS
+					if tps <= 0 {
+						tps = snap.Metrics.TPS
+					}
+					if tps > 0 {
+						tpsSum += tps
+						tpsCount++
+					}
+				}
+			}
+		}
+	}
+
+	// 2. Today's persisted sessions from HistoryStore (deduped against live sessions).
+	for _, ss := range agentproto.DefaultHistory().ListFor("", "", "", 200) {
+		if ss.UpdatedAt.Before(todayStart) {
+			continue
+		}
+		key := strings.ToLower(ss.AgentID) + "|" + ss.SessionID
+		if seen[key] {
+			continue
+		}
+		if ss.InputTokens == 0 && ss.OutputTokens == 0 && ss.CacheReadTokens == 0 && ss.CostUSD == 0 {
+			continue
+		}
+		seen[key] = true
+		sum.sessions++
+		sum.inputTokens += ss.InputTokens
+		sum.outputTokens += ss.OutputTokens
+		sum.cacheReadTokens += ss.CacheReadTokens
+		c := ss.CostUSD
+		if c <= 0 {
+			c = agentproto.EstimateTurnCostUSD(ss.Model, agentproto.Usage{
+				InputTokens:     ss.InputTokens,
+				OutputTokens:    ss.OutputTokens,
+				CacheReadTokens: ss.CacheReadTokens,
+				Model:           ss.Model,
+			})
+		}
+		sum.costUSD += c
+	}
+
+	if denom := sum.inputTokens + sum.cacheReadTokens; denom > 0 {
+		sum.cacheHitPct = sum.cacheReadTokens * 100 / denom
+	}
+	if tpsCount > 0 {
+		sum.avgTPS = tpsSum / float64(tpsCount)
+	}
+	return sum
 }
 
 func (o *OverviewPane) stateMatchesFilter(state string) bool {
@@ -245,6 +445,52 @@ func (o *OverviewPane) stateMatchesFilter(state string) bool {
 }
 
 func (o *OverviewPane) respondApproval(ap *AgentSessionPane, pa *agentproto.Entry, allow bool) {
+	kind := "reject"
+	if allow {
+		kind = "allow_once"
+	}
+	o.respondApprovalKind(ap, pa, kind)
+}
+
+func (o *OverviewPane) respondApprovalKind(ap *AgentSessionPane, pa *agentproto.Entry, kind string) {
+	if ap == nil || ap.Sess == nil || pa == nil || pa.ApprovalID == "" {
+		return
+	}
+	allow := kind != "reject"
+	// Destructive confirm guard: require explicit 2nd confirmation before executing.
+	if allow && isApprovalEntryDestructive(pa) {
+		if o.confirmApprovalID != pa.ApprovalID {
+			o.confirmApprovalID = pa.ApprovalID
+			o.confirmOptKind = "allow_once"
+			if o.W != nil {
+				o.W.changed()
+			}
+			return
+		}
+		// User must click the explicit Confirm destructive action button.
+		return
+	}
+	if o.confirmApprovalID == pa.ApprovalID {
+		o.confirmApprovalID = ""
+		o.confirmOptKind = ""
+	}
+	o.sendApprovalNow(ap, pa, kind)
+}
+
+func (o *OverviewPane) confirmDestructiveApproval(ap *AgentSessionPane, pa *agentproto.Entry) {
+	if ap == nil || ap.Sess == nil || pa == nil || pa.ApprovalID == "" {
+		return
+	}
+	kind := o.confirmOptKind
+	if kind == "" || kind == "allow_always" {
+		kind = "allow_once"
+	}
+	o.confirmApprovalID = ""
+	o.confirmOptKind = ""
+	o.sendApprovalNow(ap, pa, kind)
+}
+
+func (o *OverviewPane) sendApprovalNow(ap *AgentSessionPane, pa *agentproto.Entry, kind string) {
 	if ap == nil || ap.Sess == nil || pa == nil || pa.ApprovalID == "" {
 		return
 	}
@@ -254,29 +500,22 @@ func (o *OverviewPane) respondApproval(ap *AgentSessionPane, pa *agentproto.Entr
 	if o.approvalSending[pa.ApprovalID] {
 		return
 	}
-	optID := "reject"
+	allow := kind != "reject"
+	optID := kind
 	optLabel := i18n.T("gotta.overview.deny")
-	if allow {
-		optID = "allow_once"
+	switch kind {
+	case "allow_once":
 		optLabel = i18n.T("gotta.overview.approve")
-		for _, opt := range pa.Options {
-			if opt.Kind == "allow_once" {
-				optID = opt.ID
-				if opt.Label != "" {
-					optLabel = opt.Label
-				}
-				break
+	case "allow_always":
+		optLabel = i18n.T("gotta.agent.always_allow")
+	}
+	for _, opt := range pa.Options {
+		if opt.Kind == kind {
+			optID = opt.ID
+			if opt.Label != "" {
+				optLabel = opt.Label
 			}
-		}
-	} else {
-		for _, opt := range pa.Options {
-			if opt.Kind == "reject" {
-				optID = opt.ID
-				if opt.Label != "" {
-					optLabel = opt.Label
-				}
-				break
-			}
+			break
 		}
 	}
 	o.approvalSending[pa.ApprovalID] = true
@@ -329,14 +568,23 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 	}
 
 	// Build filtered views
+	blockingWidgets := collectBlockingWidgets(w)
 	var visBlocked []navAgentEntry
+	var visForms []ovBlockingWidget
 	if o.filter == ovFilterAll || o.filter == ovFilterAttention {
 		for _, e := range blocked {
 			if overviewMatch(o.query, e.name, e.state, e.msg, e.where) {
 				visBlocked = append(visBlocked, e)
 			}
 		}
+		for _, bw := range blockingWidgets {
+			if overviewMatch(o.query, bw.name, bw.widget.Title, bw.widget.Subtitle, bw.where) {
+				visForms = append(visForms, bw)
+			}
+		}
 	}
+	attentionCount := len(blocked) + len(blockingWidgets)
+	usageSummary := computeOverviewUsage(w)
 	var visActive []sidebarSession
 	for _, s := range activeSess {
 		if !o.stateMatchesFilter(s.state) {
@@ -378,6 +626,8 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 		bgHost  string
 		bgPane  string
 		bgAgent string
+		ap      *AgentSessionPane
+		pa      *agentproto.Entry
 	}
 	var navTargets []ovTarget
 	for _, e := range visBlocked {
@@ -385,7 +635,18 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 		if e.tab != nil {
 			ti = indexOf(w.Tabs, e.tab)
 		}
-		navTargets = append(navTargets, ovTarget{tabIdx: ti, node: e.node, bgHost: e.daemonHost, bgPane: e.daemonPaneID, bgAgent: e.daemonAgentID})
+		ap, pa := entryApprovalInfo(e)
+		navTargets = append(navTargets, ovTarget{
+			tabIdx: ti, node: e.node, bgHost: e.daemonHost, bgPane: e.daemonPaneID, bgAgent: e.daemonAgentID,
+			ap: ap, pa: pa,
+		})
+	}
+	for _, bw := range visForms {
+		ti := -1
+		if bw.tab != nil {
+			ti = indexOf(w.Tabs, bw.tab)
+		}
+		navTargets = append(navTargets, ovTarget{tabIdx: ti, node: bw.node})
 	}
 	for _, s := range visActive {
 		navTargets = append(navTargets, ovTarget{tabIdx: s.tabIdx, node: s.node})
@@ -422,6 +683,29 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 		}
 	}
 
+	findSelectedApproval := func() (*AgentSessionPane, *agentproto.Entry) {
+		if selIdx >= 0 && selIdx < len(navTargets) && navTargets[selIdx].ap != nil && navTargets[selIdx].pa != nil {
+			return navTargets[selIdx].ap, navTargets[selIdx].pa
+		}
+		for _, tgt := range navTargets {
+			if tgt.ap != nil && tgt.pa != nil {
+				return tgt.ap, tgt.pa
+			}
+		}
+		return nil, nil
+	}
+
+	if !c.FocusTakesText() {
+		if ap, pa := findSelectedApproval(); ap != nil && pa != nil {
+			c.OnShortcut(0, ui.KeyA, func() {
+				o.respondApprovalKind(ap, pa, "allow_once")
+			})
+			c.OnShortcut(0, ui.KeyD, func() {
+				o.respondApprovalKind(ap, pa, "reject")
+			})
+		}
+	}
+
 	root := ui.Scroll(c).TrackScroll(&o.scroll).Fill().Background(theme.PaneCardBg(u)).Focusable().
 		HandleInput(func(ev ui.InputEvent) bool {
 			if ev.Kind != ui.InputKeyDown || ev.Mods != 0 {
@@ -429,6 +713,12 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 			}
 			switch ev.Key {
 			case ui.KeyEscape:
+				if o.confirmApprovalID != "" {
+					o.confirmApprovalID = ""
+					o.confirmOptKind = ""
+					w.changed()
+					return true
+				}
 				if o.query != "" || o.filter != ovFilterAll {
 					o.query = ""
 					o.filter = ovFilterAll
@@ -452,6 +742,20 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 				if len(navTargets) > 0 && selIdx >= 0 && selIdx < len(navTargets) {
 					activateTarget(navTargets[selIdx])
 					return true
+				}
+			case ui.KeyA:
+				if !c.FocusTakesText() {
+					if ap, pa := findSelectedApproval(); ap != nil && pa != nil {
+						o.respondApprovalKind(ap, pa, "allow_once")
+						return true
+					}
+				}
+			case ui.KeyD:
+				if !c.FocusTakesText() {
+					if ap, pa := findSelectedApproval(); ap != nil && pa != nil {
+						o.respondApprovalKind(ap, pa, "reject")
+						return true
+					}
 				}
 			}
 			return false
@@ -538,7 +842,7 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 					})
 				}
 				blkCol := u.Text
-				if len(blocked) > 0 {
+				if attentionCount > 0 {
 					blkCol = theme.StatusBlocked(u)
 				}
 				errCol := u.Text
@@ -546,11 +850,14 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 					errCol = theme.StatusError(u)
 				}
 				filterCard(ovFilterAll, i18n.T("gotta.overview.filter_all"), len(activeSess)+len(bgSess), "", u.Text)
-				filterCard(ovFilterAttention, i18n.T("gotta.overview.blocked"), len(blocked), "", blkCol)
+				filterCard(ovFilterAttention, i18n.T("gotta.overview.blocked"), attentionCount, "", blkCol)
 				filterCard(ovFilterRunning, i18n.T("gotta.overview.working"), workingCnt, "", theme.StatusWorking(u))
 				filterCard(ovFilterDone, i18n.T("gotta.overview.filter_done"), doneCnt, "", theme.StatusDone(u))
 				filterCard(ovFilterErrors, i18n.T("gotta.overview.filter_errors"), errCnt, "", errCol)
 			})
+
+			// Compact Usage & Cost Summary Strip
+			o.renderUsageSummary(c, u, usageSummary)
 
 			// Search / filter bar + quick filter pills
 			ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
@@ -600,100 +907,281 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 
 			rowCursor := 0
 
-			// Blocked / Needs Attention
-			if len(visBlocked) > 0 {
+			// Blocked / Needs Attention (approvals + blocking ui_ask_form widgets)
+			if len(visBlocked) > 0 || len(visForms) > 0 {
 				ui.Column(c).FillWidth().Gap(8).Children(func() {
 					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
 						ui.Box(c).Size(8, 8).Radius(4).Background(theme.StatusBlocked(u))
 						ui.Text(c, i18n.T("gotta.overview.attention")).FontSize(fonts.Scale(fonts.SizeItem)).
 							FontWeight(600).TextColor(u.Text).SingleLine()
+						ui.Spacer(c)
+						if len(visBlocked) > 0 {
+							ui.Text(c, "A "+i18n.T("gotta.overview.approve")+" · D "+i18n.T("gotta.overview.deny")).
+								FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted.Alpha(0.75)).SingleLine()
+						} else {
+							ui.Box(c).Size(0, 0)
+						}
 					})
 					for _, e := range visBlocked {
 						e := e
 						isSel := rowCursor == selIdx && len(navTargets) > 1
 						rowCursor++
 						ap, pa := entryApprovalInfo(e)
+						isDest := isApprovalEntryDestructive(pa)
+						hasPreview := pa != nil && (strings.TrimSpace(pa.Command) != "" || strings.TrimSpace(pa.DiffText) != "" || strings.TrimSpace(pa.ToolDetail) != "")
+						expKey := ""
+						if pa != nil {
+							expKey = pa.ApprovalID
+						}
+						expanded := expKey != "" && o.expandedApprovals != nil && o.expandedApprovals[expKey]
+						confirming := pa != nil && o.confirmApprovalID != "" && o.confirmApprovalID == pa.ApprovalID
 						bd := theme.StatusBlocked(u).Alpha(0.45)
+						if isDest {
+							bd = theme.RiskDestructiveFg(u).Alpha(0.65)
+						}
 						if isSel {
 							bd = u.Accent
 						}
-						ui.Row(c).FillWidth().Radius(10).Background(theme.ComposerBg(u)).
-							Border(1, bd).Padding(12, 14).Gap(10).AlignItems(ui.Center).Children(func() {
-							ui.Icon(c, icons.ForAgent(agentIDForEntry(w, e))).Size(18, 18).TextColor(theme.StatusBlocked(u)).Shrink(0)
-							ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(3).Children(func() {
-								ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
-									lbl := e.name
-									if e.tab != nil && strings.TrimSpace(e.tab.Title()) != "" && !strings.EqualFold(e.tab.Title(), e.name) {
-										lbl += " · " + e.tab.Title()
+						ui.Column(c).FillWidth().Radius(10).Background(theme.ComposerBg(u)).
+							Border(1, bd).Padding(12, 14).Gap(8).Children(func() {
+							ui.Row(c).FillWidth().Gap(10).AlignItems(ui.Center).Children(func() {
+								ui.Icon(c, icons.ForAgent(agentIDForEntry(w, e))).Size(18, 18).TextColor(theme.StatusBlocked(u)).Shrink(0)
+								ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(3).Children(func() {
+									ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+										lbl := e.name
+										if e.tab != nil && strings.TrimSpace(e.tab.Title()) != "" && !strings.EqualFold(e.tab.Title(), e.name) {
+											lbl += " · " + e.tab.Title()
+										}
+										ui.Text(c, lbl).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
+											TextColor(u.Text).SingleLine().Ellipsis("…")
+										if e.where != "" {
+											ui.Row(c).Padding(1, 6).Radius(4).Background(theme.HostBadgeBg(u)).Shrink(0).Children(func() {
+												ui.Text(c, e.where).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(theme.HostBadgeFg(u)).SingleLine()
+											})
+										}
+										if pa != nil && (pa.RiskLevel != "" || isDest) {
+											rBg := theme.RiskCautionBg(u)
+											rFg := theme.RiskCautionFg(u)
+											rTxt := i18n.T("gotta.agent.risk_medium")
+											switch {
+											case isDest:
+												rBg = theme.RiskDestructiveBg(u)
+												rFg = theme.RiskDestructiveFg(u)
+												rTxt = i18n.T("gotta.agent.risk_destructive")
+											case pa.RiskLevel == agentproto.RiskHigh:
+												rBg = theme.RiskDestructiveBg(u)
+												rFg = theme.RiskDestructiveFg(u)
+												rTxt = i18n.T("gotta.agent.risk_high")
+											case pa.RiskLevel == agentproto.RiskLow:
+												rBg = theme.PillActive(u)
+												rFg = theme.StatusDone(u)
+												rTxt = i18n.T("gotta.agent.risk_low")
+											}
+											ui.Row(c).Padding(1, 6).Radius(4).Background(rBg).Shrink(0).Children(func() {
+												ui.Text(c, rTxt).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(rFg).SingleLine()
+											})
+										}
+									})
+									if e.msg != "" {
+										ui.Text(c, e.msg).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted).
+											SingleLine().Ellipsis("…")
 									}
-									ui.Text(c, lbl).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
-										TextColor(u.Text).SingleLine().Ellipsis("…")
-									if e.where != "" {
-										ui.Row(c).Padding(1, 6).Radius(4).Background(theme.HostBadgeBg(u)).Shrink(0).Children(func() {
-											ui.Text(c, e.where).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(theme.HostBadgeFg(u)).SingleLine()
+								})
+								if hasPreview {
+									expTip := i18n.T("gotta.agent.expand_detail")
+									if expanded {
+										expTip = i18n.T("gotta.agent.collapse_detail")
+									}
+									expBtn := ui.Row(c).Size(24, 24).Radius(theme.CurrentStyle().ControlRadius).
+										Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+										Tooltip(expTip).Label(expTip)
+									if expBtn.Hovered() {
+										expBtn = expBtn.Background(theme.PillHover(u))
+									}
+									expBtn.OnClick(func() {
+										if o.expandedApprovals == nil {
+											o.expandedApprovals = map[string]bool{}
+										}
+										o.expandedApprovals[expKey] = !expanded
+										w.changed()
+									}).Children(func() {
+										ic := icons.Chevron
+										if expanded {
+											ic = icons.ChevDown
+										}
+										ui.Icon(c, ic).Size(12, 12).TextColor(u.TextMuted)
+									})
+								} else {
+									ui.Box(c).Size(0, 0)
+								}
+								// Inline Approve / Allow Always / Deny buttons for structured agent approval cards
+								if ap != nil && pa != nil {
+									appBg := u.Accent
+									appFg := u.AccentText
+									if isDest {
+										appBg = theme.RiskDestructiveFg(u)
+										appFg = theme.RiskDestructiveBg(u)
+									}
+									appBtn := ui.Row(c).Height(28).Padding(0, 10).Radius(7).Background(appBg).
+										AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+									if appBtn.Hovered() {
+										appBtn = appBtn.Background(appBg.Alpha(0.88))
+									}
+									appBtn.OnClick(func() {
+										o.respondApprovalKind(ap, pa, "allow_once")
+									}).Children(func() {
+										ui.Text(c, i18n.T("gotta.overview.approve")).FontSize(fonts.Scale(fonts.SizeBadge)).
+											FontWeight(600).TextColor(appFg).SingleLine()
+									})
+									if !isDest && approvalHasOptionKind(pa, "allow_always") {
+										aaBtn := ui.Row(c).Height(28).Padding(0, 10).Radius(7).
+											Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+											AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+										if aaBtn.Hovered() {
+											aaBtn = aaBtn.Background(theme.PillHover(u))
+										}
+										aaBtn.OnClick(func() {
+											o.respondApprovalKind(ap, pa, "allow_always")
+										}).Children(func() {
+											ui.Text(c, i18n.T("gotta.agent.always_allow")).FontSize(fonts.Scale(fonts.SizeBadge)).
+												FontWeight(500).TextColor(u.Text).SingleLine()
+										})
+									} else {
+										ui.Box(c).Size(0, 0)
+									}
+									denyBtn := ui.Row(c).Height(28).Padding(0, 10).Radius(7).
+										Background(theme.InputBg(u)).Border(1, theme.StatusError(u).Alpha(0.45)).
+										AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+									if denyBtn.Hovered() {
+										denyBtn = denyBtn.Background(theme.PillHover(u))
+									}
+									denyBtn.OnClick(func() {
+										o.respondApprovalKind(ap, pa, "reject")
+									}).Children(func() {
+										ui.Text(c, i18n.T("gotta.overview.deny")).FontSize(fonts.Scale(fonts.SizeBadge)).
+											FontWeight(600).TextColor(theme.StatusError(u)).SingleLine()
+									})
+								}
+								jump := ui.Row(c).Height(28).Padding(0, 12).Radius(7).Background(theme.StatusBlocked(u)).
+									AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+								jump.OnClick(func() {
+									if e.tab != nil {
+										if idx := indexOf(w.Tabs, e.tab); idx >= 0 {
+											if e.node != nil {
+												e.tab.Focused = e.node
+											}
+											w.Activate(idx)
+										}
+									}
+								}).Children(func() {
+									ui.Text(c, i18n.T("gotta.overview.jump")).FontSize(fonts.Scale(fonts.SizeBadge)).
+										FontWeight(600).TextColor(u.AccentText).SingleLine()
+								})
+							})
+
+							// Destructive 2-step inline confirmation guard
+							if confirming && ap != nil && pa != nil {
+								dFg := theme.RiskDestructiveFg(u)
+								ui.Row(c).FillWidth().Padding(8, 10).Gap(8).Radius(7).
+									Background(theme.RiskDestructiveBg(u)).Border(1, dFg.Alpha(0.55)).
+									AlignItems(ui.Center).Children(func() {
+									ui.Icon(c, icons.Lock).Size(12, 12).TextColor(dFg).Shrink(0)
+									ui.Text(c, "Destructive command — confirm execution?").
+										FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+										TextColor(dFg).Grow(1).MinWidth(0).Wrap()
+									cBtn := ui.Row(c).Height(26).Padding(0, 10).Radius(6).
+										Background(dFg).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+									if cBtn.Hovered() {
+										cBtn = cBtn.Background(dFg.Alpha(0.86))
+									}
+									cBtn.OnClick(func() {
+										o.confirmDestructiveApproval(ap, pa)
+									}).Children(func() {
+										ui.Text(c, "Confirm destructive action").FontSize(fonts.Scale(fonts.SizeBadge)).
+											FontWeight(700).TextColor(theme.RiskDestructiveBg(u)).SingleLine()
+									})
+									xBtn := ui.Row(c).Height(26).Padding(0, 10).Radius(6).
+										Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+										AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+									xBtn.OnClick(func() {
+										o.confirmApprovalID = ""
+										o.confirmOptKind = ""
+										w.changed()
+									}).Children(func() {
+										ui.Text(c, i18n.T("gotta.widget.cancel")).FontSize(fonts.Scale(fonts.SizeBadge)).
+											TextColor(u.TextMuted).SingleLine()
+									})
+								})
+							} else {
+								ui.Box(c).Size(0, 0)
+							}
+
+							// Expandable command & +/- diff preview
+							if expanded && pa != nil {
+								ui.Column(c).FillWidth().Gap(6).Children(func() {
+									cmd := strings.TrimSpace(pa.Command)
+									if cmd == "" {
+										cmd = strings.TrimSpace(stripInlineBackticks(pa.ToolDetail))
+									}
+									if cmd != "" && cmd != strings.TrimSpace(pa.DiffText) {
+										ui.Column(c).FillWidth().Padding(8, 10).Radius(6).
+											Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+											Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
+											ui.Text(c, trimToolOutput(cmd, 1200)).Font(fonts.Family).
+												FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.Text).Wrap()
 										})
 									}
-									if pa != nil && pa.RiskLevel != "" {
-										rBg := theme.RiskCautionBg(u)
-										rFg := theme.RiskCautionFg(u)
-										rTxt := i18n.T("gotta.agent.risk_medium")
-										switch pa.RiskLevel {
-										case agentproto.RiskDestructive:
-											rBg = theme.RiskDestructiveBg(u)
-											rFg = theme.RiskDestructiveFg(u)
-											rTxt = i18n.T("gotta.agent.risk_destructive")
-										case agentproto.RiskHigh:
-											rBg = theme.RiskDestructiveBg(u)
-											rFg = theme.RiskDestructiveFg(u)
-											rTxt = i18n.T("gotta.agent.risk_high")
-										case agentproto.RiskLow:
-											rBg = theme.PillActive(u)
-											rFg = theme.StatusDone(u)
-											rTxt = i18n.T("gotta.agent.risk_low")
-										}
-										ui.Row(c).Padding(1, 6).Radius(4).Background(rBg).Shrink(0).Children(func() {
-											ui.Text(c, rTxt).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(rFg).SingleLine()
+									if strings.TrimSpace(pa.DiffText) != "" {
+										ui.Column(c).FillWidth().Padding(6, 6).Radius(6).
+											Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+											Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
+											renderDiffLines(c, u, pa.DiffText, 1200)
 										})
 									}
 								})
-								if e.msg != "" {
-									ui.Text(c, e.msg).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted).
+							} else {
+								ui.Box(c).Size(0, 0)
+							}
+						})
+					}
+
+					// Active blocking ui_ask_form widgets surfaced alongside approvals
+					for _, bw := range visForms {
+						bw := bw
+						isSel := rowCursor == selIdx && len(navTargets) > 1
+						rowCursor++
+						bd := theme.BadgeTeal(u).Alpha(0.50)
+						if isSel {
+							bd = u.Accent
+						}
+						title := strings.TrimSpace(bw.widget.Title)
+						if title == "" {
+							title = i18n.T("gotta.widget.default_title")
+						}
+						ui.Row(c).Key("ov-form:"+bw.widget.ID).FillWidth().Radius(10).Background(theme.ComposerBg(u)).
+							Border(1, bd).Padding(12, 14).Gap(10).AlignItems(ui.Center).Children(func() {
+							ui.Icon(c, icons.Sparkles).Size(17, 17).TextColor(theme.BadgeTeal(u)).Shrink(0)
+							ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(3).Children(func() {
+								ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+									ui.Text(c, bw.name+" · "+title).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
+										TextColor(u.Text).SingleLine().Ellipsis("…")
+									ui.Row(c).Padding(1, 6).Radius(4).Background(theme.BadgeTeal(u).Alpha(0.16)).Shrink(0).Children(func() {
+										ui.Text(c, "Form").FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).
+											TextColor(theme.BadgeTeal(u)).SingleLine()
+									})
+								})
+								if sub := strings.TrimSpace(bw.widget.Subtitle); sub != "" {
+									ui.Text(c, sub).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted).
 										SingleLine().Ellipsis("…")
 								}
 							})
-							// Inline Approve / Deny buttons for structured agent approval cards
-							if ap != nil && pa != nil {
-								appBtn := ui.Row(c).Height(28).Padding(0, 10).Radius(7).Background(u.Accent).
-									AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-								if appBtn.Hovered() {
-									appBtn = appBtn.Background(u.Accent.Alpha(0.88))
-								}
-								appBtn.OnClick(func() {
-									o.respondApproval(ap, pa, true)
-								}).Children(func() {
-									ui.Text(c, i18n.T("gotta.overview.approve")).FontSize(fonts.Scale(fonts.SizeBadge)).
-										FontWeight(600).TextColor(u.AccentText).SingleLine()
-								})
-								denyBtn := ui.Row(c).Height(28).Padding(0, 10).Radius(7).
-									Background(theme.InputBg(u)).Border(1, theme.StatusError(u).Alpha(0.45)).
-									AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-								if denyBtn.Hovered() {
-									denyBtn = denyBtn.Background(theme.PillHover(u))
-								}
-								denyBtn.OnClick(func() {
-									o.respondApproval(ap, pa, false)
-								}).Children(func() {
-									ui.Text(c, i18n.T("gotta.overview.deny")).FontSize(fonts.Scale(fonts.SizeBadge)).
-										FontWeight(600).TextColor(theme.StatusError(u)).SingleLine()
-								})
-							}
-							jump := ui.Row(c).Height(28).Padding(0, 12).Radius(7).Background(theme.StatusBlocked(u)).
+							openBtn := ui.Row(c).Height(28).Padding(0, 12).Radius(7).Background(u.Accent).
 								AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-							jump.OnClick(func() {
-								if e.tab != nil {
-									if idx := indexOf(w.Tabs, e.tab); idx >= 0 {
-										if e.node != nil {
-											e.tab.Focused = e.node
+							openBtn.OnClick(func() {
+								if bw.tab != nil {
+									if idx := indexOf(w.Tabs, bw.tab); idx >= 0 {
+										if bw.node != nil {
+											bw.tab.Focused = bw.node
 										}
 										w.Activate(idx)
 									}
@@ -778,6 +1266,29 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 								ui.Text(c, sub).FontSize(fonts.Scale(fonts.SizeBadge)).
 									TextColor(u.TextMuted).SingleLine().Ellipsis("…")
 							})
+							// Inline Retry button on errored structured agent sessions
+							if s.state == "error" && s.node != nil {
+								if errAP, ok := s.node.Leaf.(*AgentSessionPane); ok && errAP != nil && errAP.Sess != nil {
+									errCol := theme.StatusError(u)
+									rtBtn := ui.Row(c).Height(26).Padding(0, 9).Gap(4).Radius(6).
+										Background(errCol.Alpha(0.14)).Border(1, errCol.Alpha(0.42)).
+										AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+									if rtBtn.Hovered() {
+										rtBtn = rtBtn.Background(errCol.Alpha(0.24))
+									}
+									rtBtn.OnClick(func() {
+										errAP.retryLastTurn(errAP.Sess.Snapshot())
+									}).Children(func() {
+										ui.Icon(c, icons.Refresh).Size(11, 11).TextColor(errCol).Shrink(0)
+										ui.Text(c, i18n.T("gotta.sidebar.retry")).FontSize(fonts.Scale(fonts.SizeBadge)).
+											FontWeight(600).TextColor(errCol).SingleLine()
+									})
+								} else {
+									ui.Box(c).Size(0, 0)
+								}
+							} else {
+								ui.Box(c).Size(0, 0)
+							}
 							focBtn := ui.Row(c).Height(26).Padding(0, 10).Radius(6).
 								Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
 								AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
@@ -867,6 +1378,52 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 					}
 				})
 			}
+		})
+	})
+}
+
+func (o *OverviewPane) renderUsageSummary(c *ui.Context, u *ui.Theme, sum overviewUsageSummary) {
+	st := theme.CurrentStyle()
+	card := ui.Row(c).FillWidth().Padding(10, 14).Gap(14).Radius(st.CardRadius).
+		Background(theme.ComposerBg(u)).AlignItems(ui.Center).Wrap()
+	if st.CardBorderWidth > 0 {
+		card = card.Border(st.CardBorderWidth, theme.CardBorder(u))
+	}
+	card.Children(func() {
+		ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+			ui.Icon(c, icons.Activity).Size(13, 13).TextColor(u.Accent).Shrink(0)
+			ui.Text(c, i18n.T("gotta.usage.title")+" · "+i18n.T("gotta.usage.today")).
+				FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(u.TextMuted).SingleLine()
+		})
+		if sum.sessions == 0 && sum.inputTokens == 0 && sum.outputTokens == 0 && sum.costUSD == 0 {
+			ui.Text(c, i18n.T("gotta.usage.empty")).FontSize(fonts.Scale(fonts.SizeBadge)).
+				TextColor(u.TextMuted.Alpha(0.75)).SingleLine()
+			return
+		}
+		statPill := func(label, val string, valCol ui.Color) {
+			ui.Row(c).Gap(4).AlignItems(ui.Center).Shrink(0).Children(func() {
+				ui.Text(c, label).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
+				ui.Text(c, val).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeCaption)).
+					FontWeight(600).TextColor(valCol).SingleLine()
+			})
+		}
+		statPill(i18n.T("gotta.usage.tokens_in"), formatTokens(sum.inputTokens), u.Text)
+		statPill(i18n.T("gotta.usage.tokens_out"), formatTokens(sum.outputTokens), u.Text)
+		if sum.cacheReadTokens > 0 {
+			statPill(i18n.T("gotta.usage.cache_hit"), fmt.Sprintf("%d%%", sum.cacheHitPct), theme.StatusDone(u))
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
+		if sum.avgTPS > 0 {
+			statPill(i18n.T("gotta.usage.avg_tps"), fmt.Sprintf("%.1f t/s", sum.avgTPS), u.Text)
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
+		statPill(i18n.T("gotta.usage.sessions"), fmt.Sprintf("%d", sum.sessions), u.Text)
+		ui.Spacer(c)
+		ui.Row(c).Padding(2, 8).Radius(6).Background(theme.PillActive(u)).Shrink(0).Children(func() {
+			ui.Text(c, formatCostUSD(sum.costUSD)).Font(fonts.Family).
+				FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(700).TextColor(u.Accent).SingleLine()
 		})
 	})
 }

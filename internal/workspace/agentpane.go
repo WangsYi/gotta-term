@@ -1,11 +1,16 @@
 package workspace
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"errors"
 	"flag"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"math"
 	"os"
 	pathpkg "path"
@@ -116,14 +121,31 @@ type AgentSessionPane struct {
 	fileRefCwd           string
 
 	// Wave 2 composer, approval, notification, and lifecycle state.
-	queueErr         string
-	queueEditingID   string
-	approvalSending  map[string]bool
-	approvalErr      map[string]string
-	approvalExpanded map[string]bool
-	approvalEditing  map[string]bool
-	approvalEditBuf  map[string]string
-	claudeMCPConfig  string
+	queueErr             string
+	queueEditingID       string
+	approvalSending      map[string]bool
+	approvalErr          map[string]string
+	approvalExpanded     map[string]bool
+	approvalEditing      map[string]bool
+	approvalEditBuf      map[string]string
+	approvalConfirmID    string
+	approvalConfirmOptID string
+	approvalConfirmLabel string
+	dismissedPickerToken string
+	lastPickerPrompt     string
+	findOpen             bool
+	findQuery            string
+	lastFindQuery        string
+	findMatchIdx         int
+	findWantFocus        bool
+	jumpToEntryID        string
+	diffSummaryOpen      bool
+	selectedArtifactID   string
+	selectedArtifactVer  int
+	artifactAnnLine      string
+	artifactAnnQuote     string
+	artifactAnnComment   string
+	claudeMCPConfig      string
 	uiBridge         *sessionUIBridge
 	widgetFormVals   map[string]map[string]string
 	widgetCollapsed  map[string]bool
@@ -421,12 +443,24 @@ func (p *AgentSessionPane) checkStateNotify() {
 		p.W.markStateDirty()
 	}
 
+	// Mark owning non-active tab Unread on Working -> Done / Error / Blocked
+	// (or entering Blocked / Error from another state).
+	wasWorking := prev == agentproto.StateWorking || prev == agentproto.StateStarting
+	becameAttention := (wasWorking && (snap.State == agentproto.StateDone || snap.State == agentproto.StateError || snap.State == agentproto.StateBlocked)) ||
+		(snap.State == agentproto.StateBlocked && prev != agentproto.StateBlocked) ||
+		(snap.State == agentproto.StateError && prev != agentproto.StateError)
+	if becameAttention && p.W != nil && !p.isActivePane() {
+		if tb, _ := p.W.tabOfPane(p); tb != nil {
+			tb.Unread = true
+		}
+	}
+
 	nc := settings.Current().Values().Notifications
 	if !nc.Enabled {
 		return
 	}
-	// Fire notifications when backgrounded (not the currently active pane).
-	if p.isActivePane() {
+	// Suppress OS notification only when this pane is active AND the host window is focused.
+	if p.isActivePane() && (p.W == nil || p.W.Win == nil || p.W.Win.IsFocused()) {
 		return
 	}
 	title := p.Title()
@@ -436,17 +470,65 @@ func (p *AgentSessionPane) checkStateNotify() {
 		if body == "" {
 			body = i18n.T("gotta.proto.approval_title")
 		}
-		notify.Send(notify.Event{Kind: "approval", Title: title, Body: body, Sound: nc.Sound})
+		urg := notify.UrgencyNormal
+		if snap.PendingApproval != nil && isApprovalEntryDestructive(snap.PendingApproval) {
+			urg = notify.UrgencyCritical
+		}
+		notify.Send(notify.Event{Kind: notify.KindApproval, Title: title, Body: body, Sound: nc.Sound, Urgency: urg})
 	case (snap.State == agentproto.StateError && prev != agentproto.StateError || (snap.Err != "" && snap.Err != prevErr)) && nc.OnError:
 		body := snap.Err
 		if body == "" {
 			body = stripInlineBackticks(snap.Activity)
 		}
-		notify.Send(notify.Event{Kind: "error", Title: title, Body: body, Sound: nc.Sound})
+		notify.Send(notify.Event{Kind: notify.KindError, Title: title, Body: body, Sound: nc.Sound, Urgency: notify.UrgencyCritical})
 	case snap.State == agentproto.StateDone && (prev == agentproto.StateWorking || prev == agentproto.StateStarting) && nc.OnTurnDone:
 		body := i18n.T("gotta.agent.state_done")
-		notify.Send(notify.Event{Kind: "turn_done", Title: title, Body: body, Sound: nc.Sound})
+		notify.Send(notify.Event{Kind: notify.KindTurnDone, Title: title, Body: body, Sound: nc.Sound, Urgency: notify.UrgencyNormal})
 	}
+}
+
+// OpenFind toggles or opens the in-chat timeline search bar (Ctrl+F / Ctrl+Shift+F).
+func (p *AgentSessionPane) OpenFind() {
+	if p == nil {
+		return
+	}
+	if p.findOpen && strings.TrimSpace(p.findQuery) == "" {
+		p.CloseFind()
+		return
+	}
+	p.findOpen = true
+	p.findWantFocus = true
+	if p.W != nil {
+		p.W.changed()
+	}
+}
+
+// CloseFind dismisses the in-chat timeline search bar and restores composer focus.
+func (p *AgentSessionPane) CloseFind() {
+	if p == nil {
+		return
+	}
+	p.findOpen = false
+	p.findQuery = ""
+	p.lastFindQuery = ""
+	p.findMatchIdx = 0
+	p.jumpToEntryID = ""
+	p.wantFocus = true
+	if p.W != nil {
+		p.W.changed()
+	}
+}
+
+// StopSession cancels the active turn if one is running.
+// Satisfies workspace session:stop dispatch.
+func (p *AgentSessionPane) StopSession() {
+	if p == nil || p.Sess == nil || p.pendingOp == "stop" {
+		return
+	}
+	sess := p.Sess
+	p.runSessionOp("stop", i18n.T("gotta.proto.stopping_active"), func() error {
+		return sess.Cancel()
+	})
 }
 
 func (p *AgentSessionPane) ensureElapsedTick(active bool) {
@@ -638,7 +720,15 @@ func (p *AgentSessionPane) submitPromptWithSteer(wantSteer bool) {
 		}
 		return
 	}
-	imgs, refs, stillUploading := p.collectSubmitAttachments()
+	imgs, refs, stillUploading, preflightErr := p.collectSubmitAttachmentsChecked(txt)
+	if preflightErr != nil {
+		p.queueErr = preflightErr.Error()
+		if p.W != nil {
+			p.W.say(p.queueErr)
+			p.W.changed()
+		}
+		return
+	}
 	if stillUploading {
 		if p.W != nil {
 			p.W.say(i18n.T("gotta.composer.uploading_wait"))
@@ -684,6 +774,9 @@ func (p *AgentSessionPane) submitPromptWithSteer(wantSteer bool) {
 			wireText = prefix
 		}
 	}
+	// Snapshot draft & attachments before clearing so send errors never lose user work.
+	savedPrompt := p.Prompt
+	savedAttachments := append([]*composerAttachment(nil), p.attachments...)
 	p.Prompt = ""
 	p.queueErr = ""
 	p.historyIdx = -1
@@ -701,9 +794,13 @@ func (p *AgentSessionPane) submitPromptWithSteer(wantSteer bool) {
 	sess := p.Sess
 	w := p.W
 	go func() {
-		if err := sess.SendPromptWithOptions(context.Background(), wireText, imgs, wantSteer); err != nil && w != nil {
-			w.post(func() {
-				if isSSHDisconnectedErr(err) && strings.HasPrefix(p.TargetID, "ssh:") {
+		if err := sess.SendPromptWithOptions(context.Background(), wireText, imgs, wantSteer); err != nil {
+			handleErr := func() {
+				if strings.TrimSpace(p.Prompt) == "" && len(p.attachments) == 0 {
+					p.Prompt = savedPrompt
+					p.attachments = savedAttachments
+				}
+				if w != nil && isSSHDisconnectedErr(err) && strings.HasPrefix(p.TargetID, "ssh:") {
 					host := strings.TrimPrefix(p.TargetID, "ssh:")
 					msg := i18n.T("gotta.daemon.reconnecting_ssh", host)
 					p.queueErr = msg
@@ -734,10 +831,19 @@ func (p *AgentSessionPane) submitPromptWithSteer(wantSteer bool) {
 					}
 				} else {
 					p.setQueueOrSendErr(err)
-					w.say(err.Error())
+					if w != nil {
+						w.say(err.Error())
+					}
 				}
-				w.changed()
-			})
+				if w != nil {
+					w.changed()
+				}
+			}
+			if w != nil {
+				w.post(handleErr)
+			} else {
+				handleErr()
+			}
 		}
 	}()
 }
@@ -853,19 +959,21 @@ func (p *AgentSessionPane) View(c *ui.Context) ui.Element {
 	}
 
 	// Register approval keyboard shortcuts when an approval is pending (and no popup is active).
-	if snap.PendingApproval != nil && !snap.PendingApproval.Resolved && !p.hasActivePopup() {
+	if snap.PendingApproval != nil && !snap.PendingApproval.Resolved && !p.hasActivePopup() && !p.findOpen {
 		ap := *snap.PendingApproval
 		risk, destructive := ap.RiskLevel, ap.Destructive
 		if risk == "" {
 			risk, destructive = agentproto.ClassifyApprovalRisk(ap.ToolName, ap.Text, ap.Command+"\n"+ap.ToolDetail)
 		}
 		isDest := destructive || risk == agentproto.RiskDestructive
-		if !p.promptFocused && !isDest {
+		if !isDest && (!p.promptFocused || strings.TrimSpace(p.Prompt) == "") {
 			c.OnShortcut(0, ui.KeyEnter, func() {
-				p.respondApproval(ap.ApprovalID, "allow_once", i18n.T("gotta.agent.allow_once"), true)
+				optID, lbl := resolveAllowOnceOption(ap)
+				p.respondApproval(ap.ApprovalID, optID, lbl, true)
 			})
 		}
 		c.OnShortcut(0, ui.KeyEscape, func() {
+			p.approvalConfirmID = ""
 			p.respondApproval(ap.ApprovalID, "reject", i18n.T("gotta.agent.reject"), false)
 		})
 	}
@@ -873,8 +981,11 @@ func (p *AgentSessionPane) View(c *ui.Context) ui.Element {
 	scrolledUp := p.scroll.MaxY > 24 && p.scroll.Y < p.scroll.MaxY-28
 
 	return ui.Column(c).Fill().Background(theme.PaneCardBg(u)).Children(func() {
-		// 0. Sleek top action bar with Fork / Handoff / Raw Terminal quick actions
+		// 0. Sleek top action bar with Find / Turn Outline / Fork / Raw Terminal quick actions
 		p.renderPaneActionBar(c, u, snap, brandCol)
+
+		// 0b. In-chat timeline find bar (Ctrl+F / Ctrl+Shift+F)
+		p.renderFindBar(c, u, snap)
 
 		// 1. Scrollable Delta Document-Flow Timeline + floating Jump-to-Bottom pill
 		ui.Box(c).Grow(1).FillWidth().Children(func() {
@@ -924,13 +1035,15 @@ func (p *AgentSessionPane) View(c *ui.Context) ui.Element {
 				})
 			})
 
-			// Floating Jump-to-Bottom pill anchored above composer when scrolled up
+			// Floating Jump-to-Bottom ghost icon button anchored above composer when scrolled up
 			if scrolledUp {
+				jumpLbl := i18n.T("gotta.agent.jump_bottom")
 				ui.Row(c).Absolute().Left(0).Right(0).Bottom(10).Justify(ui.Center).Children(func() {
-					jb := ui.Row(c).Height(28).Padding(0, 12).Gap(6).Radius(14).
+					jb := ui.Row(c).Size(28, 28).Radius(14).
 						Background(theme.ComposerBg(u)).Border(1, theme.CardBorder(u)).
 						Shadow(0, 4, 14, 0, ui.RGBA(0, 0, 0, 0.22)).
-						AlignItems(ui.Center).Cursor(ui.CursorPointer)
+						Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).
+						Tooltip(jumpLbl).Label(jumpLbl)
 					if jb.Hovered() {
 						jb = jb.Background(theme.PillHover(u))
 					}
@@ -942,10 +1055,7 @@ func (p *AgentSessionPane) View(c *ui.Context) ui.Element {
 							p.W.changed()
 						}
 					}).Children(func() {
-						ui.Icon(c, icons.JumpDown).Size(12, 12).TextColor(u.Text)
-						ui.Text(c, i18n.T("gotta.agent.jump_bottom")).
-							FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
-							TextColor(u.Text).SingleLine()
+						ui.Icon(c, icons.JumpDown).Size(13, 13).TextColor(u.Text)
 					})
 				})
 			} else {
@@ -1070,6 +1180,48 @@ func (p *AgentSessionPane) renderPaneActionBar(c *ui.Context, u *ui.Theme, snap 
 				})
 			}
 		}
+		// In-chat Find toggle ghost icon (Ctrl+F)
+		actionPill(icons.Search, "Find in chat (Ctrl+F)", func() {
+			p.OpenFind()
+		})
+
+		// Compact icon-only Turn Outline popover button to jump to any user/assistant turn or approval
+		outlineBtn := ui.Row(c).Size(24, 24).Radius(st.ControlRadius).
+			Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+			Tooltip("Turn outline").Label("Turn outline")
+		if outlineBtn.Hovered() {
+			outlineBtn = outlineBtn.Background(theme.PillHover(u))
+		}
+		outlineBtn.PopoverMenuButton(func(m *ui.Menu) {
+			turns := p.turnOutlineEntries(snap)
+			if len(turns) == 0 {
+				m.Item(i18n.T("gotta.find.no_results")).Disabled(true)
+				return
+			}
+			for idx, ent := range turns {
+				ent := ent
+				prefix := "› "
+				switch ent.Kind {
+				case agentproto.EntryAssistant:
+					prefix = "◆ "
+				case agentproto.EntryApproval:
+					prefix = "! "
+				}
+				preview := singleLinePreview(stripInlineBackticks(ent.Text), 42)
+				if preview == "" {
+					preview = singleLinePreview(ent.ToolName, 42)
+				}
+				if preview == "" {
+					preview = fmt.Sprintf("#%d", idx+1)
+				}
+				if m.Item(prefix + preview).Chosen() {
+					p.jumpToEntry(ent.ID)
+				}
+			}
+		}).Children(func() {
+			ui.Icon(c, icons.Menu).Size(12, 12).TextColor(u.TextMuted).Shrink(0)
+		})
+
 		actionPill(icons.GitBranch, i18n.T("gotta.agent.fork"), func() {
 			if p.W != nil {
 				p.W.ForkAgentSession(p, "")
@@ -1090,6 +1242,185 @@ func (p *AgentSessionPane) renderPaneActionBar(c *ui.Context, u *ui.Theme, snap 
 		})
 	})
 	ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
+}
+
+func resolveAllowOnceOption(ap agentproto.Entry) (optID, label string) {
+	optID = "allow_once"
+	label = i18n.T("gotta.agent.allow_once")
+	for _, opt := range ap.Options {
+		if opt.Kind == "allow_once" {
+			if opt.ID != "" {
+				optID = opt.ID
+			}
+			break
+		}
+	}
+	return optID, label
+}
+
+func (p *AgentSessionPane) jumpToEntry(entryID string) {
+	if p == nil || entryID == "" {
+		return
+	}
+	p.jumpToEntryID = entryID
+	p.stickyBottom = false
+	p.needSnapBottom = false
+	if p.W != nil {
+		p.W.changed()
+	}
+}
+
+func (p *AgentSessionPane) turnOutlineEntries(snap agentproto.Snapshot) []agentproto.Entry {
+	var out []agentproto.Entry
+	for _, ent := range snap.Entries {
+		switch ent.Kind {
+		case agentproto.EntryUser, agentproto.EntryApproval:
+			out = append(out, ent)
+		case agentproto.EntryAssistant:
+			if strings.TrimSpace(ent.Text) != "" || len(ent.Images) > 0 {
+				out = append(out, ent)
+			}
+		}
+	}
+	return out
+}
+
+func entryMatchesQuery(ent agentproto.Entry, ql string) bool {
+	if ql == "" {
+		return false
+	}
+	for _, field := range []string{ent.Text, ent.ToolName, ent.ToolDetail, ent.Command, ent.DiffText, ent.TargetPath} {
+		if strings.Contains(strings.ToLower(field), ql) {
+			return true
+		}
+	}
+	if ent.Widget != nil {
+		if strings.Contains(strings.ToLower(ent.Widget.Title), ql) ||
+			strings.Contains(strings.ToLower(ent.Widget.Subtitle), ql) {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *AgentSessionPane) findMatchingEntries(snap agentproto.Snapshot) []agentproto.Entry {
+	ql := strings.ToLower(strings.TrimSpace(p.findQuery))
+	if ql == "" {
+		return nil
+	}
+	var out []agentproto.Entry
+	for _, ent := range snap.Entries {
+		if isInvisibleTimelineEntry(ent) {
+			continue
+		}
+		if entryMatchesQuery(ent, ql) {
+			out = append(out, ent)
+		}
+	}
+	return out
+}
+
+func (p *AgentSessionPane) stepFindMatch(snap agentproto.Snapshot, delta int) {
+	matches := p.findMatchingEntries(snap)
+	if len(matches) == 0 {
+		p.findMatchIdx = 0
+		return
+	}
+	p.findMatchIdx = (p.findMatchIdx + delta + len(matches)) % len(matches)
+	p.jumpToEntry(matches[p.findMatchIdx].ID)
+}
+
+func (p *AgentSessionPane) renderFindBar(c *ui.Context, u *ui.Theme, snap agentproto.Snapshot) {
+	if !p.findOpen {
+		ui.Box(c).Size(0, 0)
+		return
+	}
+	if p.findQuery != p.lastFindQuery {
+		p.lastFindQuery = p.findQuery
+		p.findMatchIdx = 0
+		if matches := p.findMatchingEntries(snap); len(matches) > 0 {
+			p.jumpToEntryID = matches[0].ID
+			p.stickyBottom = false
+		}
+	}
+	matches := p.findMatchingEntries(snap)
+	if p.findMatchIdx >= len(matches) {
+		p.findMatchIdx = 0
+	}
+	st := theme.CurrentStyle()
+	ui.Column(c).FillWidth().Background(theme.ChromeBg(u)).Children(func() {
+		ui.Row(c).FillWidth().Height(32).Padding(0, 12).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Icon(c, icons.Search).Size(12, 12).TextColor(u.TextMuted).Shrink(0)
+			inp := ui.TextInput(c, &p.findQuery).Grow(1).MinWidth(100).Height(24).
+				FontSize(fonts.Scale(fonts.SizeCaption)).
+				Placeholder("Find in chat…").
+				Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+				OnTextKey(func(k ui.TextKey) bool {
+					switch k.Key {
+					case ui.KeyEscape:
+						p.CloseFind()
+						return true
+					case ui.KeyEnter:
+						p.findQuery = k.Text()
+						if k.Mods&ui.Shift != 0 {
+							p.stepFindMatch(snap, -1)
+						} else {
+							p.stepFindMatch(snap, 1)
+						}
+						return true
+					}
+					return false
+				})
+			if p.findWantFocus {
+				inp.Focus()
+				p.findWantFocus = false
+			}
+			statusTxt := ""
+			statusCol := u.TextMuted
+			if strings.TrimSpace(p.findQuery) != "" {
+				if len(matches) == 0 {
+					statusTxt = i18n.T("gotta.find.no_matches")
+					statusCol = theme.StatusError(u)
+				} else {
+					statusTxt = i18n.T("gotta.find.of", p.findMatchIdx+1, len(matches))
+				}
+			}
+			ui.Text(c, statusTxt).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+				TextColor(statusCol).SingleLine().Shrink(0)
+
+			prevBtn := ui.Row(c).Size(22, 22).Radius(st.ControlRadius).
+				Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+				Tooltip("Previous match (Shift+Enter)").Label("Previous match")
+			if prevBtn.Hovered() {
+				prevBtn = prevBtn.Background(theme.PillHover(u))
+			}
+			prevBtn.OnClick(func() { p.stepFindMatch(snap, -1) }).Children(func() {
+				ui.Icon(c, icons.ArrowUp).Size(11, 11).TextColor(u.TextMuted)
+			})
+
+			nextBtn := ui.Row(c).Size(22, 22).Radius(st.ControlRadius).
+				Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+				Tooltip("Next match (Enter)").Label("Next match")
+			if nextBtn.Hovered() {
+				nextBtn = nextBtn.Background(theme.PillHover(u))
+			}
+			nextBtn.OnClick(func() { p.stepFindMatch(snap, 1) }).Children(func() {
+				ui.Icon(c, icons.JumpDown).Size(11, 11).TextColor(u.TextMuted)
+			})
+
+			clsTip := i18n.T("gotta.find.close")
+			clsBtn := ui.Row(c).Size(22, 22).Radius(st.ControlRadius).
+				Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+				Tooltip(clsTip).Label(clsTip)
+			if clsBtn.Hovered() {
+				clsBtn = clsBtn.Background(theme.PillHover(u))
+			}
+			clsBtn.OnClick(func() { p.CloseFind() }).Children(func() {
+				ui.Icon(c, icons.Close).Size(11, 11).TextColor(u.TextMuted)
+			})
+		})
+		ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
+	})
 }
 
 func (p *AgentSessionPane) renderErrorBanner(c *ui.Context, u *ui.Theme, snap agentproto.Snapshot) {
@@ -1534,12 +1865,38 @@ func (p *AgentSessionPane) renderTimelineBlocks(c *ui.Context, u *ui.Theme, snap
 	curY := float32(16)
 	skipped := 0
 	seenHKey := make(map[string]bool, len(items))
+	findQ := ""
+	if p.findOpen {
+		findQ = strings.ToLower(strings.TrimSpace(p.findQuery))
+	}
+	jumpID := p.jumpToEntryID
+	jumped := false
 
 	for i, it := range items {
 		baseKey, hKey := p.timelineItemKey(it)
 		baseKey, hKey = nextKey(seenHKey, baseKey, hKey)
+		isJumpTarget := false
+		isFindHit := false
+		if it.entry != nil {
+			if jumpID != "" && it.entry.ID == jumpID {
+				isJumpTarget = true
+			}
+			if findQ != "" && entryMatchesQuery(*it.entry, findQ) {
+				isFindHit = true
+			}
+		} else if it.cycle != nil {
+			for _, ce := range it.cycle.entries {
+				if jumpID != "" && ce.ID == jumpID {
+					isJumpTarget = true
+					p.cycleOpen[it.cycle.id] = true
+				}
+				if findQ != "" && entryMatchesQuery(ce, findQ) {
+					isFindHit = true
+				}
+			}
+		}
 		knownH, hasH := p.itemHeights[hKey]
-		keepLive := !virtEnabled || !hasH || i >= len(items)-4 || (curY+knownH >= winTop && curY <= winBot)
+		keepLive := !virtEnabled || !hasH || isJumpTarget || i >= len(items)-4 || (curY+knownH >= winTop && curY <= winBot)
 		if !keepLive {
 			ui.Box(c).Key(baseKey).FillWidth().Height(knownH)
 			curY += knownH + timelineGap
@@ -1555,6 +1912,13 @@ func (p *AgentSessionPane) renderTimelineBlocks(c *ui.Context, u *ui.Theme, snap
 			}
 		}
 		wrap := ui.Box(c).Key(baseKey).FillWidth()
+		if isJumpTarget {
+			wrap = wrap.Radius(8).Background(u.Accent.Alpha(0.10)).Border(1, u.Accent.Alpha(0.45))
+			wrap.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollCenter})
+			jumped = true
+		} else if isFindHit {
+			wrap = wrap.Radius(8).Background(u.Accent.Alpha(0.06))
+		}
 		if hnd != nil {
 			wrap = wrap.Bind(hnd)
 		}
@@ -1568,6 +1932,9 @@ func (p *AgentSessionPane) renderTimelineBlocks(c *ui.Context, u *ui.Theme, snap
 		if hasH {
 			curY += knownH + timelineGap
 		}
+	}
+	if jumped {
+		p.jumpToEntryID = ""
 	}
 	p.virtSkippedCount = skipped
 }
@@ -1753,8 +2120,9 @@ func (p *AgentSessionPane) renderNestedStep(c *ui.Context, u *ui.Theme, ent agen
 		entID := ent.ID
 		open := p.expanded[entID]
 		detail := toolEntryDetail(ent)
+		diffText := strings.TrimSpace(ent.DiffText)
 		fileAbs, fileLine, fileCol, hasFile := p.resolveChatFileRef(detail)
-		hasDetail := strings.TrimSpace(detail) != ""
+		hasDetail := strings.TrimSpace(detail) != "" || diffText != ""
 		ui.Column(c).Key(entID).FillWidth().Gap(4).Children(func() {
 			hdr := ui.Row(c).Key(entID + ":hdr").FillWidth().Gap(6).Padding(3, 6).Radius(5).
 				AlignItems(ui.Center).Unselectable()
@@ -1810,6 +2178,21 @@ func (p *AgentSessionPane) renderNestedStep(c *ui.Context, u *ui.Theme, ent agen
 					ui.Text(c, name).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).
 						TextColor(u.TextMuted).Grow(1).MinWidth(30).SingleLine().Ellipsis("…")
 				}
+				if diffText != "" {
+					_, addN, delN := parseDiffSummaryStats(diffText)
+					ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
+						if addN > 0 {
+							ui.Text(c, fmt.Sprintf("+%d", addN)).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+								FontWeight(600).TextColor(theme.DiffAddFg(u)).SingleLine()
+						}
+						if delN > 0 {
+							ui.Text(c, fmt.Sprintf("-%d", delN)).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+								FontWeight(600).TextColor(theme.DiffDelFg(u)).SingleLine()
+						}
+					})
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
 				if hasDetail {
 					chev := icons.Chevron
 					if open {
@@ -1821,12 +2204,21 @@ func (p *AgentSessionPane) renderNestedStep(c *ui.Context, u *ui.Theme, ent agen
 				}
 			})
 			if open && hasDetail {
-				ui.Column(c).FillWidth().Padding(8, 12).Radius(theme.CurrentStyle().ControlRadius).
+				ui.Column(c).FillWidth().Padding(8, 12).Gap(6).Radius(theme.CurrentStyle().ControlRadius).
 					Background(theme.InputBg(u)).Border(theme.CurrentStyle().ControlBorderW, theme.CardBorder(u)).
 					Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
-					ui.Text(c, trimToolOutput(detail, 2400)).
-						Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
-						TextColor(u.TextMuted).Wrap()
+					if strings.TrimSpace(detail) != "" && strings.TrimSpace(detail) != diffText {
+						if diffText == "" && isUnifiedDiffText(detail) {
+							renderDiffLines(c, u, detail, 2400)
+						} else {
+							ui.Text(c, trimToolOutput(detail, 2400)).
+								Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+								TextColor(u.TextMuted).Wrap()
+						}
+					}
+					if diffText != "" {
+						renderDiffLines(c, u, diffText, 3200)
+					}
 				})
 			}
 		})
@@ -1993,11 +2385,12 @@ func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentprot
 	case agentproto.EntryToolCall:
 		open := p.expanded[ent.ID]
 		detail := toolEntryDetail(ent)
+		diffText := strings.TrimSpace(ent.DiffText)
 		fileAbs, fileLine, fileCol, hasFile := p.resolveChatFileRef(detail)
 		ui.Column(c).FillWidth().Gap(5).Children(func() {
 			hdr := ui.Row(c).FillWidth().Gap(8).Padding(5, 8).Radius(6).
 				Background(u.Text.Alpha(0.028)).AlignItems(ui.Center).Unselectable()
-			hasDetail := strings.TrimSpace(detail) != ""
+			hasDetail := strings.TrimSpace(detail) != "" || diffText != ""
 			if hasDetail {
 				hdr = hdr.Cursor(ui.CursorPointer).OnClick(func() {
 					p.expanded[ent.ID] = !p.expanded[ent.ID]
@@ -2041,6 +2434,21 @@ func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentprot
 				} else {
 					ui.Spacer(c)
 				}
+				if diffText != "" {
+					_, addN, delN := parseDiffSummaryStats(diffText)
+					ui.Row(c).Gap(3).AlignItems(ui.Center).Shrink(0).Children(func() {
+						if addN > 0 {
+							ui.Text(c, fmt.Sprintf("+%d", addN)).Font(fonts.Family).FontSize(fonts.ChatScale(fonts.SizeBadge - 1)).
+								FontWeight(600).TextColor(theme.DiffAddFg(u)).SingleLine()
+						}
+						if delN > 0 {
+							ui.Text(c, fmt.Sprintf("-%d", delN)).Font(fonts.Family).FontSize(fonts.ChatScale(fonts.SizeBadge - 1)).
+								FontWeight(600).TextColor(theme.DiffDelFg(u)).SingleLine()
+						}
+					})
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
 				if ent.ToolKind != "" {
 					ui.Text(c, ent.ToolKind).FontSize(fonts.ChatScale(fonts.SizeBadge)).
 						TextColor(u.TextMuted.Alpha(0.75)).SingleLine().Shrink(0)
@@ -2058,12 +2466,21 @@ func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentprot
 				}
 			})
 			if open && hasDetail {
-				ui.Column(c).FillWidth().Padding(8, 12).Radius(theme.CurrentStyle().ControlRadius).
+				ui.Column(c).FillWidth().Padding(8, 12).Gap(6).Radius(theme.CurrentStyle().ControlRadius).
 					Background(theme.InputBg(u)).Border(theme.CurrentStyle().ControlBorderW, theme.CardBorder(u)).
 					Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
-					ui.Text(c, trimToolOutput(detail, 2400)).
-						Font(fonts.Family).FontSize(fonts.ChatScale(fonts.SizeBadge)).
-						TextColor(u.TextMuted).Wrap()
+					if strings.TrimSpace(detail) != "" && strings.TrimSpace(detail) != diffText {
+						if diffText == "" && isUnifiedDiffText(detail) {
+							renderDiffLines(c, u, detail, 2400)
+						} else {
+							ui.Text(c, trimToolOutput(detail, 2400)).
+								Font(fonts.Family).FontSize(fonts.ChatScale(fonts.SizeBadge)).
+								TextColor(u.TextMuted).Wrap()
+						}
+					}
+					if diffText != "" {
+						renderDiffLines(c, u, diffText, 3200)
+					}
 				})
 			}
 		})
@@ -2492,9 +2909,23 @@ func (p *AgentSessionPane) renderApprovalCard(c *ui.Context, u *ui.Theme, ent ag
 						}
 					}
 					btn.OnClick(func() {
-						if !sending {
-							p.respondApproval(ent.ApprovalID, opt.ID, lbl, allow)
+						if sending {
+							return
 						}
+						if allow && isDest {
+							// Destructive confirm guard: require explicit 2-step confirmation.
+							p.approvalConfirmID = ent.ApprovalID
+							p.approvalConfirmOptID = opt.ID
+							p.approvalConfirmLabel = lbl
+							if p.W != nil {
+								p.W.changed()
+							}
+							return
+						}
+						if p.approvalConfirmID == ent.ApprovalID {
+							p.approvalConfirmID = ""
+						}
+						p.respondApproval(ent.ApprovalID, opt.ID, lbl, allow)
 					}).Children(func() {
 						ui.Text(c, lbl).FontSize(fonts.Scale(fonts.SizeBadge)).
 							FontWeight(600).TextColor(btnFg).SingleLine()
@@ -2528,8 +2959,101 @@ func (p *AgentSessionPane) renderApprovalCard(c *ui.Context, u *ui.Theme, ent ag
 						TextColor(u.TextMuted.Alpha(0.75)).SingleLine()
 				}
 			})
+
+			// Inline 2-step destructive confirmation bar (always mounted with placeholder)
+			if isDest && p.approvalConfirmID == ent.ApprovalID {
+				dFg := theme.RiskDestructiveFg(u)
+				ui.Row(c).FillWidth().Padding(8, 10).Gap(8).Radius(7).
+					Background(theme.RiskDestructiveBg(u)).Border(1, dFg.Alpha(0.60)).
+					AlignItems(ui.Center).Children(func() {
+					ui.Icon(c, icons.Lock).Size(12, 12).TextColor(dFg).Shrink(0)
+					ui.Text(c, "Destructive command — confirm execution?").
+						FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+						TextColor(dFg).Grow(1).MinWidth(0).Wrap()
+					cBtn := ui.Row(c).Height(26).Padding(0, 10).Radius(6).
+						Background(dFg).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+					if cBtn.Hovered() {
+						cBtn = cBtn.Background(dFg.Alpha(0.86))
+					}
+					cBtn.OnClick(func() {
+						optID := p.approvalConfirmOptID
+						if optID == "" {
+							optID = "allow_once"
+						}
+						lbl := p.approvalConfirmLabel
+						if lbl == "" {
+							lbl = i18n.T("gotta.agent.allow_once")
+						}
+						p.approvalConfirmID = ""
+						p.approvalConfirmOptID = ""
+						p.approvalConfirmLabel = ""
+						p.respondApproval(ent.ApprovalID, optID, lbl, true)
+					}).Children(func() {
+						ui.Text(c, "Confirm destructive action").FontSize(fonts.Scale(fonts.SizeBadge)).
+							FontWeight(700).TextColor(theme.RiskDestructiveBg(u)).SingleLine()
+					})
+					xBtn := ui.Row(c).Height(26).Padding(0, 10).Radius(6).
+						Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+					xBtn.OnClick(func() {
+						p.approvalConfirmID = ""
+						p.approvalConfirmOptID = ""
+						p.approvalConfirmLabel = ""
+						if p.W != nil {
+							p.W.changed()
+						}
+					}).Children(func() {
+						ui.Text(c, i18n.T("gotta.widget.cancel")).FontSize(fonts.Scale(fonts.SizeBadge)).
+							TextColor(u.TextMuted).SingleLine()
+					})
+				})
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
 		}
 	})
+}
+
+func formatEntryTurnMetrics(m *agentproto.TurnMetrics, model string) (label, tooltip string) {
+	if m == nil {
+		return "", ""
+	}
+	baseLbl, baseTip := formatTurnMetricsSummary(m)
+	var parts []string
+	if baseLbl != "" {
+		parts = append(parts, baseLbl)
+	}
+	if m.OutputTokens > 0 {
+		parts = append(parts, "↓"+formatTokens(m.OutputTokens))
+	}
+	cost := m.CostUSD
+	if cost <= 0 && (m.InputTokens > 0 || m.OutputTokens > 0) {
+		cost = agentproto.EstimateTurnCostUSD(model, agentproto.Usage{
+			InputTokens:      m.InputTokens,
+			OutputTokens:     m.OutputTokens,
+			CacheReadTokens:  m.CacheReadTok,
+			CacheWriteTokens: m.CacheWriteTok,
+			Model:            model,
+		})
+	}
+	if cost > 0 {
+		parts = append(parts, formatCostUSD(cost))
+	}
+	if len(parts) == 0 {
+		return "", ""
+	}
+	label = strings.Join(parts, " · ")
+	tooltip = baseTip
+	if cost > 0 && !strings.Contains(tooltip, "Cost:") {
+		if tooltip != "" {
+			tooltip += "\n"
+		}
+		tooltip += "Cost: " + formatCostUSD(cost)
+	}
+	if tooltip == "" {
+		tooltip = label
+	}
+	return label, tooltip
 }
 
 func (p *AgentSessionPane) renderAssistantEntry(c *ui.Context, u *ui.Theme, ent agentproto.Entry, brandCol ui.Color) {
@@ -2537,49 +3061,89 @@ func (p *AgentSessionPane) renderAssistantEntry(c *ui.Context, u *ui.Theme, ent 
 		return
 	}
 	cb := p.mdCallbacks()
-	ui.Column(c).FillWidth().Padding(4, 2).Gap(8).Children(func() {
+	model := ""
+	if p.Sess != nil {
+		model = p.viewSnapshot().Usage.Model
+	}
+	col := ui.Column(c).FillWidth().Padding(4, 2).Gap(8)
+	hovered := col.Hovered()
+	actOpacity := float32(0.32)
+	if hovered {
+		actOpacity = 1.0
+	}
+	col.Children(func() {
 		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Unselectable().Children(func() {
 			ui.Icon(c, icons.ForAgent(p.AgentID)).Size(14, 14).TextColor(brandCol)
 			ui.Text(c, p.Title()).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
 				TextColor(brandCol).SingleLine()
 			ui.Spacer(c)
 
-			// Fork from here
-			fkBtn := ui.Row(c).Size(22, 22).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
-				Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.agent.fork_from_here"))
-			if fkBtn.Hovered() {
-				fkBtn = fkBtn.Background(theme.PillHover(u))
-			}
-			fkBtn.OnClick(func() {
-				if p.W != nil {
-					p.W.ForkAgentSession(p, ent.ID)
+			// Always-mounted hover-fading action icons (stable positional IDs)
+			ui.Row(c).Gap(2).AlignItems(ui.Center).Opacity(actOpacity).Shrink(0).Children(func() {
+				// Save as Artifact
+				saveTip := i18n.T("gotta.agent.save_artifact")
+				svBtn := ui.Row(c).Size(22, 22).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Tooltip(saveTip).Label(saveTip)
+				if svBtn.Hovered() {
+					svBtn = svBtn.Background(theme.PillHover(u))
 				}
-			}).Children(func() {
-				ui.Icon(c, icons.GitBranch).Size(12, 12).TextColor(u.TextMuted)
-			})
+				svBtn.OnClick(func() {
+					if p.Sess == nil {
+						return
+					}
+					title := singleLinePreview(stripInlineBackticks(ent.Text), 48)
+					if title == "" {
+						title = "Deliverable"
+					}
+					art := p.Sess.UpsertArtifact("", title, agentproto.ArtifactMarkdown, "", ent.Text, "")
+					if p.W != nil {
+						p.W.say(i18n.T("gotta.agent.saved_artifact"))
+						p.W.OpenArtifactsDrawer(art.ID)
+					}
+				}).Children(func() {
+					ui.Icon(c, icons.Bookmark).Size(12, 12).TextColor(u.TextMuted)
+				})
 
-			// Quote
-			qBtn := ui.Row(c).Size(22, 22).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
-				Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.chat.quote"))
-			if qBtn.Hovered() {
-				qBtn = qBtn.Background(theme.PillHover(u))
-			}
-			qBtn.OnClick(func() {
-				p.quoteToPrompt(ent.Text)
-			}).Children(func() {
-				ui.Icon(c, icons.ChevStart).Size(12, 12).TextColor(u.TextMuted)
-			})
+				// Fork from here
+				fkTip := i18n.T("gotta.agent.fork_from_here")
+				fkBtn := ui.Row(c).Size(22, 22).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Tooltip(fkTip).Label(fkTip)
+				if fkBtn.Hovered() {
+					fkBtn = fkBtn.Background(theme.PillHover(u))
+				}
+				fkBtn.OnClick(func() {
+					if p.W != nil {
+						p.W.ForkAgentSession(p, ent.ID)
+					}
+				}).Children(func() {
+					ui.Icon(c, icons.GitBranch).Size(12, 12).TextColor(u.TextMuted)
+				})
 
-			// Copy
-			cpBtn := ui.Row(c).Size(22, 22).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
-				Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.proto.copy_msg"))
-			if cpBtn.Hovered() {
-				cpBtn = cpBtn.Background(theme.PillHover(u))
-			}
-			cpBtn.OnClick(func() {
-				p.copyText(ent.Text)
-			}).Children(func() {
-				ui.Icon(c, icons.Copy).Size(12, 12).TextColor(u.TextMuted)
+				// Quote
+				qTip := i18n.T("gotta.chat.quote")
+				qBtn := ui.Row(c).Size(22, 22).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Tooltip(qTip).Label(qTip)
+				if qBtn.Hovered() {
+					qBtn = qBtn.Background(theme.PillHover(u))
+				}
+				qBtn.OnClick(func() {
+					p.quoteToPrompt(ent.Text)
+				}).Children(func() {
+					ui.Icon(c, icons.ChevStart).Size(12, 12).TextColor(u.TextMuted)
+				})
+
+				// Copy
+				cpTip := i18n.T("gotta.proto.copy_msg")
+				cpBtn := ui.Row(c).Size(22, 22).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Tooltip(cpTip).Label(cpTip)
+				if cpBtn.Hovered() {
+					cpBtn = cpBtn.Background(theme.PillHover(u))
+				}
+				cpBtn.OnClick(func() {
+					p.copyText(ent.Text)
+				}).Children(func() {
+					ui.Icon(c, icons.Copy).Size(12, 12).TextColor(u.TextMuted)
+				})
 			})
 		})
 		body := ui.Column(c).FillWidth().Gap(8).Selectable().SelectionColor(u.Accent.Alpha(0.32))
@@ -2589,6 +3153,17 @@ func (p *AgentSessionPane) renderAssistantEntry(c *ui.Context, u *ui.Theme, ent 
 			}
 			if m.Item(i18n.T("gotta.chat.quote")).Chosen() {
 				p.quoteToPrompt(ent.Text)
+			}
+			if m.Item(i18n.T("gotta.agent.save_artifact")).Chosen() && p.Sess != nil {
+				title := singleLinePreview(stripInlineBackticks(ent.Text), 48)
+				if title == "" {
+					title = "Deliverable"
+				}
+				art := p.Sess.UpsertArtifact("", title, agentproto.ArtifactMarkdown, "", ent.Text, "")
+				if p.W != nil {
+					p.W.say(i18n.T("gotta.agent.saved_artifact"))
+					p.W.OpenArtifactsDrawer(art.ID)
+				}
 			}
 			if m.Item(i18n.T("gotta.agent.fork_from_here")).Chosen() && p.W != nil {
 				p.W.ForkAgentSession(p, ent.ID)
@@ -2603,6 +3178,16 @@ func (p *AgentSessionPane) renderAssistantEntry(c *ui.Context, u *ui.Theme, ent 
 				renderImageBlock(c, u, p.imgCache, cb, ib)
 			}
 		})
+
+		// Subtle per-turn metrics footer stamp (TTFT · TPS · tokens · cost)
+		if mLbl, mTip := formatEntryTurnMetrics(ent.Metrics, model); mLbl != "" {
+			ui.Row(c).FillWidth().AlignItems(ui.Center).Unselectable().Children(func() {
+				ui.Text(c, mLbl).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 2)).
+					TextColor(u.TextMuted.Alpha(0.68)).SingleLine().Tooltip(mTip)
+			})
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
 	})
 }
 
@@ -2614,13 +3199,15 @@ func (p *AgentSessionPane) renderStatusStrip(c *ui.Context, u *ui.Theme, snap ag
 	if st == string(agentproto.StateExited) {
 		st = "done"
 	}
+	stripW := p.composerHandle.Bounds(c).W
+	compactStrip := stripW > 0 && stripW < 480
 	ui.Row(c).FillWidth().Height(28).Padding(0, 14).Gap(6).
 		Background(theme.ChromeBg(u)).AlignItems(ui.Center).Children(func() {
 		renderStatusDot(c, u, st)
 		ui.Text(c, agentStateLabel(st)).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
 			TextColor(u.Text).SingleLine().Shrink(0)
 
-		if cwd := shortHeaderPath(p.CWD()); cwd != "" {
+		if cwd := shortHeaderPath(p.CWD()); cwd != "" && !compactStrip {
 			cwdBtn := ui.Row(c).Height(20).Padding(0, 5).Gap(4).Radius(4).
 				AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(1)
 			if cwdBtn.Hovered() {
@@ -2652,24 +3239,28 @@ func (p *AgentSessionPane) renderStatusStrip(c *ui.Context, u *ui.Theme, snap ag
 			ui.Spacer(c)
 		}
 
-		// Jump-to-bottom button is now a floating pill anchored above the composer.
+		// Jump-to-bottom button is now a floating icon anchored above the composer.
 		ui.Box(c).Size(0, 0)
 
-		if snap.Usage.InputTokens+snap.Usage.OutputTokens > 0 {
+		if !compactStrip && snap.Usage.InputTokens+snap.Usage.OutputTokens > 0 {
 			tok := fmt.Sprintf("↑%s ↓%s", formatTokens(snap.Usage.InputTokens), formatTokens(snap.Usage.OutputTokens))
 			ui.Text(c, tok).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine().Shrink(0)
 		} else {
 			ui.Box(c).Size(0, 0)
 		}
 
-		if mLbl, mTip := formatTurnMetricsSummary(snap.Metrics); mLbl != "" {
-			ui.Text(c, mLbl).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
-				TextColor(u.TextMuted).SingleLine().Shrink(0).Tooltip(mTip)
+		if !compactStrip {
+			if mLbl, mTip := formatTurnMetricsSummary(snap.Metrics); mLbl != "" {
+				ui.Text(c, mLbl).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+					TextColor(u.TextMuted).SingleLine().Shrink(0).Tooltip(mTip)
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
 		} else {
 			ui.Box(c).Size(0, 0)
 		}
 
-		if snap.SessionID != "" {
+		if !compactStrip && snap.SessionID != "" {
 			shortSID := snap.SessionID
 			if len(shortSID) > 8 {
 				shortSID = shortSID[:8]
@@ -2692,54 +3283,59 @@ func (p *AgentSessionPane) renderStatusStrip(c *ui.Context, u *ui.Theme, snap ag
 			ui.Box(c).Size(0, 0)
 		}
 
-		curChatSz := fonts.ChatFontSize()
-		szLbl := fmt.Sprintf("%.0f", curChatSz)
-		szBtn := ui.Row(c).Height(20).Padding(0, 5).Radius(4).Background(u.Text.Alpha(0.05)).
-			AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
-			Tooltip(i18n.T("gotta.settings.chat_font_size") + ": " + szLbl + "px")
-		if szBtn.Hovered() {
-			szBtn = szBtn.Background(theme.PillHover(u))
-		}
-		szBtn.PopoverMenuButton(func(m *ui.Menu) {
-			presets := []float32{11, 12, 13, 14, 15, 16, 18, 20, 22, 24}
-			for _, ps := range presets {
-				ps := ps
-				if m.Item(fmt.Sprintf("%.0fpx", ps)).Checked(curChatSz == ps).Chosen() {
-					settings.Current().Set(func(vv *settings.Values) { vv.ChatFontSize = ps })
+		if !compactStrip {
+			curChatSz := fonts.ChatFontSize()
+			szLbl := fmt.Sprintf("%.0f", curChatSz)
+			szBtn := ui.Row(c).Height(20).Padding(0, 5).Radius(4).Background(u.Text.Alpha(0.05)).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+				Tooltip(i18n.T("gotta.settings.chat_font_size") + ": " + szLbl + "px")
+			if szBtn.Hovered() {
+				szBtn = szBtn.Background(theme.PillHover(u))
+			}
+			szBtn.PopoverMenuButton(func(m *ui.Menu) {
+				presets := []float32{11, 12, 13, 14, 15, 16, 18, 20, 22, 24}
+				for _, ps := range presets {
+					ps := ps
+					if m.Item(fmt.Sprintf("%.0fpx", ps)).Checked(curChatSz == ps).Chosen() {
+						settings.Current().Set(func(vv *settings.Values) { vv.ChatFontSize = ps })
+						if p.W != nil {
+							p.W.changed()
+						}
+					}
+				}
+				m.Separator()
+				if m.Item(i18n.T("gotta.settings.chat_font_reset")).Chosen() {
+					settings.Current().Set(func(vv *settings.Values) { vv.ChatFontSize = fonts.DefaultChatSize })
 					if p.W != nil {
 						p.W.changed()
 					}
 				}
+			}).Children(func() {
+				ui.Text(c, szLbl).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+					TextColor(u.TextMuted).SingleLine()
+			})
+
+			widthLbl, widthID := chatWidthLabel()
+			wBtn := ui.Row(c).Height(20).Padding(0, 5).Radius(4).Background(u.Text.Alpha(0.05)).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+				Tooltip(i18n.T("gotta.settings.chat_width") + ": " + widthLbl)
+			if wBtn.Hovered() {
+				wBtn = wBtn.Background(theme.PillHover(u))
 			}
-			m.Separator()
-			if m.Item(i18n.T("gotta.settings.chat_font_reset")).Chosen() {
-				settings.Current().Set(func(vv *settings.Values) { vv.ChatFontSize = fonts.DefaultChatSize })
+			wBtn.OnClick(func() {
+				next := nextChatWidth(widthID)
+				settings.Current().Set(func(vv *settings.Values) { vv.ChatWidth = next })
 				if p.W != nil {
 					p.W.changed()
 				}
-			}
-		}).Children(func() {
-			ui.Text(c, szLbl).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
-				TextColor(u.TextMuted).SingleLine()
-		})
-
-		widthLbl, widthID := chatWidthLabel()
-		wBtn := ui.Row(c).Height(20).Padding(0, 5).Radius(4).Background(u.Text.Alpha(0.05)).
-			AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
-			Tooltip(i18n.T("gotta.settings.chat_width") + ": " + widthLbl)
-		if wBtn.Hovered() {
-			wBtn = wBtn.Background(theme.PillHover(u))
+			}).Children(func() {
+				ui.Text(c, widthLbl).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+					TextColor(u.TextMuted).SingleLine()
+			})
+		} else {
+			ui.Box(c).Size(0, 0)
+			ui.Box(c).Size(0, 0)
 		}
-		wBtn.OnClick(func() {
-			next := nextChatWidth(widthID)
-			settings.Current().Set(func(vv *settings.Values) { vv.ChatWidth = next })
-			if p.W != nil {
-				p.W.changed()
-			}
-		}).Children(func() {
-			ui.Text(c, widthLbl).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
-				TextColor(u.TextMuted).SingleLine()
-		})
 
 		ui.Row(c).Height(20).Padding(0, 7).Radius(theme.CurrentStyle().BadgeRadius).Background(theme.BadgeTeal(u)).
 			AlignItems(ui.Center).Shrink(0).Children(func() {
@@ -2807,16 +3403,145 @@ func applyChatWidth(el ui.Element, maxW float32) ui.Element {
 	return el
 }
 
+func (p *AgentSessionPane) syncPickerPrompt(prompt string) {
+	if prompt != p.lastPickerPrompt {
+		p.dismissedPickerToken = ""
+		p.lastPickerPrompt = prompt
+	}
+}
+
+func (p *AgentSessionPane) isPickerDismissed(kind, token string) bool {
+	return p.dismissedPickerToken != "" && p.dismissedPickerToken == kind+":"+token
+}
+
+func (p *AgentSessionPane) dismissPicker(kind, token string) {
+	p.dismissedPickerToken = kind + ":" + token
+	p.lastPickerPrompt = p.Prompt
+}
+
+func parseDiffSummaryStats(diffText string) (files []string, added, deleted int) {
+	seen := map[string]bool{}
+	for _, ln := range strings.Split(strings.ReplaceAll(diffText, "\r\n", "\n"), "\n") {
+		switch {
+		case strings.HasPrefix(ln, "diff --git "):
+			parts := strings.Fields(ln)
+			if len(parts) >= 4 {
+				f := strings.TrimPrefix(parts[3], "b/")
+				if f != "" && !seen[f] {
+					seen[f] = true
+					files = append(files, f)
+				}
+			}
+		case strings.HasPrefix(ln, "+++ "):
+			f := strings.TrimSpace(strings.TrimPrefix(ln, "+++ "))
+			f = strings.TrimPrefix(f, "b/")
+			if f != "" && f != "/dev/null" && !seen[f] {
+				seen[f] = true
+				files = append(files, f)
+			}
+		case strings.HasPrefix(ln, "+") && !strings.HasPrefix(ln, "+++"):
+			added++
+		case strings.HasPrefix(ln, "-") && !strings.HasPrefix(ln, "---"):
+			deleted++
+		}
+	}
+	return files, added, deleted
+}
+
+func (p *AgentSessionPane) renderDiffSummaryChip(c *ui.Context, u *ui.Theme, snap agentproto.Snapshot) {
+	diffRaw := strings.TrimSpace(snap.DiffSummary)
+	if diffRaw == "" {
+		ui.Box(c).Size(0, 0)
+		return
+	}
+	files, addN, delN := parseDiffSummaryStats(diffRaw)
+	lbl := "Diff"
+	if len(files) > 0 {
+		lbl = i18n.T("gotta.editor.files_count", len(files))
+	}
+	st := theme.CurrentStyle()
+	applyChatWidth(ui.Column(c).FillWidth(), chatMaxWidth()).Margin(0, 0, 4, 0).Radius(8).
+		Background(theme.ComposerBg(u)).Border(1, theme.CardBorder(u)).Clip().Children(func() {
+		hdr := ui.Row(c).FillWidth().Height(26).Padding(0, 6, 0, 10).Gap(6).
+			AlignItems(ui.Center).Cursor(ui.CursorPointer)
+		if hdr.Hovered() {
+			hdr = hdr.Background(theme.PillHover(u))
+		}
+		hdr.OnClick(func() {
+			p.diffSummaryOpen = !p.diffSummaryOpen
+			if p.W != nil {
+				p.W.changed()
+			}
+		}).Children(func() {
+			ui.Icon(c, icons.GitBranch).Size(11, 11).TextColor(u.Accent).Shrink(0)
+			ui.Text(c, lbl).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+				TextColor(u.Text).SingleLine().Shrink(0)
+			if addN > 0 {
+				ui.Text(c, fmt.Sprintf("+%d", addN)).Font(fonts.Family).
+					FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).
+					TextColor(theme.DiffAddFg(u)).SingleLine().Shrink(0)
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
+			if delN > 0 {
+				ui.Text(c, fmt.Sprintf("-%d", delN)).Font(fonts.Family).
+					FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).
+					TextColor(theme.DiffDelFg(u)).SingleLine().Shrink(0)
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
+			if len(files) > 0 {
+				ui.Text(c, singleLinePreview(strings.Join(files, ", "), 64)).Font(fonts.Family).
+					FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).
+					Grow(1).MinWidth(20).SingleLine().Ellipsis("…")
+			} else {
+				ui.Spacer(c)
+			}
+			gitTip := i18n.T("gotta.inspector.git")
+			gitBtn := ui.Row(c).Size(22, 22).Radius(st.ControlRadius).
+				Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+				Tooltip(gitTip).Label(gitTip)
+			if gitBtn.Hovered() {
+				gitBtn = gitBtn.Background(theme.PillHover(u))
+			}
+			gitBtn.OnClick(func() {
+				if p.W != nil {
+					p.W.GitOpen()
+				}
+			}).Children(func() {
+				ui.Icon(c, icons.PanelRight).Size(11, 11).TextColor(u.Accent)
+			})
+			chev := icons.Chevron
+			if p.diffSummaryOpen {
+				chev = icons.ChevDown
+			}
+			ui.Icon(c, chev).Size(10, 10).TextColor(u.TextMuted).Shrink(0)
+		})
+		if p.diffSummaryOpen {
+			ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
+			ui.Scroll(c).FillWidth().MaxHeight(220).Children(func() {
+				ui.Column(c).FillWidth().Padding(6, 8).Background(theme.InputBg(u)).
+					Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
+					renderDiffLines(c, u, diffRaw, 6000)
+				})
+			})
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
+	})
+}
+
 func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agentproto.Snapshot, brandCol ui.Color) {
+	p.syncPickerPrompt(p.Prompt)
 	ui.Column(c).FillWidth().Padding(4, 14, 6, 14).Background(theme.PaneCardBg(u)).
 		AlignItems(ui.Center).Children(func() {
-		// 1. Inline Slash Command Palette when prompt starts with "/" or $ mention picker
+		// 1. Inline Slash Command Palette when prompt starts with "/" or $/@ mention picker
 		trimmed := strings.TrimSpace(p.Prompt)
-		if strings.HasPrefix(trimmed, "/") && !strings.Contains(trimmed, " ") {
+		if strings.HasPrefix(trimmed, "/") && !strings.Contains(trimmed, " ") && !p.isPickerDismissed("slash", trimmed) {
 			p.renderSlashPopup(c, u, snap, strings.TrimPrefix(trimmed, "/"))
-		} else if _, dq, ok := dollarTokenAtEnd(p.Prompt); ok {
+		} else if _, dq, ok := dollarTokenAtEnd(p.Prompt); ok && !p.isPickerDismissed("dollar", "$"+dq) {
 			p.renderMentionPopup(c, u, snap, dq)
-		} else if _, aq, ok := atTokenAtEnd(p.Prompt); ok {
+		} else if _, aq, ok := atTokenAtEnd(p.Prompt); ok && !p.isPickerDismissed("at", "@"+aq) {
 			p.renderAtPathPopup(c, u, aq)
 		} else {
 			ui.Box(c).Size(0, 0)
@@ -2827,6 +3552,9 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 
 		// 1d. Immediate pending operation status pill
 		p.renderPendingOpPill(c, u)
+
+		// 1e. Live turn diff summary chip (when snap.DiffSummary is non-empty)
+		p.renderDiffSummaryChip(c, u, snap)
 
 		// 1b. Active thread goal pill (Codex thread/goal/*)
 		if strings.TrimSpace(snap.Goal) != "" {
@@ -2963,6 +3691,7 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 				Background(ui.Transparent).Border(0, ui.Transparent).
 				Padding(4, 2).
 				OnChange(func() {
+					p.syncPickerPrompt(p.Prompt)
 					if p.historyIdx >= 0 && p.historyIdx < len(p.promptHistory) && p.Prompt != p.promptHistory[p.historyIdx] {
 						p.historyIdx = -1
 					}
@@ -2978,8 +3707,9 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 						return p.handleOverlayTextKey(k, snap)
 					}
 					txt := k.Text()
+					p.syncPickerPrompt(txt)
 					trimmed := strings.TrimSpace(txt)
-					if strings.HasPrefix(trimmed, "/") && !strings.Contains(trimmed, " ") {
+					if strings.HasPrefix(trimmed, "/") && !strings.Contains(trimmed, " ") && !p.isPickerDismissed("slash", trimmed) {
 						hits := p.slashHits(snap, strings.TrimPrefix(trimmed, "/"))
 						if len(hits) > 0 {
 							switch k.Key {
@@ -3002,14 +3732,16 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 								if idx < 0 || idx >= len(hits) {
 									idx = 0
 								}
+								p.Prompt = txt
 								p.executeSlashCommand(hits[idx].Name)
 								k.SetText(p.Prompt)
 								return true
 							case ui.KeyEscape:
-								p.Prompt = ""
+								// Non-destructive Esc: dismiss popup without wiping typed slash text.
+								p.Prompt = txt
+								p.dismissPicker("slash", trimmed)
 								p.slashIdx = 0
 								p.slashScroll.Y = 0
-								k.SetText("")
 								if p.W != nil {
 									p.W.changed()
 								}
@@ -3017,7 +3749,7 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 							}
 							return false
 						}
-					} else if startIdx, dq, ok := dollarTokenAtEnd(txt); ok {
+					} else if startIdx, dq, ok := dollarTokenAtEnd(txt); ok && !p.isPickerDismissed("dollar", "$"+dq) {
 						mHits := p.mentionHits(snap, dq)
 						if len(mHits) > 0 {
 							switch k.Key {
@@ -3045,10 +3777,11 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 								k.SetText(p.Prompt)
 								return true
 							case ui.KeyEscape:
-								p.Prompt = strings.TrimRight(txt[:startIdx], " ")
+								// Non-destructive Esc: dismiss popup without deleting typed $token.
+								p.Prompt = txt
+								p.dismissPicker("dollar", "$"+dq)
 								p.mentionIdx = 0
 								p.mentionScroll.Y = 0
-								k.SetText(p.Prompt)
 								if p.W != nil {
 									p.W.changed()
 								}
@@ -3056,7 +3789,7 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 							}
 							return false
 						}
-					} else if startIdx, aq, ok := atTokenAtEnd(txt); ok {
+					} else if startIdx, aq, ok := atTokenAtEnd(txt); ok && !p.isPickerDismissed("at", "@"+aq) {
 						aHits := p.atPathHits(aq)
 						if len(aHits) > 0 {
 							switch k.Key {
@@ -3084,10 +3817,11 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 								k.SetText(p.Prompt)
 								return true
 							case ui.KeyEscape:
-								p.Prompt = strings.TrimRight(txt[:startIdx], " ")
+								// Non-destructive Esc: dismiss popup without deleting typed @token.
+								p.Prompt = txt
+								p.dismissPicker("at", "@"+aq)
 								p.atIdx = 0
 								p.atScroll.Y = 0
-								k.SetText(p.Prompt)
 								if p.W != nil {
 									p.W.changed()
 								}
@@ -3126,6 +3860,16 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 							p.submitPromptWithSteer(true)
 							k.SetText(p.Prompt)
 							return true
+						}
+						// Empty-composer single-key Enter approves non-destructive pending approval.
+						if strings.TrimSpace(txt) == "" && len(p.attachments) == 0 &&
+							snap.PendingApproval != nil && !snap.PendingApproval.Resolved && !p.hasActivePopup() {
+							ap := *snap.PendingApproval
+							if !isApprovalEntryDestructive(&ap) {
+								optID, lbl := resolveAllowOnceOption(ap)
+								p.respondApproval(ap.ApprovalID, optID, lbl, true)
+								return true
+							}
 						}
 						// Plain Enter submits prompt or runs slash command.
 						p.Prompt = txt
@@ -3318,13 +4062,19 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 				ui.Box(c).Size(1, 12).Background(theme.ChromeDivider(u)).Margin(0, 2)
 
 				// 4. Unified 2-Column Agent + Live Model + Thinking Dot-Slider Popover Trigger
+				compW := p.composerHandle.Bounds(c).W
+				compactBar := compW > 0 && compW < 480
 				mdlName := shortModelLabel(snap.Usage.Model, snap.AvailableModels)
 				if mdlName == "" {
 					mdlName = p.Title()
 				}
 				thinkOpts := thinkingOptionsFor(snap)
+				mdlMinW := float32(100)
+				if compactBar {
+					mdlMinW = 56
+				}
 				mdlBtn = ui.Row(c).Height(24).Padding(0, 6).Gap(4).Radius(theme.CurrentStyle().ControlRadius).
-					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(1).MinWidth(100).
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(1).MinWidth(mdlMinW).
 					Label(i18n.T("gotta.composer.model"))
 				if p.showModelPicker {
 					mdlBtn = mdlBtn.Background(theme.PillActive(u))
@@ -3345,129 +4095,202 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 					ui.Icon(c, icons.ForAgent(p.AgentID)).Size(12, 12).TextColor(brandCol).Shrink(0)
 					ui.Text(c, mdlName).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).
 						TextColor(u.Text).SingleLine().Ellipsis("…")
-					if len(thinkOpts) > 0 && snap.ThinkingLevel != "" &&
-						!strings.EqualFold(snap.ThinkingLevel, "default") &&
-						!strings.EqualFold(snap.ThinkingLevel, "auto") {
-						ui.Text(c, "· "+thinkingLevelDisplay(snap.ThinkingLevel)).
-							FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted.Alpha(0.8)).
-							SingleLine().Shrink(0)
-					} else {
-						ui.Box(c).Size(0, 0)
-					}
 					ui.Icon(c, icons.ChevDown).Size(10, 10).TextColor(u.TextMuted).Shrink(0)
 				})
 
-				// 4b. Circular Context Occupancy Ring right next to model selector
-				p.renderContextRing(c, u, snap)
-
-				ui.Spacer(c)
-
-				caps := snap.EffectiveCapabilities()
-
-				// 5a. Fast Speed Tier Ghost Toggle (driven by Capabilities.FastMode)
-				if caps.FastMode {
-					fastFg := u.TextMuted
-					fastBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(3).Radius(theme.CurrentStyle().ControlRadius).
+				// 4a. Directly clickable inline Reasoning Effort chip
+				if len(thinkOpts) > 0 {
+					curThink := snap.ThinkingLevel
+					thinkDisp := thinkingLevelDisplay(curThink)
+					thinkTip := i18n.T("gotta.composer.thinking") + " (" + thinkDisp + ")"
+					thBtn := ui.Row(c).Height(22).Padding(0, 5).Gap(3).Radius(theme.CurrentStyle().ControlRadius).
 						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
-						Tooltip(i18n.T("gotta.composer.cmd_fast"))
-					if snap.FastMode {
-						fastFg = theme.StatusBlocked(u)
-						fastBtn = fastBtn.Background(fastFg.Alpha(0.14))
-					} else if fastBtn.Hovered() {
-						fastBtn = fastBtn.Background(theme.PillHover(u))
-						fastFg = u.Text
+						Tooltip(thinkTip).Label(thinkTip)
+					if thBtn.Hovered() {
+						thBtn = thBtn.Background(theme.PillHover(u))
 					}
-					fastBtn.OnClick(func() {
-						if p.Sess != nil {
-							next := !snap.FastMode
-							sess := p.Sess
-							p.runSessionOp("fast", i18n.T("gotta.op.switching_fast"), func() error {
-								return sess.SetFastMode(context.Background(), next)
-							})
-						}
-					}).Children(func() {
-						ui.Icon(c, icons.ChevEnd).Size(10, 10).TextColor(fastFg).Shrink(0)
-						ui.Text(c, i18n.T("gotta.composer.fast_mode")).FontSize(fonts.Scale(fonts.SizeBadge)).
-							FontWeight(600).TextColor(fastFg).SingleLine()
-					})
-				} else {
-					ui.Box(c).Size(0, 0)
-				}
-
-				// 5b + 6. Capability-mapped Mode & Permission Controls
-				unifiedPerm := caps.Permission == agentproto.PermissionUnifiedMode && len(snap.AvailableModes) > 0
-				if len(snap.AvailableModes) > 0 {
-					mdLbl := modeDisplayLabel(snap.Mode, snap.AvailableModes)
-					if mdLbl == "" {
-						mdLbl = i18n.T("gotta.composer.mode")
-					}
-					mdFg := u.TextMuted
-					mdBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(4).Radius(theme.CurrentStyle().ControlRadius).
-						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-					isYoloMode := unifiedPerm && (snap.Yolo || isPermModeYolo(snap.Mode))
-					if isYoloMode {
-						mdFg = theme.StatusBlocked(u)
-						mdBtn = mdBtn.Background(mdFg.Alpha(0.14))
-					} else if mdBtn.Hovered() {
-						mdBtn = mdBtn.Background(theme.PillHover(u))
-						if unifiedPerm {
-							mdFg = u.Text
-						}
-					}
-					mdBtn.PopoverMenuButton(func(m *ui.Menu) {
-						for _, md := range snap.AvailableModes {
-							md := md
-							lbl := md.DisplayName()
-							if desc := singleLinePreview(md.Description, 44); desc != "" {
-								lbl += "  ·  " + desc
-							}
-							if m.Item(lbl).Checked(strings.EqualFold(snap.Mode, md.ID)).Chosen() && p.Sess != nil {
+					thBtn.PopoverMenuButton(func(m *ui.Menu) {
+						for _, lv := range thinkOpts {
+							lv := lv
+							if m.Item(thinkingLevelDisplay(lv)).Checked(strings.EqualFold(curThink, lv)).Chosen() && p.Sess != nil {
 								sess := p.Sess
-								mdID := md.ID
-								p.runSessionOp("mode", i18n.T("gotta.op.switching_mode", md.DisplayName()), func() error {
-									return sess.SetMode(context.Background(), mdID)
+								p.runSessionOp("thinking", i18n.T("gotta.op.switching_thinking", thinkingLevelDisplay(lv)), func() error {
+									return sess.SetThinking(context.Background(), lv)
 								})
 							}
 						}
 					}).Children(func() {
-						if unifiedPerm {
-							ui.Icon(c, icons.Lock).Size(11, 11).TextColor(mdFg).Shrink(0)
-							ui.Text(c, mdLbl).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(mdFg).SingleLine()
+						ui.Icon(c, icons.Brain).Size(11, 11).TextColor(u.TextMuted).Shrink(0)
+						if !compactBar && curThink != "" &&
+							!strings.EqualFold(curThink, "default") &&
+							!strings.EqualFold(curThink, "auto") {
+							ui.Text(c, "· "+thinkDisp).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+								TextColor(u.TextMuted.Alpha(0.85)).SingleLine().Shrink(0)
 						} else {
-							ui.Text(c, mdLbl).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(mdFg).SingleLine()
+							ui.Box(c).Size(0, 0)
 						}
-						ui.Icon(c, icons.ChevDown).Size(9, 9).TextColor(mdFg.Alpha(0.75)).Shrink(0)
 					})
 				} else {
 					ui.Box(c).Size(0, 0)
 				}
 
-				// 6. Separate Permission Ask / YOLO ghost toggle when driver exposes
-				// independent permission approval (PermissionToggle, or unified without modes).
-				if caps.Permission == agentproto.PermissionToggle || (caps.Permission == agentproto.PermissionUnifiedMode && len(snap.AvailableModes) == 0) {
-					permFg := u.TextMuted
-					permLbl := i18n.T("gotta.composer.ask_short")
-					permBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(4).Radius(theme.CurrentStyle().ControlRadius).
-						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-					if snap.Yolo {
-						permFg = theme.StatusBlocked(u)
-						permBtn = permBtn.Background(permFg.Alpha(0.14))
-						permLbl = i18n.T("gotta.composer.yolo_short")
-					} else if permBtn.Hovered() {
-						permBtn = permBtn.Background(theme.PillHover(u))
-						permFg = u.Text
+				// 4b. Circular Context Occupancy Ring + Prompt Cache Expiry Ring
+				p.renderContextRing(c, u, snap)
+				p.renderCacheExpiryRing(c, u, snap)
+
+				ui.Spacer(c)
+
+				caps := snap.EffectiveCapabilities()
+				unifiedPerm := caps.Permission == agentproto.PermissionUnifiedMode && len(snap.AvailableModes) > 0
+				hasSepPerm := caps.Permission == agentproto.PermissionToggle || (caps.Permission == agentproto.PermissionUnifiedMode && len(snap.AvailableModes) == 0)
+
+				if compactBar && (caps.FastMode || len(snap.AvailableModes) > 0 || hasSepPerm) {
+					// Narrow pane (<480px): fold secondary toggles into a single ⋯ menu so Send/Stop never clip.
+					ui.Box(c).Size(0, 0)
+					ui.Box(c).Size(0, 0)
+					moreBtn := ui.Row(c).Size(24, 24).Radius(theme.CurrentStyle().ControlRadius).
+						Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+						Tooltip(i18n.T("gotta.composer.mode")).Label(i18n.T("gotta.composer.mode"))
+					if moreBtn.Hovered() {
+						moreBtn = moreBtn.Background(theme.PillHover(u))
 					}
-					permBtn.OnClick(func() {
-						if p.Sess != nil {
-							p.Sess.SetYolo(!snap.Yolo)
+					moreBtn.PopoverMenuButton(func(m *ui.Menu) {
+						if caps.FastMode {
+							if m.Item(i18n.T("gotta.composer.fast_mode")).Checked(snap.FastMode).Chosen() && p.Sess != nil {
+								next := !snap.FastMode
+								sess := p.Sess
+								p.runSessionOp("fast", i18n.T("gotta.op.switching_fast"), func() error {
+									return sess.SetFastMode(context.Background(), next)
+								})
+							}
+						}
+						if len(snap.AvailableModes) > 0 {
+							m.Submenu(i18n.T("gotta.composer.mode"), func(sm *ui.Menu) {
+								for _, md := range snap.AvailableModes {
+									md := md
+									if sm.Item(md.DisplayName()).Checked(strings.EqualFold(snap.Mode, md.ID)).Chosen() && p.Sess != nil {
+										sess := p.Sess
+										mdID := md.ID
+										p.runSessionOp("mode", i18n.T("gotta.op.switching_mode", md.DisplayName()), func() error {
+											return sess.SetMode(context.Background(), mdID)
+										})
+									}
+								}
+							})
+						}
+						if hasSepPerm {
+							if m.Item(i18n.T("gotta.composer.yolo_short")).Checked(snap.Yolo).Chosen() && p.Sess != nil {
+								p.Sess.SetYolo(!snap.Yolo)
+							}
 						}
 					}).Children(func() {
-						ui.Icon(c, icons.Lock).Size(11, 11).TextColor(permFg).Shrink(0)
-						ui.Text(c, permLbl).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
-							TextColor(permFg).SingleLine()
+						ui.Icon(c, icons.More).Size(12, 12).TextColor(u.TextMuted)
 					})
 				} else {
-					ui.Box(c).Size(0, 0)
+					// 5a. Fast Speed Tier Ghost Toggle (driven by Capabilities.FastMode)
+					if caps.FastMode {
+						fastFg := u.TextMuted
+						fastBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(3).Radius(theme.CurrentStyle().ControlRadius).
+							AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+							Tooltip(i18n.T("gotta.composer.cmd_fast"))
+						if snap.FastMode {
+							fastFg = theme.StatusBlocked(u)
+							fastBtn = fastBtn.Background(fastFg.Alpha(0.14))
+						} else if fastBtn.Hovered() {
+							fastBtn = fastBtn.Background(theme.PillHover(u))
+							fastFg = u.Text
+						}
+						fastBtn.OnClick(func() {
+							if p.Sess != nil {
+								next := !snap.FastMode
+								sess := p.Sess
+								p.runSessionOp("fast", i18n.T("gotta.op.switching_fast"), func() error {
+									return sess.SetFastMode(context.Background(), next)
+								})
+							}
+						}).Children(func() {
+							ui.Icon(c, icons.ChevEnd).Size(10, 10).TextColor(fastFg).Shrink(0)
+							ui.Text(c, i18n.T("gotta.composer.fast_mode")).FontSize(fonts.Scale(fonts.SizeBadge)).
+								FontWeight(600).TextColor(fastFg).SingleLine()
+						})
+					} else {
+						ui.Box(c).Size(0, 0)
+					}
+
+					// 5b + 6. Capability-mapped Mode & Permission Controls
+					if len(snap.AvailableModes) > 0 {
+						mdLbl := modeDisplayLabel(snap.Mode, snap.AvailableModes)
+						if mdLbl == "" {
+							mdLbl = i18n.T("gotta.composer.mode")
+						}
+						mdFg := u.TextMuted
+						mdBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(4).Radius(theme.CurrentStyle().ControlRadius).
+							AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+						isYoloMode := unifiedPerm && (snap.Yolo || isPermModeYolo(snap.Mode))
+						if isYoloMode {
+							mdFg = theme.StatusBlocked(u)
+							mdBtn = mdBtn.Background(mdFg.Alpha(0.14))
+						} else if mdBtn.Hovered() {
+							mdBtn = mdBtn.Background(theme.PillHover(u))
+							if unifiedPerm {
+								mdFg = u.Text
+							}
+						}
+						mdBtn.PopoverMenuButton(func(m *ui.Menu) {
+							for _, md := range snap.AvailableModes {
+								md := md
+								lbl := md.DisplayName()
+								if desc := singleLinePreview(md.Description, 44); desc != "" {
+									lbl += "  ·  " + desc
+								}
+								if m.Item(lbl).Checked(strings.EqualFold(snap.Mode, md.ID)).Chosen() && p.Sess != nil {
+									sess := p.Sess
+									mdID := md.ID
+									p.runSessionOp("mode", i18n.T("gotta.op.switching_mode", md.DisplayName()), func() error {
+										return sess.SetMode(context.Background(), mdID)
+									})
+								}
+							}
+						}).Children(func() {
+							if unifiedPerm {
+								ui.Icon(c, icons.Lock).Size(11, 11).TextColor(mdFg).Shrink(0)
+								ui.Text(c, mdLbl).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(mdFg).SingleLine()
+							} else {
+								ui.Text(c, mdLbl).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(mdFg).SingleLine()
+							}
+							ui.Icon(c, icons.ChevDown).Size(9, 9).TextColor(mdFg.Alpha(0.75)).Shrink(0)
+						})
+					} else {
+						ui.Box(c).Size(0, 0)
+					}
+
+					// 6. Separate Permission Ask / YOLO ghost toggle when driver exposes
+					// independent permission approval (PermissionToggle, or unified without modes).
+					if hasSepPerm {
+						permFg := u.TextMuted
+						permLbl := i18n.T("gotta.composer.ask_short")
+						permBtn := ui.Row(c).Height(24).Padding(0, 6).Gap(4).Radius(theme.CurrentStyle().ControlRadius).
+							AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+						if snap.Yolo {
+							permFg = theme.StatusBlocked(u)
+							permBtn = permBtn.Background(permFg.Alpha(0.14))
+							permLbl = i18n.T("gotta.composer.yolo_short")
+						} else if permBtn.Hovered() {
+							permBtn = permBtn.Background(theme.PillHover(u))
+							permFg = u.Text
+						}
+						permBtn.OnClick(func() {
+							if p.Sess != nil {
+								p.Sess.SetYolo(!snap.Yolo)
+							}
+						}).Children(func() {
+							ui.Icon(c, icons.Lock).Size(11, 11).TextColor(permFg).Shrink(0)
+							ui.Text(c, permLbl).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+								TextColor(permFg).SingleLine()
+						})
+					} else {
+						ui.Box(c).Size(0, 0)
+					}
 				}
 
 				// 7. Voice input toggle + Circular primary Send / Stop buttons (shortcuts live in tooltips)
@@ -3525,18 +4348,63 @@ func (p *AgentSessionPane) renderQueuedPromptsStrip(c *ui.Context, u *ui.Theme, 
 		if len(snap.QueuedPrompts) == 0 {
 			return
 		}
-		ui.Row(c).FillWidth().Height(20).Gap(6).AlignItems(ui.Center).Children(func() {
+		ui.Row(c).FillWidth().Height(22).Gap(6).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, i18n.T("gotta.proto.queued_count", len(snap.QueuedPrompts))).
 				FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(u.TextMuted).SingleLine()
+			if snap.QueuePaused {
+				ui.Row(c).Padding(0, 5).Radius(4).Background(theme.StatusBlocked(u).Alpha(0.14)).Shrink(0).Children(func() {
+					ui.Text(c, "Paused").FontSize(fonts.Scale(fonts.SizeBadge - 2)).FontWeight(600).
+						TextColor(theme.StatusBlocked(u)).SingleLine()
+				})
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
 			if caps.Steer {
 				ui.Text(c, i18n.T("gotta.agent.steer_hint")).
 					FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted.Alpha(0.7)).
 					SingleLine().Ellipsis("…")
+			} else {
+				ui.Box(c).Size(0, 0)
 			}
 			ui.Spacer(c)
-			clr := ui.Row(c).Height(18).Padding(0, 6).Radius(4).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+			// Drain queue icon button when queue is paused after Stop/Cancel
+			if snap.QueuePaused {
+				drainLbl := "Drain queue"
+				drBtn := ui.Row(c).Size(22, 22).Radius(theme.CurrentStyle().ControlRadius).
+					Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+					Tooltip("Send next / Drain queue").Label(drainLbl)
+				if drBtn.Hovered() {
+					drBtn = drBtn.Background(u.Accent.Alpha(0.18))
+				}
+				drBtn.OnClick(func() {
+					if p.Sess == nil {
+						return
+					}
+					sess := p.Sess
+					w := p.W
+					go func() {
+						if err := sess.DrainQueue(); err != nil && w != nil {
+							w.post(func() {
+								p.setQueueOrSendErr(err)
+								w.say(err.Error())
+								w.changed()
+							})
+						}
+					}()
+				}).Children(func() {
+					ui.Icon(c, icons.ChevEnd).Size(12, 12).TextColor(u.Accent)
+				})
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
+			clrLbl := i18n.T("gotta.proto.clear_queue")
+			clr := ui.Row(c).Size(22, 22).Radius(theme.CurrentStyle().ControlRadius).
+				Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+				Tooltip(clrLbl).Label(clrLbl)
+			clrCol := u.TextMuted
 			if clr.Hovered() {
 				clr = clr.Background(theme.PillHover(u))
+				clrCol = theme.StatusError(u)
 			}
 			clr.OnClick(func() {
 				if p.Sess != nil {
@@ -3545,26 +4413,71 @@ func (p *AgentSessionPane) renderQueuedPromptsStrip(c *ui.Context, u *ui.Theme, 
 					p.queueEditingID = ""
 				}
 			}).Children(func() {
-				ui.Text(c, i18n.T("gotta.proto.clear_queue")).FontSize(fonts.Scale(fonts.SizeBadge)).
-					TextColor(u.TextMuted).SingleLine()
+				ui.Icon(c, icons.Trash).Size(11, 11).TextColor(clrCol)
 			})
 		})
-		for _, qp := range snap.QueuedPrompts {
-			qp := qp
+		for qIdx, qp := range snap.QueuedPrompts {
+			qIdx, qp := qIdx, qp
 			preview := singleLinePreview(qp.Text, 96)
 			if preview == "" && len(qp.Images) > 0 {
 				preview = i18n.T("gotta.composer.pasted_image")
 			}
-			ui.Row(c).FillWidth().Height(24).Padding(0, 6).Gap(5).Radius(5).
+			ui.Row(c).Key("qp:"+qp.ID).FillWidth().Height(26).Padding(0, 4, 0, 8).Gap(2).Radius(5).
 				Background(u.Text.Alpha(0.04)).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, preview).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.Text.Alpha(0.88)).
 					SingleLine().Ellipsis("…").Grow(1).MinWidth(60)
 
-				// Edit queued prompt chip
-				edBtn := ui.Row(c).Height(18).Padding(0, 6).Radius(4).
-					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+				// Move Up ghost icon
+				upBtn := ui.Row(c).Size(22, 22).Radius(theme.CurrentStyle().ControlRadius).
+					Justify(ui.Center).AlignItems(ui.Center).Shrink(0).
+					Tooltip("Move up").Label("Move up")
+				upCol := u.TextMuted.Alpha(0.35)
+				if qIdx > 0 {
+					upCol = u.TextMuted
+					upBtn = upBtn.Cursor(ui.CursorPointer)
+					if upBtn.Hovered() {
+						upBtn = upBtn.Background(theme.PillHover(u))
+						upCol = u.Text
+					}
+				}
+				upBtn.OnClick(func() {
+					if qIdx > 0 && p.Sess != nil {
+						p.Sess.MoveQueuedPrompt(qp.ID, -1)
+					}
+				}).Children(func() {
+					ui.Icon(c, icons.ArrowUp).Size(11, 11).TextColor(upCol)
+				})
+
+				// Move Down ghost icon
+				dnBtn := ui.Row(c).Size(22, 22).Radius(theme.CurrentStyle().ControlRadius).
+					Justify(ui.Center).AlignItems(ui.Center).Shrink(0).
+					Tooltip("Move down").Label("Move down")
+				dnCol := u.TextMuted.Alpha(0.35)
+				if qIdx < len(snap.QueuedPrompts)-1 {
+					dnCol = u.TextMuted
+					dnBtn = dnBtn.Cursor(ui.CursorPointer)
+					if dnBtn.Hovered() {
+						dnBtn = dnBtn.Background(theme.PillHover(u))
+						dnCol = u.Text
+					}
+				}
+				dnBtn.OnClick(func() {
+					if qIdx < len(snap.QueuedPrompts)-1 && p.Sess != nil {
+						p.Sess.MoveQueuedPrompt(qp.ID, 1)
+					}
+				}).Children(func() {
+					ui.Icon(c, icons.JumpDown).Size(11, 11).TextColor(dnCol)
+				})
+
+				// Edit queued prompt ghost icon
+				edLbl := i18n.T("gotta.agent.queue_edit")
+				edBtn := ui.Row(c).Size(22, 22).Radius(theme.CurrentStyle().ControlRadius).
+					Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+					Tooltip(edLbl).Label(edLbl)
+				edCol := u.TextMuted
 				if edBtn.Hovered() {
 					edBtn = edBtn.Background(theme.PillHover(u))
+					edCol = u.Text
 				}
 				edBtn.OnClick(func() {
 					p.queueEditingID = qp.ID
@@ -3574,15 +4487,16 @@ func (p *AgentSessionPane) renderQueuedPromptsStrip(c *ui.Context, u *ui.Theme, 
 						p.W.changed()
 					}
 				}).Children(func() {
-					ui.Text(c, i18n.T("gotta.agent.queue_edit")).
-						FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
+					ui.Icon(c, icons.File).Size(11, 11).TextColor(edCol)
 				})
 
-				// Steer Now chip
-				stBtn := ui.Row(c).Height(18).Padding(0, 6).Radius(4).
-					Background(u.Accent.Alpha(0.12)).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+				// Steer Now ghost icon
+				stLbl := i18n.T("gotta.agent.queue_steer_now")
+				stBtn := ui.Row(c).Size(22, 22).Radius(theme.CurrentStyle().ControlRadius).
+					Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+					Tooltip(stLbl).Label(stLbl)
 				if stBtn.Hovered() {
-					stBtn = stBtn.Background(u.Accent.Alpha(0.22))
+					stBtn = stBtn.Background(u.Accent.Alpha(0.18))
 				}
 				stBtn.OnClick(func() {
 					if p.Sess == nil {
@@ -3600,14 +4514,14 @@ func (p *AgentSessionPane) renderQueuedPromptsStrip(c *ui.Context, u *ui.Theme, 
 						}
 					}()
 				}).Children(func() {
-					ui.Text(c, i18n.T("gotta.agent.queue_steer_now")).
-						FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).
-						TextColor(u.Accent).SingleLine()
+					ui.Icon(c, icons.ChevEnd).Size(11, 11).TextColor(u.Accent)
 				})
 
-				// Remove chip
-				rm := ui.Row(c).Size(18, 18).Radius(4).Justify(ui.Center).AlignItems(ui.Center).
-					Cursor(ui.CursorPointer).Shrink(0)
+				// Remove ghost icon
+				rmLbl := i18n.T("gotta.activity.dismiss")
+				rm := ui.Row(c).Size(22, 22).Radius(theme.CurrentStyle().ControlRadius).
+					Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+					Tooltip(rmLbl).Label(rmLbl)
 				if rm.Hovered() {
 					rm = rm.Background(theme.PillHover(u))
 				}
@@ -3679,12 +4593,7 @@ func (p *AgentSessionPane) renderCircularActionButtons(c *ui.Context, u *ui.Them
 			btn = btn.Background(theme.StatusError(u).Alpha(0.20)).Border(1, theme.StatusError(u).Alpha(0.35))
 		}
 		btn.OnClick(func() {
-			if p.Sess != nil && p.pendingOp != "stop" {
-				sess := p.Sess
-				p.runSessionOp("stop", i18n.T("gotta.proto.stopping_active"), func() error {
-					return sess.Cancel()
-				})
-			}
+			p.StopSession()
 		}).Children(func() {
 			if p.pendingOp == "stop" {
 				ui.Spinner(c).Size(12, 12).TextColor(theme.StatusError(u))
@@ -3730,6 +4639,9 @@ func (p *AgentSessionPane) renderContextRing(c *ui.Context, u *ui.Theme, snap ag
 	if winCtx > 0 {
 		tip = i18n.T("gotta.composer.ctx_window_fmt", formatTokens(usedCtx), formatTokens(winCtx), pctCtx)
 	}
+	if snap.CompactionCount > 0 {
+		tip += fmt.Sprintf(" · Compacted %d×", snap.CompactionCount)
+	}
 	btn := ui.Row(c).Height(22).Padding(0, 6, 0, 4).Gap(4).Radius(11).
 		AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip)
 	if btn.Hovered() {
@@ -3740,6 +4652,13 @@ func (p *AgentSessionPane) renderContextRing(c *ui.Context, u *ui.Theme, snap ag
 			m.Item(i18n.T("gotta.composer.ctx_window_fmt", formatTokens(usedCtx), formatTokens(winCtx), pctCtx)).Disabled(true)
 		} else {
 			m.Item(fmt.Sprintf("%s: %d%%", i18n.T("gotta.composer.ctx_usage"), pctCtx)).Disabled(true)
+		}
+		if snap.CompactionCount > 0 {
+			cmpTxt := fmt.Sprintf("Compacted: %d×", snap.CompactionCount)
+			if !snap.LastCompactedAt.IsZero() {
+				cmpTxt += " (" + snap.LastCompactedAt.Format("15:04") + ")"
+			}
+			m.Item(cmpTxt).Disabled(true)
 		}
 		if snap.Usage.InputTokens > 0 {
 			m.Item(i18n.T("gotta.composer.ctx_tokens_in", formatTokens(snap.Usage.InputTokens))).Disabled(true)
@@ -3790,6 +4709,80 @@ func (p *AgentSessionPane) renderContextRing(c *ui.Context, u *ui.Theme, snap ag
 		})
 		ui.Text(c, fmt.Sprintf("%d%%", pctCtx)).Font(fonts.Family).
 			FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).TextColor(txtCol).SingleLine()
+	})
+}
+
+func promptCacheRemaining(snap agentproto.Snapshot, now time.Time) (rem time.Duration, frac float64, ok bool) {
+	if snap.LastCacheWriteAt.IsZero() {
+		return 0, 0, false
+	}
+	ttlSec := snap.CacheTTLSeconds
+	if ttlSec <= 0 {
+		ttlSec = 300
+	}
+	ttl := time.Duration(ttlSec) * time.Second
+	rem = ttl - now.Sub(snap.LastCacheWriteAt)
+	if rem < 0 {
+		rem = 0
+	}
+	frac = float64(rem) / float64(ttl)
+	if frac > 1 {
+		frac = 1
+	} else if frac < 0 {
+		frac = 0
+	}
+	return rem, frac, true
+}
+
+func formatCacheRemainingLabel(rem time.Duration) string {
+	if rem <= 0 {
+		return "Prompt cache expired"
+	}
+	sec := int(rem.Seconds())
+	m := sec / 60
+	s := sec % 60
+	return fmt.Sprintf("Prompt cache: %dm %ds", m, s)
+}
+
+func (p *AgentSessionPane) renderCacheExpiryRing(c *ui.Context, u *ui.Theme, snap agentproto.Snapshot) {
+	rem, frac, ok := promptCacheRemaining(snap, time.Now())
+	if !ok {
+		ui.Box(c).Size(0, 0)
+		return
+	}
+	ringCol := u.TextMuted.Alpha(0.45)
+	if frac > 0.35 {
+		ringCol = theme.StatusDone(u)
+	} else if frac > 0 {
+		ringCol = theme.StatusBlocked(u)
+	}
+	tip := formatCacheRemainingLabel(rem)
+	ui.Row(c).Size(20, 20).Radius(10).Justify(ui.Center).AlignItems(ui.Center).
+		Shrink(0).Tooltip(tip).Label(tip).Children(func() {
+		ui.Box(c).Size(12, 12).Draw(func(pt *ui.Painter, r ui.Rect) {
+			ring := ui.Rect{X: r.X + 1.2, Y: r.Y + 1.2, W: r.W - 2.4, H: r.H - 2.4}
+			pt.Stroke(ring, u.Text.Alpha(0.16), ring.W/2, 1.6)
+			if frac > 0 {
+				const segs = 20
+				cx := r.X + r.W/2
+				cy := r.Y + r.H/2
+				rad := (r.W - 2.4) / 2
+				sweep := 2 * math.Pi * frac
+				nPts := int(math.Ceil(float64(segs) * frac))
+				if nPts < 2 {
+					nPts = 2
+				}
+				pts := make([][2]float32, nPts+1)
+				for i := 0; i <= nPts; i++ {
+					ang := -math.Pi/2 + sweep*float64(i)/float64(nPts)
+					pts[i] = [2]float32{
+						cx + rad*float32(math.Cos(ang)),
+						cy + rad*float32(math.Sin(ang)),
+					}
+				}
+				pt.StrokePolyline(pts, 1.8, ringCol)
+			}
+		})
 	})
 }
 
@@ -4685,18 +5678,19 @@ func (p *AgentSessionPane) hasActivePopup() bool {
 	if p.lightboxImg != nil || p.showResumePicker || p.showModelPicker {
 		return true
 	}
+	p.syncPickerPrompt(p.Prompt)
 	var snap agentproto.Snapshot
 	if p.Sess != nil {
 		snap = p.Sess.Snapshot()
 	}
 	trimmed := strings.TrimSpace(p.Prompt)
-	if strings.HasPrefix(trimmed, "/") && !strings.Contains(trimmed, " ") {
+	if strings.HasPrefix(trimmed, "/") && !strings.Contains(trimmed, " ") && !p.isPickerDismissed("slash", trimmed) {
 		return len(p.slashHits(snap, strings.TrimPrefix(trimmed, "/"))) > 0
 	}
-	if _, dq, ok := dollarTokenAtEnd(p.Prompt); ok {
+	if _, dq, ok := dollarTokenAtEnd(p.Prompt); ok && !p.isPickerDismissed("dollar", "$"+dq) {
 		return len(p.mentionHits(snap, dq)) > 0
 	}
-	if _, aq, ok := atTokenAtEnd(p.Prompt); ok {
+	if _, aq, ok := atTokenAtEnd(p.Prompt); ok && !p.isPickerDismissed("at", "@"+aq) {
 		return len(p.atPathHits(aq)) > 0
 	}
 	return false
@@ -4931,8 +5925,9 @@ func (p *AgentSessionPane) popupKeys(c *ui.Context) {
 		c.OnShortcut(0, ui.KeyEscape, func() { p.closeModelPicker() })
 
 	default:
+		p.syncPickerPrompt(p.Prompt)
 		trimmed := strings.TrimSpace(p.Prompt)
-		if strings.HasPrefix(trimmed, "/") && !strings.Contains(trimmed, " ") {
+		if strings.HasPrefix(trimmed, "/") && !strings.Contains(trimmed, " ") && !p.isPickerDismissed("slash", trimmed) {
 			filter := strings.TrimPrefix(trimmed, "/")
 			hits := p.slashHits(snap, filter)
 			n := len(hits)
@@ -4968,7 +5963,8 @@ func (p *AgentSessionPane) popupKeys(c *ui.Context) {
 				p.executeSlashCommand(hits[idx].Name)
 			})
 			c.OnShortcut(0, ui.KeyEscape, func() {
-				p.Prompt = ""
+				// Non-destructive Esc: dismiss popup without clearing p.Prompt.
+				p.dismissPicker("slash", trimmed)
 				p.slashIdx = 0
 				p.slashScroll.Y = 0
 				if p.W != nil {
@@ -4977,7 +5973,7 @@ func (p *AgentSessionPane) popupKeys(c *ui.Context) {
 			})
 			return
 		}
-		if startIdx, dq, ok := dollarTokenAtEnd(p.Prompt); ok {
+		if startIdx, dq, ok := dollarTokenAtEnd(p.Prompt); ok && !p.isPickerDismissed("dollar", "$"+dq) {
 			mHits := p.mentionHits(snap, dq)
 			n := len(mHits)
 			if n == 0 {
@@ -5012,7 +6008,8 @@ func (p *AgentSessionPane) popupKeys(c *ui.Context) {
 				p.applyMention(startIdx, mHits[idx].Name)
 			})
 			c.OnShortcut(0, ui.KeyEscape, func() {
-				p.Prompt = strings.TrimRight(p.Prompt[:startIdx], " ")
+				// Non-destructive Esc: dismiss popup without deleting typed $token.
+				p.dismissPicker("dollar", "$"+dq)
 				p.mentionIdx = 0
 				p.mentionScroll.Y = 0
 				if p.W != nil {
@@ -5021,7 +6018,7 @@ func (p *AgentSessionPane) popupKeys(c *ui.Context) {
 			})
 			return
 		}
-		if startIdx, aq, ok := atTokenAtEnd(p.Prompt); ok {
+		if startIdx, aq, ok := atTokenAtEnd(p.Prompt); ok && !p.isPickerDismissed("at", "@"+aq) {
 			aHits := p.atPathHits(aq)
 			n := len(aHits)
 			if n == 0 {
@@ -5056,7 +6053,8 @@ func (p *AgentSessionPane) popupKeys(c *ui.Context) {
 				p.applyAtPath(startIdx, aHits[idx])
 			})
 			c.OnShortcut(0, ui.KeyEscape, func() {
-				p.Prompt = strings.TrimRight(p.Prompt[:startIdx], " ")
+				// Non-destructive Esc: dismiss popup without deleting typed @token.
+				p.dismissPicker("at", "@"+aq)
 				p.atIdx = 0
 				p.atScroll.Y = 0
 				if p.W != nil {
@@ -5068,6 +6066,11 @@ func (p *AgentSessionPane) popupKeys(c *ui.Context) {
 }
 
 func (p *AgentSessionPane) paneKeys(c *ui.Context) {
+	c.OnShortcut(ui.Ctrl, ui.KeyF, func() { p.OpenFind() })
+	c.OnShortcut(ui.Ctrl|ui.Shift, ui.KeyF, func() { p.OpenFind() })
+	if p.findOpen {
+		c.OnShortcut(0, ui.KeyEscape, func() { p.CloseFind() })
+	}
 	if p.hasActivePopup() {
 		p.popupKeys(c)
 		return
@@ -5245,8 +6248,18 @@ func (p *AgentSessionPane) executeSlashCommand(name string) {
 	if p.Sess != nil {
 		snap = p.Sess.Snapshot()
 	}
-	if slashCommandNeedsArgs(name, snap) {
-		p.Prompt = "/" + strings.TrimPrefix(name, "/") + " "
+	cleanName := strings.TrimPrefix(name, "/")
+	prevPrompt := p.Prompt
+	trimmed := strings.TrimSpace(prevPrompt)
+	isBareSlash := strings.HasPrefix(trimmed, "/") && !strings.Contains(trimmed, " ")
+	hasExistingDraft := trimmed != "" && !isBareSlash
+
+	if slashCommandNeedsArgs(cleanName, snap) {
+		if hasExistingDraft {
+			p.Prompt = "/" + cleanName + " " + prevPrompt
+		} else {
+			p.Prompt = "/" + cleanName + " "
+		}
 		p.slashIdx = 0
 		p.wantFocus = true
 		p.wantCaretEnd = true
@@ -5255,14 +6268,20 @@ func (p *AgentSessionPane) executeSlashCommand(name string) {
 		}
 		return
 	}
-	p.Prompt = ""
-	if p.tryHostSlash(name, nil) {
+	if isBareSlash {
+		p.Prompt = ""
+	}
+	if p.tryHostSlash(cleanName, nil) {
 		if p.W != nil {
 			p.W.changed()
 		}
 		return
 	}
-	p.Prompt = "/" + strings.TrimPrefix(name, "/") + " "
+	if hasExistingDraft {
+		p.Prompt = "/" + cleanName + " " + prevPrompt
+	} else {
+		p.Prompt = "/" + cleanName + " "
+	}
 	p.wantFocus = true
 	p.wantCaretEnd = true
 	if p.W != nil {
@@ -5701,6 +6720,13 @@ func (p *AgentSessionPane) tryHostSlash(name string, args []string) bool {
 	return false
 }
 
+const (
+	maxSingleAttachBytes = 16 << 20 // 16 MiB per local file
+	maxTotalPayloadBytes = 20 << 20 // 20 MiB total submit payload preflight
+	compressImageBytes   = 4 << 20  // 4 MiB image auto-compress threshold
+	compressImageMaxDim  = 2048     // 2048px image auto-downscale max dimension
+)
+
 type composerAttachment struct {
 	id         string
 	kind       string // "image" | "file"
@@ -5710,8 +6736,164 @@ type composerAttachment struct {
 	remotePath string
 	data       []byte
 	img        ui.ImageSource
+	width      int
+	height     int
+	sizeBytes  int64
 	uploading  bool
 	err        string
+}
+
+func formatByteSize(n int64) string {
+	switch {
+	case n >= 1<<20:
+		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
+	case n >= 1<<10:
+		return fmt.Sprintf("%.1f KB", float64(n)/(1<<10))
+	default:
+		return fmt.Sprintf("%d B", n)
+	}
+}
+
+func imageHasTransparency(img image.Image) bool {
+	if op, ok := img.(interface{ Opaque() bool }); ok {
+		return !op.Opaque()
+	}
+	b := img.Bounds()
+	stepX := max(b.Dx()/32, 1)
+	stepY := max(b.Dy()/32, 1)
+	for y := b.Min.Y; y < b.Max.Y; y += stepY {
+		for x := b.Min.X; x < b.Max.X; x += stepX {
+			_, _, _, a := img.At(x, y).RGBA()
+			if a < 0xffff {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func resizeImageBilinear(src image.Image, dstW, dstH int) *image.NRGBA {
+	sb := src.Bounds()
+	sw, sh := sb.Dx(), sb.Dy()
+	if sw <= 0 || sh <= 0 || dstW <= 0 || dstH <= 0 {
+		return image.NewNRGBA(image.Rect(0, 0, max(dstW, 1), max(dstH, 1)))
+	}
+	dst := image.NewNRGBA(image.Rect(0, 0, dstW, dstH))
+	xRatio := float64(sw) / float64(dstW)
+	yRatio := float64(sh) / float64(dstH)
+	for y := 0; y < dstH; y++ {
+		sy := (float64(y)+0.5)*yRatio - 0.5
+		if sy < 0 {
+			sy = 0
+		}
+		y0 := int(math.Floor(sy))
+		y1 := min(y0+1, sh-1)
+		fy := sy - float64(y0)
+		for x := 0; x < dstW; x++ {
+			sx := (float64(x)+0.5)*xRatio - 0.5
+			if sx < 0 {
+				sx = 0
+			}
+			x0 := int(math.Floor(sx))
+			x1 := min(x0+1, sw-1)
+			fx := sx - float64(x0)
+
+			c00 := color.NRGBAModel.Convert(src.At(sb.Min.X+x0, sb.Min.Y+y0)).(color.NRGBA)
+			c10 := color.NRGBAModel.Convert(src.At(sb.Min.X+x1, sb.Min.Y+y0)).(color.NRGBA)
+			c01 := color.NRGBAModel.Convert(src.At(sb.Min.X+x0, sb.Min.Y+y1)).(color.NRGBA)
+			c11 := color.NRGBAModel.Convert(src.At(sb.Min.X+x1, sb.Min.Y+y1)).(color.NRGBA)
+
+			blend := func(v00, v10, v01, v11 uint8) uint8 {
+				top := float64(v00)*(1-fx) + float64(v10)*fx
+				bot := float64(v01)*(1-fx) + float64(v11)*fx
+				v := top*(1-fy) + bot*fy
+				if v < 0 {
+					return 0
+				}
+				if v > 255 {
+					return 255
+				}
+				return uint8(v + 0.5)
+			}
+			dst.SetNRGBA(x, y, color.NRGBA{
+				R: blend(c00.R, c10.R, c01.R, c11.R),
+				G: blend(c00.G, c10.G, c01.G, c11.G),
+				B: blend(c00.B, c10.B, c01.B, c11.B),
+				A: blend(c00.A, c10.A, c01.A, c11.A),
+			})
+		}
+	}
+	return dst
+}
+
+// compressImageIfNeeded inspects PNG/JPEG image dimensions and byte size.
+// Images exceeding 4 MiB or 2048px are cleanly downscaled/compressed using
+// stdlib image + image/jpeg + image/png (preserving alpha PNGs at reduced size).
+func compressImageIfNeeded(mime string, data []byte) (outMime string, outData []byte, w, h int, compressed bool) {
+	outMime = mime
+	outData = data
+	if len(data) == 0 {
+		return outMime, outData, 0, 0, false
+	}
+	cfg, _, cfgErr := image.DecodeConfig(bytes.NewReader(data))
+	if cfgErr == nil {
+		w, h = cfg.Width, cfg.Height
+	}
+	if mime != "image/png" && mime != "image/jpeg" {
+		return outMime, outData, w, h, false
+	}
+	needsDim := w > compressImageMaxDim || h > compressImageMaxDim
+	needsSize := len(data) > compressImageBytes
+	if !needsDim && !needsSize {
+		return outMime, outData, w, h, false
+	}
+	src, _, err := image.Decode(bytes.NewReader(data))
+	if err != nil {
+		return outMime, outData, w, h, false
+	}
+	sb := src.Bounds()
+	w, h = sb.Dx(), sb.Dy()
+	cur := src
+	if w > compressImageMaxDim || h > compressImageMaxDim {
+		scale := float64(compressImageMaxDim) / float64(max(w, h))
+		nw := max(int(math.Round(float64(w)*scale)), 1)
+		nh := max(int(math.Round(float64(h)*scale)), 1)
+		cur = resizeImageBilinear(src, nw, nh)
+		w, h = nw, nh
+	}
+	hasAlpha := mime == "image/png" && imageHasTransparency(cur)
+	if hasAlpha {
+		enc := png.Encoder{CompressionLevel: png.BestCompression}
+		var buf bytes.Buffer
+		if err := enc.Encode(&buf, cur); err == nil {
+			// If transparent PNG still exceeds 4 MiB, scale down further while preserving alpha.
+			if buf.Len() > compressImageBytes && max(w, h) > 512 {
+				nw := max(int(float64(w)*0.7), 1)
+				nh := max(int(float64(h)*0.7), 1)
+				smaller := resizeImageBilinear(cur, nw, nh)
+				var buf2 bytes.Buffer
+				if err2 := enc.Encode(&buf2, smaller); err2 == nil && buf2.Len() < buf.Len() {
+					return "image/png", buf2.Bytes(), nw, nh, true
+				}
+			}
+			if needsDim || buf.Len() < len(data) {
+				return "image/png", buf.Bytes(), w, h, true
+			}
+		}
+		return outMime, outData, w, h, false
+	}
+	for _, q := range []int{84, 72, 60} {
+		var buf bytes.Buffer
+		if err := jpeg.Encode(&buf, cur, &jpeg.Options{Quality: q}); err == nil {
+			if buf.Len() <= compressImageBytes || q == 60 {
+				if needsDim || buf.Len() < len(data) {
+					return "image/jpeg", buf.Bytes(), w, h, true
+				}
+				break
+			}
+		}
+	}
+	return outMime, outData, w, h, false
 }
 
 var (
@@ -5771,11 +6953,27 @@ func (p *AgentSessionPane) renderAttachmentsStrip(c *ui.Context, u *ui.Theme) {
 				if att.err != "" {
 					bdCol = theme.StatusError(u).Alpha(0.75)
 				}
+				imgTip := i18n.T("gotta.chat.click_zoom")
+				var metaParts []string
+				if att.width > 0 && att.height > 0 {
+					metaParts = append(metaParts, fmt.Sprintf("%d×%d", att.width, att.height))
+				}
+				szBytes := att.sizeBytes
+				if szBytes <= 0 && len(att.data) > 0 {
+					szBytes = int64(len(att.data))
+				}
+				if szBytes > 0 {
+					metaParts = append(metaParts, formatByteSize(szBytes))
+				}
+				metaSummary := strings.Join(metaParts, " · ")
+				if metaSummary != "" {
+					imgTip = metaSummary + " · " + imgTip
+				}
 				chip := ui.Row(c).Height(52).Padding(4, 6).Gap(8).Radius(8).
-					Background(cardBg).Border(1, bdCol).AlignItems(ui.Center)
+					Background(cardBg).Border(1, bdCol).AlignItems(ui.Center).Tooltip(imgTip)
 				chip.Children(func() {
 					thumb := ui.Box(c).Size(44, 44).Radius(6).Clip().Cursor(ui.CursorPointer).
-						Tooltip(i18n.T("gotta.chat.click_zoom"))
+						Tooltip(imgTip)
 					thumb.OnClick(func() {
 						p.openLightbox(agentproto.ImageBlock{
 							Alt:        att.name,
@@ -5820,6 +7018,9 @@ func (p *AgentSessionPane) renderAttachmentsStrip(c *ui.Context, u *ui.Theme) {
 							})
 						} else if att.remotePath != "" {
 							ui.Text(c, att.remotePath).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 2)).
+								TextColor(u.TextMuted).SingleLine().Ellipsis("…")
+						} else if metaSummary != "" {
+							ui.Text(c, metaSummary).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 2)).
 								TextColor(u.TextMuted).SingleLine().Ellipsis("…")
 						}
 					})
@@ -5998,12 +7199,28 @@ func (p *AgentSessionPane) attachLocalFiles(paths []string) {
 
 		var fileBytes []byte
 		fi, statErr := os.Stat(resolved)
-		if statErr == nil && !fi.IsDir() && fi.Size() <= 16<<20 {
+		if statErr == nil && !fi.IsDir() {
+			if fi.Size() > maxSingleAttachBytes {
+				msg := fmt.Sprintf("File %s (%s) exceeds 16 MB attachment limit", base, formatByteSize(fi.Size()))
+				p.queueErr = msg
+				if p.W != nil {
+					p.W.say(msg)
+					p.W.changed()
+				}
+				continue
+			}
+			att.sizeBytes = fi.Size()
 			if b, err := os.ReadFile(resolved); err == nil {
 				fileBytes = b
 				if kind == "image" {
-					att.data = b
-					if src, derr := ui.DecodeImage(b); derr == nil {
+					outMime, outData, iw, ih, _ := compressImageIfNeeded(mime, b)
+					att.mime = outMime
+					att.data = outData
+					att.width = iw
+					att.height = ih
+					att.sizeBytes = int64(len(outData))
+					fileBytes = outData
+					if src, derr := ui.DecodeImage(outData); derr == nil {
 						att.img = src
 					}
 				}
@@ -6033,6 +7250,12 @@ func (p *AgentSessionPane) attachRawBytes(name, mime string, data []byte) {
 	if mime == "" {
 		mime = "image/png"
 	}
+	outMime, outData, iw, ih, compressed := compressImageIfNeeded(mime, data)
+	mime = outMime
+	data = outData
+	if compressed && mime == "image/jpeg" && strings.HasSuffix(strings.ToLower(name), ".png") {
+		name = strings.TrimSuffix(name, filepath.Ext(name)) + ".jpg"
+	}
 	pasteDir := filepath.Join(os.TempDir(), "gotta-paste")
 	_ = os.MkdirAll(pasteDir, 0o755)
 	localTmp := filepath.Join(pasteDir, name)
@@ -6050,6 +7273,9 @@ func (p *AgentSessionPane) attachRawBytes(name, mime string, data []byte) {
 		localPath: localTmp,
 		data:      append([]byte(nil), data...),
 		img:       src,
+		width:     iw,
+		height:    ih,
+		sizeBytes: int64(len(data)),
 	}
 	if strings.HasPrefix(p.TargetID, "ssh:") || strings.HasPrefix(p.TargetID, "wsl:") {
 		att.uploading = true
@@ -6151,14 +7377,36 @@ func (p *AgentSessionPane) uploadAttachmentAsync(att *composerAttachment, data [
 }
 
 func (p *AgentSessionPane) collectSubmitAttachments() ([]agentproto.ImageBlock, []string, bool) {
+	imgs, refs, waiting, err := p.collectSubmitAttachmentsChecked(p.Prompt)
+	if err != nil {
+		p.queueErr = err.Error()
+		if p.W != nil {
+			p.W.say(p.queueErr)
+			p.W.changed()
+		}
+		return nil, nil, false
+	}
+	return imgs, refs, waiting
+}
+
+func (p *AgentSessionPane) collectSubmitAttachmentsChecked(promptText string) ([]agentproto.ImageBlock, []string, bool, error) {
 	var imgs []agentproto.ImageBlock
 	var refs []string
+	totalBytes := int64(len(promptText))
 	for _, att := range p.attachments {
 		if att.uploading {
-			return nil, nil, true
+			return nil, nil, true, nil
 		}
 		if att.err != "" {
 			continue
+		}
+		attBytes := int64(len(att.data))
+		if attBytes <= 0 {
+			attBytes = att.sizeBytes
+		}
+		totalBytes += attBytes
+		if totalBytes > maxTotalPayloadBytes {
+			return nil, nil, false, fmt.Errorf("Total attachment payload (%s) exceeds 20 MB limit", formatByteSize(totalBytes))
 		}
 		effectivePath := att.localPath
 		if att.remotePath != "" {
@@ -6181,7 +7429,7 @@ func (p *AgentSessionPane) collectSubmitAttachments() ([]agentproto.ImageBlock, 
 			refs = append(refs, "@"+effectivePath)
 		}
 	}
-	return imgs, refs, false
+	return imgs, refs, false, nil
 }
 
 func (p *AgentSessionPane) attachmentPaths() []string {
@@ -7017,6 +8265,7 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 					HandoffContext:  req.HandoffContext,
 					HandoffNotice:   req.HandoffNotice,
 					MCPServers:      mcpServers,
+					ClaudeMCPConfig: claudeCfg,
 					ExtraEnv:        extraEnv,
 				})
 				if cerr == nil && created != nil {
@@ -7273,6 +8522,9 @@ func formatTurnMetricsSummary(m *agentproto.TurnMetrics) (label, tooltip string)
 	}
 	if m.HasCacheStats {
 		lines = append(lines, fmt.Sprintf("%s: %d%%", i18n.T("gotta.metrics.cache_hit"), m.CacheHitPct))
+	}
+	if m.CostUSD > 0 {
+		lines = append(lines, fmt.Sprintf("Cost: %s", formatCostUSD(m.CostUSD)))
 	}
 	if m.SampleTurns > 1 && m.AvgTPS > 0 {
 		lines = append(lines, fmt.Sprintf("%s: %.1f tok/s (%d %s)", i18n.T("gotta.metrics.avg_tps"), m.AvgTPS, m.SampleTurns, i18n.T("gotta.metrics.turns")))

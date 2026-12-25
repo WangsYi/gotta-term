@@ -89,29 +89,41 @@ func (w *Workspace) renderStateDrawer(c *ui.Context, u *ui.Theme) {
 		// Pending user-edit sync footer
 		if len(snap.ClientStatePatch) > 0 {
 			ui.Box(c).Height(1).FillWidth().Background(theme.ChromeDivider(u))
-			ui.Row(c).FillWidth().Padding(8, 10).Gap(6).AlignItems(ui.Center).
+			ui.Row(c).FillWidth().Padding(6, 10).Gap(4).AlignItems(ui.Center).
 				Background(theme.BadgeTeal(u).Alpha(0.08)).Children(func() {
 				ui.Text(c, i18n.T("gotta.state.pending_sync", len(snap.ClientStatePatch))).
 					FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
 					TextColor(theme.BadgeTeal(u)).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-				undoBtn := ui.Row(c).Height(22).Padding(0, 7).Radius(5).
-					Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
-					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+				undoLbl := i18n.T("gotta.state.undo")
+				undoBtn := ui.Row(c).Size(22, 22).Radius(theme.CurrentStyle().ControlRadius).
+					Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+					Tooltip(undoLbl).Label(undoLbl)
+				undoCol := u.TextMuted
+				if undoBtn.Hovered() {
+					undoBtn = undoBtn.Background(theme.PillHover(u))
+					undoCol = u.Text
+				}
 				undoBtn.OnClick(func() {
 					ap.Sess.UndoClientState()
 					w.changed()
 				}).Children(func() {
-					ui.Text(c, i18n.T("gotta.state.undo")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.Text).SingleLine()
+					ui.Icon(c, icons.Refresh).Size(12, 12).TextColor(undoCol)
 				})
-				syncBtn := ui.Row(c).Height(22).Padding(0, 8).Radius(5).
-					Background(u.Accent).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+				syncLbl := i18n.T("gotta.state.sync_now")
+				syncBtn := ui.Row(c).Size(22, 22).Radius(theme.CurrentStyle().ControlRadius).
+					Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+					Tooltip(syncLbl).Label(syncLbl)
+				if syncBtn.Hovered() {
+					syncBtn = syncBtn.Background(u.Accent.Alpha(0.18))
+				}
 				syncBtn.OnClick(func() {
 					ap.syncSharedStateNow()
 				}).Children(func() {
-					ui.Text(c, i18n.T("gotta.state.sync_now")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
-						FontWeight(600).TextColor(u.AccentText).SingleLine()
+					ui.Icon(c, icons.ArrowUp).Size(12, 12).TextColor(u.Accent)
 				})
 			})
+		} else {
+			ui.Box(c).Size(0, 0)
 		}
 	})
 }
@@ -199,14 +211,21 @@ func (w *Workspace) renderStateValueCard(c *ui.Context, u *ui.Theme, ap *AgentSe
 					TextColor(u.TextMuted).SingleLine().Shrink(0)
 				ui.Spacer(c)
 				if !editing {
-					eb := ui.Row(c).Padding(1, 6).Radius(4).Background(theme.ComposerBg(u)).
-						Border(1, theme.CardBorder(u)).Cursor(ui.CursorPointer).Shrink(0)
+					edLbl := i18n.T("gotta.mcp.edit")
+					eb := ui.Row(c).Size(22, 22).Radius(theme.CurrentStyle().ControlRadius).
+						Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+						Tooltip(edLbl).Label(edLbl)
+					edCol := u.TextMuted
+					if eb.Hovered() {
+						eb = eb.Background(theme.PillHover(u))
+						edCol = u.Text
+					}
 					eb.OnClick(func() {
 						w.stateEditKey = ptr
 						w.stateEditBuf = strVal
 						w.changed()
 					}).Children(func() {
-						ui.Text(c, i18n.T("gotta.mcp.edit")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
+						ui.Icon(c, icons.File).Size(12, 12).TextColor(edCol)
 					})
 				} else {
 					ui.Box(c).Size(0, 0)
@@ -215,9 +234,14 @@ func (w *Workspace) renderStateValueCard(c *ui.Context, u *ui.Theme, ap *AgentSe
 			if editing {
 				buf := w.stateEditBuf
 				ui.TextInput(c, &buf).FillWidth().OnChange(func() { w.stateEditBuf = buf })
-				ui.Row(c).Gap(6).Children(func() {
-					apBtn := ui.Row(c).Height(22).Padding(0, 8).Radius(5).Background(u.Accent).
-						AlignItems(ui.Center).Cursor(ui.CursorPointer)
+				ui.Row(c).Gap(4).Children(func() {
+					apLbl := i18n.T("gotta.state.apply")
+					apBtn := ui.Row(c).Size(22, 22).Radius(theme.CurrentStyle().ControlRadius).
+						Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).
+						Tooltip(apLbl).Label(apLbl)
+					if apBtn.Hovered() {
+						apBtn = apBtn.Background(u.Accent.Alpha(0.18))
+					}
 					apBtn.OnClick(func() {
 						var parsed any = w.stateEditBuf
 						if _, isNum := val.(float64); isNum {
@@ -232,17 +256,23 @@ func (w *Workspace) renderStateValueCard(c *ui.Context, u *ui.Theme, ap *AgentSe
 						w.stateEditBuf = ""
 						w.changed()
 					}).Children(func() {
-						ui.Text(c, i18n.T("gotta.state.apply")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
-							FontWeight(600).TextColor(u.AccentText).SingleLine()
+						ui.Icon(c, icons.Check).Size(12, 12).TextColor(u.Accent)
 					})
-					cnBtn := ui.Row(c).Height(22).Padding(0, 8).Radius(5).Background(theme.ComposerBg(u)).
-						Border(1, theme.CardBorder(u)).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					cnLbl := i18n.T("gotta.widget.cancel")
+					cnBtn := ui.Row(c).Size(22, 22).Radius(theme.CurrentStyle().ControlRadius).
+						Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).
+						Tooltip(cnLbl).Label(cnLbl)
+					cnCol := u.TextMuted
+					if cnBtn.Hovered() {
+						cnBtn = cnBtn.Background(theme.PillHover(u))
+						cnCol = u.Text
+					}
 					cnBtn.OnClick(func() {
 						w.stateEditKey = ""
 						w.stateEditBuf = ""
 						w.changed()
 					}).Children(func() {
-						ui.Text(c, i18n.T("gotta.widget.cancel")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
+						ui.Icon(c, icons.Close).Size(12, 12).TextColor(cnCol)
 					})
 				})
 			} else {
@@ -290,13 +320,20 @@ func (w *Workspace) renderStateJSONView(c *ui.Context, u *ui.Theme, snap agentpr
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Children(func() {
 			ui.Text(c, "JSON").FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(700).TextColor(u.TextMuted)
 			ui.Spacer(c)
-			cpBtn := ui.Row(c).Height(20).Padding(0, 6).Gap(4).Radius(4).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+			cpLbl := i18n.T("gotta.proto.copy")
+			cpBtn := ui.Row(c).Size(22, 22).Radius(theme.CurrentStyle().ControlRadius).
+				Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+				Tooltip(cpLbl).Label(cpLbl)
+			cpCol := u.TextMuted
+			if cpBtn.Hovered() {
+				cpBtn = cpBtn.Background(theme.PillHover(u))
+				cpCol = u.Text
+			}
 			cpBtn.OnClick(func() {
 				w.svc.WriteClipboard(string(pretty))
 				w.say(i18n.T("gotta.proto.copied"))
 			}).Children(func() {
-				ui.Icon(c, icons.Copy).Size(10, 10).TextColor(u.TextMuted)
-				ui.Text(c, i18n.T("gotta.proto.copy")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted)
+				ui.Icon(c, icons.Copy).Size(12, 12).TextColor(cpCol)
 			})
 		})
 		ui.Column(c).FillWidth().Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {

@@ -19,10 +19,12 @@ type formWaitResult struct {
 }
 
 // sessionUIBridge exposes a lightweight per-session MCP server ("gotta-ui")
-// on Gotta's loopback HTTP listener with 3 compact tools:
+// on Gotta's loopback HTTP listener with 5 compact tools:
 //   - ui_render_widget: renders a whitelisted native MyGo Generative UI card
 //   - ui_ask_form: renders a blocking interactive form and returns submitted values
 //   - ui_patch_state: updates the session's independent Shared State drawer
+//   - ui_create_artifact: creates a versioned, annotatable deliverable in Artifacts
+//   - ui_update_artifact: appends a new version to an existing deliverable artifact
 type sessionUIBridge struct {
 	sessionKey string
 	w          *Workspace
@@ -124,6 +126,40 @@ func (b *sessionUIBridge) registerTools() {
 			},
 		},
 	}, b.handlePatchState)
+
+	b.hub.RegisterSessionTool(b.sessionKey, mcphub.ToolDef{
+		Name:        "ui_create_artifact",
+		Description: "Create a versioned deliverable artifact (markdown, html, svg, diagram, or code) viewable and annotatable in the Artifacts inspector tab.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":      map[string]any{"type": "string"},
+				"title":   map[string]any{"type": "string"},
+				"kind":    map[string]any{"type": "string", "enum": []string{"markdown", "html", "svg", "diagram", "code"}},
+				"lang":    map[string]any{"type": "string"},
+				"content": map[string]any{"type": "string"},
+				"summary": map[string]any{"type": "string"},
+			},
+			"required": []string{"title", "content"},
+		},
+	}, b.handleCreateArtifact)
+
+	b.hub.RegisterSessionTool(b.sessionKey, mcphub.ToolDef{
+		Name:        "ui_update_artifact",
+		Description: "Publish a new revision (vN+1) of an existing session artifact.",
+		InputSchema: map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":      map[string]any{"type": "string"},
+				"title":   map[string]any{"type": "string"},
+				"kind":    map[string]any{"type": "string", "enum": []string{"markdown", "html", "svg", "diagram", "code"}},
+				"lang":    map[string]any{"type": "string"},
+				"content": map[string]any{"type": "string"},
+				"summary": map[string]any{"type": "string"},
+			},
+			"required": []string{"id", "content"},
+		},
+	}, b.handleUpdateArtifact)
 }
 
 func (b *sessionUIBridge) handleRenderWidget(ctx context.Context, args map[string]any) (string, error) {
@@ -257,6 +293,67 @@ func (b *sessionUIBridge) handlePatchState(ctx context.Context, args map[string]
 		return string(out), nil
 	}
 	return "", fmt.Errorf("ui_patch_state requires snapshot or ops")
+}
+
+func (b *sessionUIBridge) handleCreateArtifact(ctx context.Context, args map[string]any) (string, error) {
+	return b.upsertArtifactTool(args, false)
+}
+
+func (b *sessionUIBridge) handleUpdateArtifact(ctx context.Context, args map[string]any) (string, error) {
+	return b.upsertArtifactTool(args, true)
+}
+
+func (b *sessionUIBridge) upsertArtifactTool(args map[string]any, requireID bool) (string, error) {
+	sess := b.session()
+	if sess == nil {
+		return "", fmt.Errorf("session not bound")
+	}
+	raw, err := json.Marshal(args)
+	if err != nil {
+		return "", err
+	}
+	var req struct {
+		ID      string `json:"id"`
+		Title   string `json:"title"`
+		Kind    string `json:"kind"`
+		Lang    string `json:"lang"`
+		Content string `json:"content"`
+		Summary string `json:"summary"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		return "", fmt.Errorf("invalid artifact args: %w", err)
+	}
+	if requireID && strings.TrimSpace(req.ID) == "" {
+		return "", fmt.Errorf("ui_update_artifact requires id")
+	}
+	if strings.TrimSpace(req.Content) == "" {
+		return "", fmt.Errorf("artifact content must not be empty")
+	}
+	art := sess.UpsertArtifact(req.ID, req.Title, req.Kind, req.Lang, req.Content, req.Summary)
+	// Emit a compact deliverable activity card in the timeline so the user
+	// can click straight into the Artifacts inspector tab.
+	detail := art.Summary
+	if detail == "" {
+		detail = fmt.Sprintf("%s · v%d", art.Kind, art.Version)
+	}
+	sess.UpsertActivity(agentproto.ActivityCard{
+		ID:     "artifact:" + art.ID,
+		Kind:   "artifact",
+		Title:  art.Title,
+		Role:   art.Kind,
+		Model:  fmt.Sprintf("v%d", art.Version),
+		Detail: detail,
+		Status: "done",
+	})
+	b.notifyUI()
+	out, _ := json.Marshal(map[string]any{
+		"artifact_id": art.ID,
+		"title":       art.Title,
+		"kind":        art.Kind,
+		"version":     art.Version,
+		"status":      "saved",
+	})
+	return string(out), nil
 }
 
 // ResolveForm records the user's submission or dismissal on a widget and wakes

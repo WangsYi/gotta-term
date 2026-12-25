@@ -560,6 +560,8 @@ func (p *AgentSessionPane) renderActivityEntry(c *ui.Context, u *ui.Theme, ent a
 		p.renderHookActivityCard(c, u, act, status, statusCol, collapsed)
 	case "review":
 		p.renderReviewActivityCard(c, u, act, status, statusCol, collapsed)
+	case "artifact":
+		p.renderArtifactActivityCard(c, u, act)
 	default:
 		ui.Column(c).Key("act:" + act.ID).FillWidth().Padding(8, 12).Gap(6).Radius(8).
 			Background(theme.ComposerBg(u)).Border(1, theme.CardBorder(u)).Children(func() {
@@ -823,6 +825,44 @@ func (p *AgentSessionPane) renderReviewActivityCard(c *ui.Context, u *ui.Theme, 
 	})
 }
 
+func (p *AgentSessionPane) renderArtifactActivityCard(c *ui.Context, u *ui.Theme, act *agentproto.ActivityCard) {
+	st := theme.CurrentStyle()
+	artID := strings.TrimPrefix(act.ID, "artifact:")
+	row := ui.Row(c).Key("act:"+act.ID).FillWidth().Height(32).Padding(0, 8, 0, 10).Gap(7).
+		Radius(st.ControlRadius).Background(u.Accent.Alpha(0.06)).AlignItems(ui.Center).
+		Cursor(ui.CursorPointer).Clip().Tooltip(i18n.T("gotta.inspector.tab_artifacts") + ": " + act.Title)
+	if st.ControlBorderW > 0 {
+		row = row.Border(st.ControlBorderW, u.Accent.Alpha(0.35))
+	}
+	if row.Hovered() {
+		row = row.Background(u.Accent.Alpha(0.13))
+	}
+	row.OnClick(func() {
+		if p.W != nil {
+			p.W.OpenArtifactsDrawer(artID)
+		}
+	}).Children(func() {
+		ui.Icon(c, icons.File).Size(12, 12).TextColor(u.Accent).Shrink(0)
+		ui.Text(c, act.Title).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).
+			TextColor(u.Text).Grow(1).MinWidth(40).SingleLine().Ellipsis("…")
+		if act.Role != "" {
+			ui.Row(c).Padding(1, 6).Radius(st.BadgeRadius).Background(u.Accent.Alpha(0.14)).Shrink(0).Children(func() {
+				ui.Text(c, act.Role).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).
+					TextColor(u.Accent).SingleLine()
+			})
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
+		if act.Model != "" {
+			ui.Text(c, act.Model).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+				TextColor(u.TextMuted).SingleLine().Shrink(0)
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
+		ui.Icon(c, icons.PanelRight).Size(12, 12).TextColor(u.Accent).Shrink(0)
+	})
+}
+
 func (p *AgentSessionPane) renderHookActivityCard(c *ui.Context, u *ui.Theme, act *agentproto.ActivityCard, status string, statusCol ui.Color, collapsed bool) {
 	ui.Column(c).Key("act:" + act.ID).FillWidth().Padding(5, 10).Gap(4).Radius(7).
 		Background(u.Text.Alpha(0.025)).Border(1, theme.CardBorder(u)).Children(func() {
@@ -905,6 +945,10 @@ func (p *AgentSessionPane) triggerWidgetAction(w *agentproto.WidgetSpec, act age
 	case "open_file":
 		if act.Target != "" {
 			p.openChatFile(act.Target, 0, 0)
+		}
+	case "open_artifact":
+		if p.W != nil {
+			p.W.OpenArtifactsDrawer(act.Target)
 		}
 	case "copy":
 		if act.Target != "" {

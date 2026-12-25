@@ -45,12 +45,65 @@ type cachedImageEntry struct {
 }
 
 type mdImageCache struct {
-	mu      sync.Mutex
-	entries map[string]*cachedImageEntry
+	mu       sync.Mutex
+	entries  map[string]*cachedImageEntry
+	copiedAt map[string]time.Time
 }
 
 func newMDImageCache() *mdImageCache {
-	return &mdImageCache{entries: map[string]*cachedImageEntry{}}
+	return &mdImageCache{
+		entries:  map[string]*cachedImageEntry{},
+		copiedAt: map[string]time.Time{},
+	}
+}
+
+var (
+	mdCopyFallbackMu sync.Mutex
+	mdCopyFallbackAt = map[string]time.Time{}
+)
+
+func codeBlockCopyKey(code string) string {
+	sum := sha256.Sum256([]byte(code))
+	return hex.EncodeToString(sum[:8])
+}
+
+func markCodeBlockCopied(cache *mdImageCache, code string, w *Workspace) {
+	key := codeBlockCopyKey(code)
+	now := time.Now()
+	if cache != nil {
+		cache.mu.Lock()
+		if cache.copiedAt == nil {
+			cache.copiedAt = map[string]time.Time{}
+		}
+		cache.copiedAt[key] = now
+		cache.mu.Unlock()
+	} else {
+		mdCopyFallbackMu.Lock()
+		mdCopyFallbackAt[key] = now
+		mdCopyFallbackMu.Unlock()
+	}
+	if w != nil {
+		w.changed()
+		time.AfterFunc(1550*time.Millisecond, func() {
+			w.post(func() { w.changed() })
+		})
+	}
+}
+
+func isCodeBlockRecentlyCopied(cache *mdImageCache, code string) bool {
+	key := codeBlockCopyKey(code)
+	var at time.Time
+	var ok bool
+	if cache != nil {
+		cache.mu.Lock()
+		at, ok = cache.copiedAt[key]
+		cache.mu.Unlock()
+	} else {
+		mdCopyFallbackMu.Lock()
+		at, ok = mdCopyFallbackAt[key]
+		mdCopyFallbackMu.Unlock()
+	}
+	return ok && time.Since(at) < 1500*time.Millisecond
 }
 
 func imageBlockKey(ib agentproto.ImageBlock, cwd string) string {
@@ -464,19 +517,32 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 						ui.Text(c, lang).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
 							TextColor(u.TextMuted).SingleLine()
 						ui.Spacer(c)
-						cbBtn := ui.Row(c).Height(20).Padding(0, 6).Gap(4).Radius(4).
-							AlignItems(ui.Center).Cursor(ui.CursorPointer)
+						recentlyCopied := isCodeBlockRecentlyCopied(cache, blk.text)
+						cpLbl := i18n.T("gotta.proto.copy")
+						cpTip := cpLbl
+						cpIcon := icons.Copy
+						cpCol := u.TextMuted
+						if recentlyCopied {
+							cpTip = i18n.T("gotta.proto.copied")
+							cpIcon = icons.Check
+							cpCol = theme.StatusDone(u)
+						}
+						cbBtn := ui.Row(c).Size(22, 22).Radius(theme.CurrentStyle().ControlRadius).
+							Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+							Tooltip(cpTip).Label(cpLbl)
 						if cbBtn.Hovered() {
 							cbBtn = cbBtn.Background(theme.PillHover(u))
+							if !recentlyCopied {
+								cpCol = u.Text
+							}
 						}
 						cbBtn.OnClick(func() {
 							if cb.copyText != nil {
 								cb.copyText(blk.text)
 							}
+							markCodeBlockCopied(cache, blk.text, cb.w)
 						}).Children(func() {
-							ui.Icon(c, icons.Copy).Size(11, 11).TextColor(u.TextMuted)
-							ui.Text(c, i18n.T("gotta.proto.copy")).FontSize(fonts.Scale(fonts.SizeBadge)).
-								TextColor(u.TextMuted).SingleLine()
+							ui.Icon(c, cpIcon).Size(12, 12).TextColor(cpCol)
 						})
 					})
 					codeBody := ui.Column(c).FillWidth().Padding(8, 12, 10, 12).
@@ -1428,8 +1494,77 @@ func renderDiagramBlock(c *ui.Context, u *ui.Theme, src string) bool {
 	return true
 }
 
+// isUnifiedDiffText reports whether s looks like a unified diff snippet.
+func isUnifiedDiffText(s string) bool {
+	if s == "" {
+		return false
+	}
+	hasHunk := false
+	hasPlusMinus := false
+	for _, ln := range strings.Split(strings.ReplaceAll(s, "\r\n", "\n"), "\n") {
+		if strings.HasPrefix(ln, "@@ ") || strings.HasPrefix(ln, "diff --git ") {
+			hasHunk = true
+		} else if (strings.HasPrefix(ln, "+") && !strings.HasPrefix(ln, "+++")) ||
+			(strings.HasPrefix(ln, "-") && !strings.HasPrefix(ln, "---")) {
+			hasPlusMinus = true
+		}
+		if hasHunk && hasPlusMinus {
+			return true
+		}
+	}
+	return false
+}
+
+// renderDiffLines renders unified diff lines with theme.DiffAdd*/DiffDel* tinting
+// and accent hunk headers.
+func renderDiffLines(c *ui.Context, u *ui.Theme, diffText string, maxRunes int) {
+	shown := strings.ReplaceAll(diffText, "\r\n", "\n")
+	if maxRunes > 0 {
+		runes := []rune(shown)
+		if len(runes) > maxRunes {
+			shown = string(runes[:maxRunes]) + "\n…"
+		}
+	}
+	sz := fonts.ChatScale(fonts.SizeBadge)
+	lines := strings.Split(shown, "\n")
+	ui.Column(c).FillWidth().Gap(1).Children(func() {
+		for _, ln := range lines {
+			lnBg := ui.Transparent
+			lnFg := u.TextMuted
+			weight := 400
+			switch {
+			case strings.HasPrefix(ln, "+") && !strings.HasPrefix(ln, "+++"):
+				lnBg = theme.DiffAddBg(u)
+				lnFg = theme.DiffAddFg(u)
+			case strings.HasPrefix(ln, "-") && !strings.HasPrefix(ln, "---"):
+				lnBg = theme.DiffDelBg(u)
+				lnFg = theme.DiffDelFg(u)
+			case strings.HasPrefix(ln, "@@"):
+				lnBg = u.Accent.Alpha(0.08)
+				lnFg = u.Accent
+				weight = 600
+			case strings.HasPrefix(ln, "diff --git") || strings.HasPrefix(ln, "+++") || strings.HasPrefix(ln, "---"):
+				lnFg = u.Text
+				weight = 600
+			}
+			display := ln
+			if display == "" {
+				display = " "
+			}
+			ui.Row(c).FillWidth().Padding(1, 6).Radius(2).Background(lnBg).Children(func() {
+				ui.Text(c, display).Font(fonts.Family).FontSize(sz).FontWeight(weight).
+					TextColor(lnFg).Wrap()
+			})
+		}
+	})
+}
+
 func renderHighlightedCode(c *ui.Context, u *ui.Theme, code, lang string) {
 	normLang := normalizeCodeLang(lang)
+	if normLang == "diff" || normLang == "patch" {
+		renderDiffLines(c, u, code, 0)
+		return
+	}
 	sz := fonts.ChatScale(fonts.SizeCaption)
 	lines := strings.Split(code, "\n")
 	if len(lines) == 0 {

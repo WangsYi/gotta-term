@@ -3,6 +3,7 @@ package workspace
 import (
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -16,14 +17,29 @@ import (
 )
 
 const (
-	rightInfo  = 4
-	rightState = 5
+	rightInfo      = 4
+	rightState     = 5
+	rightArtifacts = 6
 )
 
 // OpenStateDrawer opens the right inspector drawer on the independent AG-UI Shared State tab.
 func (w *Workspace) OpenStateDrawer() {
 	w.rightPage = rightState
 	w.rightOpen = true
+	w.changed()
+}
+
+// OpenArtifactsDrawer opens the right inspector drawer on the Artifacts tab,
+// optionally selecting artifactID.
+func (w *Workspace) OpenArtifactsDrawer(artifactID string) {
+	w.rightPage = rightArtifacts
+	w.rightOpen = true
+	if strings.TrimSpace(artifactID) != "" {
+		if ap := w.focusedAgentPane(); ap != nil {
+			ap.selectedArtifactID = strings.TrimSpace(artifactID)
+			ap.selectedArtifactVer = 0
+		}
+	}
 	w.changed()
 }
 
@@ -56,6 +72,8 @@ func (w *Workspace) rightInspector(c *ui.Context, u *ui.Theme) {
 				w.perfView(c, u)
 			case rightState:
 				w.renderStateDrawer(c, u)
+			case rightArtifacts:
+				w.renderArtifactsDrawer(c, u)
 			case rightInfo:
 				w.renderInfoDrawer(c, u)
 			default:
@@ -71,6 +89,7 @@ func (w *Workspace) rightInspectorHeader(c *ui.Context, u *ui.Theme) {
 		gitCount = len(g.st.Changes)
 	}
 	stateBadge := 0
+	artBadge := 0
 	if ap := w.focusedAgentPane(); ap != nil && ap.Sess != nil {
 		meta := ap.Sess.Meta()
 		if meta.ClientStatePatchCount > 0 {
@@ -78,8 +97,10 @@ func (w *Workspace) rightInspectorHeader(c *ui.Context, u *ui.Theme) {
 		} else if meta.SharedStateCount > 0 {
 			stateBadge = meta.SharedStateCount
 		}
+		artBadge = meta.ArtifactCount
 	}
 	showStateTab := stateBadge > 0 || w.rightPage == rightState
+	showArtTab := artBadge > 0 || w.rightPage == rightArtifacts
 	ui.Row(c).Height(paneHeaderHeight).FillWidth().Padding(0, 4, 0, 4).Gap(2).AlignItems(ui.Center).Children(func() {
 		// Primary project companion tabs (Files, Git, Perf) stay prominently labeled;
 		// niche inspector views tuck quietly to the right behind a hairline divider.
@@ -93,6 +114,11 @@ func (w *Workspace) rightInspectorHeader(c *ui.Context, u *ui.Theme) {
 		ui.Row(c).Height(paneHeaderHeight).Gap(1).AlignItems(ui.Center).Shrink(0).Children(func() {
 			if showStateTab {
 				w.inspectorIconTab(c, u, icons.Brain, i18n.T("gotta.inspector.tab_state"), rightState, stateBadge)
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
+			if showArtTab {
+				w.inspectorIconTab(c, u, icons.File, i18n.T("gotta.inspector.tab_artifacts"), rightArtifacts, artBadge)
 			} else {
 				ui.Box(c).Size(0, 0)
 			}
@@ -413,6 +439,33 @@ func (w *Workspace) renderAgentInfoCard(c *ui.Context, u *ui.Theme, mono string,
 			ui.Text(c, ctxText).FontSize(fonts.Scale(fonts.SizeCaption)).Font(mono).
 				TextColor(u.TextMuted).FillWidth().Wrap()
 		}
+		if snap.CompactionCount > 0 {
+			cmpLbl := fmt.Sprintf("Compacted: %d×", snap.CompactionCount)
+			if !snap.LastCompactedAt.IsZero() {
+				cmpLbl += " · " + snap.LastCompactedAt.Format("15:04")
+			}
+			ui.Text(c, cmpLbl).FontSize(fonts.Scale(fonts.SizeBadge)).Font(mono).
+				TextColor(u.TextMuted).FillWidth().SingleLine().Ellipsis("…")
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
+		if !snap.LastCacheWriteAt.IsZero() {
+			ttlSec := snap.CacheTTLSeconds
+			if ttlSec <= 0 {
+				ttlSec = 300
+			}
+			rem := time.Duration(ttlSec)*time.Second - time.Since(snap.LastCacheWriteAt)
+			cacheTxt := "Prompt cache: expired"
+			cacheCol := u.TextMuted
+			if rem > 0 {
+				cacheTxt = fmt.Sprintf("Prompt cache: %dm %02ds", int(rem.Minutes()), int(rem.Seconds())%60)
+				cacheCol = theme.StatusDone(u)
+			}
+			ui.Text(c, cacheTxt).FontSize(fonts.Scale(fonts.SizeBadge)).Font(mono).
+				TextColor(cacheCol).FillWidth().SingleLine().Ellipsis("…")
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
 		ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
 		ui.Text(c, i18n.T("gotta.inspector.info_tokens")).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted)
 		tokSummary := fmt.Sprintf("↑%s  ↓%s", formatTokens(snap.Usage.InputTokens), formatTokens(snap.Usage.OutputTokens))
@@ -421,7 +474,143 @@ func (w *Workspace) renderAgentInfoCard(c *ui.Context, u *ui.Theme, mono string,
 		}
 		ui.Text(c, tokSummary).FontSize(fonts.Scale(fonts.SizeCaption)).Font(mono).
 			TextColor(u.Text).FillWidth().Wrap()
+
+		sessCost := snap.Usage.CostUSD
+		if sessCost <= 0 {
+			sessCost = agentproto.EstimateTurnCostUSD(snap.Usage.Model, snap.Usage)
+		}
+		cacheDenom := snap.Usage.InputTokens + snap.Usage.CacheReadTokens
+		var ledgerParts []string
+		if sessCost > 0 {
+			ledgerParts = append(ledgerParts, formatCostUSD(sessCost))
+		}
+		if cacheDenom > 0 && snap.Usage.CacheReadTokens > 0 {
+			pctHit := snap.Usage.CacheReadTokens * 100 / cacheDenom
+			ledgerParts = append(ledgerParts, fmt.Sprintf("%s %d%%", i18n.T("gotta.usage.cache_hit"), pctHit))
+		}
+		if snap.Metrics != nil && snap.Metrics.AvgTPS > 0 {
+			ledgerParts = append(ledgerParts, fmt.Sprintf("%.1f t/s", snap.Metrics.AvgTPS))
+		}
+		if len(ledgerParts) > 0 {
+			ui.Text(c, strings.Join(ledgerParts, "  ·  ")).FontSize(fonts.Scale(fonts.SizeBadge)).Font(mono).
+				TextColor(u.Accent).FillWidth().Wrap()
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
+
+		// Per-turn cost/token ledger (recent assistant turns with TurnMetrics)
+		var turnEntries []agentproto.Entry
+		for _, ent := range snap.Entries {
+			if ent.Kind == agentproto.EntryAssistant && ent.Metrics != nil {
+				turnEntries = append(turnEntries, ent)
+			}
+		}
+		if len(turnEntries) > 0 {
+			ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
+			start := len(turnEntries) - 6
+			if start < 0 {
+				start = 0
+			}
+			for idx := start; idx < len(turnEntries); idx++ {
+				m := turnEntries[idx].Metrics
+				tCost := m.CostUSD
+				if tCost <= 0 && (m.InputTokens > 0 || m.OutputTokens > 0) {
+					tCost = agentproto.EstimateTurnCostUSD(snap.Usage.Model, agentproto.Usage{
+						InputTokens:      m.InputTokens,
+						OutputTokens:     m.OutputTokens,
+						CacheReadTokens:  m.CacheReadTok,
+						CacheWriteTokens: m.CacheWriteTok,
+					})
+				}
+				var parts []string
+				if m.OutputTokens > 0 {
+					parts = append(parts, fmt.Sprintf("↓%s", formatTokens(m.OutputTokens)))
+				}
+				if m.TPS > 0 {
+					parts = append(parts, fmt.Sprintf("%.0f t/s", m.TPS))
+				}
+				if tCost > 0 {
+					parts = append(parts, formatCostUSD(tCost))
+				}
+				if len(parts) == 0 {
+					continue
+				}
+				ui.Row(c).Key(fmt.Sprintf("turn-ledger:%d", idx)).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, fmt.Sprintf("#%d", idx+1)).Font(mono).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+						TextColor(u.TextMuted).Width(24).Shrink(0).SingleLine()
+					ui.Text(c, strings.Join(parts, " · ")).Font(mono).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+						TextColor(u.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				})
+			}
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
 	})
+
+	// Active Allow-Always permission rules card with per-rule Revoke + Clear All icon controls.
+	if len(snap.AllowAlwaysKeys) > 0 && p.Sess != nil {
+		ui.Column(c).FillWidth().Padding(8, 10).Gap(6).Radius(8).
+			Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).Children(func() {
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Icon(c, icons.Lock).Size(12, 12).TextColor(theme.StatusDone(u)).Shrink(0)
+				ui.Text(c, i18n.T("gotta.agent.always_allow")).FontSize(fonts.Scale(fonts.SizeBadge)).
+					FontWeight(600).TextColor(u.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				ui.Row(c).Padding(0, 5).Radius(4).Background(theme.PillActive(u)).Shrink(0).Children(func() {
+					ui.Text(c, fmt.Sprintf("%d", len(snap.AllowAlwaysKeys))).Font(mono).
+						FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).TextColor(u.Accent).SingleLine()
+				})
+				clrTip := "Clear all"
+				clrBtn := ui.Row(c).Size(22, 22).Radius(theme.CurrentStyle().ControlRadius).
+					Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+					Tooltip(clrTip).Label(clrTip)
+				clrCol := u.TextMuted
+				if clrBtn.Hovered() {
+					clrBtn = clrBtn.Background(theme.PillHover(u))
+					clrCol = theme.StatusError(u)
+				}
+				clrBtn.OnClick(func() {
+					p.Sess.ClearAllowAlways()
+					w.changed()
+				}).Children(func() {
+					ui.Icon(c, icons.Trash).Size(12, 12).TextColor(clrCol)
+				})
+			})
+			for _, k := range snap.AllowAlwaysKeys {
+				ruleKey := k
+				ui.Row(c).Key("allow-rule:"+ruleKey).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, ruleKey).Font(mono).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+						TextColor(u.Text).Grow(1).MinWidth(0).SingleLine().Ellipsis("…").Tooltip(ruleKey)
+					revTip := "Revoke " + ruleKey
+					revBtn := ui.Row(c).Size(22, 22).Radius(theme.CurrentStyle().ControlRadius).
+						Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+						Tooltip(revTip).Label(revTip)
+					revCol := u.TextMuted
+					if revBtn.Hovered() {
+						revBtn = revBtn.Background(theme.PillHover(u))
+						revCol = theme.StatusError(u)
+					}
+					revBtn.OnClick(func() {
+						p.Sess.RevokeAllowAlways(ruleKey)
+						w.changed()
+					}).Children(func() {
+						ui.Icon(c, icons.Close).Size(11, 11).TextColor(revCol)
+					})
+				})
+			}
+		})
+	} else {
+		ui.Box(c).Size(0, 0)
+	}
+}
+
+func formatCostUSD(usd float64) string {
+	if usd <= 0 {
+		return "$0.00"
+	}
+	if usd < 0.01 {
+		return fmt.Sprintf("$%.4f", usd)
+	}
+	return fmt.Sprintf("$%.2f", usd)
 }
 
 func (w *Workspace) renderTermInfoCard(c *ui.Context, u *ui.Theme, mono string, p *termview.Pane, n *PaneNode, branch string) {
