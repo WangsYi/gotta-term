@@ -44,3 +44,33 @@ func TestChord(t *testing.T) {
 		seen[b.Win] = b.Action
 	}
 }
+
+func TestRexParityBindingsPresent(t *testing.T) {
+	want := map[string]string{
+		"terminal:find":           "Ctrl+Shift+F",
+		"terminal:copy-mode":      "Ctrl+Shift+M",
+		"agent:next-attention":    "Alt+A",
+		"workspace:overview":      "Alt+O",
+		"workspace:activity-mode": "Ctrl+.",
+		"tab:toggle-unread":       "Alt+U",
+		"pane:go-to":              "Ctrl+P",
+	}
+	found := map[string]string{}
+	for _, b := range Defaults {
+		if _, ok := want[b.Action]; ok {
+			found[b.Action] = b.Win
+		}
+	}
+	for action, chord := range want {
+		got, ok := found[action]
+		if !ok {
+			t.Fatalf("missing default binding %q", action)
+		}
+		if got != chord {
+			t.Fatalf("binding %q chord = %q, want %q", action, got, chord)
+		}
+		if _, _, err := Chord(got); err != nil {
+			t.Fatalf("binding %q chord %q failed to parse: %v", action, got, err)
+		}
+	}
+}

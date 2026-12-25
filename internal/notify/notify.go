@@ -10,12 +10,29 @@ import (
 	"time"
 )
 
+// Notification kind constants for structured agents, CLI agents, and terminal OSC notifications.
+const (
+	KindApproval = "approval"
+	KindTurnDone = "turn_done"
+	KindError    = "error"
+	KindTerminal = "terminal"
+	KindCLIAgent = "cli_agent"
+)
+
+// Notification urgency levels (aligned with Kitty OSC 99 urgency: 0=low, 1=normal, 2=critical).
+const (
+	UrgencyLow      = 0
+	UrgencyNormal   = 1
+	UrgencyCritical = 2
+)
+
 // Event describes one desktop notification request.
 type Event struct {
-	Kind  string // "approval", "turn_done", "error", ...
-	Title string
-	Body  string
-	Sound bool
+	Kind    string // "approval", "turn_done", "error", "terminal", "cli_agent", ...
+	Title   string
+	Body    string
+	Urgency int // 0=low/default, 1=normal, 2=critical
+	Sound   bool
 }
 
 const minIntervalPerKind = 1500 * time.Millisecond
@@ -60,6 +77,11 @@ func Send(ev Event) {
 	ev.Kind = strings.TrimSpace(ev.Kind)
 	ev.Title = strings.TrimSpace(ev.Title)
 	ev.Body = strings.TrimSpace(ev.Body)
+	if ev.Urgency < UrgencyLow {
+		ev.Urgency = UrgencyLow
+	} else if ev.Urgency > UrgencyCritical {
+		ev.Urgency = UrgencyCritical
+	}
 	if ev.Title == "" && ev.Body == "" {
 		return
 	}

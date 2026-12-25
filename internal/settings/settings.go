@@ -32,6 +32,8 @@ type Notifications struct {
 	OnApproval bool `toml:"on_approval"`
 	OnTurnDone bool `toml:"on_turn_done"`
 	OnError    bool `toml:"on_error"`
+	OnCLIAgent bool `toml:"on_cli_agent"`
+	BadgeCount bool `toml:"badge_count"`
 	Sound      bool `toml:"sound"`
 }
 
@@ -110,6 +112,12 @@ type Values struct {
 	// SidebarGroupByMachine groups sidebar projects under machine headers
 	// (Local / WSL / SSH); off (default) shows a flat Project -> Session list.
 	SidebarGroupByMachine bool `key:"sidebar.group_by_machine"`
+	// SidebarActivityMode switches the sidebar into a Rex-style live activity
+	// dashboard sorted by priority or grouped by session.
+	SidebarActivityMode bool `key:"appearance.sidebar_activity_mode"`
+	// SidebarActivityGroup controls Activity Mode grouping: "priority" (default)
+	// or "session".
+	SidebarActivityGroup string `key:"appearance.sidebar_activity_group"`
 	// Mux* gate the outline's multiplexer probes and jump integration —
 	// each off kind is skipped entirely (no exec, no rows).
 	MuxTmux   bool `key:"mux.tmux"`
@@ -123,7 +131,12 @@ type Values struct {
 	DaemonEnabled          bool   `key:"daemon.enabled"`
 	DaemonAutoResume       bool   `key:"daemon.auto_resume"`
 	RemoteDaemonAutoDeploy bool   `key:"daemon.remote_auto_deploy"`
-	DefaultAgent           string `key:"agent.default"`
+	DaemonDefaultForGUITabs bool  `key:"daemon.default_for_gui_tabs"`
+	DaemonWebCompanionAddr string `key:"daemon.web_companion_addr"`
+	// ResumeStripDangerousFlags strips dangerous flags (e.g.
+	// --dangerously-skip-permissions) when resuming saved OSC 7577 programs.
+	ResumeStripDangerousFlags bool   `key:"resume.strip_dangerous_flags"`
+	DefaultAgent              string `key:"agent.default"`
 	// AgentWorkingSendMode controls what happens when sending a prompt while an
 	// agent is already working: "queue" (default, wait and send next) or "steer"
 	// (send immediately / steer when supported by the agent, else queue).
@@ -191,21 +204,26 @@ func Default() Values {
 		EditorFontName: "", EditorFontSize: fonts.DefaultEditorSize, EditorLineHeight: fonts.DefaultEditorLineHeight,
 		EditorTabSize: 4, EditorSoftWrap: false, EditorLineNumbers: true,
 		MuxTmux: true, MuxZellij: true,
+		SidebarActivityMode: false, SidebarActivityGroup: "priority",
 		DaemonEnabled: true, DaemonAutoResume: false, RemoteDaemonAutoDeploy: true,
-		AgentWorkingSendMode: "queue",
-		AgentExposeUIMCP:     true,
-		VoiceEnabled:         true,
-		VoiceSource:          "mic",
-		VoiceProvider:        "system",
-		VoiceReleaseAction:   "insert",
-		VoiceConfirmKey:      true,
-		VoiceLanguage:        "auto",
-		VoiceLocalUseITN:     true,
+		DaemonDefaultForGUITabs: true, DaemonWebCompanionAddr: "",
+		ResumeStripDangerousFlags: true,
+		AgentWorkingSendMode:      "queue",
+		AgentExposeUIMCP:          true,
+		VoiceEnabled:              true,
+		VoiceSource:               "mic",
+		VoiceProvider:             "system",
+		VoiceReleaseAction:        "insert",
+		VoiceConfirmKey:           true,
+		VoiceLanguage:             "auto",
+		VoiceLocalUseITN:          true,
 		Notifications: Notifications{
 			Enabled:    true,
 			OnApproval: true,
 			OnTurnDone: true,
 			OnError:    true,
+			OnCLIAgent: true,
+			BadgeCount: true,
 			Sound:      false,
 		},
 		KeyOverrides: map[string]string{},
@@ -472,6 +490,11 @@ func applyParsed(v *Values, m map[string]string) {
 	s("appearance.chat.prompt_suggestions", &v.PromptSuggestions)
 	b("appearance.cursor.cursor_blink", &v.CursorBlink)
 	s("appearance.language", &v.Language)
+	b("appearance.sidebar_activity_mode", &v.SidebarActivityMode)
+	s("appearance.sidebar_activity_group", &v.SidebarActivityGroup)
+	if v.SidebarActivityGroup != "priority" && v.SidebarActivityGroup != "session" {
+		v.SidebarActivityGroup = "priority"
+	}
 	f("appearance.window.override_opacity", &v.WindowOpacity)
 	f("appearance.window.override_blur", &v.WindowBlur)
 	b("appearance.window.modal_blur", &v.ModalBlur)
@@ -501,6 +524,9 @@ func applyParsed(v *Values, m map[string]string) {
 	b("daemon.enabled", &v.DaemonEnabled)
 	b("daemon.auto_resume", &v.DaemonAutoResume)
 	b("daemon.remote_auto_deploy", &v.RemoteDaemonAutoDeploy)
+	b("daemon.default_for_gui_tabs", &v.DaemonDefaultForGUITabs)
+	s("daemon.web_companion_addr", &v.DaemonWebCompanionAddr)
+	b("resume.strip_dangerous_flags", &v.ResumeStripDangerousFlags)
 	s("agent.default", &v.DefaultAgent)
 	s("agent.working_send_mode", &v.AgentWorkingSendMode)
 	b("agent.expose_ui_mcp", &v.AgentExposeUIMCP)
@@ -533,6 +559,8 @@ func applyParsed(v *Values, m map[string]string) {
 	b("notifications.on_approval", &v.Notifications.OnApproval)
 	b("notifications.on_turn_done", &v.Notifications.OnTurnDone)
 	b("notifications.on_error", &v.Notifications.OnError)
+	b("notifications.on_cli_agent", &v.Notifications.OnCLIAgent)
+	b("notifications.badge_count", &v.Notifications.BadgeCount)
 	b("notifications.sound", &v.Notifications.Sound)
 	// [keys] section: "tab:new" = "Ctrl+..." overrides.
 	for k, x := range m {
@@ -620,6 +648,10 @@ func (s *Store) marshal() string {
 	}
 	w("", "ui_text_scale", strconv.FormatFloat(float64(v.UITextScale), 'g', -1, 32))
 	w("", "ui_zoom", strconv.FormatFloat(float64(v.UIZoom), 'g', -1, 32))
+	w("", "sidebar_activity_mode", strconv.FormatBool(v.SidebarActivityMode))
+	if v.SidebarActivityGroup != "" {
+		w("", "sidebar_activity_group", q(v.SidebarActivityGroup))
+	}
 	b.WriteString("\n[appearance.window]\n")
 	w("", "override_opacity", strconv.FormatFloat(float64(v.WindowOpacity), 'g', -1, 32))
 	w("", "override_blur", strconv.FormatFloat(float64(v.WindowBlur), 'g', -1, 32))
@@ -668,6 +700,12 @@ func (s *Store) marshal() string {
 	w("", "enabled", strconv.FormatBool(v.DaemonEnabled))
 	w("", "auto_resume", strconv.FormatBool(v.DaemonAutoResume))
 	w("", "remote_auto_deploy", strconv.FormatBool(v.RemoteDaemonAutoDeploy))
+	w("", "default_for_gui_tabs", strconv.FormatBool(v.DaemonDefaultForGUITabs))
+	if v.DaemonWebCompanionAddr != "" {
+		w("", "web_companion_addr", q(v.DaemonWebCompanionAddr))
+	}
+	b.WriteString("\n[resume]\n")
+	w("", "strip_dangerous_flags", strconv.FormatBool(v.ResumeStripDangerousFlags))
 	if v.DefaultAgent != "" || v.AgentWorkingSendMode != "" || !v.AgentExposeUIMCP {
 		b.WriteString("\n[agent]\n")
 		if v.DefaultAgent != "" {
@@ -767,6 +805,8 @@ func (s *Store) marshal() string {
 	w("", "on_approval", strconv.FormatBool(v.Notifications.OnApproval))
 	w("", "on_turn_done", strconv.FormatBool(v.Notifications.OnTurnDone))
 	w("", "on_error", strconv.FormatBool(v.Notifications.OnError))
+	w("", "on_cli_agent", strconv.FormatBool(v.Notifications.OnCLIAgent))
+	w("", "badge_count", strconv.FormatBool(v.Notifications.BadgeCount))
 	w("", "sound", strconv.FormatBool(v.Notifications.Sound))
 	if len(v.KeyOverrides) > 0 {
 		b.WriteString("\n[keys]\n")

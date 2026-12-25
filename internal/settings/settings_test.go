@@ -270,3 +270,65 @@ func TestNotificationsSettingsRoundTrip(t *testing.T) {
 		t.Fatalf("notifications roundtrip = %+v, want %+v", got, want)
 	}
 }
+
+func TestRexParitySettingsDefaultsAndRoundTrip(t *testing.T) {
+	d := Default()
+	if !d.Notifications.OnCLIAgent || !d.Notifications.BadgeCount {
+		t.Fatalf("unexpected default notification Rex fields: %+v", d.Notifications)
+	}
+	if !d.DaemonDefaultForGUITabs || d.DaemonWebCompanionAddr != "" {
+		t.Fatalf("unexpected default daemon Rex fields: guiTabs=%v web=%q", d.DaemonDefaultForGUITabs, d.DaemonWebCompanionAddr)
+	}
+	if !d.ResumeStripDangerousFlags {
+		t.Fatal("default ResumeStripDangerousFlags = false, want true")
+	}
+	if d.SidebarActivityMode || d.SidebarActivityGroup != "priority" {
+		t.Fatalf("unexpected default sidebar activity fields: mode=%v group=%q", d.SidebarActivityMode, d.SidebarActivityGroup)
+	}
+
+	dir := t.TempDir()
+	s := &Store{subs: map[int]func(Values){}}
+	if err := s.Init(dir); err != nil {
+		t.Fatal(err)
+	}
+	s.Set(func(v *Values) {
+		v.Notifications.OnCLIAgent = false
+		v.Notifications.BadgeCount = false
+		v.DaemonDefaultForGUITabs = false
+		v.DaemonWebCompanionAddr = "127.0.0.1:7681"
+		v.ResumeStripDangerousFlags = false
+		v.SidebarActivityMode = true
+		v.SidebarActivityGroup = "session"
+	})
+
+	s2 := &Store{subs: map[int]func(Values){}}
+	if err := s2.Init(dir); err != nil {
+		t.Fatal(err)
+	}
+	got := s2.Values()
+	if got.Notifications.OnCLIAgent || got.Notifications.BadgeCount {
+		t.Fatalf("notification Rex fields lost: %+v", got.Notifications)
+	}
+	if got.DaemonDefaultForGUITabs || got.DaemonWebCompanionAddr != "127.0.0.1:7681" {
+		t.Fatalf("daemon Rex fields lost: guiTabs=%v web=%q", got.DaemonDefaultForGUITabs, got.DaemonWebCompanionAddr)
+	}
+	if got.ResumeStripDangerousFlags {
+		t.Fatal("ResumeStripDangerousFlags roundtrip lost")
+	}
+	if !got.SidebarActivityMode || got.SidebarActivityGroup != "session" {
+		t.Fatalf("sidebar activity fields lost: mode=%v group=%q", got.SidebarActivityMode, got.SidebarActivityGroup)
+	}
+
+	// Invalid sidebar_activity_group falls back safely to "priority".
+	dir2 := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir2, "settings.toml"), []byte("[appearance]\nsidebar_activity_group = \"bogus\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s3 := &Store{subs: map[int]func(Values){}}
+	if err := s3.Init(dir2); err != nil {
+		t.Fatal(err)
+	}
+	if got := s3.Values().SidebarActivityGroup; got != "priority" {
+		t.Fatalf("invalid sidebar_activity_group = %q, want priority", got)
+	}
+}

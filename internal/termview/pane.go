@@ -57,6 +57,9 @@ type Pane struct {
 	findOpen     bool
 	findScope    *session.Block // nil = every block
 	findQ        string
+	findInputH   ui.Handle
+	copyMode     *copyModeState
+	copyModeH    ui.Handle
 	banners      []banner
 	notified     map[*session.Block]bool
 	notifySecs   int
@@ -112,6 +115,10 @@ type Pane struct {
 	// OnFocusSettled is that press being released: the workspace
 	// repaints here, never mid-drag.
 	OnFocusSettled func()
+
+	// OnCopy fires when Copy Mode (or explicit pane copy actions) copies text
+	// to the clipboard, allowing the workspace to show feedback toasts.
+	OnCopy func(text string)
 
 	searchOpen bool
 	searchQ    string
@@ -670,6 +677,14 @@ func (p *Pane) termMenu(it *terminal.Terminal, m *ui.Menu) {
 	if m.Item(i18n.T("terminal.menu.clear_terminal")).Shortcut(ui.Ctrl|ui.Shift, ui.KeyK).Disabled(p.Sess != nil && p.Sess.Alt()).Chosen() && it != nil {
 		it.ClearScreen()
 	}
+	if p.Sess != nil && p.Sess.Bare() {
+		if m.Item(i18n.T("terminal.keybinding.find_in_terminal")).Shortcut(ui.Ctrl|ui.Shift, ui.KeyF).Chosen() {
+			p.OpenFind()
+		}
+		if m.Item(i18n.T("gotta.copymode.toggle")).Shortcut(ui.Ctrl|ui.Shift, ui.KeyM).Chosen() {
+			p.ToggleCopyMode()
+		}
+	}
 	p.paneMenu(m)
 }
 
@@ -716,6 +731,12 @@ func (p *Pane) bareMenu(m *ui.Menu) {
 	if m.Item(i18n.T("terminal.menu.paste")).Shortcut(ui.Ctrl, ui.KeyV).Chosen() {
 		p.Paste()
 	}
+	if m.Item(i18n.T("terminal.keybinding.find_in_terminal")).Shortcut(ui.Ctrl|ui.Shift, ui.KeyF).Chosen() {
+		p.OpenFind()
+	}
+	if m.Item(i18n.T("gotta.copymode.toggle")).Shortcut(ui.Ctrl|ui.Shift, ui.KeyM).Chosen() {
+		p.ToggleCopyMode()
+	}
 	if p.OnBlank != nil {
 		m.Separator()
 		p.OnBlank(m)
@@ -733,11 +754,23 @@ func (p *Pane) bareView(c *ui.Context, t *ui.Theme) ui.Element {
 	// without leaving the terminal.
 	body = body.Bind(&p.paneH).PopoverMenu(func(m *ui.Menu) { p.bareMenu(m) })
 	return body.Children(func() {
-		if it := p.Sess.InitTerm(); it != nil {
-			ui.Box(c).Fill().Padding(6, 10).Children(func() {
-				tv := p.termView(c, it).Fill().Bind(&p.runH)
-				if p.wfocus {
-					tv.Focus()
+		if p.InCopyMode() {
+			p.copyModeView(c, t)
+		} else {
+			ui.Column(c).Fill().Children(func() {
+				if p.findOpen {
+					p.findBar(c, t)
+					if it := p.Sess.InitTerm(); it != nil && it.SearchStatus().Searching {
+						c.After(50 * time.Millisecond)
+					}
+				}
+				if it := p.Sess.InitTerm(); it != nil {
+					ui.Box(c).Grow(1).MinHeight(0).FillWidth().Padding(6, 10).Children(func() {
+						tv := p.termView(c, it).Fill().Bind(&p.runH)
+						if p.wfocus && !p.findOpen {
+							tv.Focus()
+						}
+					})
 				}
 			})
 		}
@@ -1268,6 +1301,7 @@ func (p *Pane) applyCompletion(i int) {
 	start := p.compl.Start
 	p.ed.Buffer.Edit(editor.Edit{Start: start, End: caret, Text: it.Text})
 	p.ed.Select(start+len(it.Text), start+len(it.Text))
+	p.complSeq++
 	p.complOpen = false
 }
 
@@ -1615,6 +1649,7 @@ func (p *Pane) openHistory() {
 }
 
 func (p *Pane) openCompletion() {
+	p.complSeq++
 	text := p.ed.Buffer.String()
 	caret := len(text)
 	if sel := p.ed.Selections(); len(sel) > 0 {
@@ -1724,8 +1759,25 @@ func (p *Pane) Exited() bool { return p.Sess.Exited() }
 // closes the pane on it.
 func (p *Pane) OnExit(fn func()) { p.Sess.SetOnExit(fn) }
 
-// Focus gives the pane the keyboard focus (its input or running program).
+// Focus gives the pane the keyboard focus (its find bar, copy mode, running
+// terminal, or block-mode input editor).
 func (p *Pane) Focus() {
+	if p.findOpen {
+		p.findInputH.Focus()
+		return
+	}
+	if p.InCopyMode() {
+		if p.copyMode.searching {
+			p.copyMode.searchH.Focus()
+		} else {
+			p.copyModeH.Focus()
+		}
+		return
+	}
+	if p.Sess != nil && p.Sess.Bare() {
+		p.runH.Focus()
+		return
+	}
 	if r := p.Sess.Running(); r != nil && r.Term != nil {
 		p.runH.Focus()
 		return

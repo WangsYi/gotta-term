@@ -14,18 +14,26 @@ import (
 func sendPlatform(ev Event) {
 	title := psXMLSafe(ev.Title)
 	body := psXMLSafe(ev.Body)
+	toastAttrs := ""
+	if ev.Urgency >= UrgencyCritical {
+		toastAttrs = ` scenario="reminder"`
+	}
 	audioTag := `<audio silent="true"/>`
 	if ev.Sound {
-		audioTag = `<audio src="ms-winsoundevent:Notification.Default"/>`
+		if ev.Urgency >= UrgencyCritical {
+			audioTag = `<audio src="ms-winsoundevent:Notification.Reminder"/>`
+		} else {
+			audioTag = `<audio src="ms-winsoundevent:Notification.Default"/>`
+		}
 	}
 	script := fmt.Sprintf(
 		`[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] | Out-Null; `+
 			`[Windows.Data.Xml.Dom.XmlDocument, Windows.Data.Xml.Dom.XmlDocument, ContentType = WindowsRuntime] | Out-Null; `+
 			`$x = New-Object Windows.Data.Xml.Dom.XmlDocument; `+
-			`$x.LoadXml('<toast><visual><binding template="ToastGeneric"><text>%s</text><text>%s</text></binding></visual>%s</toast>'); `+
+			`$x.LoadXml('<toast%s><visual><binding template="ToastGeneric"><text>%s</text><text>%s</text></binding></visual>%s</toast>'); `+
 			`$t = New-Object Windows.UI.Notifications.ToastNotification $x; `+
 			`[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Gotta').Show($t)`,
-		title, body, audioTag,
+		toastAttrs, title, body, audioTag,
 	)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)

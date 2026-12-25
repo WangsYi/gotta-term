@@ -132,13 +132,18 @@ func TestALateReportFillsInWhatCameLate(t *testing.T) {
 	}
 }
 
-func TestAChildRecordIsNotThePane(t *testing.T) {
+func TestAChildRecordRollsUpAndCoexistsWithRoot(t *testing.T) {
 	s, _ := newBareTestSession(t)
 	s.Feed([]byte(oscRec("state=working", "app=claude-code")))
-	s.Feed([]byte(oscRec("state=blocked", "app=claude-code", "id=agent/2",
+	s.Feed([]byte(oscRec("state=blocked", "kind=permission", "app=claude-code", "id=agent/2",
 		"msg="+b64("review waiting"))))
-	if st := s.ProgramStatus(); st.State != "working" {
-		t.Fatalf("a subagent spoke for the pane: %+v", st)
+	st := s.ProgramStatus()
+	if st.State != "blocked" || st.ID != "agent/2" || st.Msg != "review waiting" {
+		t.Fatalf("urgency rollup did not surface blocked child: %+v", st)
+	}
+	all := s.ProgramStatuses()
+	if len(all) != 2 || all[0].ID != "" || all[0].State != "working" || all[1].ID != "agent/2" || all[1].State != "blocked" {
+		t.Fatalf("ProgramStatuses = %+v, want [root working, agent/2 blocked]", all)
 	}
 }
 
@@ -230,9 +235,178 @@ func TestUndecodableTextIsDroppedRatherThanShown(t *testing.T) {
 
 func TestAFieldThisTerminalPredatesIsIgnored(t *testing.T) {
 	s, _ := newBareTestSession(t)
-	s.Feed([]byte(oscRec("state=working", "app=pi", "future=whatever", "progress=250")))
-	if st := s.ProgramStatus(); st.State != "working" || st.Progress != 100 {
-		t.Fatalf("an unknown field or an out-of-range number spoiled the record: %+v", st)
+	s.Feed([]byte(oscRec("state=working", "app=pi", "future=whatever", "progress=75")))
+	if st := s.ProgramStatus(); st.State != "working" || st.Progress != 75 {
+		t.Fatalf("an unknown field spoiled a valid record: %+v", st)
+	}
+}
+
+func TestOSC7501StrictAtomicValidation(t *testing.T) {
+	s, _ := newBareTestSession(t)
+	// Seed a valid baseline record; every malformed sequence below must be
+	// dropped atomically without mutating the existing record.
+	s.Feed([]byte(oscRec("state=working", "app=codex", "title="+b64("Build app"), "progress=25")))
+	if st := s.ProgramStatus(); st.State != "working" || st.Title != "Build app" || st.Progress != 25 {
+		t.Fatalf("baseline record failed: %+v", st)
+	}
+
+	malformed := []string{
+		oscRec("state=working", "progress=250"),                      // progress > 100
+		oscRec("state=working", "progress=-1"),                       // negative progress
+		oscRec("state=working", "progress=abc"),                      // non-numeric progress
+		oscRec("state=done", "progress=50"),                          // progress invalid on done
+		oscRec("state=idle", "progress=10"),                          // progress invalid on idle
+		oscRec("state=error", "progress=10"),                         // progress invalid on error
+		oscRec("state=working", "kind=permission"),                   // kind invalid outside blocked
+		oscRec("state=blocked", "kind=unknown"),                      // unknown kind
+		oscRec("state=bogus"),                                        // unknown state
+		oscRec("app=codex"),                                          // missing state
+		oscRec("state=working", "app=bad app!"),                      // invalid app chars
+		oscRec("state=working", "app="+strings.Repeat("a", 33)),      // app > 32B
+		oscRec("state=working", "id=a/b/c/d/e/f/g/h/i"),              // depth 9 > 8
+		oscRec("state=working", "id=a//b"),                           // empty segment
+		oscRec("state=working", "id=/leading"),                       // leading slash
+		oscRec("state=working", "id="+strings.Repeat("x", 33)),       // segment > 32B
+		oscRec("state=working", "id="+strings.Repeat("a/", 64)+"bb"), // id > 128B
+		oscRec("state=working", "msg=not valid base64!!"),            // invalid base64 msg
+		oscRec("state=working", "msg="+b64(strings.Repeat("a", 2049))),
+		oscRec("state=working", "title="+strings.Repeat("t", 257)),
+		oscRec("state=working", "malformed_without_equals"),
+		"\x1b]7501;state=working:extra=" + strings.Repeat("x", maxOSC7501Seq) + "\x1b\\", // > 4096B
+	}
+	for i, seq := range malformed {
+		s.Feed([]byte(seq))
+		st := s.ProgramStatus()
+		if st.State != "working" || st.App != "codex" || st.Title != "Build app" || st.Progress != 25 {
+			t.Fatalf("case %d corrupted baseline record: got %+v", i, st)
+		}
+	}
+}
+
+func TestOSC7501HierarchyCascadingClearAndRollup(t *testing.T) {
+	s, _ := newBareTestSession(t)
+	s.Feed([]byte(oscRec("state=idle", "app=claude-code")))
+	s.Feed([]byte(oscRec("state=done", "id=task1")))
+	if st := s.ProgramStatus(); st.State != "done" || st.ID != "task1" || st.App != "claude-code" {
+		t.Fatalf("done should outrank idle and inherit app: %+v", st)
+	}
+	s.Feed([]byte(oscRec("state=working", "id=task1/sub", "progress=30")))
+	if st := s.ProgramStatus(); st.State != "working" || st.ID != "task1/sub" || st.App != "claude-code" {
+		t.Fatalf("working should outrank done: %+v", st)
+	}
+	s.Feed([]byte(oscRec("state=error", "id=task2")))
+	if st := s.ProgramStatus(); st.State != "error" || st.ID != "task2" {
+		t.Fatalf("error should outrank working: %+v", st)
+	}
+	s.Feed([]byte(oscRec("state=blocked", "kind=question", "id=task1/sub/deep", "progress=60")))
+	if st := s.ProgramStatus(); st.State != "blocked" || st.ID != "task1/sub/deep" || st.Kind != "question" {
+		t.Fatalf("blocked should outrank error: %+v", st)
+	}
+
+	// Cascading clear on task1 removes task1, task1/sub, and task1/sub/deep.
+	s.Feed([]byte(oscRec("state=clear", "id=task1")))
+	all := s.ProgramStatuses()
+	if len(all) != 2 || all[0].ID != "" || all[1].ID != "task2" {
+		t.Fatalf("cascading clear left unexpected records: %+v", all)
+	}
+	if st := s.ProgramStatus(); st.State != "error" || st.ID != "task2" {
+		t.Fatalf("after clearing task1, error should be top rollup: %+v", st)
+	}
+
+	// Clearing root clears all remaining records.
+	s.Feed([]byte(oscRec("state=clear")))
+	if st := s.ProgramStatus(); st.Said() || len(s.ProgramStatuses()) != 0 {
+		t.Fatalf("root clear left records: status=%+v all=%+v", st, s.ProgramStatuses())
+	}
+}
+
+func TestProgressCombinesOSC94AndOSC7501(t *testing.T) {
+	s, _ := newBareTestSession(t)
+	if st, pct := s.Progress(); st != ProgressHidden || pct != -1 {
+		t.Fatalf("initial Progress = (%d, %d), want (0, -1)", st, pct)
+	}
+	s.Feed([]byte("\x1b]9;4;1;65\x1b\\"))
+	if st, pct := s.Progress(); st != ProgressNormal || pct != 65 {
+		t.Fatalf("normal Progress = (%d, %d), want (1, 65)", st, pct)
+	}
+	s.Feed([]byte("\x1b]9;4;2;30\a"))
+	if st, pct := s.Progress(); st != ProgressError || pct != 30 {
+		t.Fatalf("error Progress = (%d, %d), want (2, 30)", st, pct)
+	}
+	s.Feed([]byte("\x1b]9;4;3;0\x1b\\"))
+	if st, pct := s.Progress(); st != ProgressIndeterminate || pct != -1 {
+		t.Fatalf("indeterminate Progress = (%d, %d), want (3, -1)", st, pct)
+	}
+	s.Feed([]byte("\x1b]9;4;4;80\x1b\\"))
+	if st, pct := s.Progress(); st != ProgressPaused || pct != 80 {
+		t.Fatalf("paused Progress = (%d, %d), want (4, 80)", st, pct)
+	}
+	s.Feed([]byte("\x1b]9;4;0\x1b\\"))
+	if st, pct := s.Progress(); st != ProgressHidden || pct != -1 {
+		t.Fatalf("cleared Progress = (%d, %d), want (0, -1)", st, pct)
+	}
+
+	// OSC 7501 progress integrates cleanly.
+	s.Feed([]byte(oscRec("state=working", "app=codex", "progress=42")))
+	if st, pct := s.Progress(); st != ProgressNormal || pct != 42 {
+		t.Fatalf("OSC 7501 working Progress = (%d, %d), want (1, 42)", st, pct)
+	}
+	s.Feed([]byte(oscRec("state=blocked", "app=codex", "kind=permission", "progress=40")))
+	if st, pct := s.Progress(); st != ProgressPaused || pct != 40 {
+		t.Fatalf("OSC 7501 blocked Progress = (%d, %d), want (4, 40)", st, pct)
+	}
+	s.Feed([]byte(oscRec("state=done", "app=codex")))
+	if st, pct := s.Progress(); st != ProgressHidden || pct != -1 {
+		t.Fatalf("OSC 7501 done Progress = (%d, %d), want (0, -1)", st, pct)
+	}
+}
+
+func TestDesktopNotificationsOSC9OSC777OSC99(t *testing.T) {
+	s, _ := newBareTestSession(t)
+	type note struct {
+		title, body string
+		urgency     int
+	}
+	var mu sync.Mutex
+	var got []note
+	s.SetOnNotify(func(title, body string, urgency int) {
+		mu.Lock()
+		got = append(got, note{title: title, body: body, urgency: urgency})
+		mu.Unlock()
+	})
+
+	// Standalone OSC 9 emits once; OSC 9;4 (progress) and OSC 9;9 (cwd) do not emit.
+	s.Feed([]byte("\x1b]9;Build passed\x1b\\\x1b]9;4;1;50\x1b\\\x1b]9;9;/tmp\x1b\\"))
+	// OSC 777;notify emits once.
+	s.Feed([]byte("\x1b]777;notify;Deploy;Production OK\a"))
+	// Direct terminal feed exercises wired terminal.Options.OnNotify too.
+	s.InitTerm().Feed([]byte("\x1b]777;notify;Direct;FromTerm\x1b\\"))
+	// OSC 99 single-shot.
+	s.Feed([]byte("\x1b]99;;Quick alert\x1b\\"))
+	// OSC 99 multi-chunk with base64 title/body + critical urgency.
+	s.Feed([]byte("\x1b]99;i=job1:d=0:p=title:u=2:e=1;" + b64("Agent Blocked") + "\x1b\\"))
+	s.Feed([]byte("\x1b]99;i=job1:d=0:p=body;Approve \x1b\\"))
+	s.Feed([]byte("\x1b]99;i=job1:d=1:p=body:e=1;" + b64("rm -rf /tmp/test") + "\x1b\\"))
+	// OSC 99 query & closed unfinished chunks must not emit.
+	s.Feed([]byte("\x1b]99;p=?;query\x1b\\"))
+	s.Feed([]byte("\x1b]99;i=drop:d=0:p=title;Never shown\x1b\\\x1b]99;i=drop:p=close;\x1b\\"))
+
+	mu.Lock()
+	defer mu.Unlock()
+	want := []note{
+		{title: "", body: "Build passed", urgency: NotifyUrgencyNormal},
+		{title: "Deploy", body: "Production OK", urgency: NotifyUrgencyNormal},
+		{title: "Direct", body: "FromTerm", urgency: NotifyUrgencyNormal},
+		{title: "Quick alert", body: "", urgency: NotifyUrgencyNormal},
+		{title: "Agent Blocked", body: "Approve rm -rf /tmp/test", urgency: NotifyUrgencyCritical},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d notifications %+v, want %d %+v", len(got), got, len(want), want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("notification[%d] = %+v, want %+v", i, got[i], want[i])
+		}
 	}
 }
 

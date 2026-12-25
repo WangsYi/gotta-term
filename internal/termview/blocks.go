@@ -302,18 +302,61 @@ func (p *Pane) reinput() {
 
 // --- find bar -------------------------------------------------------------------
 
-// openFind shows the find bar; scope nil searches every block.
+// OpenFind opens the in-terminal find bar on either bare/daemon panes
+// (searching InitTerm) or block-mode panes.
+func (p *Pane) OpenFind() {
+	if p.Sess != nil && p.Sess.Bare() {
+		p.openFind(nil)
+		return
+	}
+	p.openFind(p.sel)
+}
+
+// CloseFind closes the find bar, clears highlights, and restores terminal focus.
+func (p *Pane) CloseFind() { p.closeFind() }
+
+// FindNext jumps to the next search match.
+func (p *Pane) FindNext() { p.findStep(false) }
+
+// FindPrev jumps to the previous search match.
+func (p *Pane) FindPrev() { p.findStep(true) }
+
+// FindStatus returns the current match index (1-based, 0 if none) and total match count.
+func (p *Pane) FindStatus() (selected, total int) { return p.findTotals() }
+
+// openFind shows the find bar; scope nil searches every block (or InitTerm when bare).
 func (p *Pane) openFind(scope *session.Block) {
+	if p.InCopyMode() {
+		p.copyMode.active = false
+	}
 	p.findOpen = true
 	p.findScope = scope
 	if scope != nil && scope != p.sel {
 		p.sel = scope
 	}
+	if p.findQ != "" {
+		p.applyFind()
+	}
+	p.findInputH.Focus()
 	p.invalidate()
 }
 
-// applyFind pushes the query to the terminals' own Search.
+// applyFind pushes the query to the active terminal(s)' own Search.
 func (p *Pane) applyFind() {
+	if p.Sess == nil {
+		return
+	}
+	if p.Sess.Bare() {
+		if it := p.Sess.InitTerm(); it != nil {
+			if p.findQ == "" {
+				it.EndSearch()
+			} else {
+				it.Search(p.findQ)
+			}
+		}
+		p.invalidate()
+		return
+	}
 	for _, b := range p.Sess.Blocks() {
 		if p.findScope != nil && b != p.findScope {
 			b.Term.EndSearch()
@@ -327,8 +370,18 @@ func (p *Pane) applyFind() {
 	}
 }
 
-// findTotals aggregates the blocks' SearchStatus for "N of M".
+// findTotals aggregates SearchStatus for "N of M".
 func (p *Pane) findTotals() (sel, total int) {
+	if p.Sess == nil {
+		return 0, 0
+	}
+	if p.Sess.Bare() {
+		if it := p.Sess.InitTerm(); it != nil {
+			st := it.SearchStatus()
+			return st.Selected, st.Total
+		}
+		return 0, 0
+	}
 	for _, b := range p.Sess.Blocks() {
 		if p.findScope != nil && b != p.findScope {
 			continue
@@ -340,7 +393,21 @@ func (p *Pane) findTotals() (sel, total int) {
 	return sel, total
 }
 
-func (p *Pane) findNext(back bool) {
+func (p *Pane) findStep(back bool) {
+	if p.Sess == nil {
+		return
+	}
+	if p.Sess.Bare() {
+		if it := p.Sess.InitTerm(); it != nil {
+			if back {
+				it.SearchPrevious()
+			} else {
+				it.SearchNext()
+			}
+			p.invalidate()
+		}
+		return
+	}
 	b := p.sel
 	if b == nil || (p.findScope != nil && b != p.findScope) {
 		bs := p.Sess.Blocks()
@@ -360,15 +427,29 @@ func (p *Pane) findNext(back bool) {
 	}
 }
 
-// findBar is Warp's find bar: query, "N of M", prev/next, Esc closes.
+func (p *Pane) findNext(back bool) { p.findStep(back) }
+
+// findBar is the in-terminal find bar: query, match counter, Enter/Shift+Enter, Esc closes.
 func (p *Pane) findBar(c *ui.Context, t *ui.Theme) {
-	ui.Row(c).FillWidth().Gap(8).Padding(6, 12).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).FillWidth().Gap(8).Padding(5, 10).AlignItems(ui.Center).Children(func() {
 		ui.Icon(c, icons.Search).Size(13, 13).TextColor(t.TextMuted)
-		ui.TextInput(c, &p.findQ).Width(220).Focus().Label(i18n.T("terminal.keybinding.find_in_terminal")).
+		ui.TextInput(c, &p.findQ).Width(240).Bind(&p.findInputH).Focus().
+			Label(i18n.T("terminal.keybinding.find_in_terminal")).
+			Placeholder(i18n.T("gotta.find.placeholder")).
 			OnChange(func() { p.applyFind() }).
 			HandleInput(func(ev ui.InputEvent) bool {
-				if ev.Kind == ui.InputKeyDown && ev.Key == ui.KeyEscape {
+				if ev.Kind != ui.InputKeyDown {
+					return false
+				}
+				switch {
+				case ev.Key == ui.KeyEscape:
 					p.closeFind()
+					return true
+				case ev.Key == ui.KeyEnter:
+					p.findStep(ev.Mods&ui.Shift != 0)
+					return true
+				case ev.Key == ui.KeyF3:
+					p.findStep(ev.Mods&ui.Shift != 0)
 					return true
 				}
 				return false
@@ -377,14 +458,17 @@ func (p *Pane) findBar(c *ui.Context, t *ui.Theme) {
 		if p.findQ == "" {
 			ui.Text(c, "").FontSize(fonts.Scale(fonts.SizeItem)).TextColor(t.TextMuted)
 		} else if total == 0 {
-			ui.Text(c, i18n.T("gotta.find.no_results")).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(t.TextMuted)
+			ui.Text(c, i18n.T("gotta.find.no_matches")).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(t.TextMuted)
 		} else {
 			ui.Text(c, i18n.T("gotta.find.of", sel, total)).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(t.TextMuted)
 		}
-		ui.Icon(c, icons.Chevron).Size(14, 14).TextColor(t.TextMuted).OnClick(func() { p.findNext(true) }).Tooltip(i18n.T("gotta.find.prev")).Cursor(ui.CursorPointer)
-		ui.Text(c, "↓").FontSize(fonts.Scale(fonts.SizeItem)).TextColor(t.TextMuted).OnClick(func() { p.findNext(false) }).Cursor(ui.CursorPointer)
+		ui.Icon(c, icons.ArrowUp).Size(13, 13).TextColor(t.TextMuted).
+			OnClick(func() { p.findStep(true) }).Tooltip(i18n.T("gotta.find.prev")).Cursor(ui.CursorPointer)
+		ui.Icon(c, icons.JumpDown).Size(13, 13).TextColor(t.TextMuted).
+			OnClick(func() { p.findStep(false) }).Tooltip(i18n.T("gotta.find.next")).Cursor(ui.CursorPointer)
 		ui.Spacer(c)
-		ui.Text(c, "✕").TextColor(t.TextMuted).FontSize(fonts.Scale(fonts.SizeItem)).OnClick(func() { p.closeFind() }).Cursor(ui.CursorPointer)
+		ui.Icon(c, icons.Close).Size(13, 13).TextColor(t.TextMuted).
+			OnClick(func() { p.closeFind() }).Tooltip(i18n.T("gotta.find.close")).Cursor(ui.CursorPointer)
 	}).Background(t.Surface).BorderWidth(0, 0, 0, 1).BorderColor(t.Border)
 }
 
@@ -392,6 +476,7 @@ func (p *Pane) closeFind() {
 	p.findOpen, p.findScope = false, nil
 	p.findQ = ""
 	p.applyFind()
+	p.Focus()
 	p.invalidate()
 }
 
@@ -573,7 +658,7 @@ func (p *Pane) CmdScrollSel(bottom bool) {
 }
 
 // CmdOpenFind opens the find bar (Ctrl+Shift+F).
-func (p *Pane) CmdOpenFind() { p.openFind(p.sel) }
+func (p *Pane) CmdOpenFind() { p.OpenFind() }
 
 // CmdBookmarkNav selects the closest bookmark in direction d (Alt+Up/Down).
 func (p *Pane) CmdBookmarkNav(d int) { p.bookmarkNav(d) }

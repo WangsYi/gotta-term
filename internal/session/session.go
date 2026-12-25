@@ -131,6 +131,11 @@ type Session struct {
 	KeyHook func(mods ui.Modifiers, key ui.Key) bool
 	// OnCopyHook runs after the terminal copies text to the clipboard.
 	OnCopyHook func(terminal.CopySource)
+	// OnNotify runs when the session receives a terminal desktop notification
+	// via OSC 9, OSC 777, or OSC 99 (urgency: 0=low, 1=normal, 2=critical).
+	// Prefer SetOnNotify when updating concurrently with an active session.
+	OnNotify func(title, body string, urgency int)
+	onNotify func(title, body string, urgency int)
 }
 
 // PasteDest is where clipboard files materialize for a session's shell:
@@ -364,6 +369,9 @@ func (s *Session) Raw() bool { return s.raw }
 // sessions are bare too).
 func (s *Session) Bare() bool { return s.bare }
 
+// IsBare is an alias for Bare.
+func (s *Session) IsBare() bool { return s.bare }
+
 // makeInit creates the init terminal (NewRaw needs it live before the
 // first output byte).
 func (s *Session) makeInit() {
@@ -390,6 +398,12 @@ func (s *Session) makeInitLocked() bool {
 		NoBlink:       s.noBlink,
 		NoExitMessage: true,
 		OnBell:        s.beep,
+		OnNotify: func(title, body string) {
+			s.emitNotify(title, body, NotifyUrgencyNormal)
+		},
+		OnSearch: func(_ terminal.SearchStatus) {
+			s.changed()
+		},
 		CopyOnSelect:  s.copySel,
 		OpenLink:      s.openLink,
 		OnKey: func(mods ui.Modifiers, key ui.Key) bool {
@@ -617,6 +631,12 @@ func (s *Session) Submit(cmd string) *Block {
 		NoBlink:       s.noBlink,
 		Dir:           b.cwd,
 		OnBell:        s.beep,
+		OnNotify: func(title, body string) {
+			s.emitNotify(title, body, NotifyUrgencyNormal)
+		},
+		OnSearch: func(_ terminal.SearchStatus) {
+			s.changed()
+		},
 		CopyOnSelect:  s.copySel,
 		OpenLink:      s.openLink,
 		OnKey: func(mods ui.Modifiers, key ui.Key) bool {
@@ -1158,6 +1178,14 @@ func (s *Session) classify(seq []byte, kind byte) (ev event, has, forward bool) 
 		}
 		if bytes.HasPrefix(b, []byte("633;")) || bytes.HasPrefix(b, []byte("9;9;")) || bytes.Equal(b, []byte("9279")) {
 			return event{}, false, false // other tools' marks, reset-grid: stripped
+		}
+		// Notification OSCs (99, 777;notify, and standalone 9; excluding 9;4;
+		// progress) are already parsed by scanOSC; strip them here so forwarding
+		// into terminal.Terminal cannot double-fire terminal.Options.OnNotify.
+		if bytes.HasPrefix(b, []byte("99;")) ||
+			bytes.HasPrefix(b, []byte("777;notify;")) ||
+			(bytes.HasPrefix(b, []byte("9;")) && !bytes.HasPrefix(b, []byte("9;4;"))) {
+			return event{}, false, false
 		}
 		return event{}, false, forward
 	}

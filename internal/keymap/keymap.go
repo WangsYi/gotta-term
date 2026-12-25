@@ -47,7 +47,10 @@ type Binding struct {
 var Defaults = []Binding{
 	{Action: "tab:new", Desc: "Create new tab", Win: "Ctrl+Shift+T", I18N: "workspace.binding.create_new_tab", Group: GroupTabs},
 	{Action: "session:new", Desc: "New session", Win: "Ctrl+N", I18N: "gotta.newsession.title", Group: GroupTabs},
-	{Action: "workspace:overview", Desc: "Open overview", Win: "", I18N: "gotta.overview.title", Group: GroupGeneral},
+	{Action: "workspace:overview", Desc: "Open overview", Win: "Alt+O", I18N: "gotta.overview.title", Group: GroupGeneral},
+	{Action: "workspace:activity-mode", Desc: "Toggle activity mode", Win: "Ctrl+.", I18N: "gotta.activity.toggle", Group: GroupGeneral},
+	{Action: "agent:next-attention", Desc: "Next attention agent", Win: "Alt+A", I18N: "gotta.attention.next", Group: GroupGeneral},
+	{Action: "pane:go-to", Desc: "Go to anything", Win: "Ctrl+P", I18N: "gotta.goto.title", Group: GroupGeneral},
 	{Action: "session:close", Desc: "Close pane", Win: "Ctrl+Shift+W", I18N: "settings.keybinding.close_current_session", Group: GroupPanes},
 	{Action: "tab:next", Desc: "Activate next tab", Win: "Ctrl+PageDown", I18N: "workspace.binding.activate_next_tab", Group: GroupTabs},
 	{Action: "tab:prev", Desc: "Activate previous tab", Win: "Ctrl+PageUp", I18N: "workspace.binding.activate_prev_tab", Group: GroupTabs},
@@ -82,6 +85,7 @@ var Defaults = []Binding{
 	{Action: "window:new", Desc: "New window", Win: "Ctrl+Shift+N", I18N: "workspace.binding.create_new_window", Group: GroupWindow},
 	{Action: "window:close", Desc: "Close window", Win: "", I18N: "workspace.binding.close_window", Group: GroupWindow},
 	{Action: "tab:rename", Desc: "Rename tab", Win: "", I18N: "workspace.binding.rename_current_tab", Group: GroupTabs},
+	{Action: "tab:toggle-unread", Desc: "Toggle tab unread", Win: "Alt+U", I18N: "gotta.tab.toggle_unread", Group: GroupTabs},
 	{Action: "command-palette", Desc: "Command palette", Win: "Ctrl+Shift+P", I18N: "workspace.binding.toggle_command_palette", Group: GroupGeneral},
 	{Action: "settings:open", Desc: "Open settings", Win: "Ctrl+,", I18N: "workspace.binding.open_settings", Group: GroupGeneral},
 	// Alt+1 is Warp's Windows/Linux toggle (util/bindings.rs:402-407).
@@ -93,6 +97,8 @@ var Defaults = []Binding{
 	// Batch B: terminal actions (util/bindings.rs keystrokes).
 	{Action: "terminal:copy", Desc: "Copy", Win: "Ctrl+C", I18N: "common.copy", Group: GroupTerminal, Builtin: true},
 	{Action: "terminal:paste", Desc: "Paste", Win: "Ctrl+V", I18N: "terminal.menu.paste", Group: GroupTerminal, Builtin: true},
+	{Action: "terminal:find", Desc: "Find in terminal", Win: "Ctrl+Shift+F", I18N: "terminal.keybinding.find_in_terminal", Group: GroupTerminal},
+	{Action: "terminal:copy-mode", Desc: "Toggle copy mode", Win: "Ctrl+Shift+M", I18N: "gotta.copymode.toggle", Group: GroupTerminal},
 	{Action: "terminal:reset", Desc: "Reset terminal state", Win: "", I18N: "terminal.menu.reset_terminal", Group: GroupTerminal},
 	{Action: "session:reopen", Desc: "Reopen closed session", Win: "Ctrl+Alt+T", I18N: "workspace.new_session.reopen_closed_session", Group: GroupTabs},
 	{Action: "file:open-palette", Desc: "Toggle Files Palette", Win: "Ctrl+Shift+O", I18N: "workspace.binding.toggle_files_palette", Group: GroupGeneral},

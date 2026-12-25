@@ -2,17 +2,41 @@ package session
 
 import (
 	"encoding/base64"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/egoist/mygo/plugins/terminal"
 )
 
+// Progress states returned by Session.Progress, matching ConEmu / Windows
+// Terminal / Rex OSC 9;4 semantics.
+const (
+	ProgressHidden        = 0
+	ProgressNormal        = 1
+	ProgressError         = 2
+	ProgressIndeterminate = 3
+	ProgressPaused        = 4
+)
+
+// Notification urgency levels delivered to Session.OnNotify / SetOnNotify,
+// matching Kitty OSC 99 urgency semantics.
+const (
+	NotifyUrgencyLow      = 0
+	NotifyUrgencyNormal   = 1
+	NotifyUrgencyCritical = 2
+)
+
 // ProgramStatus is a program's own word for what it is doing, from the
-// Program Status Protocol (OSC 7501, proposed 2026-10-06 and spoken by
-// Codex, Claude Code, pi and others).
+// Program Status Protocol (OSC 7501, Rex spec — spoken by Codex, Claude Code,
+// pi and others).
 type ProgramStatus struct {
+	// ID is the optional hierarchical record identifier (e.g. "build/test"),
+	// or "" for the root pane record.
+	ID string
 	// State is idle, working, done, blocked or error. "" is a program
 	// that never said, which is not the same as idle.
 	State string
@@ -53,7 +77,20 @@ var (
 var statusReply = "\x1b]7501;?:states=" + strings.Join(statusStates, ",") +
 	":kinds=" + strings.Join(statusKinds, ",") + "\x1b\\"
 
-const maxStatusSeq = 8 << 10
+const (
+	maxStatusSeq         = 8 << 10 // general OSC framing cap in Session.feed
+	maxOSC7501Seq        = 4096    // Rex OSC 7501 hard sequence cap (ESC]..ST)
+	maxOSC7501IDBytes    = 128
+	maxOSC7501IDDepth    = 8
+	maxOSC7501IDSegBytes = 32
+	maxOSC7501AppBytes   = 32
+	maxOSC7501TitleEnc   = 256
+	maxOSC7501TitleDec   = 192
+	maxOSC7501MsgEnc     = 2732
+	maxOSC7501MsgDec     = 2048
+	maxOSC99Pending      = 32
+	maxOSC99Bytes        = 16 << 10
+)
 
 const (
 	leaveAltSeq    = "\x1b[?1049l\x1b[?1047l\x1b[?47l"
@@ -63,12 +100,30 @@ const (
 		"\x1b[?25h\x1b[<99u\x1b[=0;1u\x1b[>4;0m\x1b]22;\x1b\\"
 )
 
+type osc99Buf struct {
+	title   string
+	body    string
+	urgency int
+	at      time.Time
+}
+
 type statusTrack struct {
-	rec      ProgramStatus
-	note     string
-	noteAt   time.Time
-	progress string
-	prompt   promptMarks
+	records      map[string]ProgramStatus
+	note         string
+	noteAt       time.Time
+	progress     string
+	osc94State   int
+	osc94Pct     int
+	osc94At      time.Time
+	prompt       promptMarks
+	osc99Pending map[string]*osc99Buf
+}
+
+func newStatusTrack() *statusTrack {
+	return &statusTrack{
+		records:  map[string]ProgramStatus{},
+		osc94Pct: -1,
+	}
 }
 
 type promptMarks struct {
@@ -78,8 +133,40 @@ type promptMarks struct {
 	cmdAnchor    []string
 }
 
-// ProgramStatus returns what the running program said about itself, or the
-// zero value — State "", Progress -1 — for one that never reported.
+// SetOnNotify registers a callback fired when a program emits a terminal
+// desktop notification via OSC 9, OSC 777, or OSC 99. Safe from any goroutine.
+func (s *Session) SetOnNotify(fn func(title, body string, urgency int)) {
+	if s == nil {
+		return
+	}
+	s.statusMu.Lock()
+	s.onNotify = fn
+	s.statusMu.Unlock()
+}
+
+func (s *Session) emitNotify(title, body string, urgency int) {
+	if s == nil || (title == "" && body == "") {
+		return
+	}
+	if urgency < NotifyUrgencyLow {
+		urgency = NotifyUrgencyLow
+	} else if urgency > NotifyUrgencyCritical {
+		urgency = NotifyUrgencyCritical
+	}
+	s.statusMu.Lock()
+	fn := s.onNotify
+	if fn == nil {
+		fn = s.OnNotify
+	}
+	s.statusMu.Unlock()
+	if fn != nil {
+		fn(title, body, urgency)
+	}
+}
+
+// ProgramStatus returns the rolled-up highest-urgency OSC 7501 record across
+// root and hierarchical child IDs (blocked > error > working > done > idle),
+// or the zero value — State "", Progress -1 — when no program reported.
 func (s *Session) ProgramStatus() ProgramStatus {
 	if s == nil {
 		return ProgramStatus{Progress: -1}
@@ -89,7 +176,59 @@ func (s *Session) ProgramStatus() ProgramStatus {
 	if s.status == nil {
 		return ProgramStatus{Progress: -1}
 	}
-	return s.status.rec
+	return s.status.rolledUp()
+}
+
+// ProgramStatuses returns a deterministic snapshot of all active OSC 7501
+// records (root "" first, followed by hierarchical child IDs sorted ascending).
+func (s *Session) ProgramStatuses() []ProgramStatus {
+	if s == nil {
+		return nil
+	}
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	if s.status == nil || len(s.status.records) == 0 {
+		return nil
+	}
+	return s.status.allRecords()
+}
+
+// Progress returns the active progress indicator state (0=hidden, 1=normal,
+// 2=error, 3=indeterminate, 4=paused) and percentage (-1 when unspecified or
+// indeterminate, else 0..100), combining OSC 9;4 and OSC 7501 progress.
+func (s *Session) Progress() (state int, pct int) {
+	if s == nil {
+		return ProgressHidden, -1
+	}
+	s.statusMu.Lock()
+	defer s.statusMu.Unlock()
+	if s.status == nil {
+		return ProgressHidden, -1
+	}
+	st := s.status
+	rec := st.rolledUp()
+	has7501 := (rec.State == "working" || rec.State == "blocked") && rec.Progress >= 0
+	has94 := st.osc94State != ProgressHidden
+
+	if has7501 && has94 {
+		if st.osc94At.After(rec.At) {
+			return st.osc94State, st.osc94Pct
+		}
+		if rec.State == "blocked" {
+			return ProgressPaused, rec.Progress
+		}
+		return ProgressNormal, rec.Progress
+	}
+	if has94 {
+		return st.osc94State, st.osc94Pct
+	}
+	if has7501 {
+		if rec.State == "blocked" {
+			return ProgressPaused, rec.Progress
+		}
+		return ProgressNormal, rec.Progress
+	}
+	return ProgressHidden, -1
 }
 
 // CommandState returns whether OSC 133 prompt markers have been seen on the
@@ -202,29 +341,35 @@ func (s *Session) markPrompt(kind string) {
 	s.statusMu.Lock()
 	defer s.statusMu.Unlock()
 	if s.status == nil {
-		s.status = &statusTrack{rec: ProgramStatus{Progress: -1}}
+		s.status = newStatusTrack()
 	}
 	pm := &s.status.prompt
 	pm.seen = true
 	clearRec := func() {
 		if !alt {
-			s.status.rec = ProgramStatus{Progress: -1}
+			clear(s.status.records)
 			s.status.note, s.status.noteAt = "", time.Time{}
 		}
+	}
+	clearProg := func() {
+		s.status.progress = ""
+		s.status.osc94State = ProgressHidden
+		s.status.osc94Pct = -1
+		s.status.osc94At = time.Time{}
 	}
 	switch {
 	case kind == "A":
 		pm.inCommand = false
 		pm.promptAnchor = anchor
-		s.status.progress = ""
+		clearProg()
 		clearRec()
 	case kind == "C":
 		pm.inCommand = true
 		pm.cmdAnchor = anchor
-		s.status.progress = ""
+		clearProg()
 	case kind == "D" || strings.HasPrefix(kind, "D;"):
 		pm.inCommand = false
-		s.status.progress = ""
+		clearProg()
 		clearRec()
 		if len(pm.promptAnchor) == 0 {
 			pm.promptAnchor = anchor
@@ -242,30 +387,66 @@ func (s *Session) scanOSC(seq []byte) {
 			s.replyStatusProbe()
 			return
 		}
+		if len(seq) > maxOSC7501Seq {
+			return
+		}
 		s.statusMu.Lock()
 		if s.status == nil {
-			s.status = &statusTrack{rec: ProgramStatus{Progress: -1}}
+			s.status = newStatusTrack()
 		}
-		s.status.report(app)
+		changed := s.status.report(app)
 		s.statusMu.Unlock()
+		if changed {
+			s.changed()
+		}
 		return
 	}
 	if prog, ok := strings.CutPrefix(payload, "9;4;"); ok {
+		clean := strings.TrimRight(prog, "\x00")
 		s.statusMu.Lock()
 		if s.status == nil {
-			s.status = &statusTrack{rec: ProgramStatus{Progress: -1}}
+			s.status = newStatusTrack()
 		}
-		s.status.progress = "4;" + strings.TrimRight(prog, "\x00")
+		s.status.progress = "4;" + clean
+		s.status.setOsc94(clean, time.Now())
 		s.statusMu.Unlock()
+		s.changed()
+		return
+	}
+	if strings.HasPrefix(payload, "9;9;") {
+		// ConEmu CWD notification — not a desktop notification.
 		return
 	}
 	if text, ok := strings.CutPrefix(payload, "9;"); ok {
+		clean := strings.TrimRight(text, "\x00")
 		s.statusMu.Lock()
 		if s.status == nil {
-			s.status = &statusTrack{rec: ProgramStatus{Progress: -1}}
+			s.status = newStatusTrack()
 		}
-		s.status.note, s.status.noteAt = strings.TrimRight(text, "\x00"), time.Now()
+		s.status.note, s.status.noteAt = clean, time.Now()
 		s.statusMu.Unlock()
+		if clean != "" {
+			s.emitNotify("", clean, NotifyUrgencyNormal)
+		}
+		return
+	}
+	if rest, ok := strings.CutPrefix(payload, "777;notify;"); ok {
+		title, body, _ := strings.Cut(strings.TrimRight(rest, "\x00"), ";")
+		if title != "" || body != "" {
+			s.emitNotify(title, body, NotifyUrgencyNormal)
+		}
+		return
+	}
+	if rest, ok := strings.CutPrefix(payload, "99;"); ok {
+		s.statusMu.Lock()
+		if s.status == nil {
+			s.status = newStatusTrack()
+		}
+		title, body, urgency, fire := s.status.handleOSC99(rest, time.Now())
+		s.statusMu.Unlock()
+		if fire {
+			s.emitNotify(title, body, urgency)
+		}
 	}
 }
 
@@ -306,33 +487,195 @@ func oscPayload(seq []byte) (string, bool) {
 	return "", false
 }
 
-func (st *statusTrack) report(body string) {
+func (st *statusTrack) setOsc94(clean string, now time.Time) {
+	stPart, pctPart, hasPct := strings.Cut(clean, ";")
+	stateVal, err := strconv.Atoi(strings.TrimSpace(stPart))
+	if err != nil || stateVal < ProgressHidden || stateVal > ProgressPaused {
+		return
+	}
+	pctVal := -1
+	if hasPct && strings.TrimSpace(pctPart) != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(pctPart)); err == nil {
+			pctVal = min(max(n, 0), 100)
+		}
+	}
+	switch stateVal {
+	case ProgressHidden, ProgressIndeterminate:
+		pctVal = -1
+	}
+	st.osc94State = stateVal
+	st.osc94Pct = pctVal
+	st.osc94At = now
+}
+
+func (st *statusTrack) handleOSC99(rest string, now time.Time) (title, body string, urgency int, fire bool) {
+	meta, rawPayload, hasSep := strings.Cut(rest, ";")
+	if !hasSep {
+		return "", "", 0, false
+	}
+	id := ""
+	part := "title"
+	urg := NotifyUrgencyNormal
+	hasUrg := false
+	done := true
+	encoded := false
+
+	if meta != "" {
+		for _, tok := range strings.Split(meta, ":") {
+			if tok == "" {
+				continue
+			}
+			k, v, ok := strings.Cut(tok, "=")
+			if !ok {
+				continue
+			}
+			switch k {
+			case "i":
+				id = v
+			case "p":
+				part = v
+			case "u":
+				if n, err := strconv.Atoi(v); err == nil && n >= NotifyUrgencyLow && n <= NotifyUrgencyCritical {
+					urg = n
+					hasUrg = true
+				}
+			case "d":
+				if v == "0" {
+					done = false
+				} else if v == "1" {
+					done = true
+				}
+			case "e":
+				if v == "1" {
+					encoded = true
+				} else if v == "0" {
+					encoded = false
+				}
+			}
+		}
+	}
+
+	if part == "?" || part == "alive" {
+		return "", "", 0, false
+	}
+	if part == "close" {
+		if st.osc99Pending != nil {
+			delete(st.osc99Pending, id)
+		}
+		return "", "", 0, false
+	}
+
+	payload := strings.TrimRight(rawPayload, "\x00")
+	if encoded && payload != "" {
+		dec, ok := decodeStrictBase64(payload)
+		if !ok || !utf8.ValidString(dec) {
+			return "", "", 0, false
+		}
+		payload = dec
+	}
+
+	if st.osc99Pending == nil {
+		st.osc99Pending = map[string]*osc99Buf{}
+	}
+	buf := st.osc99Pending[id]
+	if buf == nil {
+		if !done && len(st.osc99Pending) >= maxOSC99Pending {
+			// Evict oldest pending notification to keep memory bounded.
+			var oldestKey string
+			var oldestAt time.Time
+			for k, v := range st.osc99Pending {
+				if oldestAt.IsZero() || v.at.Before(oldestAt) {
+					oldestKey, oldestAt = k, v.at
+				}
+			}
+			delete(st.osc99Pending, oldestKey)
+		}
+		buf = &osc99Buf{urgency: NotifyUrgencyNormal, at: now}
+	}
+	buf.at = now
+	if hasUrg {
+		buf.urgency = urg
+	}
+	if len(buf.title)+len(buf.body)+len(payload) <= maxOSC99Bytes {
+		switch part {
+		case "title":
+			buf.title += payload
+		case "body":
+			buf.body += payload
+		}
+	}
+	if !done {
+		st.osc99Pending[id] = buf
+		return "", "", 0, false
+	}
+	delete(st.osc99Pending, id)
+	if buf.title == "" && buf.body == "" {
+		return "", "", 0, false
+	}
+	return buf.title, buf.body, buf.urgency, true
+}
+
+func (st *statusTrack) report(body string) bool {
 	rec, ok := parseRecord(body, time.Now())
 	if !ok {
-		return
+		return false
+	}
+	if st.records == nil {
+		st.records = map[string]ProgramStatus{}
 	}
 	if rec.State == "clear" {
-		st.rec = ProgramStatus{Progress: -1}
-		return
+		if rec.ID == "" {
+			clear(st.records)
+			return true
+		}
+		delete(st.records, rec.ID)
+		prefix := rec.ID + "/"
+		for k := range st.records {
+			if strings.HasPrefix(k, prefix) {
+				delete(st.records, k)
+			}
+		}
+		return true
 	}
-	if st.rec.State == rec.State {
+
+	// Inherit app from nearest ancestor when a child record omits app.
+	if rec.App == "" && rec.ID != "" {
+		parent := rec.ID
+		for {
+			if idx := strings.LastIndexByte(parent, '/'); idx >= 0 {
+				parent = parent[:idx]
+			} else {
+				parent = ""
+			}
+			if pRec, exists := st.records[parent]; exists && pRec.App != "" {
+				rec.App = pRec.App
+				break
+			}
+			if parent == "" {
+				break
+			}
+		}
+	}
+
+	prev, hasPrev := st.records[rec.ID]
+	if hasPrev && prev.State == rec.State {
 		if rec.Msg == "" {
-			rec.Msg = st.rec.Msg
+			rec.Msg = prev.Msg
 		}
 		if rec.Title == "" {
-			rec.Title = st.rec.Title
+			rec.Title = prev.Title
 		}
 		if rec.App == "" {
-			rec.App = st.rec.App
+			rec.App = prev.App
 		}
 		if rec.Kind == "" {
-			rec.Kind = st.rec.Kind
+			rec.Kind = prev.Kind
 		}
 		if rec.Progress < 0 {
-			rec.Progress = st.rec.Progress
+			rec.Progress = prev.Progress
 		}
 	}
-	if rec.App == "codex" && rec.State == "idle" && st.rec.State == "working" {
+	if rec.App == "codex" && rec.State == "idle" && hasPrev && prev.State == "working" {
 		if text, fresh := st.takeNote(250 * time.Millisecond); fresh {
 			if strings.HasPrefix(text, "Plan mode prompt:") {
 				rec.State, rec.Kind = "blocked", "question"
@@ -344,7 +687,68 @@ func (st *statusTrack) report(body string) {
 			}
 		}
 	}
-	st.rec = rec
+	st.records[rec.ID] = rec
+	return true
+}
+
+func statusUrgency(state string) int {
+	switch state {
+	case "blocked":
+		return 5
+	case "error":
+		return 4
+	case "working":
+		return 3
+	case "done":
+		return 2
+	case "idle":
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (st *statusTrack) rolledUp() ProgramStatus {
+	if len(st.records) == 0 {
+		return ProgramStatus{Progress: -1}
+	}
+	best := ProgramStatus{Progress: -1}
+	bestUrg := -1
+	for _, rec := range st.records {
+		urg := statusUrgency(rec.State)
+		better := false
+		switch {
+		case urg > bestUrg:
+			better = true
+		case urg == bestUrg:
+			switch {
+			case rec.ID == "" && best.ID != "":
+				better = true
+			case rec.ID != "" && best.ID == "":
+				better = false
+			case rec.At.After(best.At):
+				better = true
+			case rec.At.Equal(best.At) && rec.ID < best.ID:
+				better = true
+			}
+		}
+		if better {
+			best = rec
+			bestUrg = urg
+		}
+	}
+	return best
+}
+
+func (st *statusTrack) allRecords() []ProgramStatus {
+	out := make([]ProgramStatus, 0, len(st.records))
+	for _, rec := range st.records {
+		out = append(out, rec)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].ID < out[j].ID
+	})
+	return out
 }
 
 func (st *statusTrack) takeNote(within time.Duration) (string, bool) {
@@ -357,50 +761,234 @@ func (st *statusTrack) takeNote(within time.Duration) (string, bool) {
 }
 
 func parseRecord(body string, at time.Time) (ProgramStatus, bool) {
+	if body == "" {
+		return ProgramStatus{}, false
+	}
 	rec := ProgramStatus{Progress: -1, At: at}
-	other := false
+	hasKind := false
+	hasProgress := false
 	for _, f := range strings.Split(body, ":") {
 		k, v, ok := strings.Cut(f, "=")
-		if !ok {
-			continue
+		if !ok || k == "" {
+			return ProgramStatus{}, false
 		}
 		switch k {
 		case "state":
+			if !validStatusState(v) {
+				return ProgramStatus{}, false
+			}
 			rec.State = v
 		case "app":
+			if !validIdent(v, maxOSC7501AppBytes) {
+				return ProgramStatus{}, false
+			}
 			rec.App = v
 		case "kind":
-			rec.Kind = v
-		case "title":
-			rec.Title = v
-		case "msg":
-			rec.Msg = decodeMsg(v)
-		case "progress":
-			if n, err := strconv.Atoi(v); err == nil {
-				rec.Progress = min(max(n, 0), 100)
+			if !validStatusKind(v) {
+				return ProgramStatus{}, false
 			}
+			rec.Kind = v
+			hasKind = true
+		case "title":
+			t, ok := decodeTitle(v)
+			if !ok {
+				return ProgramStatus{}, false
+			}
+			rec.Title = t
+		case "msg":
+			m, ok := decodeMsgStrict(v)
+			if !ok {
+				return ProgramStatus{}, false
+			}
+			rec.Msg = m
+		case "progress":
+			n, ok := parseProgressInt(v)
+			if !ok {
+				return ProgramStatus{}, false
+			}
+			rec.Progress = n
+			hasProgress = true
 		case "id":
-			other = strings.Contains(v, "/")
+			if !validHierarchicalID(v) {
+				return ProgramStatus{}, false
+			}
+			rec.ID = v
 		}
 	}
-	if rec.State == "" || other {
+	if rec.State == "" {
+		return ProgramStatus{}, false
+	}
+	if hasKind && rec.State != "blocked" {
+		return ProgramStatus{}, false
+	}
+	if hasProgress && rec.State != "working" && rec.State != "blocked" {
 		return ProgramStatus{}, false
 	}
 	return rec, true
 }
 
-func decodeMsg(s string) string {
-	if s == "" {
-		return ""
+func validStatusState(v string) bool {
+	switch v {
+	case "idle", "working", "done", "blocked", "error", "clear":
+		return true
 	}
-	if p := len(s) % 4; p != 0 {
+	return false
+}
+
+func validStatusKind(v string) bool {
+	switch v {
+	case "permission", "question", "auth":
+		return true
+	}
+	return false
+}
+
+func validIdent(v string, maxBytes int) bool {
+	if len(v) == 0 || len(v) > maxBytes {
+		return false
+	}
+	for i := 0; i < len(v); i++ {
+		c := v[i]
+		if !((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '.' || c == '+' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+func validHierarchicalID(v string) bool {
+	if len(v) == 0 || len(v) > maxOSC7501IDBytes {
+		return false
+	}
+	segs := strings.Split(v, "/")
+	if len(segs) > maxOSC7501IDDepth {
+		return false
+	}
+	for _, seg := range segs {
+		if !validIdent(seg, maxOSC7501IDSegBytes) {
+			return false
+		}
+	}
+	return true
+}
+
+func parseProgressInt(v string) (int, bool) {
+	if len(v) == 0 || len(v) > 3 {
+		return 0, false
+	}
+	for i := 0; i < len(v); i++ {
+		if v[i] < '0' || v[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 || n > 100 {
+		return 0, false
+	}
+	return n, true
+}
+
+func decodeStrictBase64(s string) (string, bool) {
+	if s == "" {
+		return "", true
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isB64 := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '+' || c == '/' || c == '='
+		if !isB64 {
+			return "", false
+		}
+	}
+	if p := len(s) % 4; p == 1 {
+		return "", false
+	} else if p != 0 {
+		if strings.ContainsRune(s, '=') {
+			return "", false
+		}
 		s += strings.Repeat("=", 4-p)
 	}
 	b, err := base64.StdEncoding.DecodeString(s)
 	if err != nil {
-		return ""
+		return "", false
 	}
-	return strings.TrimRight(string(b), "\x00")
+	return strings.TrimRight(string(b), "\x00"), true
+}
+
+func decodeMsgStrict(s string) (string, bool) {
+	if s == "" {
+		return "", true
+	}
+	if len(s) > maxOSC7501MsgEnc {
+		return "", false
+	}
+	dec, ok := decodeStrictBase64(s)
+	if !ok || len(dec) > maxOSC7501MsgDec || !utf8.ValidString(dec) {
+		return "", false
+	}
+	return dec, true
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f || (r >= 0x80 && r <= 0x9f) {
+			return true
+		}
+	}
+	return false
+}
+
+// decodeTitle validates and decodes OSC 7501 title: accepts Rex-spec Base64
+// UTF-8 (max 256B encoded / 192B decoded) while staying backward-compatible
+// with plain UTF-8 titles (e.g. "Apply?").
+func decodeTitle(s string) (string, bool) {
+	if s == "" {
+		return "", true
+	}
+	if len(s) > maxOSC7501TitleEnc || !utf8.ValidString(s) || hasControlChars(s) {
+		return "", false
+	}
+	if dec, ok := decodeStrictBase64(s); ok && len(dec) <= maxOSC7501TitleDec &&
+		utf8.ValidString(dec) && !hasControlChars(dec) && looksLikeBase64Title(s, dec) {
+		return dec, true
+	}
+	if len(s) > maxOSC7501TitleDec {
+		return "", false
+	}
+	return s, true
+}
+
+func looksLikeBase64Title(raw, dec string) bool {
+	if dec == "" {
+		return false
+	}
+	hasAlphaNum := false
+	for _, r := range dec {
+		if unicode.IsLetter(r) || unicode.IsDigit(r) {
+			hasAlphaNum = true
+			break
+		}
+	}
+	if !hasAlphaNum {
+		return false
+	}
+	if strings.HasSuffix(raw, "=") || strings.ContainsAny(raw, "+/") {
+		return true
+	}
+	// Check for Base64-like interior uppercase or digits mixed with letters.
+	hasUpperAfter0, hasLower, hasDigit := false, false, false
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		if c >= 'A' && c <= 'Z' && i > 0 {
+			hasUpperAfter0 = true
+		} else if c >= 'a' && c <= 'z' {
+			hasLower = true
+		} else if c >= '0' && c <= '9' {
+			hasDigit = true
+		}
+	}
+	return (hasUpperAfter0 && hasLower) || (hasDigit && (hasLower || hasUpperAfter0))
 }
 
 func trailingAnchorLines(text string, n int) []string {

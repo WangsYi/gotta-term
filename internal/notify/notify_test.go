@@ -60,3 +60,44 @@ func TestNotifyHandlerRateLimitAndDisable(t *testing.T) {
 	SetHandler(nil)
 	Send(Event{Kind: "error", Title: "Safe", Body: "No toast in tests"})
 }
+
+func TestNotifyTerminalAndCLIAgentKindsWithUrgency(t *testing.T) {
+	var mu sync.Mutex
+	var got []Event
+	SetDisabledForTest(false)
+	ResetRateLimitForTest()
+	SetHandler(func(ev Event) {
+		mu.Lock()
+		got = append(got, ev)
+		mu.Unlock()
+	})
+	defer func() {
+		SetHandler(nil)
+		SetDisabledForTest(false)
+		ResetRateLimitForTest()
+	}()
+
+	Send(Event{Kind: KindTerminal, Title: "Build", Body: "Done", Urgency: UrgencyNormal})
+	Send(Event{Kind: KindCLIAgent, Title: "Codex", Body: "Needs approval", Urgency: UrgencyCritical, Sound: true})
+	// Out-of-range urgency is clamped to [UrgencyLow, UrgencyCritical].
+	Send(Event{Kind: KindError, Title: "Crash", Body: "OOM", Urgency: 99})
+	Send(Event{Kind: KindTurnDone, Title: "Low", Body: "Quiet", Urgency: -5})
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(got) != 4 {
+		t.Fatalf("got %d events, want 4: %+v", len(got), got)
+	}
+	if got[0].Kind != KindTerminal || got[0].Urgency != UrgencyNormal {
+		t.Fatalf("event 0 = %+v", got[0])
+	}
+	if got[1].Kind != KindCLIAgent || got[1].Urgency != UrgencyCritical || !got[1].Sound {
+		t.Fatalf("event 1 = %+v", got[1])
+	}
+	if got[2].Urgency != UrgencyCritical {
+		t.Fatalf("high urgency not clamped: %+v", got[2])
+	}
+	if got[3].Urgency != UrgencyLow {
+		t.Fatalf("negative urgency not clamped: %+v", got[3])
+	}
+}
