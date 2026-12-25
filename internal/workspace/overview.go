@@ -21,6 +21,8 @@ const (
 	ovFilterRunning   = "running"
 	ovFilterDone      = "done"
 	ovFilterErrors    = "errors"
+
+	overviewHistoryCacheTTL = 3 * time.Second
 )
 
 // OverviewPane renders Kettu's centralized live dashboard: blocked agents
@@ -37,6 +39,9 @@ type OverviewPane struct {
 	confirmOptKind    string
 	expandedApprovals map[string]bool
 	scroll            ui.ScrollState
+
+	histCache   []agentproto.SavedSession
+	histCacheAt time.Time
 }
 
 func NewOverviewPane(w *Workspace) *OverviewPane {
@@ -340,9 +345,29 @@ type overviewUsageSummary struct {
 	costUSD         float64
 }
 
-func computeOverviewUsage(w *Workspace) overviewUsageSummary {
-	var sum overviewUsageSummary
+func (o *OverviewPane) cachedHistory(now time.Time) []agentproto.SavedSession {
+	if o == nil {
+		return agentproto.DefaultHistory().ListFor("", "", "", 200)
+	}
+	if o.histCacheAt.IsZero() || now.Sub(o.histCacheAt) >= overviewHistoryCacheTTL {
+		o.histCache = agentproto.DefaultHistory().ListFor("", "", "", 200)
+		o.histCacheAt = now
+	}
+	return o.histCache
+}
+
+func (o *OverviewPane) computeUsage() overviewUsageSummary {
 	now := time.Now()
+	return computeOverviewUsageAt(o.W, o.cachedHistory(now), now)
+}
+
+func computeOverviewUsage(w *Workspace) overviewUsageSummary {
+	now := time.Now()
+	return computeOverviewUsageAt(w, agentproto.DefaultHistory().ListFor("", "", "", 200), now)
+}
+
+func computeOverviewUsageAt(w *Workspace, hist []agentproto.SavedSession, now time.Time) overviewUsageSummary {
+	var sum overviewUsageSummary
 	y, m, d := now.Date()
 	todayStart := time.Date(y, m, d, 0, 0, 0, 0, now.Location())
 	seen := map[string]bool{}
@@ -392,7 +417,7 @@ func computeOverviewUsage(w *Workspace) overviewUsageSummary {
 	}
 
 	// 2. Today's persisted sessions from HistoryStore (deduped against live sessions).
-	for _, ss := range agentproto.DefaultHistory().ListFor("", "", "", 200) {
+	for _, ss := range hist {
 		if ss.UpdatedAt.Before(todayStart) {
 			continue
 		}
@@ -584,7 +609,7 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 		}
 	}
 	attentionCount := len(blocked) + len(blockingWidgets)
-	usageSummary := computeOverviewUsage(w)
+	usageSummary := o.computeUsage()
 	var visActive []sidebarSession
 	for _, s := range activeSess {
 		if !o.stateMatchesFilter(s.state) {

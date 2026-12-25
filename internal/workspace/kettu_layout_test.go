@@ -4,10 +4,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/agentcli"
+	"gotta/internal/agentproto"
 	"gotta/internal/i18n"
 	"gotta/internal/session"
 	"gotta/internal/termview"
@@ -376,5 +378,56 @@ func TestOverviewFiltersSearchAndEmptyCTA(t *testing.T) {
 	tt.Frame()
 	if !tt.HasText("deploy job") {
 		t.Fatalf("search missing matching session: %v", tt.Texts())
+	}
+}
+
+func TestOverviewHistoryCacheTTL(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	op := NewOverviewPane(w)
+
+	t0 := time.Now()
+	sentinel := []agentproto.SavedSession{{
+		AgentID:      "claude",
+		SessionID:    "cached-sentinel",
+		InputTokens:  500,
+		OutputTokens: 200,
+		CostUSD:      0.07,
+		UpdatedAt:    t0,
+	}}
+	op.histCache = sentinel
+	op.histCacheAt = t0
+
+	// Within TTL, cachedHistory returns the cached snapshot without re-querying DefaultHistory.
+	gotWarm := op.cachedHistory(t0.Add(overviewHistoryCacheTTL - time.Millisecond))
+	if len(gotWarm) != 1 || gotWarm[0].SessionID != "cached-sentinel" {
+		t.Fatalf("expected warm history cache hit, got %+v", gotWarm)
+	}
+
+	// Live workspace session counters remain real-time even while history cache is warm.
+	sess := agentproto.NewDemoSession(agentproto.Snapshot{
+		AgentID:   "codex",
+		AgentName: "Codex",
+		SessionID: "live-realtime-1",
+		Usage: agentproto.Usage{
+			InputTokens:  1000,
+			OutputTokens: 400,
+			CostUSD:      0.12,
+		},
+	})
+	ap := NewAgentSessionPane(w, sess, LaunchAgentRequest{TargetID: "local", AgentID: "codex"})
+	w.pushTabIn(ap, "LiveCodex", w.curSpaceKey())
+
+	sum := op.computeUsage()
+	if sum.inputTokens < 1500 || sum.outputTokens < 600 {
+		t.Fatalf("expected live + cached tokens combined immediately, got %+v", sum)
+	}
+
+	// Once TTL elapses, cachedHistory refreshes from DefaultHistory.
+	gotExpired := op.cachedHistory(t0.Add(overviewHistoryCacheTTL))
+	for _, s := range gotExpired {
+		if s.SessionID == "cached-sentinel" {
+			t.Fatalf("expected history cache refresh after TTL, sentinel still present")
+		}
 	}
 }

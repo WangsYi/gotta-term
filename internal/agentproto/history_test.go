@@ -361,3 +361,79 @@ func TestSessionMetaAndRev(t *testing.T) {
 		t.Fatalf("Meta().ClientStatePatchCount = %d, want 1", got)
 	}
 }
+
+func TestHistoryStoreListWithHomeCachedNoDeadlock(t *testing.T) {
+	tmp := t.TempDir()
+	realPiFile := filepath.Join(tmp, "pi-live.jsonl")
+	if err := os.WriteFile(realPiFile, []byte(`{"type":"session","id":"pi-live"}`+"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	missingPiFile := filepath.Join(tmp, "pi-missing.jsonl")
+
+	hs := NewHistoryStore(filepath.Join(tmp, "agent-sessions.json"))
+	now := time.Now()
+	hs.Record(SavedSession{
+		AgentID:      "pi",
+		SessionID:    "pi-live",
+		SessionFile:  realPiFile,
+		TargetID:     "local",
+		Cwd:          tmp,
+		Title:        "Live Pi session",
+		MessageCount: 3,
+		UpdatedAt:    now,
+		Source:       "gotta",
+	})
+	hs.Record(SavedSession{
+		AgentID:      "pi",
+		SessionID:    "pi-missing",
+		SessionFile:  missingPiFile,
+		TargetID:     "local",
+		Cwd:          tmp,
+		Title:        "Deleted Pi session",
+		MessageCount: 2,
+		UpdatedAt:    now.Add(-time.Minute),
+		Source:       "gotta",
+	})
+	hs.Record(SavedSession{
+		AgentID:      "claude",
+		SessionID:    "cl-keep",
+		TargetID:     "local",
+		Cwd:          tmp,
+		Title:        "Claude session",
+		MessageCount: 1,
+		UpdatedAt:    now.Add(-2 * time.Minute),
+		Source:       "gotta",
+	})
+
+	runCached := func(agentID string) []SavedSession {
+		ch := make(chan []SavedSession, 1)
+		go func() {
+			// Empty home avoids spawning background scanner goroutines while still
+			// exercising useCache=true (statCache) against saved ResumeByFile entries.
+			ch <- hs.listWithHomeCached(agentID, "local", tmp, "", "", false, 20)
+		}()
+		select {
+		case got := <-ch:
+			return got
+		case <-time.After(3 * time.Second):
+			t.Fatalf("listWithHomeCached(%q) deadlocked", agentID)
+			return nil
+		}
+	}
+
+	// First call populates statCache; second call hits statCache.
+	for pass := 1; pass <= 2; pass++ {
+		all := runCached("")
+		if len(all) != 2 {
+			t.Fatalf("pass %d: listWithHomeCached(\"\") = %+v, want 2 sessions (pi-live + cl-keep)", pass, all)
+		}
+		if all[0].SessionID != "pi-live" || all[1].SessionID != "cl-keep" {
+			t.Fatalf("pass %d: unexpected sessions = %+v", pass, all)
+		}
+
+		piOnly := runCached("pi")
+		if len(piOnly) != 1 || piOnly[0].SessionID != "pi-live" {
+			t.Fatalf("pass %d: listWithHomeCached(\"pi\") = %+v, want [pi-live]", pass, piOnly)
+		}
+	}
+}

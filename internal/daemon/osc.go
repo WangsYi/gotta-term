@@ -828,7 +828,11 @@ func SignOSC7577Clear(token string) string {
 }
 
 func parseOSC7Cwd(uri string) string {
-	u, err := url.Parse(strings.TrimRight(uri, "\x00"))
+	uri = strings.TrimRight(uri, "\x00")
+	if i := strings.Index(uri, ";gotta="); i >= 0 {
+		uri = uri[:i]
+	}
+	u, err := url.Parse(uri)
 	if err != nil || !strings.EqualFold(u.Scheme, "file") {
 		return ""
 	}

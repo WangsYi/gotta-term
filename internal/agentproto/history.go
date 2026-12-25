@@ -269,7 +269,7 @@ func (h *HistoryStore) WarmLocalAsync(agentID string) {
 }
 
 func (h *HistoryStore) fileExistsCached(path string, useCache bool) bool {
-	if !useCache {
+	if !useCache || h == nil {
 		_, err := os.Stat(path)
 		return err == nil
 	}
@@ -449,10 +449,11 @@ func (h *HistoryStore) listWithHomeImpl(agentID, targetID, cwd, home, excludeSes
 
 	if h != nil {
 		h.mu.Lock()
-		for _, s := range h.sessions {
+		saved := append([]SavedSession(nil), h.sessions...)
+		h.mu.Unlock()
+		for _, s := range saved {
 			add(s)
 		}
-		h.mu.Unlock()
 	}
 
 	if home != "" && (targetID == "" || targetID == "local") {
