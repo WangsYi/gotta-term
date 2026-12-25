@@ -267,7 +267,8 @@ func (w *Workspace) openProjectSessionMenu(m *ui.Menu, targetID, dir string) {
 	agents := w.projectQuickAgents(targetID)
 	if len(agents) > 0 {
 		m.Separator()
-		limit := min(len(agents), 8)
+		limit := min(len(agents), 6)
+		var dual []agentcli.Preset
 		for _, pre := range agents[:limit] {
 			pre := pre
 			if m.Item(pre.Name).Chosen() {
@@ -275,35 +276,32 @@ func (w *Workspace) openProjectSessionMenu(m *ui.Menu, targetID, dir string) {
 					TargetID:  targetID,
 					AgentID:   pre.ID,
 					Cwd:       dir,
-					Label:     pre.Name,
 					Placement: "tab",
 				}, false, false)
 			}
 			if pre.SupportsStructured() {
-				if m.Item(pre.Name + " (CLI)").Chosen() {
-					w.launchQuickSession(LaunchAgentRequest{
-						TargetID:  targetID,
-						AgentID:   pre.ID,
-						Cwd:       dir,
-						Label:     pre.Name,
-						Placement: "tab",
-					}, true, false)
-				}
+				dual = append(dual, pre)
 			}
+		}
+		if len(dual) > 0 {
+			m.Submenu(i18n.T("gotta.quicklaunch.cli_mode_sub"), func(sm *ui.Menu) {
+				for _, pre := range dual {
+					pre := pre
+					if sm.Item(pre.Name).Chosen() {
+						w.launchQuickSession(LaunchAgentRequest{
+							TargetID:  targetID,
+							AgentID:   pre.ID,
+							Cwd:       dir,
+							Placement: "tab",
+						}, true, false)
+					}
+				}
+			})
 		}
 	}
 	m.Separator()
 	if m.Item(i18n.T("gotta.sidebar.new_custom")).Chosen() {
 		w.OpenNewSession(targetID, dir)
-	}
-	if dir != "" && dir != "." {
-		m.Separator()
-		if m.Item(i18n.T("gotta.sidebar.open_in_files")).Chosen() {
-			w.OpenProjectInExplorer(targetID, dir)
-		}
-		if m.Item(i18n.T("gotta.sidebar.open_in_git")).Chosen() {
-			w.OpenProjectInGit(targetID, dir)
-		}
 	}
 }
 
@@ -479,8 +477,8 @@ func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 								}
 							}()
 						}
-						if m.Item(i18n.T("gotta.newsession.title")).Chosen() {
-							w.OpenNewSession("", "")
+						if m.Item(i18n.T("gotta.quicklaunch.add_remote_project")).Chosen() {
+							w.OpenNewSessionBrowse("")
 						}
 					}).Children(func() {
 						ui.Icon(c, icons.Plus).Size(12, 12).TextColor(u.TextMuted)
@@ -601,7 +599,7 @@ func (w *Workspace) navMachineGroup(c *ui.Context, u *ui.Theme, mg machineProjec
 					plusCol = u.Accent
 				}
 				pb.OnClick(func() {
-					w.OpenNewSession(mg.targetID, "")
+					w.OpenNewSessionBrowse(mg.targetID)
 				}).Children(func() {
 					ui.Icon(c, icons.Plus).Size(11, 11).TextColor(plusCol)
 				})
@@ -649,6 +647,15 @@ func (w *Workspace) navProjectRow(c *ui.Context, u *ui.Theme, p sidebarProject, 
 			click: func() { w.toggleOutlineFold(fk, true) },
 			menu: func(m *ui.Menu) {
 				w.openProjectSessionMenu(m, p.targetID, p.dir)
+				if p.dir != "" && p.dir != "." {
+					m.Separator()
+					if m.Item(i18n.T("gotta.sidebar.open_in_files")).Chosen() {
+						w.OpenProjectInExplorer(p.targetID, p.dir)
+					}
+					if m.Item(i18n.T("gotta.sidebar.open_in_git")).Chosen() {
+						w.OpenProjectInGit(p.targetID, p.dir)
+					}
+				}
 				if p.explicit {
 					m.Separator()
 					if m.Item(i18n.T("gotta.sidebar.remove_project")).Chosen() {

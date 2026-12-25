@@ -546,6 +546,14 @@ func (d *acpDriver) handleUpdate(raw json.RawMessage) {
 	}
 	kind := strVal(upd, "sessionUpdate", "type")
 	switch kind {
+	case "session_info_update":
+		if title := strVal(upd, "title", "name"); title != "" {
+			d.emit(Event{Kind: "session_title", Title: title, TitleAuthoritative: true})
+		} else if si := mapVal(upd, "sessionInfo"); si != nil {
+			if title := strVal(si, "title", "name"); title != "" {
+				d.emit(Event{Kind: "session_title", Title: title, TitleAuthoritative: true})
+			}
+		}
 	case "user_message_chunk":
 		if content := mapVal(upd, "content"); content != nil {
 			if txt := strVal(content, "text"); txt != "" {
@@ -929,6 +937,13 @@ func (d *acpDriver) parseACPSessionMeta(raw json.RawMessage) {
 	if json.Unmarshal(raw, &m) != nil {
 		return
 	}
+	if title := strVal(m, "title", "name"); title != "" {
+		d.emit(Event{Kind: "session_title", Title: title, TitleAuthoritative: true})
+	} else if si := mapVal(m, "sessionInfo"); si != nil {
+		if title := strVal(si, "title", "name"); title != "" {
+			d.emit(Event{Kind: "session_title", Title: title, TitleAuthoritative: true})
+		}
+	}
 	if modelsMap := mapVal(m, "models"); modelsMap != nil {
 		var list []ModelOption
 		for _, item := range sliceVal(modelsMap, "availableModels") {
@@ -1163,7 +1178,7 @@ func (d *acpDriver) ListSessions(ctx context.Context) ([]SavedSession, error) {
 			SessionID: sid,
 			TargetID:  d.opts.TargetID,
 			Cwd:       strVal(sm, "cwd"),
-			Title:     strVal(sm, "title", "name"),
+			Title:     SanitizeSessionTitle(strVal(sm, "title", "name"), 64),
 			Source:    "acp",
 		})
 	}

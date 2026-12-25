@@ -226,16 +226,42 @@ func (p *AgentSessionPane) viewSnapshot() agentproto.Snapshot {
 	return snap
 }
 
-func (p *AgentSessionPane) Title() string {
-	if p.CustomLabel != "" {
-		return p.CustomLabel
+func isGenericAgentLabel(label, agentID, agentName string) bool {
+	l := strings.TrimSpace(label)
+	if l == "" {
+		return true
 	}
+	if agentID != "" && strings.EqualFold(l, strings.TrimSpace(agentID)) {
+		return true
+	}
+	if agentName != "" && strings.EqualFold(l, strings.TrimSpace(agentName)) {
+		return true
+	}
+	if agentID != "" {
+		if pre, ok := agentcli.FindPreset(strings.ToLower(strings.TrimSpace(agentID))); ok {
+			if strings.EqualFold(l, strings.TrimSpace(pre.Name)) {
+				return true
+			}
+			// Common short aliases used by CLI/daemon defaults.
+			base := strings.TrimSuffix(strings.TrimSuffix(strings.ToLower(pre.Name), " cli"), " code")
+			if base != "" && strings.EqualFold(l, base) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (p *AgentSessionPane) agentDisplayName() string {
 	if p.Sess != nil {
 		meta := p.Sess.Meta()
 		if meta.AgentName != "" {
 			return meta.AgentName
 		}
 		if meta.AgentID != "" {
+			if pre, ok := agentcli.FindPreset(meta.AgentID); ok {
+				return pre.Name
+			}
 			return meta.AgentID
 		}
 	}
@@ -246,6 +272,22 @@ func (p *AgentSessionPane) Title() string {
 		return p.AgentID
 	}
 	return "Agent"
+}
+
+func (p *AgentSessionPane) Title() string {
+	agentName := p.agentDisplayName()
+	if p.CustomLabel != "" && !isGenericAgentLabel(p.CustomLabel, p.AgentID, agentName) {
+		return p.CustomLabel
+	}
+	if p.Sess != nil {
+		if t := strings.TrimSpace(p.Sess.Meta().Title); t != "" {
+			return t
+		}
+	}
+	if p.CustomLabel != "" {
+		return p.CustomLabel
+	}
+	return agentName
 }
 
 func (p *AgentSessionPane) CWD() string {
@@ -722,6 +764,12 @@ func (p *AgentSessionPane) View(c *ui.Context) ui.Element {
 	isActiveTurn := snap.State == agentproto.StateWorking || snap.State == agentproto.StateStarting
 	p.ensureElapsedTick(isActiveTurn)
 
+	// Prefetch remote/runtime resumable sessions once the session ID is ready so
+	// History / + menus display existing directory sessions on the very first click.
+	if p.Sess != nil && snap.SessionID != "" && snap.EffectiveCapabilities().ListSessions && p.lastRemoteFetch.IsZero() && !p.remoteFetching {
+		p.refreshRemoteSessions()
+	}
+
 	// Register approval keyboard shortcuts when an approval is pending (and no popup is active).
 	if snap.PendingApproval != nil && !snap.PendingApproval.Resolved && !p.hasActivePopup() {
 		ap := *snap.PendingApproval
@@ -828,8 +876,13 @@ func (p *AgentSessionPane) renderPaneActionBar(c *ui.Context, u *ui.Theme, snap 
 		Background(theme.PaneCardBg(u)).Border(0, ui.Transparent).
 		AlignItems(ui.Center).Unselectable().Children(func() {
 		ui.Icon(c, icons.ForAgent(p.AgentID)).Size(13, 13).TextColor(brandCol).Shrink(0)
-		ui.Text(c, p.Title()).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+		agentName := p.agentDisplayName()
+		paneTitle := p.Title()
+		titleEl := ui.Text(c, paneTitle).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
 			TextColor(u.Text).SingleLine().Ellipsis("…").Shrink(1).MinWidth(48)
+		if paneTitle != agentName {
+			titleEl.Tooltip(agentName + " · " + paneTitle)
+		}
 		ui.Row(c).Height(18).Padding(0, 6).Radius(theme.CurrentStyle().BadgeRadius).Background(theme.BadgeTeal(u)).
 			AlignItems(ui.Center).Shrink(0).Children(func() {
 			ui.Text(c, p.ProtocolBadge()).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).
@@ -2937,8 +2990,8 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 							p.resumeWith("", true)
 						}
 						sm.Separator()
+						saved := p.mergedResumableSessions(snap, false)
 						allSaved := p.mergedResumableSessions(snap, true)
-						saved := filterSessionsByCwd(allSaved, p.CWD())
 						if len(saved) == 0 {
 							sm.Item(i18n.T("gotta.composer.no_sessions_dir")).Disabled(true)
 						} else {
@@ -2983,8 +3036,8 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 						p.resumeWith("", true)
 					}
 					m.Separator()
+					saved := p.mergedResumableSessions(snap, false)
 					allSaved := p.mergedResumableSessions(snap, true)
-					saved := filterSessionsByCwd(allSaved, p.CWD())
 					if len(saved) == 0 {
 						m.Item(i18n.T("gotta.composer.no_sessions_dir")).Disabled(true)
 					} else {
@@ -5836,10 +5889,12 @@ func (p *AgentSessionPane) resumeWith(resumeID string, contLatest bool) {
 	if p.Sess != nil {
 		snap = p.Sess.Snapshot()
 	}
+	var initTitle string
 	if contLatest && strings.TrimSpace(resumeID) == "" {
 		saved := p.mergedResumableSessions(snap, p.resumeAllDirs)
 		if len(saved) > 0 {
 			resumeID = saved[0].ResumeToken()
+			initTitle = saved[0].Title
 			contLatest = false
 		} else if p.TargetID == "" || p.TargetID == "local" {
 			key := "gotta.composer.no_sessions_dir"
@@ -5849,6 +5904,13 @@ func (p *AgentSessionPane) resumeWith(resumeID string, contLatest bool) {
 			p.W.say(i18n.T(key))
 			p.W.changed()
 			return
+		}
+	} else if rid := strings.TrimSpace(resumeID); rid != "" {
+		for _, ss := range p.mergedResumableSessions(snap, true) {
+			if strings.EqualFold(ss.SessionID, rid) || strings.EqualFold(ss.SessionFile, rid) || strings.EqualFold(ss.ResumeToken(), rid) {
+				initTitle = ss.Title
+				break
+			}
 		}
 	}
 	var repTab *Tab
@@ -5876,6 +5938,7 @@ func (p *AgentSessionPane) resumeWith(resumeID string, contLatest bool) {
 		BinaryPath:      p.BinPath,
 		Cwd:             p.CWD(),
 		Label:           p.CustomLabel,
+		InitialTitle:    initTitle,
 		ResumeSessionID: resumeID,
 		ContinueLatest:  contLatest,
 		Placement:       "replace",
@@ -5884,15 +5947,28 @@ func (p *AgentSessionPane) resumeWith(resumeID string, contLatest bool) {
 	})
 }
 
+func normResumeCwd(p string) string {
+	s := strings.ReplaceAll(strings.TrimSpace(p), `\`, `/`)
+	s = strings.TrimPrefix(s, `//?/`)
+	return strings.TrimRight(strings.ToLower(s), "/")
+}
+
+func (p *AgentSessionPane) effectiveCWD(snap agentproto.Snapshot) string {
+	dir := strings.TrimSpace(p.CwdDir)
+	if (dir == "" || dir == "." || strings.HasPrefix(dir, "~")) && snap.Cwd != "" && !strings.HasPrefix(strings.TrimSpace(snap.Cwd), "~") {
+		return snap.Cwd
+	}
+	return p.CWD()
+}
+
 func filterSessionsByCwd(all []agentproto.SavedSession, cwd string) []agentproto.SavedSession {
-	normCwd := strings.TrimRight(strings.ToLower(strings.ReplaceAll(strings.TrimSpace(cwd), `\`, `/`)), "/")
+	normCwd := normResumeCwd(cwd)
 	if normCwd == "" {
 		return all
 	}
 	var out []agentproto.SavedSession
 	for _, ss := range all {
-		rc := strings.TrimRight(strings.ToLower(strings.ReplaceAll(strings.TrimSpace(ss.Cwd), `\`, `/`)), "/")
-		if rc == normCwd {
+		if normResumeCwd(ss.Cwd) == normCwd {
 			out = append(out, ss)
 		}
 	}
@@ -5900,7 +5976,8 @@ func filterSessionsByCwd(all []agentproto.SavedSession, cwd string) []agentproto
 }
 
 func (p *AgentSessionPane) mergedResumableSessions(snap agentproto.Snapshot, allDirs bool) []agentproto.SavedSession {
-	local := agentproto.DefaultHistory().ListResumableInScope(p.AgentID, p.TargetID, p.CWD(), snap.SessionID, !allDirs, 30)
+	effCwd := p.effectiveCWD(snap)
+	local := agentproto.DefaultHistory().ListResumableInScope(p.AgentID, p.TargetID, effCwd, snap.SessionID, !allDirs, 80)
 	seen := map[string]bool{}
 	var out []agentproto.SavedSession
 	add := func(ss agentproto.SavedSession) {
@@ -5920,18 +5997,17 @@ func (p *AgentSessionPane) mergedResumableSessions(snap agentproto.Snapshot, all
 	for _, ss := range local {
 		add(ss)
 	}
-	normCwd := strings.TrimRight(strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p.CWD()), `\`, `/`)), "/")
+	normCwd := normResumeCwd(effCwd)
 	for _, ss := range p.remoteSessions {
 		if !allDirs && normCwd != "" {
-			rc := strings.TrimRight(strings.ToLower(strings.ReplaceAll(strings.TrimSpace(ss.Cwd), `\`, `/`)), "/")
-			if rc != normCwd {
+			if normResumeCwd(ss.Cwd) != normCwd {
 				continue
 			}
 		}
 		add(ss)
 	}
-	if len(out) > 25 {
-		out = out[:25]
+	if len(out) > 80 {
+		out = out[:80]
 	}
 	return out
 }
@@ -5948,7 +6024,7 @@ func (p *AgentSessionPane) refreshRemoteSessions() {
 	sess := p.Sess
 	w := p.W
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 		res := sess.ListRemoteSessions(ctx)
 		cancel()
 		w.post(func() {
@@ -6353,8 +6429,8 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 	}
 
 	label := strings.TrimSpace(req.Label)
-	if label == "" {
-		label = preset.Name
+	if isGenericAgentLabel(label, preset.ID, preset.Name) {
+		label = ""
 	}
 
 	var replaceTab *Tab
@@ -6531,6 +6607,7 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 					Cwd:             cwd,
 					Yolo:            req.Yolo,
 					InitialPrompt:   req.Prompt,
+					InitialTitle:    req.InitialTitle,
 					ResumeSessionID: req.ResumeSessionID,
 					ContinueLatest:  req.ContinueLatest,
 					Model:           req.Model,
@@ -6577,6 +6654,7 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 				Cwd:             cwd,
 				Yolo:            req.Yolo,
 				InitialPrompt:   req.Prompt,
+				InitialTitle:    req.InitialTitle,
 				ResumeSessionID: req.ResumeSessionID,
 				ContinueLatest:  req.ContinueLatest,
 				Model:           req.Model,
@@ -7593,8 +7671,18 @@ func (p *AgentSessionPane) openChatFile(absPath string, line, col int) {
 	case strings.HasPrefix(p.TargetID, "wsl:") || strings.HasPrefix(absPath, "//"):
 		fsys = vfs.Posix
 	case strings.HasPrefix(p.TargetID, "ssh:"):
-		if exp := p.W.Explorer(); exp != nil && exp.fsys != nil {
-			fsys = exp.fsys
+		host := strings.TrimPrefix(p.TargetID, "ssh:")
+		if exp := p.W.Explorer(); exp != nil {
+			if sh, ok := exp.fsys.(*vfs.SSHFS); ok && sh.Host == host {
+				fsys = sh
+			}
+		}
+		if fsys == nil && host != "" {
+			if sh := p.W.sshFSFor(host, nil, nil); sh != nil {
+				fsys = sh
+			} else {
+				fsys = vfs.NewSSH(host, "")
+			}
 		}
 	default:
 		fsys = vfs.Local

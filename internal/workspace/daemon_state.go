@@ -671,9 +671,15 @@ func (w *Workspace) handleDaemonEvent(host string, cli *daemon.Client, ev daemon
 						snap.Agents = append(snap.Agents, a)
 					}
 					dm.snaps[host] = snap
+				if !isGenericAgentLabel(a.Label, a.AgentID, a.AgentName) {
 					if n := w.findDaemonAgentLeaf(host, a.ID); n != nil {
 						n.DaemonLabel = a.Label
 					}
+				} else if n := w.findDaemonAgentLeaf(host, a.ID); n != nil {
+					if isGenericAgentLabel(n.DaemonLabel, a.AgentID, a.AgentName) {
+						n.DaemonLabel = ""
+					}
+				}
 					w.changed()
 				}
 			case "agent.removed":
@@ -807,7 +813,11 @@ func (w *Workspace) refreshDaemonHost(host string) {
 			}
 			for _, a := range mergedAgents {
 				if n := w.findDaemonAgentLeaf(host, a.ID); n != nil {
-					n.DaemonLabel = a.Label
+					if !isGenericAgentLabel(a.Label, a.AgentID, a.AgentName) {
+						n.DaemonLabel = a.Label
+					} else if isGenericAgentLabel(n.DaemonLabel, a.AgentID, a.AgentName) {
+						n.DaemonLabel = ""
+					}
 				}
 			}
 			w.triggerAgentPoll()
@@ -1677,6 +1687,7 @@ type LaunchAgentRequest struct {
 	Cwd             string
 	Label           string
 	Prompt          string
+	InitialTitle    string
 	Yolo            bool
 	ResumeSessionID string
 	ContinueLatest  bool
@@ -2024,11 +2035,11 @@ func (w *Workspace) ReattachBackgroundAgent(host, agentID string) {
 			displayTarget = info.TargetID
 		}
 		agID := ""
-		lbl := agentID
+		lbl := ""
 		cwd := ""
 		if info != nil {
 			agID = info.AgentID
-			if info.Label != "" {
+			if info.Label != "" && !isGenericAgentLabel(info.Label, info.AgentID, info.AgentName) {
 				lbl = info.Label
 			}
 			cwd = info.Cwd
@@ -2470,8 +2481,10 @@ func (w *Workspace) tryRebuildDaemonAgentLeaf(ns *NodeState) *PaneNode {
 				if agID == "" {
 					agID = info.AgentID
 				}
-				if info.Label != "" {
+				if info.Label != "" && !isGenericAgentLabel(info.Label, info.AgentID, info.AgentName) {
 					lbl = info.Label
+				} else if isGenericAgentLabel(lbl, info.AgentID, info.AgentName) {
+					lbl = ""
 				}
 				if cwd == "" {
 					cwd = info.Cwd

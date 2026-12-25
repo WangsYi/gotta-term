@@ -94,12 +94,22 @@ func (w *Workspace) navAgentEntries() []navAgentEntry {
 			if a == nil || a.name == "" || !outlineHit(q, a.name, a.state, a.msg, where) {
 				continue
 			}
-			rows = append(rows, navAgentEntry{
-				ti: ti, node: n, tab: t,
-				name: a.name, state: a.state, msg: a.msg,
-				screen: !a.told,
-				where:  where,
-			})
+	msg := a.msg
+	if n != nil {
+		if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap != nil {
+			if t := strings.TrimSpace(ap.Title()); t != "" && !isGenericAgentLabel(t, ap.AgentID, ap.agentDisplayName()) {
+				if msg == "" || strings.EqualFold(a.state, "idle") {
+					msg = t
+				}
+			}
+		}
+	}
+	rows = append(rows, navAgentEntry{
+		ti: ti, node: n, tab: t,
+		name: a.name, state: a.state, msg: msg,
+		screen: !a.told,
+		where:  where,
+	})
 		}
 	}
 	if w.daemon != nil {
@@ -157,18 +167,22 @@ func (w *Workspace) navAgentEntries() []navAgentEntry {
 				if attachedAgents[host+"\x00"+a.ID] {
 					continue
 				}
-				name := a.AgentID
-				if name == "" {
-					name = a.Label
-				}
-				st := string(a.State)
-				if name == "" || !outlineHit(q, name, a.Label, st, a.Activity, where) {
-					continue
-				}
-				rows = append(rows, navAgentEntry{
-					name: name, state: st, msg: a.Activity,
-					where: where, daemonHost: host, daemonAgentID: a.ID,
-				})
+			name := a.AgentID
+			if name == "" {
+				name = a.Label
+			}
+			msg := strings.TrimSpace(a.Title)
+			if msg == "" {
+				msg = a.Activity
+			}
+			st := string(a.State)
+			if name == "" || !outlineHit(q, name, a.Label, a.Title, st, a.Activity, where) {
+				continue
+			}
+			rows = append(rows, navAgentEntry{
+				name: name, state: st, msg: msg,
+				where: where, daemonHost: host, daemonAgentID: a.ID,
+			})
 			}
 		}
 	}
@@ -467,30 +481,38 @@ func (w *Workspace) navAgentRow(c *ui.Context, u *ui.Theme, r navAgentEntry) {
 }
 
 func (w *Workspace) agentsAddMenu(m *ui.Menu) {
-	dm := w.daemonMgrFor()
-	for _, a := range dm.agents {
-		if !a.Installed {
-			continue
-		}
-		preset := a.Preset
-		if m.Item(preset.Name).Chosen() {
-			if preset.SupportsStructured() {
-				w.LaunchStructuredAgent(LaunchAgentRequest{
-					TargetID:  "local",
-					AgentID:   preset.ID,
-					Cwd:       w.focusedCWD(),
-					Placement: "tab",
-				})
-			} else {
-				w.LaunchCLIAgent(preset.ID, "local", "", "", false, false)
-			}
+	var foc *PaneNode
+	if at := w.ActiveTab(); at != nil {
+		foc = at.Focused
+	}
+	tID, dir := w.activeProjectTargetAndDir(foc)
+	if tID == "" {
+		tID = "local"
+	}
+	if dir == "" || dir == "." {
+		if tID == "local" {
+			dir = ensureScratchProjectDir()
+		} else {
+			_, dir = w.suggestedCwdForTarget(tID)
 		}
 	}
-	if len(dm.agents) > 0 {
+	agents := w.projectQuickAgents(tID)
+	for _, preset := range agents {
+		preset := preset
+		if m.Item(preset.Name).Chosen() {
+			w.launchQuickSession(LaunchAgentRequest{
+				TargetID:  tID,
+				AgentID:   preset.ID,
+				Cwd:       dir,
+				Placement: "tab",
+			}, false, false)
+		}
+	}
+	if len(agents) > 0 {
 		m.Separator()
 	}
-	if m.Item(i18n.T("gotta.newsession.title")).Chosen() {
-		w.OpenNewSession("", "")
+	if m.Item(i18n.T("gotta.newsession.title") + "…").Chosen() {
+		w.OpenNewSession(tID, dir)
 	}
 	if m.Item(i18n.T("gotta.skill.setup_btn")).Chosen() {
 		w.RunSkillSetup(nil)

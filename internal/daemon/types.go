@@ -134,6 +134,7 @@ type UIAction struct {
 type AgentInfo struct {
 	ID                 string           `json:"id"`
 	Label              string           `json:"label,omitempty"`
+	Title              string           `json:"title,omitempty"`
 	AgentID            string           `json:"agent_id"`
 	AgentName          string           `json:"agent_name,omitempty"`
 	Protocol           string           `json:"protocol,omitempty"`

@@ -94,6 +94,55 @@ func TestBinaryAndDir(t *testing.T) {
 	}
 }
 
+func TestUTF8MultibyteBoundaryNotBinary(t *testing.T) {
+	dir := t.TempDir()
+	ep := New(theme.Dark)
+	cases := []struct {
+		name string
+		rune string
+		pad  int
+	}{
+		{"cjk_split_1", "中", probeLen - 1},
+		{"cjk_split_2", "中", probeLen - 2},
+		{"emoji_split_1", "🚀", probeLen - 1},
+		{"emoji_split_2", "🚀", probeLen - 2},
+		{"emoji_split_3", "🚀", probeLen - 3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			content := "# 标题\n" + strings.Repeat("a", tc.pad-len("# 标题\n")) + tc.rune + "\n正文内容\n"
+			if isBinary([]byte(content)) {
+				t.Fatalf("isBinary misclassified valid UTF-8 markdown (%s) as binary", tc.name)
+			}
+			if isBinary([]byte(content)[:probeLen]) {
+				t.Fatalf("isBinary misclassified truncated UTF-8 head (%s) as binary", tc.name)
+			}
+			p := filepath.Join(dir, tc.name+".md")
+			if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err := ep.OpenFile(p, 0, 0); err != nil {
+				t.Fatalf("OpenFile(%s): %v", tc.name, err)
+			}
+			f := ep.Active()
+			if f == nil || f.Kind != fileText || f.Buf == nil || !f.Preview {
+				t.Fatalf("%s opened as kind=%v buf=%v preview=%v, want fileText+preview", tc.name, f.Kind, f.Buf != nil, f.Preview)
+			}
+		})
+	}
+	// Genuine NUL and invalid UTF-8 sequences must still be detected as binary.
+	if !isBinary([]byte("hello\x00world")) {
+		t.Fatal("NUL byte must be detected as binary")
+	}
+	if !isBinary([]byte{0xff, 0xfe, 0xfd}) {
+		t.Fatal("invalid UTF-8 bytes must be detected as binary")
+	}
+	invalidLong := append(bytes.Repeat([]byte("a"), probeLen-2), 0xff, 0xfe, 'b')
+	if !isBinary(invalidLong) {
+		t.Fatal("invalid UTF-8 near probeLen must still be detected as binary")
+	}
+}
+
 // An image extension with decodable bytes opens a raster preview; a
 // non-image binary falls back to the hex dump.
 func TestImagePreview(t *testing.T) {

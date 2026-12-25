@@ -309,7 +309,16 @@ func (w *Workspace) paneHeaderMeta(n *PaneNode) (title, cwd, hostBadge string, i
 		cwd = n.Leaf.CWD()
 	}
 	if n.DaemonLabel != "" {
-		title = n.DaemonLabel
+		useDaemonLabel := true
+		if ap, ok := n.Leaf.(*AgentSessionPane); ok {
+			agName := ap.agentDisplayName()
+			if isGenericAgentLabel(n.DaemonLabel, ap.AgentID, agName) {
+				useDaemonLabel = false
+			}
+		}
+		if useDaemonLabel {
+			title = n.DaemonLabel
+		}
 	}
 	if title == "" {
 		title = "shell"

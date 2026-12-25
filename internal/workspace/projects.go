@@ -639,7 +639,16 @@ func (w *Workspace) sidebarProjects(query string) (pinned []sidebarSession, proj
 					targetID = ai.TargetID
 				}
 				proj := ensureProj(targetID, ai.Cwd, false)
-				title := strings.TrimSpace(ai.Label)
+				title := ""
+				if ai.Label != "" && !isGenericAgentLabel(ai.Label, ai.AgentID, ai.AgentName) {
+					title = strings.TrimSpace(ai.Label)
+				}
+				if title == "" {
+					title = strings.TrimSpace(ai.Title)
+				}
+				if title == "" {
+					title = strings.TrimSpace(ai.Label)
+				}
 				if title == "" {
 					title = strings.TrimSpace(ai.AgentName)
 				}

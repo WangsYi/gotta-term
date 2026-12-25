@@ -19,6 +19,7 @@ type SessionMeta struct {
 	TargetID              string
 	Cwd                   string
 	SessionID             string
+	Title                 string
 	State                 State
 	Activity              string
 	Err                   string
@@ -53,6 +54,7 @@ type Session struct {
 	queue               []QueuedPrompt
 	allowAlways         map[string]map[string]bool
 	lastRuleCwd         string
+	titleAuthoritative  bool
 	metrics             turnTracker
 }
 
@@ -97,6 +99,7 @@ func NewSessionWithTransport(ctx context.Context, tr Transport, opts SessionOpts
 			Protocol:         drv.Name(),
 			TargetID:         opts.TargetID,
 			Cwd:              opts.Cwd,
+			Title:            SanitizeSessionTitle(opts.InitialTitle, 64),
 			ParentSessionID:  opts.ParentSessionID,
 			State:            StateStarting,
 			Yolo:             opts.Yolo,
@@ -184,6 +187,7 @@ func (s *Session) Meta() SessionMeta {
 		TargetID:              s.snap.TargetID,
 		Cwd:                   s.snap.Cwd,
 		SessionID:             s.snap.SessionID,
+		Title:                 s.snap.Title,
 		State:                 s.snap.State,
 		Activity:              s.snap.Activity,
 		Err:                   s.snap.Err,
@@ -584,12 +588,21 @@ func (s *Session) prepareDispatchLocked(text string, images []ImageBlock) (Drive
 	s.metrics.start(now)
 	s.snap.Metrics = s.metrics.snapshot(now, false)
 	drv := s.driver
+	if s.snap.Title == "" && !s.titleAuthoritative {
+		if t := SanitizeSessionTitle(text, 64); t != "" {
+			s.snap.Title = t
+		}
+	}
 	var rec *SavedSession
 	if s.snap.SessionID != "" && !s.recordedHistory {
 		s.recordedHistory = true
-		titleSrc := text
-		if titleSrc == "" && len(images) > 0 {
-			titleSrc = "[Image] " + images[0].Alt
+		recTitle := s.snap.Title
+		if recTitle == "" {
+			titleSrc := text
+			if titleSrc == "" && len(images) > 0 {
+				titleSrc = "[Image] " + images[0].Alt
+			}
+			recTitle = SanitizeSessionTitle(titleSrc, 64)
 		}
 		cp := SavedSession{
 			AgentID:         s.snap.AgentID,
@@ -598,7 +611,7 @@ func (s *Session) prepareDispatchLocked(text string, images []ImageBlock) (Drive
 			SessionFile:     s.snap.SessionFile,
 			TargetID:        s.snap.TargetID,
 			Cwd:             s.snap.Cwd,
-			Title:           extractTextPreview(titleSrc, 64),
+			Title:           recTitle,
 			Model:           s.snap.Usage.Model,
 			MessageCount:    1,
 			Source:          "gotta",
@@ -1136,6 +1149,8 @@ func (s *Session) Clear(ctx context.Context) error {
 	s.syncQueueLocked()
 	s.snap.State = StateIdle
 	s.snap.Activity = ""
+	s.snap.Title = ""
+	s.titleAuthoritative = false
 	s.seq++
 	s.snap.Entries = append(s.snap.Entries, Entry{
 		ID:        fmt.Sprintf("sys-%d", s.seq),
@@ -1521,7 +1536,11 @@ func (s *Session) RenameSession(ctx context.Context, title string) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return rd.RenameSession(ctx, title)
+	err := rd.RenameSession(ctx, title)
+	if err == nil {
+		s.applyEvent(Event{Kind: "session_title", Title: title, TitleAuthoritative: true})
+	}
+	return err
 }
 
 // RefreshCatalog refreshes live skills, plugins, and apps from the active driver.
@@ -1722,11 +1741,40 @@ func (s *Session) applyEvent(ev Event) {
 				SessionFile:     s.snap.SessionFile,
 				TargetID:        s.snap.TargetID,
 				Cwd:             s.snap.Cwd,
+				Title:           s.snap.Title,
 				Model:           s.snap.Usage.Model,
 				MessageCount:    len(s.snap.Entries),
 				Source:          "gotta",
 			}
 			recordSess = &cp
+		}
+	case "session_title":
+		raw := strings.TrimSpace(ev.Title)
+		if raw == "" && ev.TitleAuthoritative {
+			s.snap.Title = ""
+			s.titleAuthoritative = false
+		} else if t := SanitizeSessionTitle(raw, 64); t != "" {
+			if ev.TitleAuthoritative || !s.titleAuthoritative || s.snap.Title == "" {
+				s.snap.Title = t
+				if ev.TitleAuthoritative {
+					s.titleAuthoritative = true
+				}
+				if s.driver != nil && s.snap.SessionID != "" {
+					cp := SavedSession{
+						AgentID:         s.snap.AgentID,
+						SessionID:       s.snap.SessionID,
+						ParentSessionID: s.snap.ParentSessionID,
+						SessionFile:     s.snap.SessionFile,
+						TargetID:        s.snap.TargetID,
+						Cwd:             s.snap.Cwd,
+						Title:           t,
+						Model:           s.snap.Usage.Model,
+						MessageCount:    len(s.snap.Entries),
+						Source:          "gotta",
+					}
+					recordSess = &cp
+				}
+			}
 		}
 	case "session_file":
 		s.snap.SessionFile = ev.SessionFile
@@ -1738,6 +1786,7 @@ func (s *Session) applyEvent(ev Event) {
 				SessionFile:     ev.SessionFile,
 				TargetID:        s.snap.TargetID,
 				Cwd:             s.snap.Cwd,
+				Title:           s.snap.Title,
 				Model:           s.snap.Usage.Model,
 				MessageCount:    len(s.snap.Entries),
 				Source:          "gotta",
@@ -1803,6 +1852,11 @@ func (s *Session) applyEvent(ev Event) {
 					s.toolIdx[ent.ID] = i
 				}
 			}
+			if s.snap.Title == "" && !s.titleAuthoritative {
+				if t := firstRealUserTitleFromEntries(s.snap.Entries, 64); t != "" {
+					s.snap.Title = t
+				}
+			}
 		}
 	case "system":
 		if ev.Text != "" {
@@ -1816,6 +1870,11 @@ func (s *Session) applyEvent(ev Event) {
 		}
 	case "user_text":
 		s.appendTextDeltaLocked(EntryUser, ev.Text)
+		if s.snap.Title == "" && !s.titleAuthoritative {
+			if t := firstRealUserTitleFromEntries(s.snap.Entries, 64); t != "" {
+				s.snap.Title = t
+			}
+		}
 	case "image":
 		if ev.Image != nil {
 			n := len(s.snap.Entries)

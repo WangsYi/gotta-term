@@ -196,6 +196,7 @@ type Snapshot struct {
 	TargetID          string         `json:"target_id"`
 	Cwd               string         `json:"cwd"`
 	SessionID         string         `json:"session_id,omitempty"`
+	Title             string         `json:"title,omitempty"`
 	ParentSessionID   string         `json:"parent_session_id,omitempty"`
 	SessionFile       string         `json:"session_file,omitempty"`
 	State             State          `json:"state"`
@@ -338,6 +339,7 @@ type SessionOpts struct {
 	Cwd             string
 	Yolo            bool
 	InitialPrompt   string
+	InitialTitle    string
 	ResumeSessionID string
 	ParentSessionID string
 	ContinueLatest  bool
@@ -359,6 +361,8 @@ type Event struct {
 	Text             string
 	SessionID        string
 	SessionFile      string
+	Title            string
+	TitleAuthoritative bool
 	Model            string
 	Models           []ModelOption
 	Mode             string

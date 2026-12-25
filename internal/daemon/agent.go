@@ -39,6 +39,7 @@ type daemonAgent struct {
 	subs          map[uint64]chan agentproto.Snapshot
 	lastState     agentproto.State
 	lastApproval  bool
+	lastTitle     string
 	lastEmit      time.Time
 	closed        bool
 	exited        bool
@@ -58,6 +59,7 @@ func newDaemonAgent(srv *Server, id, label, agentID, targetID string, sess *agen
 		subs:         map[uint64]chan agentproto.Snapshot{},
 		lastState:    snap.State,
 		lastApproval: snap.PendingApproval != nil,
+		lastTitle:    snap.Title,
 	}
 	sess.OnChange(da.handleChange)
 	sess.OnExit(da.handleExit)
@@ -73,6 +75,9 @@ func (da *daemonAgent) info() AgentInfo {
 	da.mu.Unlock()
 
 	if lbl == "" {
+		lbl = snap.Title
+	}
+	if lbl == "" {
 		lbl = snap.AgentName
 	}
 	if lbl == "" {
@@ -81,6 +86,7 @@ func (da *daemonAgent) info() AgentInfo {
 	return AgentInfo{
 		ID:                 da.id,
 		Label:              lbl,
+		Title:              snap.Title,
 		AgentID:            da.agentID,
 		AgentName:          snap.AgentName,
 		Protocol:           snap.Protocol,
@@ -158,9 +164,10 @@ func (da *daemonAgent) handleChange() {
 	now := time.Now()
 	emitNow := false
 	da.mu.Lock()
-	if snap.State != da.lastState || hasAppr != da.lastApproval || now.Sub(da.lastEmit) >= 250*time.Millisecond {
+	if snap.State != da.lastState || hasAppr != da.lastApproval || snap.Title != da.lastTitle || now.Sub(da.lastEmit) >= 250*time.Millisecond {
 		da.lastState = snap.State
 		da.lastApproval = hasAppr
+		da.lastTitle = snap.Title
 		da.lastEmit = now
 		emitNow = true
 	}
@@ -219,6 +226,7 @@ func (s *Server) createAgent(req CreateAgentRequest) (*CreateAgentResult, error)
 		Cwd:             strings.TrimSpace(req.Cwd),
 		Yolo:            req.Yolo,
 		InitialPrompt:   req.InitialPrompt,
+		InitialTitle:    req.InitialTitle,
 		ResumeSessionID: req.ResumeSessionID,
 		ContinueLatest:  req.ContinueLatest,
 		Model:           req.Model,
@@ -242,9 +250,6 @@ func (s *Server) createAgent(req CreateAgentRequest) (*CreateAgentResult, error)
 
 	agentID := "ag-" + randomHex(4)
 	label := strings.TrimSpace(req.Label)
-	if label == "" {
-		label = preset.Name
-	}
 	da := newDaemonAgent(s, agentID, label, preset.ID, targetID, sess)
 
 	s.mu.Lock()

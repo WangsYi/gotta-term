@@ -4,9 +4,11 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -460,7 +462,9 @@ func (h *HistoryStore) listWithHomeImpl(agentID, targetID, cwd, home, excludeSes
 }
 
 func normSessPath(p string) string {
-	return strings.TrimRight(strings.ToLower(strings.ReplaceAll(strings.TrimSpace(p), `\`, `/`)), "/")
+	s := strings.ReplaceAll(strings.TrimSpace(p), `\`, `/`)
+	s = strings.TrimPrefix(s, `//?/`)
+	return strings.TrimRight(strings.ToLower(s), "/")
 }
 
 type fileEntry struct {
@@ -506,6 +510,93 @@ func readHeadLines(path string, maxLines int) []string {
 	return lines
 }
 
+func readTailLines(path string, maxLines int) []string {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || info.Size() == 0 {
+		return nil
+	}
+	const maxTailBytes = 32 * 1024
+	offset := int64(0)
+	if info.Size() > maxTailBytes {
+		offset = info.Size() - maxTailBytes
+	}
+	if offset > 0 {
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return nil
+		}
+	}
+	buf, err := io.ReadAll(f)
+	if err != nil || len(buf) == 0 {
+		return nil
+	}
+	raw := string(buf)
+	if offset > 0 {
+		if nl := strings.IndexByte(raw, '\n'); nl >= 0 {
+			raw = raw[nl+1:]
+		}
+	}
+	parts := strings.Split(raw, "\n")
+	var lines []string
+	for i := len(parts) - 1; i >= 0 && len(lines) < maxLines; i-- {
+		if t := strings.TrimSpace(parts[i]); t != "" {
+			lines = append(lines, t)
+		}
+	}
+	for i, j := 0, len(lines)-1; i < j; i, j = i+1, j-1 {
+		lines[i], lines[j] = lines[j], lines[i]
+	}
+	return lines
+}
+
+func loadCodexSessionIndex(codexRoot string) map[string]string {
+	if strings.TrimSpace(codexRoot) == "" {
+		return nil
+	}
+	p := filepath.Join(codexRoot, "session_index.jsonl")
+	f, err := os.Open(p)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	out := map[string]string{}
+	sc := bufio.NewScanner(f)
+	sc.Buffer(make([]byte, 16*1024), 256*1024)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
+			continue
+		}
+		var m map[string]any
+		if json.Unmarshal([]byte(line), &m) != nil {
+			continue
+		}
+		id := strVal(m, "id", "thread_id", "threadId")
+		name := SanitizeSessionTitle(strVal(m, "thread_name", "name", "title"), 64)
+		if id != "" && name != "" {
+			out[id] = name
+		}
+	}
+	return out
+}
+
+func lookupCodexSessionIndexTitle(sessionID string) string {
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return ""
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return ""
+	}
+	idx := loadCodexSessionIndex(filepath.Join(home, ".codex"))
+	return idx[sid]
+}
+
 func scanClaudeSessions(root string, maxFiles int) []SavedSession {
 	var out []SavedSession
 	for _, fe := range newestJSONLFiles(root, maxFiles) {
@@ -516,12 +607,12 @@ func scanClaudeSessions(root string, maxFiles int) []SavedSession {
 			continue
 		}
 		sid := strings.TrimSuffix(filepath.Base(fe.path), filepath.Ext(fe.path))
-		var cwd, title, model string
+		var cwd, title, customTitle, summaryTitle, model string
 		msgCount := 0
-		for _, ln := range readHeadLines(fe.path, 60) {
+		parseLine := func(ln string, countMsg bool) {
 			var m map[string]any
 			if json.Unmarshal([]byte(ln), &m) != nil {
-				continue
+				return
 			}
 			if s := strVal(m, "sessionId"); s != "" {
 				sid = s
@@ -530,19 +621,41 @@ func scanClaudeSessions(root string, maxFiles int) []SavedSession {
 				cwd = c
 			}
 			typ := strVal(m, "type")
-			if typ == "user" || typ == "assistant" {
-				msgCount++
-			}
-			if typ == "assistant" && model == "" {
-				if msg := mapVal(m, "message"); msg != nil {
-					model = strVal(msg, "model")
+			switch typ {
+			case "custom-title":
+				if t := SanitizeSessionTitle(strVal(m, "customTitle", "title"), 64); t != "" {
+					customTitle = t
+				}
+			case "summary":
+				if t := SanitizeSessionTitle(strVal(m, "summary", "title"), 64); t != "" {
+					summaryTitle = t
+				}
+			case "user", "assistant":
+				if countMsg {
+					msgCount++
+				}
+				if typ == "assistant" && model == "" {
+					if msg := mapVal(m, "message"); msg != nil {
+						model = strVal(msg, "model")
+					}
+				}
+				if typ == "user" && title == "" {
+					if msg := mapVal(m, "message"); msg != nil {
+						title = SanitizeSessionTitle(extractTextPreview(msg["content"], 160), 64)
+					}
 				}
 			}
-			if typ == "user" && title == "" {
-				if msg := mapVal(m, "message"); msg != nil {
-					title = extractTextPreview(msg["content"], 60)
-				}
-			}
+		}
+		for _, ln := range readHeadLines(fe.path, 60) {
+			parseLine(ln, true)
+		}
+		for _, ln := range readTailLines(fe.path, 40) {
+			parseLine(ln, false)
+		}
+		if customTitle != "" {
+			title = customTitle
+		} else if summaryTitle != "" {
+			title = summaryTitle
 		}
 		if sid != "" && (msgCount > 0 || title != "") {
 			ss := SavedSession{
@@ -576,12 +689,12 @@ func scanPiSessions(root string, maxFiles int) []SavedSession {
 			continue
 		}
 		sid := strings.TrimSuffix(filepath.Base(fe.path), filepath.Ext(fe.path))
-		var cwd, title, model string
+		var cwd, title, infoName, model string
 		msgCount := 0
-		for _, ln := range readHeadLines(fe.path, 80) {
+		parseLine := func(ln string, countMsg bool) {
 			var m map[string]any
 			if json.Unmarshal([]byte(ln), &m) != nil {
-				continue
+				return
 			}
 			switch strVal(m, "type") {
 			case "session":
@@ -590,6 +703,10 @@ func scanPiSessions(root string, maxFiles int) []SavedSession {
 				}
 				if c := strVal(m, "cwd"); c != "" {
 					cwd = c
+				}
+			case "session_info":
+				if nm := SanitizeSessionTitle(strVal(m, "name", "title"), 64); nm != "" {
+					infoName = nm
 				}
 			case "model_change":
 				prov := strVal(m, "provider")
@@ -602,7 +719,9 @@ func scanPiSessions(root string, maxFiles int) []SavedSession {
 					}
 				}
 			case "message":
-				msgCount++
+				if countMsg {
+					msgCount++
+				}
 				if msg := mapVal(m, "message"); msg != nil {
 					if mdl := strVal(msg, "model"); mdl != "" && model == "" {
 						if prov := strVal(msg, "provider"); prov != "" {
@@ -612,10 +731,19 @@ func scanPiSessions(root string, maxFiles int) []SavedSession {
 						}
 					}
 					if title == "" && strVal(msg, "role") == "user" {
-						title = extractTextPreview(msg["content"], 60)
+						title = SanitizeSessionTitle(extractTextPreview(msg["content"], 160), 64)
 					}
 				}
 			}
+		}
+		for _, ln := range readHeadLines(fe.path, 80) {
+			parseLine(ln, true)
+		}
+		for _, ln := range readTailLines(fe.path, 40) {
+			parseLine(ln, false)
+		}
+		if infoName != "" {
+			title = infoName
 		}
 		if sid != "" && (msgCount > 0 || title != "") {
 			ss := SavedSession{
@@ -640,18 +768,22 @@ func scanPiSessions(root string, maxFiles int) []SavedSession {
 }
 
 func scanCodexSessions(root string, maxFiles int) []SavedSession {
+	index := loadCodexSessionIndex(filepath.Dir(root))
 	var out []SavedSession
 	for _, fe := range newestJSONLFiles(root, maxFiles) {
 		if cached, valid, hit := lookupCachedFileScan("codex", fe); hit {
 			if valid {
+				if idxTitle := index[cached.SessionID]; idxTitle != "" {
+					cached.Title = idxTitle
+				}
 				out = append(out, cached)
 			}
 			continue
 		}
 		sid := strings.TrimSuffix(filepath.Base(fe.path), filepath.Ext(fe.path))
-		var cwd, title, model string
+		var cwd, title, fallbackTitle, model string
 		msgCount := 0
-		for _, ln := range readHeadLines(fe.path, 60) {
+		for _, ln := range readHeadLines(fe.path, 100) {
 			var m map[string]any
 			if json.Unmarshal([]byte(ln), &m) != nil {
 				continue
@@ -669,24 +801,48 @@ func scanCodexSessions(root string, maxFiles int) []SavedSession {
 						model = mdl
 					}
 				}
-			case "event_msg", "response_item":
+			case "event_msg":
 				if p := mapVal(m, "payload"); p != nil {
 					ptyp := strVal(p, "type")
-					role := strVal(p, "role")
-					if ptyp == "user_message" || ptyp == "agent_message" || role == "user" || role == "assistant" {
+					if ptyp == "user_message" || ptyp == "agent_message" {
 						msgCount++
 					}
-					if title == "" && (ptyp == "user_message" || role == "user") {
+					if title == "" && ptyp == "user_message" {
 						if txt := strVal(p, "message", "text"); txt != "" {
-							title = extractTextPreview(txt, 60)
+							title = SanitizeSessionTitle(txt, 64)
 						} else {
-							title = extractTextPreview(p["content"], 60)
+							title = SanitizeSessionTitle(extractTextPreview(p["content"], 160), 64)
+						}
+					}
+					if title == "" && ptyp == "item_completed" {
+						if it := mapVal(p, "item"); it != nil && strings.EqualFold(strVal(it, "type"), "UserMessage") {
+							msgCount++
+							if txt := extractTextPreview(it["content"], 160); txt != "" {
+								title = SanitizeSessionTitle(txt, 64)
+							}
+						}
+					}
+				}
+			case "response_item":
+				if p := mapVal(m, "payload"); p != nil {
+					role := strVal(p, "role")
+					if role == "user" || role == "assistant" {
+						msgCount++
+					}
+					if fallbackTitle == "" && role == "user" {
+						if txt := strVal(p, "message", "text"); txt != "" {
+							fallbackTitle = SanitizeSessionTitle(txt, 64)
+						} else {
+							fallbackTitle = SanitizeSessionTitle(extractTextPreview(p["content"], 160), 64)
 						}
 					}
 				}
 			}
 		}
-		if sid != "" && (msgCount > 0 || title != "") {
+		if title == "" {
+			title = fallbackTitle
+		}
+		if sid != "" && (msgCount > 0 || title != "" || index[sid] != "") {
 			ss := SavedSession{
 				AgentID:      "codex",
 				SessionID:    sid,
@@ -700,12 +856,56 @@ func scanCodexSessions(root string, maxFiles int) []SavedSession {
 				Source:       "codex",
 			}
 			storeCachedFileScan("codex", fe, ss, true)
+			if idxTitle := index[sid]; idxTitle != "" {
+				ss.Title = idxTitle
+			}
 			out = append(out, ss)
 		} else {
 			storeCachedFileScan("codex", fe, SavedSession{}, false)
 		}
 	}
 	return out
+}
+
+func parseFlexibleTime(v any) time.Time {
+	switch x := v.(type) {
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return time.Time{}
+		}
+		for _, layout := range []string{time.RFC3339Nano, time.RFC3339} {
+			if t, err := time.Parse(layout, s); err == nil {
+				return t
+			}
+		}
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			if n > 1e12 {
+				return time.UnixMilli(n)
+			}
+			if n > 1e9 {
+				return time.Unix(n, 0)
+			}
+		}
+	case float64:
+		n := int64(x)
+		if n > 1e12 {
+			return time.UnixMilli(n)
+		}
+		if n > 1e9 {
+			return time.Unix(n, 0)
+		}
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			if n > 1e12 {
+				return time.UnixMilli(n)
+			}
+			if n > 1e9 {
+				return time.Unix(n, 0)
+			}
+		}
+	}
+	return time.Time{}
 }
 
 func extractTextPreview(v any, maxRunes int) string {
@@ -753,9 +953,9 @@ func loadLocalHistoryWithHome(agentID, sessionToken, cwd, home string) []Entry {
 	}
 	var sessions []SavedSession
 	if strings.EqualFold(agentID, "claude") {
-		sessions = scanClaudeSessions(root, 40)
+		sessions = scanClaudeSessions(root, 100)
 	} else {
-		sessions = scanCodexSessions(root, 40)
+		sessions = scanCodexSessions(root, 200)
 	}
 	var filePath string
 	tok := strings.TrimSpace(sessionToken)

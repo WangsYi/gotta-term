@@ -144,6 +144,7 @@ type CreateAgentRequest struct {
 	Cwd             string                 `json:"cwd,omitempty"`
 	Yolo            bool                   `json:"yolo,omitempty"`
 	InitialPrompt   string                 `json:"initial_prompt,omitempty"`
+	InitialTitle    string                 `json:"initial_title,omitempty"`
 	ResumeSessionID string                 `json:"resume_session_id,omitempty"`
 	ContinueLatest  bool                   `json:"continue_latest,omitempty"`
 	Model           string                 `json:"model,omitempty"`

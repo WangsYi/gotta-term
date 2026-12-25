@@ -457,7 +457,29 @@ func (p *Pane) finishOpen(f *File, pr openProbe) {
 
 func isBinary(data []byte) bool {
 	n := min(len(data), probeLen)
-	return !utf8.Valid(data[:n]) || strings.IndexByte(string(data[:n]), 0) >= 0
+	probe := data[:n]
+	if bytes.IndexByte(probe, 0) >= 0 {
+		return true
+	}
+	if len(data) >= probeLen {
+		probe = trimIncompleteUTF8Tail(probe)
+	}
+	return !utf8.Valid(probe)
+}
+
+// trimIncompleteUTF8Tail drops up to 3 trailing bytes when they form the
+// prefix of a valid multi-byte UTF-8 rune split by a fixed-size probe slice.
+func trimIncompleteUTF8Tail(b []byte) []byte {
+	for i := 1; i <= 3 && i <= len(b); i++ {
+		tail := b[len(b)-i:]
+		if utf8.RuneStart(tail[0]) {
+			if !utf8.FullRune(tail) {
+				return b[:len(b)-i]
+			}
+			return b
+		}
+	}
+	return b
 }
 
 // Save writes the active file back, preserving its line endings.

@@ -48,7 +48,7 @@ func init() {
 		NewDriver: func() Driver { return &claudeDriver{} },
 	})
 	RegisterSessionScanner("claude", func(home string) []SavedSession {
-		return scanClaudeSessions(filepath.Join(home, ".claude", "projects"), 30)
+		return scanClaudeSessions(filepath.Join(home, ".claude", "projects"), 100)
 	})
 }
 
@@ -65,6 +65,19 @@ func (d *claudeDriver) Start(ctx context.Context, tr Transport, opts SessionOpts
 	d.childToolParent = map[string]string{}
 	go d.readLoop()
 	if opts.ResumeSessionID != "" || opts.ContinueLatest {
+		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
+			root := filepath.Join(home, ".claude", "projects")
+			if tok := strings.TrimSpace(opts.ResumeSessionID); tok != "" {
+				for _, ss := range scanClaudeSessions(root, 40) {
+					if strings.EqualFold(ss.SessionID, tok) || strings.EqualFold(ss.SessionFile, tok) {
+						if ss.Title != "" {
+							emit(Event{Kind: "session_title", Title: ss.Title, TitleAuthoritative: false})
+						}
+						break
+					}
+				}
+			}
+		}
 		if hist := LoadLocalHistoryEntries("claude", opts.ResumeSessionID, opts.Cwd); len(hist) > 0 {
 			emit(Event{Kind: "history", Entries: hist})
 		}
@@ -262,6 +275,9 @@ func (d *claudeDriver) readLoop() {
 			if sid := strVal(m, "session_id"); sid != "" {
 				d.emit(Event{Kind: "session_id", SessionID: sid})
 			}
+			if title := strVal(m, "customTitle", "title", "session_name", "name"); title != "" {
+				d.emit(Event{Kind: "session_title", Title: title, TitleAuthoritative: true})
+			}
 			mdl := strVal(m, "model")
 			if mdl != "" {
 				d.emit(Event{Kind: "model", Model: mdl})
@@ -311,6 +327,16 @@ func (d *claudeDriver) readLoop() {
 			supFast := true
 			fastOff := false
 			d.emit(Event{Kind: "fast_mode", FastMode: &fastOff, SupportsFastMode: &supFast})
+
+		case "custom-title":
+			if title := strVal(m, "customTitle", "title"); title != "" {
+				d.emit(Event{Kind: "session_title", Title: title, TitleAuthoritative: true})
+			}
+
+		case "summary":
+			if title := strVal(m, "summary", "title"); title != "" {
+				d.emit(Event{Kind: "session_title", Title: title, TitleAuthoritative: true})
+			}
 
 		case "stream_event":
 			ev := mapVal(m, "event")

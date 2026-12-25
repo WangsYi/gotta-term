@@ -258,6 +258,22 @@ func (d *piDriver) ClearSession(_ context.Context) error {
 	})
 }
 
+func (d *piDriver) RenameSession(_ context.Context, title string) error {
+	title = strings.TrimSpace(title)
+	if title == "" {
+		return nil
+	}
+	err := d.wr.writeJSON(map[string]any{
+		"id":   fmt.Sprintf("rn-%d", d.nextID.Add(1)),
+		"type": "set_session_name",
+		"name": title,
+	})
+	if err == nil {
+		d.emit(Event{Kind: "session_title", Title: title, TitleAuthoritative: true})
+	}
+	return err
+}
+
 func (d *piDriver) Close() error {
 	d.mu.Lock()
 	d.closed = true
@@ -317,6 +333,9 @@ func (d *piDriver) handleResponse(m map[string]any) {
 			}
 			if sid := strVal(data, "sessionId"); sid != "" {
 				d.emit(Event{Kind: "session_id", SessionID: sid})
+			}
+			if name := strVal(data, "sessionName", "name", "title"); name != "" {
+				d.emit(Event{Kind: "session_title", Title: name, TitleAuthoritative: true})
 			}
 			var levels []string
 			if mdl := strVal(data, "model"); mdl != "" {
@@ -464,6 +483,7 @@ func (d *piDriver) handleResponse(m map[string]any) {
 		d.writeAsync(map[string]any{"id": "turn-stats", "type": "get_session_stats"})
 
 	case cmd == "new_session":
+		d.emit(Event{Kind: "session_title", Title: "", TitleAuthoritative: true})
 		d.writeAsync(map[string]any{"id": "refresh-state", "type": "get_state"})
 	}
 }
@@ -624,6 +644,7 @@ func (d *piDriver) readLoop() {
 				d.emit(Event{Kind: "turn_done"})
 			}
 			d.writeAsync(map[string]any{"id": "turn-stats", "type": "get_session_stats"})
+			d.writeAsync(map[string]any{"id": "refresh-state", "type": "get_state"})
 
 		case "agent_settled":
 			d.mu.Lock()
@@ -633,6 +654,7 @@ func (d *piDriver) readLoop() {
 			if !alreadyEnded {
 				d.emit(Event{Kind: "turn_done"})
 				d.writeAsync(map[string]any{"id": "turn-stats", "type": "get_session_stats"})
+			d.writeAsync(map[string]any{"id": "refresh-state", "type": "get_state"})
 			}
 
 		case "auto_retry_start":

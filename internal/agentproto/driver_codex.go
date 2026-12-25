@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -64,6 +65,7 @@ type codexDriver struct {
 	fastMode       bool
 	pendingCancel  bool
 	activeGoal     string
+	hasAuthTitle   atomic.Bool
 }
 
 var defaultCodexModes = []ModeOption{
@@ -120,7 +122,7 @@ func init() {
 		NewDriver: func() Driver { return &codexDriver{} },
 	})
 	RegisterSessionScanner("codex", func(home string) []SavedSession {
-		return scanCodexSessions(filepath.Join(home, ".codex", "sessions"), 30)
+		return scanCodexSessions(filepath.Join(home, ".codex", "sessions"), 200)
 	})
 }
 
@@ -164,19 +166,37 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 		cwd = "."
 	}
 	var threadID string
+	var initTitle string
+	var initTitleAuth bool
 	var resumedHistory []Entry
 	if rid := strings.TrimSpace(opts.ResumeSessionID); rid != "" {
 		if rres, rerr := d.call(ctx, "thread/resume", map[string]any{"threadId": rid}); rerr == nil {
 			var rp struct {
 				Thread struct {
-					ID    string `json:"id"`
-					Turns []any  `json:"turns"`
+					ID         string `json:"id"`
+					Name       string `json:"name"`
+					ThreadName string `json:"threadName"`
+					Title      string `json:"title"`
+					Preview    string `json:"preview"`
+					Turns      []any  `json:"turns"`
 				} `json:"thread"`
 			}
 			_ = json.Unmarshal(rres, &rp)
 			threadID = rp.Thread.ID
 			if threadID == "" {
 				threadID = rid
+			}
+			if nm := firstNonEmpty(rp.Thread.Name, rp.Thread.ThreadName, rp.Thread.Title); nm != "" {
+				initTitle = nm
+				initTitleAuth = true
+			} else if pv := SanitizeSessionTitle(rp.Thread.Preview, 64); pv != "" {
+				initTitle = pv
+			}
+			if !initTitleAuth && (opts.TargetID == "" || opts.TargetID == "local") {
+				if idxTitle := lookupCodexSessionIndexTitle(threadID); idxTitle != "" {
+					initTitle = idxTitle
+					initTitleAuth = true
+				}
 			}
 			resumedHistory = parseCodexTurns(rp.Thread.Turns)
 		}
@@ -194,13 +214,23 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 		}
 		var parsed struct {
 			Thread struct {
-				ID string `json:"id"`
+				ID         string `json:"id"`
+				Name       string `json:"name"`
+				ThreadName string `json:"threadName"`
+				Title      string `json:"title"`
+				Preview    string `json:"preview"`
 			} `json:"thread"`
 		}
 		if err := json.Unmarshal(res, &parsed); err != nil || parsed.Thread.ID == "" {
 			return fmt.Errorf("codex thread/start invalid result: %s", string(res))
 		}
 		threadID = parsed.Thread.ID
+		if nm := firstNonEmpty(parsed.Thread.Name, parsed.Thread.ThreadName, parsed.Thread.Title); nm != "" {
+			initTitle = nm
+			initTitleAuth = true
+		} else if pv := SanitizeSessionTitle(parsed.Thread.Preview, 64); pv != "" {
+			initTitle = pv
+		}
 	}
 	d.mu.Lock()
 	d.threadID = threadID
@@ -210,7 +240,13 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 	}
 	d.mode = initMode
 	d.mu.Unlock()
+	if initTitleAuth {
+		d.hasAuthTitle.Store(true)
+	}
 	emit(Event{Kind: "session_id", SessionID: threadID})
+	if initTitle != "" {
+		emit(Event{Kind: "session_title", Title: initTitle, TitleAuthoritative: initTitleAuth})
+	}
 	supFast := true
 	fastOff := false
 	emit(Event{Kind: "mode", Mode: initMode, Modes: defaultCodexModes})
@@ -796,14 +832,60 @@ func (d *codexDriver) RenameSession(ctx context.Context, title string) error {
 	if tid == "" {
 		return fmt.Errorf("codex thread not initialized")
 	}
+	title = strings.TrimSpace(title)
 	_, err := d.call(ctx, "thread/name/set", map[string]any{
 		"threadId": tid,
-		"name":     strings.TrimSpace(title),
+		"name":     title,
 	})
 	if err == nil {
-		d.emit(Event{Kind: "system", Text: "Thread renamed to " + strings.TrimSpace(title)})
+		d.hasAuthTitle.Store(true)
+		d.emit(Event{Kind: "session_title", Title: title, TitleAuthoritative: true})
+		d.emit(Event{Kind: "system", Text: "Thread renamed to " + title})
 	}
 	return err
+}
+
+func (d *codexDriver) currentThreadID() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.threadID
+}
+
+func (d *codexDriver) refreshThreadTitle() {
+	tid := d.currentThreadID()
+	if tid == "" || d.hasAuthTitle.Load() {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	res, err := d.call(ctx, "thread/read", map[string]any{
+		"threadId":     tid,
+		"includeTurns": false,
+	})
+	if err != nil || len(res) == 0 {
+		return
+	}
+	var root map[string]any
+	if json.Unmarshal(res, &root) != nil {
+		return
+	}
+	tm := mapVal(root, "thread")
+	if tm == nil {
+		tm = root
+	}
+	if name := strVal(tm, "name", "threadName", "title"); name != "" {
+		d.hasAuthTitle.Store(true)
+		d.emit(Event{Kind: "session_title", Title: name, TitleAuthoritative: true})
+	}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if t := strings.TrimSpace(v); t != "" {
+			return t
+		}
+	}
+	return ""
 }
 
 func (d *codexDriver) RefreshCatalog(_ context.Context) error {
@@ -1269,7 +1351,18 @@ func (d *codexDriver) readLoop() {
 			d.emit(Event{Kind: "goal", Goal: "", HasGoal: true})
 
 		case "thread/name/updated":
-			if name := strVal(params, "name", "threadName"); name != "" {
+			if evTID != "" && evTID != d.currentThreadID() {
+				return
+			}
+			name := strVal(params, "name", "threadName", "title")
+			if name == "" {
+				if th := mapVal(params, "thread"); th != nil {
+					name = strVal(th, "name", "threadName", "title")
+				}
+			}
+			if name != "" {
+				d.hasAuthTitle.Store(true)
+				d.emit(Event{Kind: "session_title", Title: name, TitleAuthoritative: true})
 				d.emit(Event{Kind: "system", Text: "Thread renamed to " + name})
 			}
 
@@ -1286,6 +1379,9 @@ func (d *codexDriver) readLoop() {
 			d.pendingCancel = false
 			d.mu.Unlock()
 			d.emit(Event{Kind: "turn_done"})
+			if !d.hasAuthTitle.Load() {
+				go d.refreshThreadTitle()
+			}
 
 		case "thread/tokenUsage/updated":
 			if d.sideStreamFor(evTID) != nil {
@@ -2030,14 +2126,29 @@ func (d *codexDriver) fetchCatalog() {
 	d.emit(Event{Kind: "mentions", Mentions: mentions})
 }
 
-func (d *codexDriver) ListSessions(ctx context.Context) ([]SavedSession, error) {
-	res, err := d.call(ctx, "thread/list", map[string]any{"limit": 20})
+func codexCwdFilter(cwd string) any {
+	c := strings.TrimSpace(cwd)
+	if c == "" || c == "." {
+		return nil
+	}
+	if len(c) >= 3 && ((c[0] >= 'a' && c[0] <= 'z') || (c[0] >= 'A' && c[0] <= 'Z')) && c[1] == ':' && (c[2] == '\\' || c[2] == '/') {
+		up := strings.ToUpper(c[:1]) + c[1:]
+		lo := strings.ToLower(c[:1]) + c[1:]
+		if up != lo {
+			return []string{up, lo}
+		}
+	}
+	return c
+}
+
+func (d *codexDriver) listThreadPage(ctx context.Context, params map[string]any) ([]SavedSession, string, error) {
+	res, err := d.call(ctx, "thread/list", params)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	var m map[string]any
 	if json.Unmarshal(res, &m) != nil {
-		return nil, nil
+		return nil, "", nil
 	}
 	var out []SavedSession
 	for _, item := range sliceVal(m, "data", "threads") {
@@ -2049,15 +2160,121 @@ func (d *codexDriver) ListSessions(ctx context.Context) ([]SavedSession, error) 
 		if tid == "" {
 			continue
 		}
+		title := strVal(tm, "name", "threadName", "title")
+		if title == "" {
+			title = SanitizeSessionTitle(strVal(tm, "preview"), 64)
+		}
+		updatedAt := parseFlexibleTime(tm["updatedAt"])
+		if updatedAt.IsZero() {
+			updatedAt = parseFlexibleTime(tm["updated_at"])
+		}
+		if updatedAt.IsZero() {
+			updatedAt = parseFlexibleTime(tm["createdAt"])
+		}
+		if updatedAt.IsZero() {
+			updatedAt = parseFlexibleTime(tm["created_at"])
+		}
 		out = append(out, SavedSession{
 			AgentID:   "codex",
 			SessionID: tid,
 			TargetID:  d.opts.TargetID,
 			Cwd:       strVal(tm, "cwd"),
-			Title:     strVal(tm, "preview", "title"),
+			Title:     title,
+			UpdatedAt: updatedAt,
 			Source:    "codex",
 		})
 	}
+	return out, strVal(m, "nextCursor"), nil
+}
+
+func (d *codexDriver) ListSessions(ctx context.Context) ([]SavedSession, error) {
+	allSources := []string{"cli", "vscode", "exec", "appServer"}
+	byID := map[string]SavedSession{}
+	merge := func(items []SavedSession) {
+		for _, ss := range items {
+			if ss.SessionID == "" {
+				continue
+			}
+			if prev, ok := byID[ss.SessionID]; ok {
+				if prev.Title == "" {
+					prev.Title = ss.Title
+				}
+				if ss.UpdatedAt.After(prev.UpdatedAt) {
+					prev.UpdatedAt = ss.UpdatedAt
+				}
+				byID[ss.SessionID] = prev
+				continue
+			}
+			byID[ss.SessionID] = ss
+		}
+	}
+
+	var firstErr error
+	// Pass 1: current directory (up to 2 pages = 200 sessions) across all providers & interactive sources.
+	if cwdFilter := codexCwdFilter(d.opts.Cwd); cwdFilter != nil {
+		cursor := ""
+		for page := 0; page < 2; page++ {
+			params := map[string]any{
+				"limit":          100,
+				"cwd":            cwdFilter,
+				"modelProviders": []string{},
+				"sourceKinds":    allSources,
+				"sortKey":        "updated_at",
+			}
+			if cursor != "" {
+				params["cursor"] = cursor
+			}
+			items, next, err := d.listThreadPage(ctx, params)
+			if err != nil {
+				if page == 0 {
+					// Graceful fallback for older Codex servers that reject extended filter params.
+					fbParams := map[string]any{"limit": 100}
+					if single := strings.TrimSpace(d.opts.Cwd); single != "" && single != "." {
+						fbParams["cwd"] = single
+					}
+					if fbItems, _, fbErr := d.listThreadPage(ctx, fbParams); fbErr == nil {
+						merge(fbItems)
+					} else {
+						firstErr = err
+					}
+				}
+				break
+			}
+			merge(items)
+			if next == "" || len(items) == 0 {
+				break
+			}
+			cursor = next
+		}
+	}
+
+	// Pass 2: global recent sessions so "All directories" & symlinked paths also appear.
+	globalParams := map[string]any{
+		"limit":          50,
+		"modelProviders": []string{},
+		"sourceKinds":    allSources,
+		"sortKey":        "updated_at",
+	}
+	if items, _, err := d.listThreadPage(ctx, globalParams); err == nil {
+		merge(items)
+	} else {
+		if fbItems, _, fbErr := d.listThreadPage(ctx, map[string]any{"limit": 50}); fbErr == nil {
+			merge(fbItems)
+		} else if len(byID) == 0 {
+			if firstErr != nil {
+				return nil, firstErr
+			}
+			return nil, err
+		}
+	}
+
+	out := make([]SavedSession, 0, len(byID))
+	for _, ss := range byID {
+		out = append(out, ss)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		return out[i].UpdatedAt.After(out[j].UpdatedAt)
+	})
 	return out, nil
 }
 
