@@ -772,6 +772,9 @@ func (w *Workspace) wireTerminalPane(tp *termview.Pane) {
 		return true
 	})
 	s := tp.Sess
+	if s.SSHHost != "" && s.PasteDest == nil {
+		w.configureRemotePasteDest(s, s.SSHHost, "")
+	}
 	if s.SSHHost == "" && s.Bare() && !strings.HasPrefix(s.ShellID(), "wsl:") {
 		go watchInlineSSH(tp)
 	}
@@ -1027,9 +1030,7 @@ func (w *Workspace) CloseSources() {
 		w.perf.close()
 	}
 	w.daemon.closeProbes()
-	if w.sshPool != nil {
-		w.sshPool.CloseAll()
-	}
+	w.pool().CloseAll()
 	w.mcpMu.Lock()
 	hub := w.mcpHub
 	w.mcpMu.Unlock()

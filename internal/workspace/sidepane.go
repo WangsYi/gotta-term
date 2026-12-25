@@ -16,7 +16,7 @@ import (
 	"gotta/internal/theme"
 )
 
-var subagentPollInterval = 2 * time.Second
+var subagentPollInterval = 3 * time.Second
 
 func (w *Workspace) isPaneVisible(leaf PaneContent) bool {
 	if w == nil || leaf == nil {
@@ -86,6 +86,9 @@ type SideThreadPane struct {
 	ThreadKey string
 
 	drafts        map[string]*string
+	sending       map[string]bool
+	pendingText   map[string]string
+	expanded      map[string]bool
 	scroll        ui.ScrollState
 	stickyBottom  bool
 	prevMaxY      float32
@@ -96,6 +99,12 @@ type SideThreadPane struct {
 	closed        bool
 	refreshedOnce bool
 	lastStatus    string
+	cachedSess    *agentproto.Session
+	cachedRev     uint64
+	cachedKey     string
+	cachedTS      agentproto.SideThreadState
+	cachedOK      bool
+	cachedBlocks  []sideTimelineBlock
 }
 
 func NewSideThreadPane(w *Workspace, parent *AgentSessionPane, threadKey string) *SideThreadPane {
@@ -109,9 +118,34 @@ func NewSideThreadPane(w *Workspace, parent *AgentSessionPane, threadKey string)
 		Sess:         sess,
 		ThreadKey:    threadKey,
 		drafts:       map[string]*string{},
+		sending:      map[string]bool{},
+		pendingText:  map[string]string{},
+		expanded:     map[string]bool{},
 		stickyBottom: true,
 		wantFocus:    true,
 	}
+}
+
+func (p *SideThreadPane) viewSideThread(sess *agentproto.Session) (agentproto.SideThreadState, []sideTimelineBlock, bool) {
+	if sess == nil {
+		return agentproto.SideThreadState{}, nil, false
+	}
+	rev := sess.Rev()
+	if rev != 0 && p.cachedSess == sess && p.cachedRev == rev && p.cachedKey == p.ThreadKey {
+		return p.cachedTS, p.cachedBlocks, p.cachedOK
+	}
+	ts, ok := sess.SideThread(p.ThreadKey)
+	var blocks []sideTimelineBlock
+	if ok {
+		blocks = groupSideMessages(ts.Messages)
+	}
+	p.cachedSess = sess
+	p.cachedRev = rev
+	p.cachedKey = p.ThreadKey
+	p.cachedTS = ts
+	p.cachedOK = ok
+	p.cachedBlocks = blocks
+	return ts, blocks, ok
 }
 
 func (p *SideThreadPane) sess() *agentproto.Session {
@@ -196,20 +230,43 @@ func (p *SideThreadPane) sendDraft() {
 		return
 	}
 	st, ok := sess.SideThread(p.ThreadKey)
-	if !ok || !st.CanSend || st.Status == "working" {
+	if !ok || !st.CanSend || st.Status == "working" || p.sending[p.ThreadKey] {
 		return
 	}
 	*dp = ""
-	if p.W != nil {
-		p.W.changed()
-	}
 	key := p.ThreadKey
 	kind := st.Kind
+	if p.sending == nil {
+		p.sending = map[string]bool{}
+	}
+	if p.pendingText == nil {
+		p.pendingText = map[string]string{}
+	}
+	p.sending[key] = true
+	p.pendingText[key] = msg
+	w := p.W
+	if w != nil {
+		w.changed()
+	}
 	go func() {
+		var err error
 		if kind == "btw" {
-			_ = sess.SendBTWMessage(context.Background(), key, msg)
+			err = sess.SendBTWMessage(context.Background(), key, msg)
 		} else {
-			_ = sess.SendSubagentMessage(context.Background(), key, msg)
+			err = sess.SendSubagentMessage(context.Background(), key, msg)
+		}
+		if w != nil {
+			w.post(func() {
+				delete(p.sending, key)
+				delete(p.pendingText, key)
+				if err != nil {
+					w.say(err.Error())
+				}
+				w.changed()
+			})
+		} else {
+			delete(p.sending, key)
+			delete(p.pendingText, key)
 		}
 	}()
 }
@@ -317,7 +374,7 @@ func (p *SideThreadPane) View(c *ui.Context) ui.Element {
 			ui.Text(c, i18n.T("gotta.activity.board_empty")).TextColor(u.TextMuted)
 		})
 	}
-	ts, ok := sess.SideThread(p.ThreadKey)
+	ts, blocks, ok := p.viewSideThread(sess)
 	if !ok {
 		p.stopPollTimer()
 		return ui.Box(c).Fill().Center().Background(theme.PaneCardBg(u)).Children(func() {
@@ -534,9 +591,12 @@ func (p *SideThreadPane) View(c *ui.Context) ui.Element {
 		ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
 
 		// Conversation body
+		if p.expanded == nil {
+			p.expanded = map[string]bool{}
+		}
 		snapNow := updateSideScroll(&p.scroll, &p.stickyBottom, &p.prevMaxY, &p.lastSig, sideThreadSig(ts))
 		ui.Scroll(c).TrackScroll(&p.scroll).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
-			ui.Column(c).FillWidth().Padding(14, 16, 18, 16).Gap(10).Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
+			ui.Column(c).FillWidth().Padding(14, 16, 18, 16).Gap(8).Selectable().SelectionColor(u.Accent.Alpha(0.32)).Children(func() {
 				if len(ts.Messages) == 0 && ts.Streaming == "" && ts.Err == "" {
 					hint := i18n.T("gotta.activity.btw_empty")
 					if !isBTW {
@@ -544,9 +604,7 @@ func (p *SideThreadPane) View(c *ui.Context) ui.Element {
 					}
 					ui.Text(c, hint).FontSize(fonts.ChatScale(fonts.SizeCaption)).TextColor(u.TextMuted).Wrap()
 				}
-				for _, m := range ts.Messages {
-					renderSideMessage(c, u, st, m, badgeFg)
-				}
+				renderSideTimeline(c, u, st, p.ThreadKey, ts, blocks, p.expanded, badgeFg, !isBTW, false, p.W)
 				if ts.Streaming != "" {
 					ui.Column(c).FillWidth().Gap(4).Children(func() {
 						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
@@ -554,6 +612,17 @@ func (p *SideThreadPane) View(c *ui.Context) ui.Element {
 							ui.Text(c, badgeLbl).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).TextColor(badgeFg).SingleLine()
 						})
 						renderMarkdown(c, u, ts.Streaming, nil, mdCallbacks{w: p.W})
+					})
+				} else if p.sending[ts.ID] || ts.Status == "working" {
+					ui.Column(c).FillWidth().Gap(6).Children(func() {
+						if pt := strings.TrimSpace(p.pendingText[ts.ID]); pt != "" && p.sending[ts.ID] {
+							renderSideMessage(c, u, st, agentproto.SideMessage{Role: "user", Text: pt}, badgeFg)
+						}
+						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+							ui.Spinner(c).Size(10, 10).TextColor(badgeFg)
+							ui.Text(c, i18n.T("gotta.proto.waiting_active")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+								TextColor(u.TextMuted).SingleLine()
+						})
 					})
 				}
 				if ts.Err != "" {
@@ -627,6 +696,296 @@ func (p *SideThreadPane) View(c *ui.Context) ui.Element {
 	})
 }
 
+type sideToolGroup struct {
+	id          string
+	msgs        []agentproto.SideMessage
+	leadPreview string
+	hasRunning  bool
+}
+
+type sideTimelineBlock struct {
+	group           *sideToolGroup
+	msg             *agentproto.SideMessage
+	isLastAssistant bool
+}
+
+func groupSideMessages(msgs []agentproto.SideMessage) []sideTimelineBlock {
+	if len(msgs) == 0 {
+		return nil
+	}
+	lastAstIdx := -1
+	for i := len(msgs) - 1; i >= 0; i-- {
+		if msgs[i].Role != "user" && msgs[i].Role != "tool" && msgs[i].Role != "system" {
+			lastAstIdx = i
+			break
+		}
+	}
+	var out []sideTimelineBlock
+	for i := 0; i < len(msgs); {
+		m := msgs[i]
+		if m.Role == "tool" || m.Role == "system" {
+			j := i
+			hasRunning := false
+			lead := ""
+			for j < len(msgs) && (msgs[j].Role == "tool" || msgs[j].Role == "system") {
+				if strings.EqualFold(msgs[j].Status, "running") || strings.EqualFold(msgs[j].Status, "in_progress") {
+					hasRunning = true
+				}
+				if lead == "" {
+					cand := strings.TrimSpace(msgs[j].ToolName)
+					if cand == "" {
+						cand = singleLinePreview(msgs[j].Text, 72)
+					} else if prev := singleLinePreview(msgs[j].Text, 56); prev != "" && prev != cand {
+						cand += " · " + prev
+					}
+					lead = singleLinePreview(cand, 80)
+				}
+				j++
+			}
+			gid := fmt.Sprintf("tg-%s", m.ID)
+			if m.ID == "" {
+				gid = fmt.Sprintf("tg-%d", i)
+			}
+			grp := &sideToolGroup{
+				id:          gid,
+				msgs:        append([]agentproto.SideMessage(nil), msgs[i:j]...),
+				leadPreview: lead,
+				hasRunning:  hasRunning,
+			}
+			out = append(out, sideTimelineBlock{group: grp})
+			i = j
+			continue
+		}
+		cp := m
+		out = append(out, sideTimelineBlock{
+			msg:             &cp,
+			isLastAssistant: i == lastAstIdx,
+		})
+		i++
+	}
+	return out
+}
+
+func renderSideTimeline(c *ui.Context, u *ui.Theme, st theme.Style, scopeID string, ts agentproto.SideThreadState, blocks []sideTimelineBlock, expanded map[string]bool, accentCol ui.Color, compactSubagent, isGridCard bool, w *Workspace) {
+	toggle := func(k string) {
+		expanded[k] = !expanded[k]
+		if w != nil {
+			w.changed()
+		}
+	}
+	for idx, blk := range blocks {
+		if blk.group != nil {
+			grp := blk.group
+			gk := scopeID + ":" + grp.id
+			open := expanded[gk]
+			ui.Column(c).Key(gk).FillWidth().Gap(3).Children(func() {
+				hdr := ui.Row(c).Key(gk + ":hdr").FillWidth().Gap(6).Padding(4, 8).Radius(st.ControlRadius).
+					Background(theme.InputBg(u)).AlignItems(ui.Center).Cursor(ui.CursorPointer).Unselectable()
+				if hdr.Hovered() {
+					hdr = hdr.Background(theme.PillHover(u))
+				}
+				hdr.OnClick(func() { toggle(gk) }).Children(func() {
+					if grp.hasRunning {
+						ui.Spinner(c).Size(10, 10).TextColor(theme.StatusWorking(u))
+					} else {
+						ui.Icon(c, icons.Terminal).Size(11, 11).TextColor(u.TextMuted).Shrink(0)
+					}
+					ui.Text(c, i18n.T("gotta.proto.steps_count", len(grp.msgs))).
+						FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).
+						TextColor(u.TextMuted).SingleLine().Shrink(0)
+					if grp.leadPreview != "" {
+						ui.Text(c, grp.leadPreview).Font(fonts.Family).
+							FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+							TextColor(u.TextMuted.Alpha(0.76)).Grow(1).MinWidth(24).SingleLine().Ellipsis("…")
+					} else {
+						ui.Spacer(c)
+					}
+					chev := icons.Chevron
+					if open {
+						chev = icons.ChevDown
+					}
+					ui.Icon(c, chev).Size(10, 10).TextColor(u.TextMuted.Alpha(0.7)).Shrink(0)
+				})
+				if !open {
+					return
+				}
+				ui.Row(c).FillWidth().PaddingStart(8).Gap(8).Children(func() {
+					ui.Box(c).Width(2).FillHeight().Radius(1).Background(u.Text.Alpha(0.12))
+					ui.Column(c).Grow(1).MinWidth(0).Gap(3).Children(func() {
+						for sIdx, sm := range grp.msgs {
+							sm := sm
+							sk := fmt.Sprintf("%s:s%d", gk, sIdx)
+							if sm.ID != "" {
+								sk = gk + ":" + sm.ID
+							}
+							sOpen := expanded[sk]
+							stepTitle := singleLinePreview(sm.ToolName, 64)
+							stepPrev := singleLinePreview(sm.Text, 72)
+							if stepTitle == "" {
+								stepTitle = stepPrev
+								stepPrev = ""
+							} else if stepPrev == stepTitle {
+								stepPrev = ""
+							}
+							hasDet := strings.TrimSpace(sm.Text) != ""
+							ui.Column(c).Key(sk).FillWidth().Gap(3).Children(func() {
+								sRow := ui.Row(c).Key(sk + ":hdr").FillWidth().Gap(6).Padding(2, 6).Radius(5).
+									AlignItems(ui.Center).Unselectable()
+								if hasDet {
+									if sRow.Hovered() {
+										sRow = sRow.Background(theme.PillHover(u))
+									}
+									sRow = sRow.Cursor(ui.CursorPointer).OnClick(func() { toggle(sk) })
+								}
+								sRow.Children(func() {
+									dotCol := u.TextMuted.Alpha(0.55)
+									switch strings.ToLower(sm.Status) {
+									case "running", "in_progress":
+										dotCol = theme.StatusWorking(u)
+									case "done", "completed":
+										dotCol = theme.StatusDone(u)
+									case "failed", "error":
+										dotCol = theme.StatusError(u)
+									}
+									if strings.EqualFold(sm.Status, "running") || strings.EqualFold(sm.Status, "in_progress") {
+										ui.Spinner(c).Size(9, 9).TextColor(dotCol)
+									} else {
+										ui.Box(c).Size(5, 5).Radius(3).Background(dotCol).Shrink(0)
+									}
+									if stepPrev != "" {
+										ui.Text(c, stepTitle).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+											FontWeight(500).TextColor(u.TextMuted).SingleLine().Ellipsis("…").Shrink(1).MinWidth(24)
+										ui.Text(c, stepPrev).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+											TextColor(u.TextMuted.Alpha(0.68)).Grow(1).MinWidth(24).SingleLine().Ellipsis("…")
+									} else {
+										ui.Text(c, stepTitle).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+											TextColor(u.TextMuted).Grow(1).MinWidth(24).SingleLine().Ellipsis("…")
+									}
+									if hasDet {
+										sc := icons.Chevron
+										if sOpen {
+											sc = icons.ChevDown
+										}
+										ui.Icon(c, sc).Size(9, 9).TextColor(u.TextMuted.Alpha(0.65)).Shrink(0)
+									} else {
+										ui.Box(c).Size(0, 0)
+									}
+								})
+								if sOpen && hasDet {
+									ui.Column(c).FillWidth().Padding(6, 9).Radius(st.ControlRadius).
+										Background(theme.InputBg(u)).Border(st.ControlBorderW, theme.CardBorder(u)).Children(func() {
+										ui.Text(c, trimToolOutput(sm.Text, 1000)).Font(fonts.Family).
+											FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).Wrap()
+									})
+								}
+							})
+						}
+					})
+				})
+			})
+			continue
+		}
+		if blk.msg == nil {
+			continue
+		}
+		m := *blk.msg
+		mk := fmt.Sprintf("%s:m%d", scopeID, idx)
+		if m.ID != "" {
+			mk = scopeID + ":" + m.ID
+		}
+		if m.Role == "user" {
+			if !compactSubagent {
+				renderSideMessage(c, u, st, m, accentCol)
+				continue
+			}
+			mOpen := expanded[mk]
+			firstLine := strings.SplitN(strings.TrimSpace(m.Text), "\n", 2)[0]
+			prev := singleLinePreview(firstLine, 120)
+			ui.Column(c).Key(mk).FillWidth().Gap(3).Children(func() {
+				hdr := ui.Row(c).Key(mk + ":hdr").FillWidth().Gap(7).Padding(5, 9).Radius(st.ControlRadius).
+					Background(u.Accent.Alpha(0.09)).AlignItems(ui.Center).Cursor(ui.CursorPointer).Unselectable()
+				if st.ControlBorderW > 0 {
+					hdr = hdr.Border(st.ControlBorderW, u.Accent.Alpha(0.20))
+				}
+				if hdr.Hovered() {
+					hdr = hdr.Background(u.Accent.Alpha(0.15))
+				}
+				hdr.OnClick(func() { toggle(mk) }).Children(func() {
+					ui.Row(c).Size(16, 16).Radius(4).Background(u.Accent.Alpha(0.18)).
+						Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Children(func() {
+						ui.Text(c, "Y").FontSize(9).FontWeight(700).TextColor(u.Accent).SingleLine()
+					})
+					ui.Text(c, prev).FontSize(fonts.Scale(fonts.SizeBadge)).
+						TextColor(u.Text).Grow(1).MinWidth(24).SingleLine().Ellipsis("…")
+					chev := icons.Chevron
+					if mOpen {
+						chev = icons.ChevDown
+					}
+					ui.Icon(c, chev).Size(10, 10).TextColor(u.TextMuted.Alpha(0.75)).Shrink(0)
+				})
+				if mOpen {
+					ui.Column(c).FillWidth().Padding(8, 10).Radius(st.ControlRadius).
+						Background(u.Accent.Alpha(0.06)).Children(func() {
+						ui.Text(c, m.Text).FontSize(fonts.ChatScale(fonts.SizeCaption)).TextColor(u.Text).Wrap()
+					})
+				}
+			})
+			continue
+		}
+		// Assistant message
+		if compactSubagent && !blk.isLastAssistant {
+			mOpen := expanded[mk]
+			firstLine := strings.SplitN(strings.TrimSpace(m.Text), "\n", 2)[0]
+			prev := singleLinePreview(firstLine, 120)
+			ui.Column(c).Key(mk).FillWidth().Gap(3).Children(func() {
+				hdr := ui.Row(c).Key(mk + ":hdr").FillWidth().Gap(6).Padding(4, 8).Radius(st.ControlRadius).
+					Background(u.Text.Alpha(0.03)).AlignItems(ui.Center).Cursor(ui.CursorPointer).Unselectable()
+				if hdr.Hovered() {
+					hdr = hdr.Background(theme.PillHover(u))
+				}
+				hdr.OnClick(func() { toggle(mk) }).Children(func() {
+					ui.Box(c).Size(5, 5).Radius(3).Background(accentCol.Alpha(0.75)).Shrink(0)
+					ui.Text(c, prev).FontSize(fonts.Scale(fonts.SizeBadge)).
+						TextColor(u.TextMuted).Grow(1).MinWidth(24).SingleLine().Ellipsis("…")
+					chev := icons.Chevron
+					if mOpen {
+						chev = icons.ChevDown
+					}
+					ui.Icon(c, chev).Size(10, 10).TextColor(u.TextMuted.Alpha(0.7)).Shrink(0)
+				})
+				if mOpen {
+					ui.Column(c).FillWidth().PaddingStart(10).Gap(4).Children(func() {
+						renderMarkdown(c, u, m.Text, nil, mdCallbacks{})
+					})
+				}
+			})
+			continue
+		}
+		if compactSubagent && isGridCard {
+			rs := []rune(m.Text)
+			if len(rs) > 500 && !expanded[mk] {
+				trunc := strings.TrimSpace(string(rs[:500])) + "…"
+				ui.Column(c).Key(mk).FillWidth().Gap(4).Children(func() {
+					ui.Text(c, trunc).FontSize(fonts.ChatScale(fonts.SizeCaption)).TextColor(u.Text).Wrap()
+					more := ui.Row(c).Height(20).Padding(0, 6).Radius(4).AlignItems(ui.Center).Cursor(ui.CursorPointer).Unselectable()
+					if more.Hovered() {
+						more = more.Background(theme.PillHover(u))
+					}
+					more.OnClick(func() { toggle(mk) }).Children(func() {
+						ui.Text(c, i18n.T("gotta.agent.expand_detail")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+							FontWeight(600).TextColor(u.Accent).SingleLine()
+					})
+				})
+				continue
+			}
+		}
+		ui.Column(c).Key(mk).FillWidth().Gap(4).Children(func() {
+			renderMarkdown(c, u, m.Text, nil, mdCallbacks{})
+		})
+	}
+	_ = ts
+}
+
 func renderSideMessage(c *ui.Context, u *ui.Theme, st theme.Style, m agentproto.SideMessage, accentCol ui.Color) {
 	switch m.Role {
 	case "user":
@@ -675,11 +1034,12 @@ type SubagentsBoardPane struct {
 	viewMode string // "tabs" | "grid"
 	activeID string
 	filter   string // "" | "working" | "done" | "error"
-	drafts   map[string]*string
-	scrolls  map[string]*ui.ScrollState
-	sticky   map[string]bool
-	prevMaxY map[string]float32
-	lastSig  map[string]string
+	drafts    map[string]*string
+	scrolls   map[string]*ui.ScrollState
+	sticky    map[string]bool
+	prevMaxY  map[string]float32
+	lastSig   map[string]string
+	expanded  map[string]bool
 	wantFocus bool
 
 	gridHnd ui.Handle
@@ -690,6 +1050,10 @@ type SubagentsBoardPane struct {
 	closed        bool
 	refreshedOnce map[string]bool
 	lastStatus    map[string]string
+	cachedSess    *agentproto.Session
+	cachedRev     uint64
+	cachedAll     []agentproto.SideThreadState
+	cachedBlocks  map[string][]sideTimelineBlock
 }
 
 func NewSubagentsBoardPane(w *Workspace, parent *AgentSessionPane) *SubagentsBoardPane {
@@ -711,9 +1075,31 @@ func NewSubagentsBoardPane(w *Workspace, parent *AgentSessionPane) *SubagentsBoa
 		sticky:        map[string]bool{},
 		prevMaxY:      map[string]float32{},
 		lastSig:       map[string]string{},
+		expanded:      map[string]bool{},
 		refreshedOnce: map[string]bool{},
 		lastStatus:    map[string]string{},
+		cachedBlocks:  map[string][]sideTimelineBlock{},
 	}
+}
+
+func (b *SubagentsBoardPane) viewSubagents(sess *agentproto.Session) ([]agentproto.SideThreadState, map[string][]sideTimelineBlock) {
+	if sess == nil {
+		return nil, nil
+	}
+	rev := sess.Rev()
+	if rev != 0 && b.cachedSess == sess && b.cachedRev == rev && b.cachedBlocks != nil {
+		return b.cachedAll, b.cachedBlocks
+	}
+	all := sess.SubagentThreads()
+	blocks := make(map[string][]sideTimelineBlock, len(all))
+	for _, ts := range all {
+		blocks[ts.ID] = groupSideMessages(ts.Messages)
+	}
+	b.cachedSess = sess
+	b.cachedRev = rev
+	b.cachedAll = all
+	b.cachedBlocks = blocks
+	return all, blocks
 }
 
 func (b *SubagentsBoardPane) sess() *agentproto.Session {
@@ -897,9 +1283,10 @@ func (b *SubagentsBoardPane) View(c *ui.Context) ui.Element {
 		}
 	}
 	var all []agentproto.SideThreadState
+	var blocksByID map[string][]sideTimelineBlock
 	var items []agentproto.SideThreadState
 	if sess := b.sess(); sess != nil {
-		all = sess.SubagentThreads()
+		all, blocksByID = b.viewSubagents(sess)
 		b.ensureAutoRefresh(all)
 		for _, ts := range all {
 			if b.filter != "" && ts.Status != b.filter {
@@ -909,6 +1296,9 @@ func (b *SubagentsBoardPane) View(c *ui.Context) ui.Element {
 		}
 	} else {
 		b.stopPollTimer()
+	}
+	if b.expanded == nil {
+		b.expanded = map[string]bool{}
 	}
 
 	return ui.Column(c).Fill().Background(theme.PaneCardBg(u)).Children(func() {
@@ -1041,7 +1431,7 @@ func (b *SubagentsBoardPane) View(c *ui.Context) ui.Element {
 		}
 
 		if b.viewMode == "tabs" {
-			b.renderSubagentTabsView(c, u, st, items)
+			b.renderSubagentTabsView(c, u, st, items, blocksByID)
 			return
 		}
 
@@ -1059,7 +1449,7 @@ func (b *SubagentsBoardPane) View(c *ui.Context) ui.Element {
 					end := min(off+cols, len(items))
 					ui.Row(c).FillWidth().Gap(12).AlignItems(ui.Stretch).Children(func() {
 						for _, ts := range items[off:end] {
-							b.renderSubagentBoardCard(c, u, st, ts)
+							b.renderSubagentBoardCard(c, u, st, ts, blocksByID[ts.ID])
 						}
 						for pad := end - off; pad < cols; pad++ {
 							ui.Box(c).Grow(1).MinWidth(0)
@@ -1071,7 +1461,7 @@ func (b *SubagentsBoardPane) View(c *ui.Context) ui.Element {
 	})
 }
 
-func (b *SubagentsBoardPane) renderSubagentTabsView(c *ui.Context, u *ui.Theme, st theme.Style, items []agentproto.SideThreadState) {
+func (b *SubagentsBoardPane) renderSubagentTabsView(c *ui.Context, u *ui.Theme, st theme.Style, items []agentproto.SideThreadState, blocksByID map[string][]sideTimelineBlock) {
 	activeIdx := 0
 	for i, ts := range items {
 		if ts.ID == b.activeID {
@@ -1192,9 +1582,7 @@ func (b *SubagentsBoardPane) renderSubagentTabsView(c *ui.Context, u *ui.Theme, 
 			if len(active.Messages) == 0 && active.Streaming == "" && active.Err == "" {
 				ui.Text(c, i18n.T("gotta.activity.board_empty")).FontSize(fonts.ChatScale(fonts.SizeCaption)).TextColor(u.TextMuted).Wrap()
 			}
-			for _, m := range active.Messages {
-				renderSideMessage(c, u, st, m, statusCol)
-			}
+			renderSideTimeline(c, u, st, "bt:"+active.ID, active, blocksByID[active.ID], b.expanded, statusCol, true, false, b.W)
 			if active.Streaming != "" {
 				ui.Column(c).FillWidth().Gap(4).Children(func() {
 					ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
@@ -1279,7 +1667,7 @@ func (b *SubagentsBoardPane) renderSubagentTabsView(c *ui.Context, u *ui.Theme, 
 	}
 }
 
-func (b *SubagentsBoardPane) renderSubagentBoardCard(c *ui.Context, u *ui.Theme, st theme.Style, ts agentproto.SideThreadState) {
+func (b *SubagentsBoardPane) renderSubagentBoardCard(c *ui.Context, u *ui.Theme, st theme.Style, ts agentproto.SideThreadState, blocks []sideTimelineBlock) {
 	statusCol := theme.StatusDone(u)
 	switch ts.Status {
 	case "working":
@@ -1359,9 +1747,7 @@ func (b *SubagentsBoardPane) renderSubagentBoardCard(c *ui.Context, u *ui.Theme,
 		snapNow := b.updateCardScroll(ts)
 		ui.Scroll(c).TrackScroll(b.scrollPtr(ts.ID)).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
 			ui.Column(c).FillWidth().Gap(6).Selectable().SelectionColor(u.Accent.Alpha(0.28)).Children(func() {
-				for _, m := range ts.Messages {
-					renderSideMessage(c, u, st, m, statusCol)
-				}
+				renderSideTimeline(c, u, st, "bg:"+ts.ID, ts, blocks, b.expanded, statusCol, true, true, b.W)
 				if ts.Streaming != "" {
 					renderMarkdown(c, u, ts.Streaming, nil, mdCallbacks{w: b.W})
 				}

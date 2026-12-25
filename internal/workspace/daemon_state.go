@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -9,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo/ui"
@@ -19,6 +21,7 @@ import (
 	"gotta/internal/daemon"
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
+	"gotta/internal/icons"
 	"gotta/internal/session"
 	"gotta/internal/settings"
 	"gotta/internal/shell"
@@ -26,6 +29,7 @@ import (
 	"gotta/internal/sshconn"
 	"gotta/internal/termview"
 	"gotta/internal/theme"
+	"gotta/internal/vfs"
 )
 
 type daemonHostSnap struct {
@@ -462,18 +466,47 @@ func (w *Workspace) DisconnectRemoteDaemon(host string) {
 	w.changed()
 }
 
+func (w *Workspace) dropRemoteDaemonClient(host string, stale *daemon.Client) {
+	host = strings.TrimSpace(host)
+	if host == "" || host == "local" {
+		return
+	}
+	dm := w.daemonMgrFor()
+	var toClose *daemon.Client
+	dm.mu.Lock()
+	cur := dm.remotes[host]
+	if cur != nil && (stale == nil || cur == stale) {
+		delete(dm.remotes, host)
+		if cancel, ok := dm.cancels[host]; ok {
+			cancel()
+			delete(dm.cancels, host)
+		}
+		toClose = cur
+	}
+	dm.mu.Unlock()
+	if toClose != nil {
+		_ = toClose.Close()
+	}
+}
+
 // waitOrConnectRemoteDaemon returns the live remote daemon client for host,
 // initiating or joining an in-flight ConnectRemoteDaemon singleflight dial and
 // waiting until it finishes or ctx expires.
 func (w *Workspace) waitOrConnectRemoteDaemon(ctx context.Context, host string) *daemon.Client {
+	return w.waitOrReconnectRemoteDaemon(ctx, host, false)
+}
+
+func (w *Workspace) waitOrReconnectRemoteDaemon(ctx context.Context, host string, force bool) *daemon.Client {
 	host = strings.TrimSpace(host)
 	if host == "" || host == "local" {
 		return nil
 	}
-	if cli := w.daemonClient(host); cli != nil {
-		return cli
+	if !force {
+		if cli := w.daemonClient(host); cli != nil {
+			return cli
+		}
 	}
-	w.ConnectRemoteDaemon(host)
+	w.connectRemoteDaemonOpt(host, force)
 	dm := w.daemonMgrFor()
 	dm.mu.Lock()
 	ch := dm.connectingCh[host]
@@ -1645,8 +1678,39 @@ func (w *Workspace) RunSkillSetup(agents []string) {
 // SpawnDaemonTab spawns a new persistent daemon pane (local or remote SSH) and
 // opens it as a new tab in the current space.
 func (w *Workspace) SpawnDaemonTab(host, label, sh, cwd string, cmd []string) {
+	host = strings.TrimSpace(host)
+	if strings.HasPrefix(host, "ssh:") {
+		host = strings.TrimPrefix(host, "ssh:")
+	}
 	if host == "" {
 		host = "local"
+	}
+	if host != "local" && !strings.HasPrefix(host, "wsl:") {
+		sshCwd := resolvePOSIXCwd(cwd)
+		lbl := strings.TrimSpace(label)
+		if lbl == "" {
+			if len(cmd) > 0 {
+				lbl = cmd[0]
+			} else {
+				lbl = host
+			}
+		}
+		opts := launchMountOpts{
+			targetID:   "ssh:" + host,
+			projectDir: sshCwd,
+			label:      lbl,
+		}
+		w.launchRemoteTerminal(host, lbl, sshCwd, cmd, opts, func(rt *Tab, rn *PaneNode) {
+			w.LaunchAgent(LaunchAgentRequest{
+				TargetID:    "ssh:" + host,
+				Cwd:         sshCwd,
+				Label:       lbl,
+				Placement:   "replace",
+				ReplaceTab:  rt,
+				ReplaceNode: rn,
+			})
+		})
+		return
 	}
 	cli := w.daemonClient(host)
 	if cli == nil {
@@ -1903,34 +1967,166 @@ func (w *Workspace) LaunchAgent(req LaunchAgentRequest) {
 		if len(argv) > 0 {
 			remoteCmd = agentcli.WrapPosixLoginShell(argv)
 		}
+		reqCopy := req
+		w.launchRemoteTerminal(host, label, sshCwd, remoteCmd, mountOpts, func(rt *Tab, rn *PaneNode) {
+			r := reqCopy
+			r.Placement = "replace"
+			r.ReplaceTab = rt
+			r.ReplaceNode = rn
+			w.LaunchAgent(r)
+		})
+	}
+}
 
-		go func() {
-			cli := w.daemonClient(host)
-			if cli == nil {
-				ctxDial, cancelDial := context.WithTimeout(context.Background(), 30*time.Second)
-				cli = w.waitOrConnectRemoteDaemon(ctxDial, host)
-				cancelDial()
-				if cli == nil {
-					w.post(func() { w.say(i18n.T("gotta.daemon.not_connected", host)) })
-					return
-				}
+func (w *Workspace) launchRemoteTerminal(host, label, sshCwd string, remoteCmd []string, mountOpts launchMountOpts, retryFn func(replaceTab *Tab, replaceNode *PaneNode)) {
+	ph := &reconnectingPane{
+		host:   host,
+		cwd:    sshCwd,
+		label:  label,
+		status: i18n.T("gotta.daemon.connecting_remote", host),
+	}
+	w.mountLaunchedPane(ph, "", "", mountOpts)
+
+	var phTab *Tab
+	var phNode *PaneNode
+	switch {
+	case mountOpts.replaceTab != nil && mountOpts.replaceNode != nil && indexOf(w.Tabs, mountOpts.replaceTab) >= 0 && mountOpts.replaceTab.rootHas(mountOpts.replaceNode):
+		phTab = mountOpts.replaceTab
+		phNode = mountOpts.replaceNode
+	case mountOpts.splitTab != nil && indexOf(w.Tabs, mountOpts.splitTab) >= 0:
+		phTab = mountOpts.splitTab
+		phNode = mountOpts.splitTab.Focused
+	default:
+		if at := w.ActiveTab(); at != nil {
+			phTab = at
+			phNode = at.Focused
+		}
+	}
+	if retryFn != nil {
+		ph.onRetry = func() {
+			retryFn(phTab, phNode)
+		}
+	}
+	swapOpts := mountOpts
+	if phTab != nil && phNode != nil {
+		swapOpts.replaceTab = phTab
+		swapOpts.replaceNode = phNode
+		swapOpts.splitTab = nil
+		swapOpts.splitNode = nil
+	}
+
+	setStatus := func(msg string) {
+		w.post(func() {
+			if ph.closed.Load() {
+				return
 			}
+			ph.errMsg = ""
+			ph.status = msg
+			w.changed()
+		})
+	}
+	setErr := func(err error) {
+		if err == nil {
+			err = fmt.Errorf("%s", i18n.T("gotta.daemon.not_connected", host))
+		}
+		msg := err.Error()
+		w.post(func() {
+			if ph.closed.Load() {
+				return
+			}
+			ph.errMsg = msg
+			w.say(msg)
+			w.changed()
+		})
+	}
+	fallbackDirectSSH := func() {
+		w.post(func() {
+			if ph.closed.Load() || phTab == nil || phNode == nil || indexOf(w.Tabs, phTab) < 0 || !phTab.rootHas(phNode) {
+				return
+			}
+			p, err := w.makeSSHPaneIn(host, nil, sshCwd)
+			if err != nil {
+				ph.errMsg = err.Error()
+				w.say(err.Error())
+				w.changed()
+				return
+			}
+			w.mountLaunchedPane(p, "", "", swapOpts)
+		})
+	}
+
+	go func() {
+		cli := w.daemonClient(host)
+		if cli == nil {
+			setStatus(i18n.T("gotta.daemon.connecting_remote", host))
+			ctxDial, cancelDial := context.WithTimeout(context.Background(), 20*time.Second)
+			cli = w.waitOrReconnectRemoteDaemon(ctxDial, host, false)
+			cancelDial()
+		}
+		if ph.closed.Load() {
+			return
+		}
+		var info *daemon.PaneInfo
+		var err error
+		if cli != nil {
 			ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-			defer cancel()
-			info, err := cli.CreatePane(ctx, daemon.CreatePaneRequest{
+			info, err = cli.CreatePane(ctx, daemon.CreatePaneRequest{
 				Label:   label,
 				Command: remoteCmd,
 				Cwd:     sshCwd,
 				Cols:    120,
 				Rows:    32,
 			})
-			if err != nil {
-				w.post(func() { w.say(err.Error()) })
+			cancel()
+			if err != nil && (isSSHDisconnectedErr(err) || errors.Is(err, context.DeadlineExceeded)) {
+				setStatus(i18n.T("gotta.daemon.reconnecting_ssh", host))
+				w.dropRemoteDaemonClient(host, cli)
+				ctxReconn, cancelReconn := context.WithTimeout(context.Background(), 20*time.Second)
+				cli = w.waitOrReconnectRemoteDaemon(ctxReconn, host, true)
+				cancelReconn()
+				if ph.closed.Load() {
+					return
+				}
+				if cli != nil {
+					ctx2, cancel2 := context.WithTimeout(context.Background(), 12*time.Second)
+					info, err = cli.CreatePane(ctx2, daemon.CreatePaneRequest{
+						Label:   label,
+						Command: remoteCmd,
+						Cwd:     sshCwd,
+						Cols:    120,
+						Rows:    32,
+					})
+					cancel2()
+				}
+			}
+		}
+		if ph.closed.Load() {
+			if cli != nil && info != nil {
+				kctx, kcancel := context.WithTimeout(context.Background(), 4*time.Second)
+				_ = cli.KillPane(kctx, info.ID)
+				kcancel()
+			}
+			return
+		}
+		if cli == nil || err != nil {
+			if len(remoteCmd) == 0 {
+				setStatus(i18n.T("gotta.daemon.fallback_ssh", host))
+				fallbackDirectSSH()
 				return
 			}
-			w.attachAndMountPaneWithOpts(cli, host, info, mountOpts)
-		}()
-	}
+			setErr(err)
+			return
+		}
+		swapOpts.onFail = func(attachErr error) {
+			if len(remoteCmd) == 0 {
+				setStatus(i18n.T("gotta.daemon.fallback_ssh", host))
+				fallbackDirectSSH()
+				return
+			}
+			setErr(attachErr)
+		}
+		w.attachAndMountPaneWithOpts(cli, host, info, swapOpts)
+	}()
 }
 
 type launchMountOpts struct {
@@ -1943,6 +2139,7 @@ type launchMountOpts struct {
 	splitTab      *Tab
 	splitNode     *PaneNode
 	dir           int
+	onFail        func(error)
 }
 
 // LaunchCLIAgent runs a coding-agent preset inside a persistent daemon pane
@@ -2177,6 +2374,37 @@ func (w *Workspace) RestoreDaemonResumes(host, id string) {
 	}()
 }
 
+func (w *Workspace) configureRemotePasteDest(sess *session.Session, sshHost, targetID string) {
+	if sess == nil {
+		return
+	}
+	if sshHost != "" && sshHost != "local" {
+		sess.SSHHost = sshHost
+		fsys := w.sshFSFor(sshHost, nil, sess.SSHFS)
+		if fsys == nil {
+			fsys = vfs.NewSSH(sshHost, "")
+		}
+		sess.SSHFS = fsys
+		if sess.PasteDest == nil {
+			sess.PasteDest = &session.PasteDest{
+				FS:     fsys,
+				Dir:    "/tmp",
+				Show:   "/tmp",
+				Upload: true,
+				Async:  true,
+			}
+		}
+		return
+	}
+	if distro, ok := strings.CutPrefix(targetID, "wsl:"); ok && distro != "" && sess.PasteDest == nil {
+		sess.PasteDest = &session.PasteDest{
+			FS:   vfs.PosixFS{},
+			Dir:  "//wsl.localhost/" + distro + "/tmp",
+			Show: "/tmp",
+		}
+	}
+}
+
 func (w *Workspace) attachAndMountPane(cli *daemon.Client, host string, info *daemon.PaneInfo, splitTab *Tab, splitNode *PaneNode, dir int, focus bool) {
 	w.attachAndMountPaneWithOpts(cli, host, info, launchMountOpts{
 		label:     info.Label,
@@ -2187,22 +2415,28 @@ func (w *Workspace) attachAndMountPane(cli *daemon.Client, host string, info *da
 }
 
 func (w *Workspace) attachAndMountPaneWithOpts(cli *daemon.Client, host string, info *daemon.PaneInfo, opts launchMountOpts) {
+	fail := func(err error) {
+		if opts.onFail != nil {
+			opts.onFail(err)
+			return
+		}
+		w.post(func() { w.say(err.Error()) })
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	st, pInfo, err := cli.Attach(ctx, info.ID, 120, 32, true)
 	cancel()
 	if err != nil {
-		w.post(func() { w.say(err.Error()) })
+		fail(err)
 		return
 	}
 	sess, err := session.NewStream(st, 120, 32)
 	if err != nil {
 		_ = st.Close()
-		w.post(func() { w.say(err.Error()) })
+		fail(err)
 		return
 	}
 	if host != "" && host != "local" {
-		sess.SSHHost = host
-		sess.SSHFS = w.sshFSFor(host, nil, nil)
+		w.configureRemotePasteDest(sess, host, opts.targetID)
 	}
 	if pInfo != nil {
 		info = pInfo
@@ -2230,10 +2464,11 @@ func (w *Workspace) attachAndMountPaneWithOpts(cli *daemon.Client, host string, 
 			opts.targetID = "local"
 		}
 	}
+	w.configureRemotePasteDest(sess, host, opts.targetID)
 	tp, err := termview.NewOn(sess, w.CurrentTheme())
 	if err != nil {
 		sess.Close()
-		w.post(func() { w.say(err.Error()) })
+		fail(err)
 		return
 	}
 	w.wireTerminalPane(tp)
@@ -2248,6 +2483,17 @@ func (w *Workspace) attachAndMountPaneWithOpts(cli *daemon.Client, host string, 
 	}
 
 	w.post(func() {
+		if opts.replaceTab != nil && opts.replaceNode != nil && (indexOf(w.Tabs, opts.replaceTab) < 0 || !opts.replaceTab.rootHas(opts.replaceNode)) {
+			tp.Close()
+			if cli != nil && info != nil && info.ID != "" {
+				go func() {
+					kctx, kcancel := context.WithTimeout(context.Background(), 4*time.Second)
+					_ = cli.KillPane(kctx, info.ID)
+					kcancel()
+				}()
+			}
+			return
+		}
 		w.mountLaunchedPane(tp, host, info.ID, opts)
 		w.refreshDaemonHost(host)
 	})
@@ -2392,10 +2638,6 @@ func (w *Workspace) tryRebuildDaemonLeaf(ns *NodeState) *PaneNode {
 		_ = st.Close()
 		return nil
 	}
-	if host != "local" {
-		sess.SSHHost = host
-		sess.SSHFS = w.sshFSFor(host, nil, nil)
-	}
 	initCwd := strings.TrimSpace(ns.Cwd)
 	if initCwd == "" && info != nil {
 		initCwd = strings.TrimSpace(info.Cwd)
@@ -2415,6 +2657,7 @@ func (w *Workspace) tryRebuildDaemonLeaf(ns *NodeState) *PaneNode {
 			targetID = "local"
 		}
 	}
+	w.configureRemotePasteDest(sess, host, targetID)
 	tp, err := termview.NewOn(sess, w.CurrentTheme())
 	if err != nil {
 		sess.Close()
@@ -2554,9 +2797,13 @@ func (w *Workspace) tryRebuildDaemonAgentLeaf(ns *NodeState) *PaneNode {
 }
 
 type reconnectingPane struct {
-	host  string
-	cwd   string
-	label string
+	host    string
+	cwd     string
+	label   string
+	status  string
+	errMsg  string
+	onRetry func()
+	closed  atomic.Bool
 }
 
 func (r *reconnectingPane) Title() string {
@@ -2566,18 +2813,46 @@ func (r *reconnectingPane) Title() string {
 	return r.host
 }
 func (r *reconnectingPane) CWD() string   { return r.cwd }
-func (r *reconnectingPane) Close()        {}
+func (r *reconnectingPane) Close()        { r.closed.Store(true) }
 func (r *reconnectingPane) Exited() bool  { return false }
 func (r *reconnectingPane) OnExit(func()) {}
 func (r *reconnectingPane) View(c *ui.Context) ui.Element {
 	u := c.Theme()
-	return ui.Column(c).Fill().Background(theme.PaneCardBg(u)).
+	st := theme.CurrentStyle()
+	return ui.Column(c).Fill().Background(theme.PaneCardBg(u)).Padding(24).
 		Justify(ui.Center).AlignItems(ui.Center).Gap(10).Children(func() {
+		if r.errMsg != "" {
+			errCol := theme.StatusError(u)
+			ui.Icon(c, icons.Close).Size(20, 20).TextColor(errCol)
+			ui.Text(c, r.errMsg).
+				FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(errCol).Wrap()
+			if r.cwd != "" {
+				ui.Text(c, r.cwd).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted)
+			}
+			if r.onRetry != nil {
+				btn := ui.Row(c).Height(28).Padding(0, 12).Gap(6).Radius(st.ControlRadius).
+					Background(errCol.Alpha(0.14)).Border(1, errCol.Alpha(0.45)).
+					AlignItems(ui.Center).Cursor(ui.CursorPointer)
+				if btn.Hovered() {
+					btn = btn.Background(errCol.Alpha(0.24))
+				}
+				btn.OnClick(r.onRetry).Children(func() {
+					ui.Icon(c, icons.Refresh).Size(12, 12).TextColor(errCol)
+					ui.Text(c, i18n.T("gotta.agent.retry_turn")).FontSize(fonts.Scale(fonts.SizeBadge)).
+						FontWeight(600).TextColor(errCol).SingleLine()
+				})
+			}
+			return
+		}
+		msg := strings.TrimSpace(r.status)
+		if msg == "" {
+			msg = "Reconnecting to " + r.host + "…"
+		}
 		ui.Spinner(c).Size(18, 18).TextColor(u.Accent)
-		ui.Text(c, "Reconnecting to "+r.host+"…").
+		ui.Text(c, msg).
 			FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(500).TextColor(u.Text)
 		if r.cwd != "" {
-			ui.Text(c, r.cwd).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted)
+			ui.Text(c, r.cwd).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted)
 		}
 	})
 }
@@ -2727,10 +3002,7 @@ func (w *Workspace) reattachPendingPaneLeaf(host string, cli *daemon.Client, n *
 		w.post(func() { n.reattaching = false })
 		return
 	}
-	if host != "local" {
-		sess.SSHHost = host
-		sess.SSHFS = w.sshFSFor(host, nil, nil)
-	}
+	w.configureRemotePasteDest(sess, host, n.TargetID)
 	initCwd := strings.TrimSpace(n.DaemonCwd)
 	if initCwd == "" && info != nil {
 		initCwd = strings.TrimSpace(info.Cwd)

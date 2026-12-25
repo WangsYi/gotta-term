@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -42,7 +43,9 @@ func init() {
 			MultimodalImage:     true,
 			Compact:             true,
 			Clear:               true,
+			ListSessions:        true,
 			Resume:              true,
+			Rename:              true,
 			ModelsTrackThinking: true,
 			Steer:               true,
 			Subagents:           true,
@@ -256,6 +259,20 @@ func (d *piDriver) ClearSession(_ context.Context) error {
 		"id":   fmt.Sprintf("ns-%d", d.nextID.Add(1)),
 		"type": "new_session",
 	})
+}
+
+func (d *piDriver) ListSessions(_ context.Context) ([]SavedSession, error) {
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return nil, err
+	}
+	sessions := scanPiSessions(filepath.Join(home, ".pi", "agent", "sessions"), 150)
+	if d.opts.TargetID != "" {
+		for i := range sessions {
+			sessions[i].TargetID = d.opts.TargetID
+		}
+	}
+	return sessions, nil
 }
 
 func (d *piDriver) RenameSession(_ context.Context, title string) error {

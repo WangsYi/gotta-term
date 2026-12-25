@@ -58,9 +58,13 @@ type codexDriver struct {
 	permApprovals  map[string]codexPendingPerm
 	sideStreams    map[string]*codexSideStream
 	mentionsByName map[string]SlashCommand
-	subagents      map[string]*ActivityCard
-	toolBuf        map[string]*strings.Builder
-	closed         bool
+	subagents       map[string]*ActivityCard
+	subagentPrompts map[string]string
+	mainTurnIDs     map[string]bool
+	toolBuf         map[string]*strings.Builder
+	activeTools     map[string]bool
+	completedTools  map[string]bool
+	closed          bool
 	mode           string
 	fastMode       bool
 	pendingCancel  bool
@@ -116,6 +120,7 @@ func init() {
 			ShellCmd:            true,
 			SideQuestion:        true,
 			SideChat:            true,
+			Rename:              true,
 			Skills:              true,
 			Plugins:             true,
 		},
@@ -140,7 +145,11 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 	d.sideStreams = map[string]*codexSideStream{}
 	d.mentionsByName = map[string]SlashCommand{}
 	d.subagents = map[string]*ActivityCard{}
+	d.subagentPrompts = map[string]string{}
+	d.mainTurnIDs = map[string]bool{}
 	d.toolBuf = map[string]*strings.Builder{}
+	d.activeTools = map[string]bool{}
+	d.completedTools = map[string]bool{}
 
 	go d.readLoop()
 
@@ -199,6 +208,15 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 				}
 			}
 			resumedHistory = parseCodexTurns(rp.Thread.Turns)
+			d.mu.Lock()
+			for _, rawTurn := range rp.Thread.Turns {
+				if tm, ok := rawTurn.(map[string]any); ok {
+					if tid := strVal(tm, "id"); tid != "" {
+						d.mainTurnIDs[tid] = true
+					}
+				}
+			}
+			d.mu.Unlock()
 		}
 	}
 	if threadID == "" {
@@ -618,6 +636,9 @@ func (d *codexDriver) ReadSubagentThread(ctx context.Context, threadID string) (
 	if threadID == "" {
 		return nil, nil
 	}
+	if mainTID := d.currentThreadID(); mainTID != "" && threadID == mainTID {
+		return nil, nil
+	}
 	res, err := d.call(ctx, "thread/read", map[string]any{
 		"threadId":     threadID,
 		"includeTurns": true,
@@ -633,12 +654,18 @@ func (d *codexDriver) ReadSubagentThread(ctx context.Context, threadID string) (
 	if thread == nil {
 		thread = root
 	}
-	var msgs []SideMessage
+	type parsedTurn struct {
+		id       string
+		userText string
+		msgs     []SideMessage
+	}
+	var turns []parsedTurn
 	for _, rawTurn := range sliceVal(thread, "turns") {
 		tm, ok := rawTurn.(map[string]any)
 		if !ok {
 			continue
 		}
+		pt := parsedTurn{id: strVal(tm, "id")}
 		for _, rawItem := range sliceVal(tm, "items") {
 			im, ok := rawItem.(map[string]any)
 			if !ok {
@@ -657,29 +684,95 @@ func (d *codexDriver) ReadSubagentThread(ctx context.Context, threadID string) (
 					}
 				}
 				if txt := strings.TrimSpace(strings.Join(parts, "\n")); txt != "" {
-					msgs = append(msgs, SideMessage{ID: id, Role: "user", Text: txt})
+					if pt.userText == "" {
+						pt.userText = txt
+					}
+					pt.msgs = append(pt.msgs, SideMessage{ID: id, Role: "user", Text: txt})
 				}
 			case "agentMessage":
 				if txt := strings.TrimSpace(strVal(im, "text")); txt != "" {
-					msgs = append(msgs, SideMessage{ID: id, Role: "assistant", Text: txt})
+					pt.msgs = append(pt.msgs, SideMessage{ID: id, Role: "assistant", Text: txt})
 				}
 			case "commandExecution":
-				cmd := strVal(im, "command")
-				out := strVal(im, "aggregatedOutput", "output")
+				cmd := codexCommandString(im["command"])
+				toolName := codexSingleLineToolName(cmd, 80)
+				if toolName == "" {
+					toolName = "shell"
+				}
+				out := strVal(im, "aggregatedOutput", "output", "result")
 				txt := cmd
 				if out != "" {
-					if len(out) > 400 {
-						out = out[:400] + "…"
+					if txt != "" {
+						txt += "\n" + out
+					} else {
+						txt = out
 					}
-					txt += "\n" + out
+				}
+				if rs := []rune(txt); len(rs) > 400 {
+					txt = string(rs[:400]) + "…"
 				}
 				if strings.TrimSpace(txt) != "" {
-					msgs = append(msgs, SideMessage{ID: id, Role: "tool", ToolName: "shell", Text: txt, Status: strVal(im, "status")})
+					pt.msgs = append(pt.msgs, SideMessage{
+						ID:       id,
+						Role:     "tool",
+						ToolName: toolName,
+						Text:     txt,
+						Status:   normalizeCodexToolStatus(strVal(im, "status"), true),
+					})
 				}
 			case "fileChange":
-				msgs = append(msgs, SideMessage{ID: id, Role: "tool", ToolName: "fileChange", Text: strVal(im, "path", "summary"), Status: strVal(im, "status")})
+				name, det, _ := codexFileChangeSummary(im)
+				if name == "" {
+					name = "fileChange"
+				}
+				txt := det
+				if txt == "" {
+					txt = strVal(im, "path", "summary")
+				}
+				if rs := []rune(txt); len(rs) > 400 {
+					txt = string(rs[:400]) + "…"
+				}
+				pt.msgs = append(pt.msgs, SideMessage{
+					ID:       id,
+					Role:     "tool",
+					ToolName: name,
+					Text:     txt,
+					Status:   normalizeCodexToolStatus(strVal(im, "status"), true),
+				})
 			}
 		}
+		if len(pt.msgs) > 0 {
+			turns = append(turns, pt)
+		}
+	}
+	d.mu.Lock()
+	subPrompt := strings.TrimSpace(d.subagentPrompts[threadID])
+	mainTurns := d.mainTurnIDs
+	matchedPromptIdx := -1
+	if subPrompt != "" && len(turns) > 1 {
+		promptLen := len([]rune(subPrompt))
+		for k := 1; k < len(turns); k++ {
+			ut := strings.TrimSpace(turns[k].userText)
+			if ut == "" {
+				continue
+			}
+			if ut == subPrompt || (promptLen >= 24 && strings.HasPrefix(ut, subPrompt)) {
+				matchedPromptIdx = k
+				break
+			}
+		}
+	}
+	if matchedPromptIdx > 0 {
+		turns = turns[matchedPromptIdx:]
+	} else {
+		for len(turns) > 1 && turns[0].id != "" && mainTurns[turns[0].id] {
+			turns = turns[1:]
+		}
+	}
+	d.mu.Unlock()
+	var msgs []SideMessage
+	for _, pt := range turns {
+		msgs = append(msgs, pt.msgs...)
 	}
 	return msgs, nil
 }
@@ -713,6 +806,7 @@ func (d *codexDriver) StartReview(ctx context.Context, target string) error {
 		}
 	}
 	d.emit(Event{Kind: "state", State: StateWorking})
+	d.emit(Event{Kind: "activity", Text: "__reviewing__"})
 	_, err := d.call(ctx, "review/start", map[string]any{
 		"threadId": tid,
 		"target":   tgt,
@@ -1059,6 +1153,7 @@ func (d *codexDriver) Compact(ctx context.Context) error {
 	if tid == "" {
 		return nil
 	}
+	d.emit(Event{Kind: "activity", Text: "__compacting__"})
 	_, err := d.call(ctx, "thread/compact/start", map[string]any{"threadId": tid})
 	return err
 }
@@ -1078,15 +1173,21 @@ func (d *codexDriver) ClearSession(ctx context.Context) error {
 		} `json:"thread"`
 	}
 	if json.Unmarshal(res, &parsed) == nil && parsed.Thread.ID != "" {
+		d.hasAuthTitle.Store(false)
 		d.mu.Lock()
 		d.threadID = parsed.Thread.ID
 		d.turnID = ""
 		d.lastTurnID = ""
 		d.activeGoal = ""
 		d.subagents = map[string]*ActivityCard{}
+		d.subagentPrompts = map[string]string{}
+		d.mainTurnIDs = map[string]bool{}
 		d.toolBuf = map[string]*strings.Builder{}
+		d.activeTools = map[string]bool{}
+		d.completedTools = map[string]bool{}
 		d.mu.Unlock()
 		d.emit(Event{Kind: "session_id", SessionID: parsed.Thread.ID})
+		d.emit(Event{Kind: "session_title", Title: "", TitleAuthoritative: true})
 		d.emit(Event{Kind: "goal", Goal: "", HasGoal: true})
 	}
 	return nil
@@ -1177,6 +1278,12 @@ func (d *codexDriver) readLoop() {
 					d.mu.Lock()
 					d.turnID = tid
 					d.lastTurnID = tid
+					if evTID == "" || evTID == d.threadID {
+						if d.mainTurnIDs == nil {
+							d.mainTurnIDs = map[string]bool{}
+						}
+						d.mainTurnIDs[tid] = true
+					}
 					d.mu.Unlock()
 				}
 			}
@@ -1215,6 +1322,10 @@ func (d *codexDriver) readLoop() {
 			delta := strVal(params, "delta")
 			if itemID != "" && delta != "" {
 				d.mu.Lock()
+				if d.completedTools[itemID] {
+					d.mu.Unlock()
+					return
+				}
 				b, ok := d.toolBuf[itemID]
 				if !ok {
 					b = &strings.Builder{}
@@ -1228,7 +1339,6 @@ func (d *codexDriver) readLoop() {
 				d.emit(Event{
 					Kind:       "tool_update",
 					ToolID:     itemID,
-					ToolStatus: "running",
 					ToolDetail: full,
 				})
 			}
@@ -1240,10 +1350,15 @@ func (d *codexDriver) readLoop() {
 			itemID := strVal(params, "itemId")
 			msg := strVal(params, "message")
 			if itemID != "" && msg != "" {
+				d.mu.Lock()
+				done := d.completedTools[itemID]
+				d.mu.Unlock()
+				if done {
+					return
+				}
 				d.emit(Event{
 					Kind:       "tool_update",
 					ToolID:     itemID,
-					ToolStatus: "running",
 					ToolDetail: msg,
 				})
 			}
@@ -1377,6 +1492,7 @@ func (d *codexDriver) readLoop() {
 			d.mu.Lock()
 			d.turnID = ""
 			d.pendingCancel = false
+			d.completedTools = map[string]bool{}
 			d.mu.Unlock()
 			d.emit(Event{Kind: "turn_done"})
 			if !d.hasAuthTitle.Load() {
@@ -1435,29 +1551,233 @@ func (d *codexDriver) readLoop() {
 	}
 }
 
+func normalizeCodexToolStatus(raw string, completed bool) string {
+	if !completed {
+		return "running"
+	}
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "failed", "error", "declined", "cancelled", "canceled":
+		return "failed"
+	default:
+		return "completed"
+	}
+}
+
+func codexCommandString(v any) string {
+	switch x := v.(type) {
+	case string:
+		return strings.TrimSpace(x)
+	case []string:
+		var parts []string
+		for _, p := range x {
+			if p = strings.TrimSpace(p); p != "" {
+				parts = append(parts, p)
+			}
+		}
+		return strings.Join(parts, " ")
+	case []any:
+		var parts []string
+		for _, raw := range x {
+			if s, ok := raw.(string); ok {
+				if s = strings.TrimSpace(s); s != "" {
+					parts = append(parts, s)
+				}
+			}
+		}
+		return strings.Join(parts, " ")
+	default:
+		return ""
+	}
+}
+
+func codexSingleLineToolName(raw string, maxRunes int) string {
+	s := strings.Join(strings.Fields(raw), " ")
+	if s == "" {
+		return ""
+	}
+	if maxRunes <= 0 {
+		return s
+	}
+	rs := []rune(s)
+	if len(rs) <= maxRunes {
+		return s
+	}
+	return string(rs[:maxRunes]) + "…"
+}
+
+func codexFileChangeSummary(item map[string]any) (name, detail, targetPath string) {
+	var paths []string
+	var diffs []string
+	addPath := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if targetPath == "" {
+			targetPath = p
+		}
+		paths = append(paths, p)
+	}
+	if chSlice := sliceVal(item, "changes"); len(chSlice) > 0 {
+		for _, raw := range chSlice {
+			if cm, ok := raw.(map[string]any); ok {
+				p := strVal(cm, "path", "filePath")
+				addPath(p)
+				if dStr := strVal(cm, "diff", "patch", "unifiedDiff"); dStr != "" {
+					diffs = append(diffs, dStr)
+				}
+			}
+		}
+	} else if chMap := mapVal(item, "changes"); len(chMap) > 0 {
+		keys := make([]string, 0, len(chMap))
+		for k := range chMap {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, p := range keys {
+			addPath(p)
+			if cm, ok := chMap[p].(map[string]any); ok {
+				if dStr := strVal(cm, "diff", "patch", "unifiedDiff"); dStr != "" {
+					diffs = append(diffs, dStr)
+				}
+			}
+		}
+	}
+	if len(paths) == 0 {
+		addPath(strVal(item, "path", "filePath"))
+	}
+	if len(diffs) == 0 {
+		if dStr := strVal(item, "diff", "patch", "unifiedDiff"); dStr != "" {
+			diffs = append(diffs, dStr)
+		}
+	}
+	switch len(paths) {
+	case 0:
+		name = "fileChange"
+	case 1:
+		name = "fileChange · " + filepath.Base(paths[0])
+	default:
+		name = fmt.Sprintf("fileChange (%d files)", len(paths))
+	}
+	if len(diffs) > 0 {
+		detail = strings.Join(diffs, "\n")
+	} else if len(paths) > 0 {
+		detail = strings.Join(paths, "\n")
+	}
+	return codexSingleLineToolName(name, 80), detail, targetPath
+}
+
+func (d *codexDriver) markToolStarted(itemID string) {
+	if itemID == "" {
+		return
+	}
+	d.mu.Lock()
+	if d.activeTools == nil {
+		d.activeTools = map[string]bool{}
+	}
+	if d.completedTools != nil {
+		delete(d.completedTools, itemID)
+	}
+	d.activeTools[itemID] = true
+	d.mu.Unlock()
+}
+
+func (d *codexDriver) markToolCompleted(itemID string) {
+	if itemID == "" {
+		return
+	}
+	d.mu.Lock()
+	delete(d.toolBuf, itemID)
+	delete(d.activeTools, itemID)
+	if d.completedTools == nil {
+		d.completedTools = map[string]bool{}
+	}
+	d.completedTools[itemID] = true
+	d.mu.Unlock()
+}
+
 func (d *codexDriver) handleItemEvent(item map[string]any, completed bool) {
 	typ := strVal(item, "type")
 	itemID := strVal(item, "id")
-	st := strVal(item, "status")
-	if st == "" {
-		if completed {
-			st = "completed"
-		} else {
-			st = "running"
-		}
-	}
+	st := normalizeCodexToolStatus(strVal(item, "status"), completed)
 	switch typ {
-	case "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall":
+	case "userMessage", "agentMessage", "reasoning", "plan":
+		return
+
+	case "commandExecution":
+		cmd := codexCommandString(item["command"])
+		name := codexSingleLineToolName(cmd, 80)
+		if name == "" {
+			name = "commandExecution"
+		}
+		if completed {
+			d.markToolCompleted(itemID)
+			det := strVal(item, "aggregatedOutput", "output", "result")
+			if strings.TrimSpace(det) == "" {
+				det = cmd
+			}
+			d.emit(Event{
+				Kind:       "tool_end",
+				ToolID:     itemID,
+				ToolName:   name,
+				ToolKind:   typ,
+				ToolStatus: st,
+				Command:    cmd,
+				ToolDetail: det,
+			})
+		} else {
+			d.markToolStarted(itemID)
+			d.emit(Event{
+				Kind:       "tool_start",
+				ToolID:     itemID,
+				ToolName:   name,
+				ToolKind:   typ,
+				ToolStatus: "running",
+				Command:    cmd,
+				ToolDetail: cmd,
+			})
+		}
+
+	case "fileChange":
+		name, det, targetPath := codexFileChangeSummary(item)
+		if strings.TrimSpace(det) == "" {
+			det = strVal(item, "aggregatedOutput", "output", "result")
+		}
+		if completed {
+			d.markToolCompleted(itemID)
+			d.emit(Event{
+				Kind:       "tool_end",
+				ToolID:     itemID,
+				ToolName:   name,
+				ToolKind:   typ,
+				ToolStatus: st,
+				TargetPath: targetPath,
+				ToolDetail: det,
+			})
+		} else {
+			d.markToolStarted(itemID)
+			d.emit(Event{
+				Kind:       "tool_start",
+				ToolID:     itemID,
+				ToolName:   name,
+				ToolKind:   typ,
+				ToolStatus: "running",
+				TargetPath: targetPath,
+				ToolDetail: det,
+			})
+		}
+
+	case "mcpToolCall", "dynamicToolCall":
 		name := typ
-		if cmd := strVal(item, "command"); cmd != "" {
-			name = cmd
-		} else if t := strVal(item, "tool", "name"); t != "" {
+		if t := strVal(item, "tool", "name"); t != "" {
 			name = t
 		}
+		name = codexSingleLineToolName(name, 80)
+		if name == "" {
+			name = typ
+		}
 		if completed {
-			d.mu.Lock()
-			delete(d.toolBuf, itemID)
-			d.mu.Unlock()
+			d.markToolCompleted(itemID)
 			d.emit(Event{
 				Kind:       "tool_end",
 				ToolID:     itemID,
@@ -1467,6 +1787,7 @@ func (d *codexDriver) handleItemEvent(item map[string]any, completed bool) {
 				ToolDetail: strVal(item, "aggregatedOutput", "output", "result"),
 			})
 		} else {
+			d.markToolStarted(itemID)
 			d.emit(Event{
 				Kind:       "tool_start",
 				ToolID:     itemID,
@@ -1480,38 +1801,65 @@ func (d *codexDriver) handleItemEvent(item map[string]any, completed bool) {
 		q := strVal(item, "query")
 		name := "webSearch"
 		if q != "" {
-			name = "Search: " + q
+			name = codexSingleLineToolName("Search: "+q, 80)
 		}
 		if completed {
-			d.emit(Event{Kind: "tool_end", ToolID: itemID, ToolName: name, ToolKind: "search", ToolStatus: "completed", ToolDetail: q})
+			d.markToolCompleted(itemID)
+			d.emit(Event{Kind: "tool_end", ToolID: itemID, ToolName: name, ToolKind: "search", ToolStatus: st, ToolDetail: q})
 		} else {
+			d.markToolStarted(itemID)
 			d.emit(Event{Kind: "tool_start", ToolID: itemID, ToolName: name, ToolKind: "search", ToolStatus: "running", ToolDetail: q})
 		}
 
 	case "imageView":
 		p := strVal(item, "path")
 		if completed {
-			d.emit(Event{Kind: "tool_end", ToolID: itemID, ToolName: "imageView", ToolKind: "read", ToolStatus: "completed", ToolDetail: p})
+			d.markToolCompleted(itemID)
+			d.emit(Event{Kind: "tool_end", ToolID: itemID, ToolName: "imageView", ToolKind: "read", ToolStatus: st, TargetPath: p, ToolDetail: p})
 		} else {
-			d.emit(Event{Kind: "tool_start", ToolID: itemID, ToolName: "imageView", ToolKind: "read", ToolStatus: "running", ToolDetail: p})
+			d.markToolStarted(itemID)
+			d.emit(Event{Kind: "tool_start", ToolID: itemID, ToolName: "imageView", ToolKind: "read", ToolStatus: "running", TargetPath: p, ToolDetail: p})
 		}
 
 	case "imageGeneration":
 		sp := strVal(item, "savedPath", "revisedPrompt", "failure")
 		if completed {
+			d.markToolCompleted(itemID)
 			d.emit(Event{Kind: "tool_end", ToolID: itemID, ToolName: "imageGeneration", ToolKind: "generate", ToolStatus: st, ToolDetail: sp})
 		} else {
+			d.markToolStarted(itemID)
 			d.emit(Event{Kind: "tool_start", ToolID: itemID, ToolName: "imageGeneration", ToolKind: "generate", ToolStatus: "running", ToolDetail: strVal(item, "revisedPrompt")})
 		}
 
 	case "collabAgentToolCall":
 		card := codexCollabCard(item, completed)
+		mainTID := d.currentThreadID()
+		if mainTID != "" && len(card.ThreadIDs) > 0 {
+			filtered := card.ThreadIDs[:0]
+			for _, tid := range card.ThreadIDs {
+				if tid != mainTID {
+					filtered = append(filtered, tid)
+				}
+			}
+			card.ThreadIDs = filtered
+		}
 		d.mu.Lock()
 		d.subagents[card.ID] = &card
+		if p := strings.TrimSpace(card.Prompt); p != "" {
+			if d.subagentPrompts == nil {
+				d.subagentPrompts = map[string]string{}
+			}
+			for _, tid := range card.ThreadIDs {
+				d.subagentPrompts[tid] = p
+			}
+		}
 		d.mu.Unlock()
 		d.emit(Event{Kind: "activity_upsert", Activity: &card})
 
 	case "subAgentActivity":
+		if agentTID := strings.TrimSpace(strVal(item, "agentThreadId")); agentTID != "" && agentTID == d.currentThreadID() {
+			return
+		}
 		card := d.mergeCodexSubAgentActivity(item, completed)
 		d.emit(Event{Kind: "activity_upsert", Activity: &card})
 
@@ -1552,12 +1900,25 @@ func (d *codexDriver) handleItemEvent(item map[string]any, completed bool) {
 
 	default:
 		if completed && itemID != "" {
-			d.emit(Event{
-				Kind:       "tool_end",
-				ToolID:     itemID,
-				ToolStatus: st,
-				ToolDetail: strVal(item, "aggregatedOutput", "output"),
-			})
+			d.mu.Lock()
+			wasActive := d.activeTools[itemID]
+			if wasActive {
+				delete(d.activeTools, itemID)
+				delete(d.toolBuf, itemID)
+				if d.completedTools == nil {
+					d.completedTools = map[string]bool{}
+				}
+				d.completedTools[itemID] = true
+			}
+			d.mu.Unlock()
+			if wasActive {
+				d.emit(Event{
+					Kind:       "tool_end",
+					ToolID:     itemID,
+					ToolStatus: st,
+					ToolDetail: strVal(item, "aggregatedOutput", "output"),
+				})
+			}
 		}
 	}
 }
@@ -2379,18 +2740,51 @@ func parseCodexTurns(turns []any) []Entry {
 				if t := strVal(im, "summary", "text"); t != "" {
 					out = append(out, Entry{ID: nextID("cx-r"), Kind: EntryThought, Text: t})
 				}
-			case "commandExecution", "fileChange", "mcpToolCall", "dynamicToolCall":
-				name := strVal(im, "command", "tool", "name", "type")
-				st := strVal(im, "status")
-				if st == "" {
-					st = "completed"
+			case "commandExecution":
+				cmd := codexCommandString(im["command"])
+				name := codexSingleLineToolName(cmd, 80)
+				if name == "" {
+					name = "commandExecution"
+				}
+				det := strVal(im, "aggregatedOutput", "output", "result")
+				if strings.TrimSpace(det) == "" {
+					det = cmd
 				}
 				out = append(out, Entry{
 					ID:         nextID("cx-t"),
 					Kind:       EntryToolCall,
 					ToolName:   name,
-					ToolKind:   strVal(im, "type"),
-					ToolStatus: st,
+					ToolKind:   "commandExecution",
+					ToolStatus: normalizeCodexToolStatus(strVal(im, "status"), true),
+					Command:    cmd,
+					ToolDetail: det,
+				})
+			case "fileChange":
+				name, det, targetPath := codexFileChangeSummary(im)
+				if strings.TrimSpace(det) == "" {
+					det = strVal(im, "aggregatedOutput", "output", "result")
+				}
+				out = append(out, Entry{
+					ID:         nextID("cx-t"),
+					Kind:       EntryToolCall,
+					ToolName:   name,
+					ToolKind:   "fileChange",
+					ToolStatus: normalizeCodexToolStatus(strVal(im, "status"), true),
+					TargetPath: targetPath,
+					ToolDetail: det,
+				})
+			case "mcpToolCall", "dynamicToolCall":
+				typ := strVal(im, "type")
+				name := codexSingleLineToolName(strVal(im, "tool", "name", "type"), 80)
+				if name == "" {
+					name = typ
+				}
+				out = append(out, Entry{
+					ID:         nextID("cx-t"),
+					Kind:       EntryToolCall,
+					ToolName:   name,
+					ToolKind:   typ,
+					ToolStatus: normalizeCodexToolStatus(strVal(im, "status"), true),
 					ToolDetail: strVal(im, "aggregatedOutput", "output", "result"),
 				})
 			case "collabAgentToolCall":

@@ -176,7 +176,7 @@ func (d *claudeDriver) ListSessions(_ context.Context) ([]SavedSession, error) {
 	if err != nil || strings.TrimSpace(home) == "" {
 		return nil, err
 	}
-	sessions := scanClaudeSessions(filepath.Join(home, ".claude", "projects"), 30)
+	sessions := scanClaudeSessions(filepath.Join(home, ".claude", "projects"), 100)
 	if d.opts.TargetID != "" {
 		for i := range sessions {
 			sessions[i].TargetID = d.opts.TargetID
@@ -209,6 +209,7 @@ func (d *claudeDriver) SetModel(ctx context.Context, model string) error {
 	if model == "" {
 		return nil
 	}
+	d.emit(Event{Kind: "model", Model: model})
 	return d.SendPrompt(ctx, "/model "+model)
 }
 

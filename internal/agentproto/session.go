@@ -266,10 +266,51 @@ func (s *Session) SendPromptWithOptions(ctx context.Context, text string, images
 	if s.proxy != nil {
 		pr := s.proxy
 		closed := s.closed || s.remoteExited
-		s.mu.Unlock()
 		if closed {
+			s.mu.Unlock()
 			return fmt.Errorf("agentproto: session closed")
 		}
+		var (
+			optEntID   string
+			optQueueID string
+		)
+		prevState := s.snap.State
+		prevActivity := s.snap.Activity
+		prevTurnStarted := s.snap.TurnStartedAt
+		prevActiveTurn := s.activeTurn
+		busy := s.activeTurn || s.snap.State == StateWorking || s.snap.State == StateBlocked || s.snap.State == StateStarting
+		now := time.Now()
+		if !busy {
+			optEntID = fmt.Sprintf("opt-u-%d", now.UnixNano())
+			ent := Entry{
+				ID:        optEntID,
+				Kind:      EntryUser,
+				Timestamp: now,
+				Text:      text,
+			}
+			if len(images) > 0 {
+				ent.Images = append([]ImageBlock(nil), images...)
+			}
+			s.snap.Entries = append(s.snap.Entries, ent)
+			s.snap.State = StateWorking
+			s.snap.Activity = "__sending__"
+			s.snap.TurnStartedAt = now
+			s.snap.Err = ""
+			s.activeTurn = true
+		} else if !(steer && s.snap.EffectiveCapabilities().Steer && s.snap.State == StateWorking) && len(s.snap.QueuedPrompts) < MaxQueuedPrompts {
+			optQueueID = fmt.Sprintf("opt-q-%d", now.UnixNano())
+			qp := QueuedPrompt{
+				ID:        optQueueID,
+				Text:      text,
+				CreatedAt: now,
+			}
+			if len(images) > 0 {
+				qp.Images = append([]ImageBlock(nil), images...)
+			}
+			s.snap.QueuedPrompts = append(s.snap.QueuedPrompts, qp)
+		}
+		s.mu.Unlock()
+		s.notifyChange()
 		if ctx == nil {
 			ctx = context.Background()
 		}
@@ -279,6 +320,35 @@ func (s *Session) SendPromptWithOptions(ctx context.Context, text string, images
 			Images: images,
 			Steer:  steer,
 		})
+		if err != nil {
+			s.mu.Lock()
+			if optEntID != "" {
+				removed := false
+				for i := len(s.snap.Entries) - 1; i >= 0; i-- {
+					if s.snap.Entries[i].ID == optEntID {
+						s.snap.Entries = append(s.snap.Entries[:i], s.snap.Entries[i+1:]...)
+						removed = true
+						break
+					}
+				}
+				if removed && s.snap.State == StateWorking && s.snap.Activity == "__sending__" {
+					s.snap.State = prevState
+					s.snap.Activity = prevActivity
+					s.snap.TurnStartedAt = prevTurnStarted
+					s.activeTurn = prevActiveTurn
+				}
+			}
+			if optQueueID != "" {
+				for i := len(s.snap.QueuedPrompts) - 1; i >= 0; i-- {
+					if s.snap.QueuedPrompts[i].ID == optQueueID {
+						s.snap.QueuedPrompts = append(s.snap.QueuedPrompts[:i], s.snap.QueuedPrompts[i+1:]...)
+						break
+					}
+				}
+			}
+			s.mu.Unlock()
+			s.notifyChange()
+		}
 		return err
 	}
 	if s.closed || s.driver == nil {
@@ -579,7 +649,7 @@ func (s *Session) prepareDispatchLocked(text string, images []ImageBlock) (Drive
 	}
 	s.snap.Entries = append(s.snap.Entries, ent)
 	s.snap.State = StateWorking
-	s.snap.Activity = ""
+	s.snap.Activity = "__waiting__"
 	now := time.Now()
 	s.snap.TurnStartedAt = now
 	s.snap.Err = ""
@@ -1089,7 +1159,9 @@ func (s *Session) Compact(ctx context.Context) error {
 	s.mu.Lock()
 	if s.proxy != nil {
 		pr := s.proxy
+		s.snap.Activity = "__compacting__"
 		s.mu.Unlock()
+		s.notifyChange()
 		if ctx == nil {
 			ctx = context.Background()
 		}
@@ -1099,6 +1171,7 @@ func (s *Session) Compact(ctx context.Context) error {
 		return err
 	}
 	drv := s.driver
+	s.snap.Activity = "__compacting__"
 	s.seq++
 	s.snap.Entries = append(s.snap.Entries, Entry{
 		ID:        fmt.Sprintf("sys-%d", s.seq),
@@ -1128,7 +1201,10 @@ func (s *Session) Clear(ctx context.Context) error {
 	s.mu.Lock()
 	if s.proxy != nil {
 		pr := s.proxy
+		s.snap.Activity = "__clearing__"
+		s.snap.Title = ""
 		s.mu.Unlock()
+		s.notifyChange()
 		if ctx == nil {
 			ctx = context.Background()
 		}
@@ -1158,6 +1234,7 @@ func (s *Session) Clear(ctx context.Context) error {
 		Timestamp: time.Now(),
 		Text:      "Started a new session (/clear)",
 	})
+	s.rev.Add(1)
 	s.mu.Unlock()
 	s.notifyChange()
 	if cd, ok := drv.(CommandDriver); ok {
@@ -1614,15 +1691,19 @@ func (s *Session) Cancel() error {
 	s.mu.Lock()
 	if s.proxy != nil {
 		pr := s.proxy
+		s.snap.Activity = "__stopping__"
 		s.mu.Unlock()
+		s.notifyChange()
 		_, err := pr.Action(context.Background(), ProxyActionRequest{
 			Action: "cancel",
 		})
 		return err
 	}
 	s.cancelSuppressFlush = true
+	s.snap.Activity = "__stopping__"
 	drv := s.driver
 	s.mu.Unlock()
+	s.notifyChange()
 	if drv == nil {
 		return nil
 	}
@@ -2016,13 +2097,28 @@ func (s *Session) applyEvent(ev Event) {
 		s.snap.Activity = s.runningToolNameLocked()
 	case "plan":
 		if len(ev.PlanSteps) > 0 {
-			s.seq++
-			s.snap.Entries = append(s.snap.Entries, Entry{
-				ID:        fmt.Sprintf("plan-%d", s.seq),
-				Kind:      EntryPlan,
-				Timestamp: time.Now(),
-				PlanSteps: append([]PlanStep(nil), ev.PlanSteps...),
-			})
+			steps := append([]PlanStep(nil), ev.PlanSteps...)
+			updated := false
+			for i := len(s.snap.Entries) - 1; i >= 0; i-- {
+				if s.snap.Entries[i].Kind == EntryUser {
+					break
+				}
+				if s.snap.Entries[i].Kind == EntryPlan {
+					s.snap.Entries[i].PlanSteps = steps
+					s.snap.Entries[i].Timestamp = time.Now()
+					updated = true
+					break
+				}
+			}
+			if !updated {
+				s.seq++
+				s.snap.Entries = append(s.snap.Entries, Entry{
+					ID:        fmt.Sprintf("plan-%d", s.seq),
+					Kind:      EntryPlan,
+					Timestamp: time.Now(),
+					PlanSteps: steps,
+				})
+			}
 		}
 	case "approval_request":
 		risk := ev.RiskLevel
@@ -2201,26 +2297,33 @@ func (s *Session) appendTextDeltaLocked(kind EntryKind, delta string) {
 func (s *Session) upsertToolLocked(ev Event) {
 	if ev.ToolID != "" {
 		if idx, ok := s.toolIdx[ev.ToolID]; ok && idx >= 0 && idx < len(s.snap.Entries) {
+			cur := &s.snap.Entries[idx]
 			if ev.ToolName != "" {
-				s.snap.Entries[idx].ToolName = ev.ToolName
+				cur.ToolName = ev.ToolName
 			}
 			if ev.ToolStatus != "" {
-				s.snap.Entries[idx].ToolStatus = ev.ToolStatus
+				curTerminal := cur.ToolStatus == "completed" || cur.ToolStatus == "failed"
+				if !(ev.Kind == "tool_update" && curTerminal && ev.ToolStatus == "running") {
+					cur.ToolStatus = ev.ToolStatus
+				}
 			}
 			if ev.ToolDetail != "" {
-				s.snap.Entries[idx].ToolDetail = ev.ToolDetail
+				cur.ToolDetail = ev.ToolDetail
 			}
 			if ev.TargetPath != "" {
-				s.snap.Entries[idx].TargetPath = ev.TargetPath
+				cur.TargetPath = ev.TargetPath
 			}
 			if ev.Command != "" {
-				s.snap.Entries[idx].Command = ev.Command
+				cur.Command = ev.Command
 			}
 			if ev.DiffText != "" {
-				s.snap.Entries[idx].DiffText = ev.DiffText
+				cur.DiffText = ev.DiffText
 			}
 			return
 		}
+	}
+	if ev.Kind == "tool_update" && strings.TrimSpace(ev.ToolName) == "" {
+		return
 	}
 	s.seq++
 	st := ev.ToolStatus

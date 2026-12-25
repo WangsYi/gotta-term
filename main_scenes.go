@@ -236,6 +236,28 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 				ap.Prompt = ""
 			}
 		}
+	case a == "agent-waiting-demo":
+		ws.OpenAgentDemo()
+		if tb := ws.ActiveTab(); tb != nil && tb.Focused != nil {
+			if ap, ok := tb.Focused.Leaf.(*workspace.AgentSessionPane); ok {
+				ap.Sess = agentproto.NewDemoSession(agentproto.Snapshot{
+					AgentID:       "codex",
+					AgentName:     "Codex CLI",
+					Protocol:      "codex-rpc",
+					TargetID:      "local",
+					Cwd:           `E:\work\warp-go`,
+					Title:         "Audit Agent Capabilities",
+					SessionID:     "demo-waiting-01",
+					State:         agentproto.StateWorking,
+					Activity:      "",
+					TurnStartedAt: time.Now().Add(-4 * time.Second),
+					Entries: []agentproto.Entry{
+						{ID: "u-1", Kind: agentproto.EntryUser, Timestamp: time.Now().Add(-4 * time.Second), Text: "审核各个代理特性支持，并确保所有操作有即时等待提示。"},
+					},
+				})
+				ap.Prompt = ""
+			}
+		}
 	case a == "side-split-demo":
 		ws.OpenSidePaneDemo("split")
 	case a == "side-btw-demo":

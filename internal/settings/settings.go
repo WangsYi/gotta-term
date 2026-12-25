@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"gotta/internal/fonts"
@@ -223,13 +224,17 @@ type Store struct {
 	stop    chan struct{}
 }
 
-var current = &Store{subs: map[int]func(Values){}}
+var current atomic.Pointer[Store]
+
+func init() {
+	current.Store(&Store{subs: map[int]func(Values){}})
+}
 
 // Current is the process-wide settings store.
-func Current() *Store { return current }
+func Current() *Store { return current.Load() }
 
 // SetCurrent swaps the process-wide store (tests, or embedding).
-func SetCurrent(s *Store) { current = s }
+func SetCurrent(s *Store) { current.Store(s) }
 
 // Init loads (creating defaults if missing/corrupt) and starts watching.
 // configDir is the app's config dir; the file is settings.toml inside it.

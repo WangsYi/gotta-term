@@ -454,6 +454,8 @@ func (d *acpDriver) ClearSession(ctx context.Context) error {
 		d.sessionID = sp.SessionID
 		d.mu.Unlock()
 		d.emit(Event{Kind: "session_id", SessionID: sp.SessionID})
+		d.emit(Event{Kind: "session_title", Title: "", TitleAuthoritative: true})
+		d.parseACPSessionMeta(res)
 	}
 	return nil
 }

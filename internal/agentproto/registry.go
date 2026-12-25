@@ -47,6 +47,7 @@ type Capabilities struct {
 	ShellCmd            bool            `json:"shell_cmd,omitempty"`
 	SideQuestion        bool            `json:"side_question,omitempty"`
 	SideChat            bool            `json:"side_chat,omitempty"`
+	Rename              bool            `json:"rename,omitempty"`
 	Skills              bool            `json:"skills,omitempty"`
 	Plugins             bool            `json:"plugins,omitempty"`
 }

@@ -28,6 +28,7 @@ type SideThreadState struct {
 	ID         string        `json:"id"`
 	Kind       string        `json:"kind"` // "btw" | "subagent"
 	Title      string        `json:"title"`
+	Prompt     string        `json:"prompt,omitempty"`
 	Role       string        `json:"role,omitempty"`
 	Model      string        `json:"model,omitempty"`
 	Effort     string        `json:"effort,omitempty"`
@@ -271,6 +272,9 @@ func (s *Session) syncSubagentFromActivityLocked(cp ActivityCard) {
 	if cp.Title != "" {
 		st.Title = cp.Title
 	}
+	if p := strings.TrimSpace(cp.Prompt); p != "" {
+		st.Prompt = p
+	}
 	if cp.Role != "" {
 		st.Role = cp.Role
 	}
@@ -370,6 +374,7 @@ func (s *Session) OpenSubagentView(act ActivityCard, threadID string) SideThread
 		s.sideThreads[key] = st
 	}
 	cp := cloneSideThreadState(st)
+	s.rev.Add(1)
 	s.mu.Unlock()
 	s.notifyChange()
 	return cp
@@ -445,6 +450,7 @@ func (s *Session) OpenBTWView(act ActivityCard) SideThreadState {
 		s.sideThreads[key] = st
 	}
 	cp := cloneSideThreadState(st)
+	s.rev.Add(1)
 	s.mu.Unlock()
 	s.notifyChange()
 	return cp
@@ -478,6 +484,7 @@ func (s *Session) OpenBTWThread(ctx context.Context, initialQ string) (SideThrea
 			s.sideThreads = map[string]*SideThreadState{}
 		}
 		s.sideThreads[cp.ID] = &cp
+		s.rev.Add(1)
 		s.mu.Unlock()
 		s.notifyChange()
 		return cloneSideThreadState(&cp), nil
@@ -545,6 +552,7 @@ func (s *Session) OpenBTWThread(ctx context.Context, initialQ string) (SideThrea
 		UpdatedAt: now,
 	})
 	cp := cloneSideThreadState(st)
+	s.rev.Add(1)
 	s.mu.Unlock()
 	s.notifyChange()
 
@@ -572,6 +580,7 @@ func (s *Session) SendBTWMessage(ctx context.Context, key, text string) error {
 			cur.Streaming = ""
 			cur.UpdatedAt = time.Now()
 		}
+		s.rev.Add(1)
 		s.mu.Unlock()
 		s.notifyChange()
 		_, err := pr.Action(ctx, ProxyActionRequest{Action: "side_send", StrVal: key, Text: text})
@@ -583,6 +592,7 @@ func (s *Session) SendBTWMessage(ctx context.Context, key, text string) error {
 				cur.Err = err.Error()
 				cur.UpdatedAt = time.Now()
 			}
+			s.rev.Add(1)
 			s.mu.Unlock()
 			s.notifyChange()
 		}
@@ -621,6 +631,7 @@ func (s *Session) SendBTWMessage(ctx context.Context, key, text string) error {
 		Prompt: text,
 		Status: "running",
 	})
+	s.rev.Add(1)
 	s.mu.Unlock()
 	s.notifyChange()
 
@@ -635,6 +646,7 @@ func (s *Session) SendBTWMessage(ctx context.Context, key, text string) error {
 			cur.Streaming += delta
 			cur.UpdatedAt = time.Now()
 		}
+		s.rev.Add(1)
 		s.mu.Unlock()
 		s.notifyChange()
 	}
@@ -691,9 +703,68 @@ func (s *Session) SendBTWMessage(ctx context.Context, key, text string) error {
 			Detail: det,
 		})
 	}
+	s.rev.Add(1)
 	s.mu.Unlock()
 	s.notifyChange()
 	return err
+}
+
+func stripInheritedMainSessionMessages(msgs []SideMessage, subPrompt string, mainEntries []Entry) []SideMessage {
+	if len(msgs) <= 1 {
+		return msgs
+	}
+	if sp := strings.TrimSpace(subPrompt); sp != "" {
+		spLen := len([]rune(sp))
+		for i := 1; i < len(msgs); i++ {
+			if msgs[i].Role != "user" {
+				continue
+			}
+			mt := strings.TrimSpace(msgs[i].Text)
+			if mt == sp || (spLen >= 20 && strings.HasPrefix(mt, sp)) {
+				return msgs[i:]
+			}
+		}
+	}
+	if len(mainEntries) == 0 {
+		return msgs
+	}
+	mainUsers := make(map[string]bool)
+	for _, e := range mainEntries {
+		if e.Kind == EntryUser {
+			if u := strings.TrimSpace(e.Text); u != "" {
+				mainUsers[u] = true
+			}
+		}
+	}
+	if len(mainUsers) == 0 {
+		return msgs
+	}
+	// Group msgs into user-initiated turns, keeping any leading non-user items intact.
+	var prefix []SideMessage
+	var turns [][]SideMessage
+	for _, m := range msgs {
+		if m.Role == "user" {
+			turns = append(turns, []SideMessage{m})
+		} else if len(turns) == 0 {
+			prefix = append(prefix, m)
+		} else {
+			last := len(turns) - 1
+			turns[last] = append(turns[last], m)
+		}
+	}
+	dropped := false
+	for len(turns) >= 2 && mainUsers[strings.TrimSpace(turns[0][0].Text)] {
+		turns = turns[1:]
+		dropped = true
+	}
+	if !dropped {
+		return msgs
+	}
+	var out []SideMessage
+	for _, t := range turns {
+		out = append(out, t...)
+	}
+	return out
 }
 
 // RefreshSubagentThread fetches real conversation turns from the backend driver
@@ -717,12 +788,22 @@ func (s *Session) RefreshSubagentThread(ctx context.Context, key string) error {
 			if s.sideThreads == nil {
 				s.sideThreads = map[string]*SideThreadState{}
 			}
-			if prev, ok := s.sideThreads[key]; !ok ||
+			prev := s.sideThreads[key]
+			prompt := cp.Prompt
+			if prompt == "" && prev != nil {
+				prompt = prev.Prompt
+			}
+			cp.Messages = stripInheritedMainSessionMessages(cp.Messages, prompt, s.snap.Entries)
+			if cp.Prompt == "" {
+				cp.Prompt = prompt
+			}
+			if prev == nil ||
 				!sideMessagesEqual(prev.Messages, cp.Messages) ||
 				prev.Status != cp.Status ||
 				prev.Err != cp.Err ||
 				prev.Streaming != cp.Streaming {
 				s.sideThreads[key] = &cp
+				s.rev.Add(1)
 				changed = true
 			}
 			s.mu.Unlock()
@@ -761,12 +842,16 @@ func (s *Session) RefreshSubagentThread(ctx context.Context, key string) error {
 				cur.UpdatedAt = time.Now()
 				changed = true
 			}
+			msgs = stripInheritedMainSessionMessages(msgs, cur.Prompt, s.snap.Entries)
 			if len(msgs) > 0 && !sideMessagesEqual(cur.Messages, msgs) {
 				cur.Messages = msgs
 				cur.UpdatedAt = time.Now()
 				changed = true
 			}
 		}
+	}
+	if changed {
+		s.rev.Add(1)
 	}
 	s.mu.Unlock()
 	if changed {
@@ -798,6 +883,7 @@ func (s *Session) SendSubagentMessage(ctx context.Context, key, text string) err
 			cur.Streaming = ""
 			cur.UpdatedAt = time.Now()
 		}
+		s.rev.Add(1)
 		s.mu.Unlock()
 		s.notifyChange()
 		_, err := pr.Action(ctx, ProxyActionRequest{Action: "sub_send", StrVal: key, Text: text})
@@ -809,6 +895,7 @@ func (s *Session) SendSubagentMessage(ctx context.Context, key, text string) err
 				cur.Err = err.Error()
 				cur.UpdatedAt = time.Now()
 			}
+			s.rev.Add(1)
 			s.mu.Unlock()
 			s.notifyChange()
 		}
@@ -841,6 +928,7 @@ func (s *Session) SendSubagentMessage(ctx context.Context, key, text string) err
 		Text:      text,
 		CreatedAt: time.Now(),
 	})
+	s.rev.Add(1)
 	s.mu.Unlock()
 	s.notifyChange()
 
@@ -853,6 +941,7 @@ func (s *Session) SendSubagentMessage(ctx context.Context, key, text string) err
 			cur.Streaming += delta
 			cur.UpdatedAt = time.Now()
 		}
+		s.rev.Add(1)
 		s.mu.Unlock()
 		s.notifyChange()
 	})
@@ -879,6 +968,7 @@ func (s *Session) SendSubagentMessage(ctx context.Context, key, text string) err
 			}
 		}
 	}
+	s.rev.Add(1)
 	s.mu.Unlock()
 	s.notifyChange()
 	return err
@@ -900,6 +990,7 @@ func (s *Session) CloseSideThread(key string) {
 	tid := st.ThreadID
 	drv := s.driver
 	delete(s.sideThreads, key)
+	s.rev.Add(1)
 	s.mu.Unlock()
 	if pr != nil {
 		go func() {
