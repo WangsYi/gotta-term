@@ -27,6 +27,8 @@ type piDriver struct {
 	availableModels []ModelOption
 	currentProvider string
 	pendingHint     map[string]string
+	pendingToolCmd  map[string]string
+	lastCwd         string
 	sawAgentEnd     bool
 	lastTurnErr     string
 }
@@ -68,6 +70,8 @@ func (d *piDriver) Start(ctx context.Context, tr Transport, opts SessionOpts, em
 	readyCh := make(chan struct{})
 	d.ready = readyCh
 	d.pendingHint = map[string]string{}
+	d.pendingToolCmd = map[string]string{}
+	d.lastCwd = strings.TrimSpace(opts.Cwd)
 
 	go d.readLoop()
 
@@ -298,6 +302,54 @@ func (d *piDriver) Close() error {
 	return d.tr.Close()
 }
 
+func (d *piDriver) currentCwd() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastCwd
+}
+
+func (d *piDriver) emitCwdIfChanged(cwd string) {
+	c := strings.TrimSpace(cwd)
+	if c == "" {
+		return
+	}
+	d.mu.Lock()
+	changed := normalizeRuleCwd(c) != normalizeRuleCwd(d.lastCwd)
+	if changed {
+		d.lastCwd = c
+	}
+	d.mu.Unlock()
+	if changed {
+		d.emit(Event{Kind: "cwd", Cwd: c})
+	}
+}
+
+func parsePiCostUSD(v any) float64 {
+	if v == nil {
+		return 0
+	}
+	switch x := v.(type) {
+	case float64:
+		return x
+	case float32:
+		return float64(x)
+	case int:
+		return float64(x)
+	case int64:
+		return float64(x)
+	case json.Number:
+		if f, err := x.Float64(); err == nil {
+			return f
+		}
+	case map[string]any:
+		if tot := floatVal(x, "total", "totalCost", "usd", "amount"); tot > 0 {
+			return tot
+		}
+		return floatVal(x, "input") + floatVal(x, "output") + floatVal(x, "cacheRead") + floatVal(x, "cacheWrite")
+	}
+	return 0
+}
+
 func (d *piDriver) signalReady() {
 	d.readyOnce.Do(func() {
 		if d.ready != nil {
@@ -345,6 +397,9 @@ func (d *piDriver) handleResponse(m map[string]any) {
 	switch {
 	case cmd == "get_state" || reqID == "init-state" || reqID == "refresh-state":
 		if data := mapVal(m, "data"); data != nil {
+			if cwd := strVal(data, "cwd"); cwd != "" {
+				d.emitCwdIfChanged(cwd)
+			}
 			if sf := strVal(data, "sessionFile"); sf != "" {
 				d.emit(Event{Kind: "session_file", SessionFile: sf})
 			}
@@ -445,6 +500,10 @@ func (d *piDriver) handleResponse(m map[string]any) {
 		if data := mapVal(m, "data"); data != nil {
 			tok := mapVal(data, "tokens")
 			cu := mapVal(data, "contextUsage")
+			costUSD := parsePiCostUSD(data["cost"])
+			if costUSD <= 0 && tok != nil {
+				costUSD = parsePiCostUSD(tok["cost"])
+			}
 			d.emit(Event{
 				Kind:          "usage",
 				ContextWindow: intVal(cu, "contextWindow"),
@@ -455,6 +514,7 @@ func (d *piDriver) handleResponse(m map[string]any) {
 					CacheReadTokens:  intVal(tok, "cacheRead"),
 					CacheWriteTokens: intVal(tok, "cacheWrite"),
 					ContextPct:       intVal(cu, "percent"),
+					CostUSD:          costUSD,
 				},
 			})
 		}
@@ -496,7 +556,7 @@ func (d *piDriver) handleResponse(m map[string]any) {
 		d.writeAsync(map[string]any{"id": "refresh-state", "type": "get_state"})
 
 	case cmd == "compact":
-		d.emit(Event{Kind: "system", Text: "Context compacted"})
+		d.emit(Event{Kind: "compacted", Text: "Context compacted"})
 		d.writeAsync(map[string]any{"id": "turn-stats", "type": "get_session_stats"})
 
 	case cmd == "new_session":
@@ -529,6 +589,9 @@ func (d *piDriver) readLoop() {
 			d.lastTurnErr = ""
 			d.mu.Unlock()
 			d.signalReady()
+			if tid := strVal(m, "turnId", "id"); tid != "" {
+				d.emit(Event{Kind: "turn_start", TurnID: tid})
+			}
 			d.emit(Event{Kind: "state", State: StateWorking})
 
 		case "message_update":
@@ -559,6 +622,22 @@ func (d *piDriver) readLoop() {
 			tid := strVal(m, "toolCallId")
 			name := strVal(m, "toolName")
 			det := formatPiArgs(m["args"])
+			toolCwd := strVal(m, "cwd")
+			var cmdText string
+			if am, ok := m["args"].(map[string]any); ok {
+				if toolCwd == "" {
+					toolCwd = strVal(am, "cwd", "workdir", "workingDirectory")
+				}
+				cmdText = strVal(am, "command", "cmd")
+				if tid != "" && cmdText != "" && isShellCommandTool(strings.ToLower(name)) {
+					d.mu.Lock()
+					d.pendingToolCmd[tid] = cmdText
+					d.mu.Unlock()
+				}
+			}
+			if toolCwd != "" {
+				d.emitCwdIfChanged(toolCwd)
+			}
 			if isSubagentToolName(name) {
 				rawMap, _ := m["args"].(map[string]any)
 				card := buildSubagentCardFromTool(tid, name, "running", det, rawMap)
@@ -571,6 +650,8 @@ func (d *piDriver) readLoop() {
 				ToolName:   name,
 				ToolStatus: "running",
 				ToolDetail: det,
+				Command:    cmdText,
+				Cwd:        toolCwd,
 			})
 
 		case "tool_execution_update":
@@ -598,6 +679,19 @@ func (d *piDriver) readLoop() {
 				st = "failed"
 			}
 			det := formatPiArgs(m["result"])
+			d.mu.Lock()
+			toolCmd := d.pendingToolCmd[tid]
+			delete(d.pendingToolCmd, tid)
+			d.mu.Unlock()
+			toolCwd := strVal(m, "cwd")
+			if toolCwd != "" {
+				d.emitCwdIfChanged(toolCwd)
+			} else if st == "completed" && toolCmd != "" {
+				if nextCwd := extractShellCdTarget(toolCmd, d.currentCwd(), false); nextCwd != "" {
+					d.emitCwdIfChanged(nextCwd)
+					toolCwd = nextCwd
+				}
+			}
 			if isSubagentToolName(name) {
 				card := ActivityCard{ID: "sub-" + tid, Kind: "subagent", Title: name, Status: normalizeActivityStatus(st), Output: det}
 				d.emit(Event{Kind: "activity_upsert", Activity: &card})
@@ -609,11 +703,19 @@ func (d *piDriver) readLoop() {
 				ToolName:   name,
 				ToolStatus: st,
 				ToolDetail: det,
+				Cwd:        toolCwd,
 			})
 
 		case "turn_end":
 			if msg := mapVal(m, "message"); msg != nil {
 				if u := mapVal(msg, "usage"); u != nil {
+					costUSD := parsePiCostUSD(u["cost"])
+					if costUSD <= 0 {
+						costUSD = floatVal(u, "costUSD", "total_cost_usd", "cost_usd")
+					}
+					if costUSD <= 0 {
+						costUSD = parsePiCostUSD(msg["cost"])
+					}
 					d.emit(Event{
 						Kind:         "usage",
 						UsagePerTurn: true,
@@ -622,6 +724,7 @@ func (d *piDriver) readLoop() {
 							OutputTokens:     intVal(u, "output"),
 							CacheReadTokens:  intVal(u, "cacheRead"),
 							CacheWriteTokens: intVal(u, "cacheWrite"),
+							CostUSD:          costUSD,
 						},
 					})
 				}
@@ -636,6 +739,12 @@ func (d *piDriver) readLoop() {
 					d.lastTurnErr = ""
 					d.mu.Unlock()
 				}
+			}
+
+		case "auto_compaction_end":
+			aborted, _ := m["aborted"].(bool)
+			if !aborted && strVal(m, "error") == "" {
+				d.emit(Event{Kind: "compacted", Text: "Context compacted"})
 			}
 
 		case "agent_end":
@@ -720,11 +829,16 @@ func (d *piDriver) readLoop() {
 						}
 					}
 				}
+				reqCwd := strVal(m, "cwd")
+				if reqCwd != "" {
+					d.emitCwdIfChanged(reqCwd)
+				}
 				d.emit(Event{
 					Kind:       "approval_request",
 					ApprovalID: reqID,
 					Text:       title,
 					ToolDetail: strVal(m, "message"),
+					Cwd:        reqCwd,
 					Options:    opts,
 				})
 			}

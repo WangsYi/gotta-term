@@ -150,6 +150,8 @@ type Entry struct {
 	Widget        *WidgetSpec      `json:"widget,omitempty"`
 	Activity      *ActivityCard    `json:"activity,omitempty"`
 	SubagentRunID string           `json:"subagent_run_id,omitempty"`
+	TurnID        string           `json:"turn_id,omitempty"`
+	Metrics       *TurnMetrics     `json:"metrics,omitempty"`
 }
 
 // ApprovalRequest projects an EntryApproval entry into an ApprovalRequest struct.
@@ -170,13 +172,14 @@ func (e Entry) ApprovalRequest() ApprovalRequest {
 
 // Usage captures model and token metrics reported by the protocol.
 type Usage struct {
-	InputTokens     int    `json:"input_tokens,omitempty"`
-	OutputTokens    int    `json:"output_tokens,omitempty"`
-	ContextTokens   int    `json:"context_tokens,omitempty"`
-	CacheReadTokens  int    `json:"cache_read_tokens,omitempty"`
-	CacheWriteTokens int    `json:"cache_write_tokens,omitempty"`
-	ContextPct       int    `json:"context_pct,omitempty"`
-	Model           string `json:"model,omitempty"`
+	InputTokens      int     `json:"input_tokens,omitempty"`
+	OutputTokens     int     `json:"output_tokens,omitempty"`
+	ContextTokens    int     `json:"context_tokens,omitempty"`
+	CacheReadTokens  int     `json:"cache_read_tokens,omitempty"`
+	CacheWriteTokens int     `json:"cache_write_tokens,omitempty"`
+	ContextPct       int     `json:"context_pct,omitempty"`
+	CostUSD          float64 `json:"cost_usd,omitempty"`
+	Model            string  `json:"model,omitempty"`
 }
 
 // QueuedPrompt is a user message waiting to be sent when the active turn finishes.
@@ -219,6 +222,9 @@ type Snapshot struct {
 	Usage             Usage          `json:"usage,omitempty"`
 	Entries           []Entry        `json:"entries"`
 	QueuedPrompts     []QueuedPrompt `json:"queued_prompts,omitempty"`
+	QueuePaused       bool           `json:"queue_paused,omitempty"`
+	AllowAlwaysKeys   []string       `json:"allow_always_keys,omitempty"`
+	Artifacts         []Artifact     `json:"artifacts,omitempty"`
 	PendingApproval   *Entry         `json:"pending_approval,omitempty"`
 	SharedState       map[string]any `json:"shared_state,omitempty"`
 	StateVersion      int            `json:"state_version,omitempty"`
@@ -228,6 +234,10 @@ type Snapshot struct {
 	Err               string            `json:"err,omitempty"`
 	StartedAt         time.Time    `json:"started_at"`
 	TurnStartedAt     time.Time    `json:"turn_started_at,omitempty"`
+	LastCacheWriteAt  time.Time    `json:"last_cache_write_at,omitempty"`
+	CacheTTLSeconds   int          `json:"cache_ttl_seconds,omitempty"`
+	CompactionCount   int          `json:"compaction_count,omitempty"`
+	LastCompactedAt   time.Time    `json:"last_compacted_at,omitempty"`
 	Metrics           *TurnMetrics `json:"metrics,omitempty"`
 	PromptSuggestion  string       `json:"prompt_suggestion,omitempty"`
 }
@@ -359,6 +369,8 @@ type Event struct {
 	Kind             string
 	State            State
 	Text             string
+	Cwd              string
+	TurnID           string
 	SessionID        string
 	SessionFile      string
 	Title            string
@@ -389,11 +401,12 @@ type Event struct {
 	Command          string
 	TargetPath       string
 	Options          []ApprovalOption
-	Usage            *Usage
-	UsagePerTurn     bool  // true when Usage holds per-step/per-turn deltas rather than cumulative session totals
-	UsageCacheInInput bool // true when Usage.InputTokens already includes CacheReadTokens (OpenAI/Codex convention)
-	APIDurationMs    int64 // optional provider-reported API duration (e.g. Claude duration_api_ms)
-	TurnDurationMs   int64 // optional provider-reported wall duration (e.g. Claude duration_ms)
+	Usage             *Usage
+	UsagePerTurn      bool  // true when Usage holds per-step/per-turn deltas rather than cumulative session totals
+	UsageCacheInInput bool  // true when Usage.InputTokens already includes CacheReadTokens (OpenAI/Codex convention)
+	CacheTTLSeconds   int   // optional prompt cache TTL override (e.g. 300 for 5m, 3600 for 1h)
+	APIDurationMs     int64 // optional provider-reported API duration (e.g. Claude duration_api_ms)
+	TurnDurationMs    int64 // optional provider-reported wall duration (e.g. Claude duration_ms)
 	PromptSuggestion string
 	Commands         []SlashCommand
 	Mentions         []SlashCommand

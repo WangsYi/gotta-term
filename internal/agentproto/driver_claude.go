@@ -23,8 +23,11 @@ type claudeDriver struct {
 	reqSeq          atomic.Int64
 	pendingInputs   map[string]any
 	pendingTools    map[string]string
+	pendingToolCmd  map[string]string
 	subagents       map[string]*ActivityCard
 	childToolParent map[string]string
+	lastCwd         string
+	curTurnID       string
 }
 
 func init() {
@@ -61,8 +64,10 @@ func (d *claudeDriver) Start(ctx context.Context, tr Transport, opts SessionOpts
 	d.emit = emit
 	d.pendingInputs = map[string]any{}
 	d.pendingTools = map[string]string{}
+	d.pendingToolCmd = map[string]string{}
 	d.subagents = map[string]*ActivityCard{}
 	d.childToolParent = map[string]string{}
+	d.lastCwd = strings.TrimSpace(opts.Cwd)
 	go d.readLoop()
 	if opts.ResumeSessionID != "" || opts.ContinueLatest {
 		if home, err := os.UserHomeDir(); err == nil && strings.TrimSpace(home) != "" {
@@ -264,6 +269,28 @@ func (d *claudeDriver) Close() error {
 	return d.tr.Close()
 }
 
+func (d *claudeDriver) currentCwd() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastCwd
+}
+
+func (d *claudeDriver) emitCwdIfChanged(cwd string) {
+	c := strings.TrimSpace(cwd)
+	if c == "" {
+		return
+	}
+	d.mu.Lock()
+	changed := normalizeRuleCwd(c) != normalizeRuleCwd(d.lastCwd)
+	if changed {
+		d.lastCwd = c
+	}
+	d.mu.Unlock()
+	if changed {
+		d.emit(Event{Kind: "cwd", Cwd: c})
+	}
+}
+
 func (d *claudeDriver) readLoop() {
 	scanJSONLines(d.tr.Reader(), func(line []byte) {
 		var m map[string]any
@@ -273,6 +300,13 @@ func (d *claudeDriver) readLoop() {
 		typ := strVal(m, "type")
 		switch typ {
 		case "system":
+			if sub := strings.ToLower(strVal(m, "subtype")); sub == "compact_boundary" || sub == "compacted" {
+				d.emit(Event{Kind: "compacted", Text: "Context compacted"})
+				return
+			}
+			if cwd := strVal(m, "cwd"); cwd != "" {
+				d.emitCwdIfChanged(cwd)
+			}
 			if sid := strVal(m, "session_id"); sid != "" {
 				d.emit(Event{Kind: "session_id", SessionID: sid})
 			}
@@ -369,6 +403,17 @@ func (d *claudeDriver) readLoop() {
 			}
 			parentID := strVal(m, "parent_tool_use_id")
 			if parentID == "" {
+				if turnID := firstNonEmpty(strVal(m, "uuid"), strVal(msg, "id")); turnID != "" {
+					d.mu.Lock()
+					changed := d.curTurnID != turnID
+					if changed {
+						d.curTurnID = turnID
+					}
+					d.mu.Unlock()
+					if changed {
+						d.emit(Event{Kind: "turn_start", TurnID: turnID})
+					}
+				}
 				if mdl := strVal(msg, "model"); mdl != "" {
 					d.emit(Event{Kind: "model", Model: mdl})
 				}
@@ -399,6 +444,20 @@ func (d *claudeDriver) readLoop() {
 						d.upsertSubagentChildStep(parentID, tid, name, "running", det)
 						continue
 					}
+					var cmdText, targetPath, toolCwd string
+					if im, ok := bm["input"].(map[string]any); ok {
+						cmdText = strVal(im, "command", "cmd")
+						targetPath = strVal(im, "file_path", "path", "filePath")
+						toolCwd = strVal(im, "cwd", "workdir", "working_directory")
+						if toolCwd != "" {
+							d.emitCwdIfChanged(toolCwd)
+						}
+						if tid != "" && cmdText != "" && isShellCommandTool(strings.ToLower(name)) {
+							d.mu.Lock()
+							d.pendingToolCmd[tid] = cmdText
+							d.mu.Unlock()
+						}
+					}
 					if isSubagentToolName(name) {
 						rawMap, _ := bm["input"].(map[string]any)
 						card := buildSubagentCardFromTool(tid, name, "running", det, rawMap)
@@ -414,6 +473,9 @@ func (d *claudeDriver) readLoop() {
 						ToolName:   name,
 						ToolStatus: "running",
 						ToolDetail: det,
+						Command:    cmdText,
+						TargetPath: targetPath,
+						Cwd:        toolCwd,
 					})
 				}
 			}
@@ -441,6 +503,8 @@ func (d *claudeDriver) readLoop() {
 						continue
 					}
 					d.mu.Lock()
+					toolCmd := d.pendingToolCmd[tid]
+					delete(d.pendingToolCmd, tid)
 					prev, isSub := d.subagents[tid]
 					if isSub {
 						card := *cloneActivityCard(prev)
@@ -455,11 +519,19 @@ func (d *claudeDriver) readLoop() {
 						continue
 					}
 					d.mu.Unlock()
+					var toolCwd string
+					if st == "completed" && toolCmd != "" {
+						if nextCwd := extractShellCdTarget(toolCmd, d.currentCwd(), true); nextCwd != "" {
+							d.emitCwdIfChanged(nextCwd)
+							toolCwd = nextCwd
+						}
+					}
 					d.emit(Event{
 						Kind:       "tool_end",
 						ToolID:     tid,
 						ToolStatus: st,
 						ToolDetail: det,
+						Cwd:        toolCwd,
 					})
 				}
 			}
@@ -471,14 +543,21 @@ func (d *claudeDriver) readLoop() {
 			rawInput := req["input"]
 			detail := formatPiArgs(rawInput)
 			var cmdText, targetPath, diffText string
+			reqCwd := strVal(req, "cwd", "workdir", "working_directory")
 			if im, ok := rawInput.(map[string]any); ok {
 				cmdText = strVal(im, "command", "cmd")
 				targetPath = strVal(im, "file_path", "path", "filePath")
+				if reqCwd == "" {
+					reqCwd = strVal(im, "cwd", "workdir", "working_directory")
+				}
 				oldStr := strVal(im, "old_string", "oldText")
 				newStr := strVal(im, "new_string", "newText")
 				if oldStr != "" || newStr != "" {
 					diffText = formatInlineDiff(targetPath, oldStr, newStr)
 				}
+			}
+			if reqCwd != "" {
+				d.emitCwdIfChanged(reqCwd)
 			}
 			d.mu.Lock()
 			if d.pendingInputs != nil && rawInput != nil {
@@ -503,6 +582,7 @@ func (d *claudeDriver) readLoop() {
 				Command:     cmdText,
 				TargetPath:  targetPath,
 				DiffText:    diffText,
+				Cwd:         reqCwd,
 				RiskLevel:   risk,
 				Destructive: destructive,
 				Options: []ApprovalOption{
@@ -518,12 +598,19 @@ func (d *claudeDriver) readLoop() {
 			}
 
 		case "result":
+			d.mu.Lock()
+			d.curTurnID = ""
+			d.mu.Unlock()
 			ctxWin := 0
+			modelUsageCost := 0.0
 			if mu := mapVal(m, "modelUsage"); mu != nil {
 				for _, raw := range mu {
 					if mm, ok := raw.(map[string]any); ok {
 						if cw := intVal(mm, "contextWindow"); cw > ctxWin {
 							ctxWin = cw
+						}
+						if c := floatVal(mm, "costUSD", "cost_usd", "totalCostUsd"); c > 0 {
+							modelUsageCost += c
 						}
 					}
 				}
@@ -531,24 +618,45 @@ func (d *claudeDriver) readLoop() {
 			if ctxWin == 0 {
 				ctxWin = 200000
 			}
-			if u := mapVal(m, "usage"); u != nil {
+			costUSD := floatVal(m, "total_cost_usd", "cost_usd", "costUSD", "totalCostUsd")
+			if costUSD <= 0 {
+				costUSD = modelUsageCost
+			}
+			u := mapVal(m, "usage")
+			if u != nil || costUSD > 0 {
 				inTok := intVal(u, "input_tokens")
 				outTok := intVal(u, "output_tokens")
 				cacheRead := intVal(u, "cache_read_input_tokens")
 				cacheCreate := intVal(u, "cache_creation_input_tokens")
 				ctxTok := inTok + cacheRead + cacheCreate
+				cacheTTL := 0
+				if cc := mapVal(u, "cache_creation"); cc != nil {
+					if intVal(cc, "ephemeral_1h_input_tokens") > 0 {
+						cacheTTL = 3600
+					} else if intVal(cc, "ephemeral_5m_input_tokens") > 0 {
+						cacheTTL = 300
+					}
+				}
+				if cacheTTL == 0 && intVal(u, "ephemeral_1h_input_tokens") > 0 {
+					cacheTTL = 3600
+				}
+				if cacheTTL == 0 && (cacheRead > 0 || cacheCreate > 0) {
+					cacheTTL = 300
+				}
 				d.emit(Event{
-					Kind:           "usage",
-					ContextWindow:  ctxWin,
-					UsagePerTurn:   true,
-					APIDurationMs:  int64(intVal(m, "duration_api_ms")),
-					TurnDurationMs: int64(intVal(m, "duration_ms")),
+					Kind:            "usage",
+					ContextWindow:   ctxWin,
+					UsagePerTurn:    true,
+					CacheTTLSeconds: cacheTTL,
+					APIDurationMs:   int64(intVal(m, "duration_api_ms")),
+					TurnDurationMs:  int64(intVal(m, "duration_ms")),
 					Usage: &Usage{
 						InputTokens:      inTok,
 						OutputTokens:     outTok,
 						ContextTokens:    ctxTok,
 						CacheReadTokens:  cacheRead,
 						CacheWriteTokens: cacheCreate,
+						CostUSD:          costUSD,
 					},
 				})
 			}

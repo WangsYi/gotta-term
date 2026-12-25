@@ -3,6 +3,7 @@ package agentproto
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,6 +28,7 @@ type SessionMeta struct {
 	SharedStateCount      int
 	ClientStatePatchCount int
 	QueuedPromptCount     int
+	ArtifactCount         int
 }
 
 // Session owns the lifecycle and timeline state of one native structured coding
@@ -55,6 +57,10 @@ type Session struct {
 	allowAlways         map[string]map[string]bool
 	lastRuleCwd         string
 	titleAuthoritative  bool
+	currentTurnID       string
+	compactEventCount   int
+	compactPreCounted   bool
+	hasExplicitCost     bool
 	metrics             turnTracker
 }
 
@@ -117,6 +123,7 @@ func NewSessionWithTransport(ctx context.Context, tr Transport, opts SessionOpts
 	if s.snap.AgentName == "" {
 		s.snap.AgentName = opts.Agent.ID
 	}
+	s.metrics.setModel(opts.Model)
 	if len(opts.PriorEntries) > 0 {
 		s.snap.Entries = cloneEntries(opts.PriorEntries)
 		s.seq = len(s.snap.Entries)
@@ -195,6 +202,7 @@ func (s *Session) Meta() SessionMeta {
 		SharedStateCount:      len(s.snap.SharedState),
 		ClientStatePatchCount: len(s.snap.ClientStatePatch),
 		QueuedPromptCount:     len(s.snap.QueuedPrompts),
+		ArtifactCount:         len(s.snap.Artifacts),
 	}
 }
 
@@ -224,6 +232,10 @@ func (s *Session) Snapshot() Snapshot {
 	cp.AvailableModels = cloneModelOptions(s.snap.AvailableModels)
 	cp.AvailableCommands = append([]SlashCommand(nil), s.snap.AvailableCommands...)
 	cp.AvailableMentions = append([]SlashCommand(nil), s.snap.AvailableMentions...)
+	if len(s.snap.AllowAlwaysKeys) > 0 {
+		cp.AllowAlwaysKeys = append([]string(nil), s.snap.AllowAlwaysKeys...)
+	}
+	cp.Artifacts = cloneArtifacts(s.snap.Artifacts)
 	if len(s.snap.QueuedPrompts) > 0 {
 		cp.QueuedPrompts = make([]QueuedPrompt, len(s.snap.QueuedPrompts))
 		for i, qp := range s.snap.QueuedPrompts {
@@ -356,6 +368,7 @@ func (s *Session) SendPromptWithOptions(ctx context.Context, text string, images
 		return fmt.Errorf("agentproto: session closed")
 	}
 	s.cancelSuppressFlush = false
+	s.syncQueueLocked()
 	busy := s.activeTurn || s.snap.State == StateWorking || s.snap.State == StateBlocked || s.snap.State == StateStarting
 	if busy {
 		sd, canSteer := s.driver.(SteerDriver)
@@ -419,9 +432,18 @@ func (s *Session) SendPromptWithOptions(ctx context.Context, text string, images
 func (s *Session) syncQueueLocked() {
 	if len(s.queue) == 0 {
 		s.snap.QueuedPrompts = nil
+		s.snap.QueuePaused = false
 		return
 	}
-	s.snap.QueuedPrompts = append([]QueuedPrompt(nil), s.queue...)
+	out := make([]QueuedPrompt, len(s.queue))
+	for i, qp := range s.queue {
+		out[i] = qp
+		if len(qp.Images) > 0 {
+			out[i].Images = append([]ImageBlock(nil), qp.Images...)
+		}
+	}
+	s.snap.QueuedPrompts = out
+	s.snap.QueuePaused = s.cancelSuppressFlush && len(s.queue) > 0
 }
 
 func (s *Session) rollbackEntry(id string) {
@@ -542,6 +564,7 @@ func (s *Session) SteerQueuedPrompt(id string) error {
 				wireText = "Analyze the attached image."
 			}
 			s.cancelSuppressFlush = false
+			s.syncQueueLocked()
 			s.mu.Unlock()
 			s.notifyChange()
 			if err := sd.SendSteer(context.Background(), wireText, qp.Images); err != nil {
@@ -563,17 +586,17 @@ func (s *Session) SteerQueuedPrompt(id string) error {
 		if idx > 0 {
 			s.queue = append(s.queue[:idx], s.queue[idx+1:]...)
 			s.queue = append([]QueuedPrompt{qp}, s.queue...)
-			s.syncQueueLocked()
 		}
 		s.cancelSuppressFlush = false
+		s.syncQueueLocked()
 		s.mu.Unlock()
 		s.notifyChange()
 		return nil
 	}
 
 	s.queue = append(s.queue[:idx], s.queue[idx+1:]...)
-	s.syncQueueLocked()
 	s.cancelSuppressFlush = false
+	s.syncQueueLocked()
 	drv, wireText, rec := s.prepareDispatchLocked(qp.Text, qp.Images)
 	s.mu.Unlock()
 	if rec != nil {
@@ -581,6 +604,104 @@ func (s *Session) SteerQueuedPrompt(id string) error {
 	}
 	s.notifyChange()
 	return s.dispatchToDriver(context.Background(), drv, wireText, qp.Images)
+}
+
+// MoveQueuedPrompt reorders a queued prompt by delta positions (negative moves
+// earlier / up, positive moves later / down), clamping to queue bounds.
+// Returns true if the prompt moved.
+func (s *Session) MoveQueuedPrompt(id string, delta int) bool {
+	if s == nil || id == "" || delta == 0 {
+		return false
+	}
+	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		res, err := pr.Action(context.Background(), ProxyActionRequest{
+			Action:  "move_queued",
+			QueueID: id,
+			IntVal:  delta,
+		})
+		return err == nil && res != nil && res.BoolVal
+	}
+	idx := -1
+	for i := range s.queue {
+		if s.queue[i].ID == id {
+			idx = i
+			break
+		}
+	}
+	if idx < 0 {
+		s.mu.Unlock()
+		return false
+	}
+	target := idx + delta
+	if target < 0 {
+		target = 0
+	} else if target >= len(s.queue) {
+		target = len(s.queue) - 1
+	}
+	if target == idx {
+		s.mu.Unlock()
+		return false
+	}
+	qp := s.queue[idx]
+	if target < idx {
+		copy(s.queue[target+1:idx+1], s.queue[target:idx])
+	} else {
+		copy(s.queue[idx:target], s.queue[idx+1:target+1])
+	}
+	s.queue[target] = qp
+	s.syncQueueLocked()
+	s.mu.Unlock()
+	s.notifyChange()
+	return true
+}
+
+// DrainQueue clears post-cancel auto-flush suppression and immediately
+// dispatches the head queued prompt if the session is currently idle.
+func (s *Session) DrainQueue() error {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		closed := s.closed || s.remoteExited
+		s.mu.Unlock()
+		if closed {
+			return fmt.Errorf("agentproto: session closed")
+		}
+		_, err := pr.Action(context.Background(), ProxyActionRequest{
+			Action: "drain_queue",
+		})
+		return err
+	}
+	if s.closed {
+		s.mu.Unlock()
+		return fmt.Errorf("agentproto: session closed")
+	}
+	wasPaused := s.cancelSuppressFlush
+	s.cancelSuppressFlush = false
+	busy := s.activeTurn || s.snap.State == StateWorking || s.snap.State == StateBlocked || s.snap.State == StateStarting
+	if !busy && s.driver != nil && len(s.queue) > 0 {
+		next := s.queue[0]
+		s.queue = s.queue[1:]
+		s.syncQueueLocked()
+		drv, wireText, rec := s.prepareDispatchLocked(next.Text, next.Images)
+		s.mu.Unlock()
+		if rec != nil {
+			DefaultHistory().Record(*rec)
+		}
+		s.notifyChange()
+		return s.dispatchToDriver(context.Background(), drv, wireText, next.Images)
+	}
+	s.syncQueueLocked()
+	s.mu.Unlock()
+	if wasPaused {
+		s.notifyChange()
+	}
+	return nil
 }
 
 // RemoveQueuedPrompt removes one pending prompt from the local queue by ID.
@@ -655,6 +776,9 @@ func (s *Session) prepareDispatchLocked(text string, images []ImageBlock) (Drive
 	s.snap.Err = ""
 	s.snap.PromptSuggestion = ""
 	s.activeTurn = true
+	s.currentTurnID = ""
+	s.compactPreCounted = false
+	s.metrics.setModel(s.snap.Usage.Model)
 	s.metrics.start(now)
 	s.snap.Metrics = s.metrics.snapshot(now, false)
 	drv := s.driver
@@ -674,18 +798,7 @@ func (s *Session) prepareDispatchLocked(text string, images []ImageBlock) (Drive
 			}
 			recTitle = SanitizeSessionTitle(titleSrc, 64)
 		}
-		cp := SavedSession{
-			AgentID:         s.snap.AgentID,
-			SessionID:       s.snap.SessionID,
-			ParentSessionID: s.snap.ParentSessionID,
-			SessionFile:     s.snap.SessionFile,
-			TargetID:        s.snap.TargetID,
-			Cwd:             s.snap.Cwd,
-			Title:           recTitle,
-			Model:           s.snap.Usage.Model,
-			MessageCount:    1,
-			Source:          "gotta",
-		}
+		cp := s.buildSavedSessionLocked(recTitle, 1)
 		rec = &cp
 	}
 	wireText := text
@@ -751,6 +864,17 @@ func (s *Session) SetCwd(cwd string) {
 		return
 	}
 	s.mu.Lock()
+	changed := s.setCwdLocked(cwd)
+	if changed {
+		s.rev.Add(1)
+	}
+	s.mu.Unlock()
+	if changed {
+		s.notifyChange()
+	}
+}
+
+func (s *Session) setCwdLocked(cwd string) bool {
 	norm := normalizeRuleCwd(cwd)
 	changed := s.snap.Cwd != cwd
 	cwdSwitched := norm != s.lastRuleCwd
@@ -758,14 +882,55 @@ func (s *Session) SetCwd(cwd string) {
 	if cwdSwitched {
 		s.lastRuleCwd = norm
 		s.allowAlways = nil
+		s.syncAllowAlwaysLocked()
 		changed = true
 	}
-	if changed {
-		s.rev.Add(1)
+	return changed
+}
+
+func (s *Session) syncAllowAlwaysLocked() {
+	if len(s.allowAlways) == 0 {
+		s.snap.AllowAlwaysKeys = nil
+		return
 	}
-	s.mu.Unlock()
-	if changed {
-		s.notifyChange()
+	seen := map[string]bool{}
+	var keys []string
+	for _, tools := range s.allowAlways {
+		for tool, ok := range tools {
+			if ok && !seen[tool] {
+				seen[tool] = true
+				keys = append(keys, tool)
+			}
+		}
+	}
+	sort.Strings(keys)
+	if len(keys) == 0 {
+		s.snap.AllowAlwaysKeys = nil
+		return
+	}
+	s.snap.AllowAlwaysKeys = keys
+}
+
+func (s *Session) buildSavedSessionLocked(title string, minMessages int) SavedSession {
+	msgCount := len(s.snap.Entries)
+	if msgCount < minMessages {
+		msgCount = minMessages
+	}
+	return SavedSession{
+		AgentID:         s.snap.AgentID,
+		SessionID:       s.snap.SessionID,
+		ParentSessionID: s.snap.ParentSessionID,
+		SessionFile:     s.snap.SessionFile,
+		TargetID:        s.snap.TargetID,
+		Cwd:             s.snap.Cwd,
+		Title:           title,
+		Model:           s.snap.Usage.Model,
+		MessageCount:    msgCount,
+		InputTokens:     s.snap.Usage.InputTokens,
+		OutputTokens:    s.snap.Usage.OutputTokens,
+		CacheReadTokens: s.snap.Usage.CacheReadTokens,
+		CostUSD:         s.snap.Usage.CostUSD,
+		Source:          "gotta",
 	}
 }
 
@@ -808,15 +973,18 @@ func (s *Session) RecordAllowAlways(cwd, toolKey string) {
 		})
 		return
 	}
-	s.recordAllowAlwaysLocked(cwd, toolKey)
+	changed := s.recordAllowAlwaysLocked(cwd, toolKey)
 	s.mu.Unlock()
+	if changed {
+		s.notifyChange()
+	}
 }
 
-func (s *Session) recordAllowAlwaysLocked(cwd, toolKey string) {
+func (s *Session) recordAllowAlwaysLocked(cwd, toolKey string) bool {
 	normCwd := normalizeRuleCwd(cwd)
 	normTool := strings.ToLower(strings.TrimSpace(toolKey))
 	if normTool == "" {
-		return
+		return false
 	}
 	if normCwd != s.lastRuleCwd {
 		s.lastRuleCwd = normCwd
@@ -828,7 +996,54 @@ func (s *Session) recordAllowAlwaysLocked(cwd, toolKey string) {
 	if s.allowAlways[normCwd] == nil {
 		s.allowAlways[normCwd] = map[string]bool{}
 	}
+	if s.allowAlways[normCwd][normTool] {
+		return false
+	}
 	s.allowAlways[normCwd][normTool] = true
+	s.syncAllowAlwaysLocked()
+	return true
+}
+
+// RevokeAllowAlways removes one cached Allow Always rule by key.
+func (s *Session) RevokeAllowAlways(key string) {
+	if s == nil {
+		return
+	}
+	normTool := strings.ToLower(strings.TrimSpace(key))
+	if normTool == "" {
+		return
+	}
+	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		_, _ = pr.Action(context.Background(), ProxyActionRequest{
+			Action:  "revoke_allow_always",
+			ToolKey: normTool,
+		})
+		return
+	}
+	changed := false
+	for dir, tools := range s.allowAlways {
+		if tools[normTool] {
+			delete(tools, normTool)
+			changed = true
+			if len(tools) == 0 {
+				delete(s.allowAlways, dir)
+			}
+		}
+	}
+	if len(s.allowAlways) == 0 {
+		s.allowAlways = nil
+	}
+	if changed {
+		s.syncAllowAlwaysLocked()
+		s.rev.Add(1)
+	}
+	s.mu.Unlock()
+	if changed {
+		s.notifyChange()
+	}
 }
 
 // ClearAllowAlways removes all cached per-directory Allow Always rules.
@@ -845,8 +1060,30 @@ func (s *Session) ClearAllowAlways() {
 		})
 		return
 	}
+	had := len(s.allowAlways) > 0 || len(s.snap.AllowAlwaysKeys) > 0
 	s.allowAlways = nil
+	s.syncAllowAlwaysLocked()
+	if had {
+		s.rev.Add(1)
+	}
 	s.mu.Unlock()
+	if had {
+		s.notifyChange()
+	}
+}
+
+// ActiveAllowAlwaysKeys returns a sorted copy of the currently active Allow
+// Always rule keys for this session's working directory.
+func (s *Session) ActiveAllowAlwaysKeys() []string {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.snap.AllowAlwaysKeys) == 0 {
+		return nil
+	}
+	return append([]string(nil), s.snap.AllowAlwaysKeys...)
 }
 
 // AllowAlwaysRules returns a snapshot copy of active per-directory rules.
@@ -857,7 +1094,11 @@ func (s *Session) AllowAlwaysRules() map[string][]string {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if len(s.allowAlways) == 0 {
-		return nil
+		if len(s.snap.AllowAlwaysKeys) == 0 {
+			return nil
+		}
+		dir := normalizeRuleCwd(s.snap.Cwd)
+		return map[string][]string{dir: append([]string(nil), s.snap.AllowAlwaysKeys...)}
 	}
 	out := make(map[string][]string, len(s.allowAlways))
 	for dir, tools := range s.allowAlways {
@@ -866,6 +1107,7 @@ func (s *Session) AllowAlwaysRules() map[string][]string {
 				out[dir] = append(out[dir], tool)
 			}
 		}
+		sort.Strings(out[dir])
 	}
 	return out
 }
@@ -987,6 +1229,7 @@ func (s *Session) SetModel(ctx context.Context, model string) error {
 	if s.proxy != nil {
 		pr := s.proxy
 		s.snap.Usage.Model = model
+		s.metrics.setModel(model)
 		s.mu.Unlock()
 		s.notifyChange()
 		if ctx == nil {
@@ -999,6 +1242,7 @@ func (s *Session) SetModel(ctx context.Context, model string) error {
 		return err
 	}
 	s.snap.Usage.Model = model
+	s.metrics.setModel(model)
 	if opt, ok := findModelOption(s.snap.AvailableModels, model); ok {
 		if len(opt.ThinkingLevels) > 0 {
 			s.snap.AvailableThinking = append([]string(nil), opt.ThinkingLevels...)
@@ -1171,6 +1415,7 @@ func (s *Session) Compact(ctx context.Context) error {
 		return err
 	}
 	drv := s.driver
+	genBefore := s.compactEventCount
 	s.snap.Activity = "__compacting__"
 	s.seq++
 	s.snap.Entries = append(s.snap.Entries, Entry{
@@ -1190,6 +1435,18 @@ func (s *Session) Compact(ctx context.Context) error {
 			return err
 		}
 	}
+	s.mu.Lock()
+	if !s.closed && s.compactEventCount == genBefore {
+		s.snap.CompactionCount++
+		s.snap.LastCompactedAt = time.Now()
+		s.compactPreCounted = true
+		if drv == nil && s.snap.Activity == "__compacting__" {
+			s.snap.Activity = ""
+		}
+		s.rev.Add(1)
+	}
+	s.mu.Unlock()
+	s.notifyChange()
 	return nil
 }
 
@@ -1220,9 +1477,18 @@ func (s *Session) Clear(ctx context.Context) error {
 	s.widgetIdx = map[string]int{}
 	s.activityIdx = map[string]int{}
 	s.activeTurn = false
+	s.currentTurnID = ""
+	s.compactPreCounted = false
+	s.hasExplicitCost = false
 	s.cancelSuppressFlush = false
 	s.queue = nil
 	s.syncQueueLocked()
+	s.snap.Artifacts = nil
+	s.snap.CompactionCount = 0
+	s.snap.LastCompactedAt = time.Time{}
+	s.snap.LastCacheWriteAt = time.Time{}
+	s.snap.CacheTTLSeconds = 0
+	s.snap.Usage.CostUSD = 0
 	s.snap.State = StateIdle
 	s.snap.Activity = ""
 	s.snap.Title = ""
@@ -1700,6 +1966,7 @@ func (s *Session) Cancel() error {
 		return err
 	}
 	s.cancelSuppressFlush = true
+	s.syncQueueLocked()
 	s.snap.Activity = "__stopping__"
 	drv := s.driver
 	s.mu.Unlock()
@@ -1815,20 +2082,49 @@ func (s *Session) applyEvent(ev Event) {
 	case "session_id":
 		s.snap.SessionID = ev.SessionID
 		if s.driver != nil && ev.SessionID != "" && len(s.snap.Entries) > 0 {
-			cp := SavedSession{
-				AgentID:         s.snap.AgentID,
-				SessionID:       ev.SessionID,
-				ParentSessionID: s.snap.ParentSessionID,
-				SessionFile:     s.snap.SessionFile,
-				TargetID:        s.snap.TargetID,
-				Cwd:             s.snap.Cwd,
-				Title:           s.snap.Title,
-				Model:           s.snap.Usage.Model,
-				MessageCount:    len(s.snap.Entries),
-				Source:          "gotta",
-			}
+			cp := s.buildSavedSessionLocked(s.snap.Title, 0)
 			recordSess = &cp
 		}
+	case "cwd":
+		if c := strings.TrimSpace(ev.Cwd); c != "" {
+			s.setCwdLocked(c)
+		}
+	case "turn_start":
+		if tid := strings.TrimSpace(ev.TurnID); tid != "" {
+			s.currentTurnID = tid
+			for i := len(s.snap.Entries) - 1; i >= 0; i-- {
+				if s.snap.Entries[i].TurnID == "" {
+					s.snap.Entries[i].TurnID = tid
+				}
+				if s.snap.Entries[i].Kind == EntryUser {
+					break
+				}
+			}
+		}
+	case "compacted":
+		now := time.Now()
+		s.compactEventCount++
+		if s.compactPreCounted {
+			s.compactPreCounted = false
+		} else {
+			s.snap.CompactionCount++
+		}
+		s.snap.LastCompactedAt = now
+		if s.snap.Activity == "__compacting__" {
+			s.snap.Activity = ""
+		}
+		txt := strings.TrimSpace(ev.Text)
+		if txt == "" {
+			txt = "Context compacted"
+		}
+		s.seq++
+		s.snap.Entries = append(s.snap.Entries, Entry{
+			ID:        fmt.Sprintf("sys-%d", s.seq),
+			Kind:      EntrySystem,
+			Timestamp: now,
+			Text:      txt,
+			TurnID:    s.currentTurnID,
+		})
 	case "session_title":
 		raw := strings.TrimSpace(ev.Title)
 		if raw == "" && ev.TitleAuthoritative {
@@ -1841,18 +2137,7 @@ func (s *Session) applyEvent(ev Event) {
 					s.titleAuthoritative = true
 				}
 				if s.driver != nil && s.snap.SessionID != "" {
-					cp := SavedSession{
-						AgentID:         s.snap.AgentID,
-						SessionID:       s.snap.SessionID,
-						ParentSessionID: s.snap.ParentSessionID,
-						SessionFile:     s.snap.SessionFile,
-						TargetID:        s.snap.TargetID,
-						Cwd:             s.snap.Cwd,
-						Title:           t,
-						Model:           s.snap.Usage.Model,
-						MessageCount:    len(s.snap.Entries),
-						Source:          "gotta",
-					}
+					cp := s.buildSavedSessionLocked(t, 0)
 					recordSess = &cp
 				}
 			}
@@ -1860,18 +2145,7 @@ func (s *Session) applyEvent(ev Event) {
 	case "session_file":
 		s.snap.SessionFile = ev.SessionFile
 		if s.driver != nil && s.snap.SessionID != "" && ev.SessionFile != "" && len(s.snap.Entries) > 0 {
-			cp := SavedSession{
-				AgentID:         s.snap.AgentID,
-				SessionID:       s.snap.SessionID,
-				ParentSessionID: s.snap.ParentSessionID,
-				SessionFile:     ev.SessionFile,
-				TargetID:        s.snap.TargetID,
-				Cwd:             s.snap.Cwd,
-				Title:           s.snap.Title,
-				Model:           s.snap.Usage.Model,
-				MessageCount:    len(s.snap.Entries),
-				Source:          "gotta",
-			}
+			cp := s.buildSavedSessionLocked(s.snap.Title, 0)
 			recordSess = &cp
 		}
 	case "commands":
@@ -1968,12 +2242,14 @@ func (s *Session) applyEvent(ev Event) {
 					Kind:      EntryAssistant,
 					Timestamp: time.Now(),
 					Images:    []ImageBlock{*ev.Image},
+					TurnID:    s.currentTurnID,
 				})
 			}
 		}
 	case "model":
 		if ev.Model != "" {
 			s.snap.Usage.Model = ev.Model
+			s.metrics.setModel(ev.Model)
 			if opt, ok := findModelOption(s.snap.AvailableModels, ev.Model); ok {
 				if len(opt.ThinkingLevels) > 0 {
 					s.snap.AvailableThinking = append([]string(nil), opt.ThinkingLevels...)
@@ -1990,7 +2266,14 @@ func (s *Session) applyEvent(ev Event) {
 		if ev.ContextWindow > 0 {
 			s.snap.ContextWindow = ev.ContextWindow
 		}
+		prevCacheRead := s.snap.Usage.CacheReadTokens
+		prevCacheWrite := s.snap.Usage.CacheWriteTokens
+		cacheTouched := false
 		if ev.Usage != nil {
+			if ev.Usage.Model != "" {
+				s.snap.Usage.Model = ev.Usage.Model
+				s.metrics.setModel(ev.Usage.Model)
+			}
 			if ev.Usage.InputTokens > 0 {
 				s.snap.Usage.InputTokens = ev.Usage.InputTokens
 			}
@@ -2015,12 +2298,50 @@ func (s *Session) applyEvent(ev Event) {
 				}
 				s.snap.Usage.ContextPct = pct
 			}
-			if ev.Usage.Model != "" {
-				s.snap.Usage.Model = ev.Usage.Model
+			modelForCost := s.snap.Usage.Model
+			if ev.UsagePerTurn {
+				cacheTouched = ev.Usage.CacheReadTokens > 0 || ev.Usage.CacheWriteTokens > 0
+				if ev.Usage.CostUSD > 0 {
+					s.hasExplicitCost = true
+					s.snap.Usage.CostUSD += ev.Usage.CostUSD
+				} else {
+					costUsage := *ev.Usage
+					if ev.UsageCacheInInput && costUsage.CacheReadTokens > 0 {
+						costUsage.InputTokens = max(costUsage.InputTokens-costUsage.CacheReadTokens, 0)
+					}
+					if est := EstimateTurnCostUSD(modelForCost, costUsage); est > 0 {
+						s.snap.Usage.CostUSD += est
+					}
+				}
+			} else {
+				cacheTouched = ev.Usage.CacheReadTokens > prevCacheRead || ev.Usage.CacheWriteTokens > prevCacheWrite
+				if ev.Usage.CostUSD > 0 {
+					s.hasExplicitCost = true
+					s.snap.Usage.CostUSD = ev.Usage.CostUSD
+				} else if !s.hasExplicitCost {
+					costUsage := s.snap.Usage
+					if ev.UsageCacheInInput && costUsage.CacheReadTokens > 0 {
+						costUsage.InputTokens = max(costUsage.InputTokens-costUsage.CacheReadTokens, 0)
+					}
+					if est := EstimateTurnCostUSD(modelForCost, costUsage); est > 0 {
+						s.snap.Usage.CostUSD = est
+					}
+				}
 			}
+		}
+		if cacheTouched {
+			s.snap.LastCacheWriteAt = time.Now()
+			if ev.CacheTTLSeconds > 0 {
+				s.snap.CacheTTLSeconds = ev.CacheTTLSeconds
+			} else if s.snap.CacheTTLSeconds <= 0 {
+				s.snap.CacheTTLSeconds = 300
+			}
+		} else if ev.CacheTTLSeconds > 0 {
+			s.snap.CacheTTLSeconds = ev.CacheTTLSeconds
 		}
 		if s.metrics.onUsage(ev, s.snap.Metrics) {
 			s.snap.Metrics = s.metrics.upgradeCompleted(s.snap.Metrics)
+			s.stampTurnMetricsLocked(s.snap.Metrics)
 		} else if s.activeTurn {
 			s.snap.Metrics = s.metrics.snapshot(time.Now(), false)
 		}
@@ -2080,6 +2401,9 @@ func (s *Session) applyEvent(ev Event) {
 		s.snap.Metrics = s.metrics.snapshot(now, false)
 		s.appendTextDeltaLocked(EntryThought, ev.Text)
 	case "tool_start":
+		if c := strings.TrimSpace(ev.Cwd); c != "" {
+			s.setCwdLocked(c)
+		}
 		s.snap.State = StateWorking
 		if ev.ToolName != "" {
 			s.snap.Activity = ev.ToolName
@@ -2087,8 +2411,14 @@ func (s *Session) applyEvent(ev Event) {
 		s.metrics.onToolStart(time.Now(), ev.ToolID)
 		s.upsertToolLocked(ev)
 	case "tool_update":
+		if c := strings.TrimSpace(ev.Cwd); c != "" {
+			s.setCwdLocked(c)
+		}
 		s.upsertToolLocked(ev)
 	case "tool_end":
+		if c := strings.TrimSpace(ev.Cwd); c != "" {
+			s.setCwdLocked(c)
+		}
 		if ev.ToolStatus == "" {
 			ev.ToolStatus = "completed"
 		}
@@ -2117,10 +2447,14 @@ func (s *Session) applyEvent(ev Event) {
 					Kind:      EntryPlan,
 					Timestamp: time.Now(),
 					PlanSteps: steps,
+					TurnID:    s.currentTurnID,
 				})
 			}
 		}
 	case "approval_request":
+		if c := strings.TrimSpace(ev.Cwd); c != "" {
+			s.setCwdLocked(c)
+		}
 		risk := ev.RiskLevel
 		destructive := ev.Destructive
 		if risk == "" {
@@ -2149,6 +2483,7 @@ func (s *Session) applyEvent(ev Event) {
 			Command:     ev.Command,
 			TargetPath:  ev.TargetPath,
 			Options:     append([]ApprovalOption(nil), ev.Options...),
+			TurnID:      s.currentTurnID,
 		}
 		if !destructive && s.driver != nil && s.isAllowedAlwaysLocked(s.snap.Cwd, toolKey) {
 			ent.Resolved = true
@@ -2181,11 +2516,17 @@ func (s *Session) applyEvent(ev Event) {
 		s.activeTurn = false
 		if m := s.metrics.finish(time.Now(), true); m != nil {
 			s.snap.Metrics = m
+			s.stampTurnMetricsLocked(m)
 		}
+		s.currentTurnID = ""
 		if s.snap.State != StateExited {
 			s.snap.State = StateDone
 		}
 		s.snap.Activity = ""
+		if s.driver != nil && s.snap.SessionID != "" && len(s.snap.Entries) > 0 {
+			cp := s.buildSavedSessionLocked(s.snap.Title, 0)
+			recordSess = &cp
+		}
 		if !s.closed && !s.cancelSuppressFlush && s.driver != nil && len(s.queue) > 0 {
 			next := s.queue[0]
 			s.queue = s.queue[1:]
@@ -2200,6 +2541,7 @@ func (s *Session) applyEvent(ev Event) {
 	case "error":
 		if ev.State != StateIdle {
 			s.activeTurn = false
+			s.currentTurnID = ""
 			if m := s.metrics.finish(time.Now(), false); m != nil {
 				s.snap.Metrics = m
 			}
@@ -2276,6 +2618,22 @@ func (s *Session) runningToolNameLocked() string {
 	return ""
 }
 
+func (s *Session) stampTurnMetricsLocked(m *TurnMetrics) {
+	if m == nil {
+		return
+	}
+	for i := len(s.snap.Entries) - 1; i >= 0; i-- {
+		e := &s.snap.Entries[i]
+		if e.Kind == EntryUser {
+			break
+		}
+		if e.Kind == EntryAssistant {
+			e.Metrics = m.clone()
+			return
+		}
+	}
+}
+
 func (s *Session) appendTextDeltaLocked(kind EntryKind, delta string) {
 	if delta == "" {
 		return
@@ -2283,6 +2641,9 @@ func (s *Session) appendTextDeltaLocked(kind EntryKind, delta string) {
 	n := len(s.snap.Entries)
 	if n > 0 && s.snap.Entries[n-1].Kind == kind {
 		s.snap.Entries[n-1].Text += delta
+		if s.snap.Entries[n-1].TurnID == "" && s.currentTurnID != "" {
+			s.snap.Entries[n-1].TurnID = s.currentTurnID
+		}
 		return
 	}
 	s.seq++
@@ -2291,6 +2652,7 @@ func (s *Session) appendTextDeltaLocked(kind EntryKind, delta string) {
 		Kind:      kind,
 		Timestamp: time.Now(),
 		Text:      delta,
+		TurnID:    s.currentTurnID,
 	})
 }
 
@@ -2341,6 +2703,7 @@ func (s *Session) upsertToolLocked(ev Event) {
 		TargetPath: ev.TargetPath,
 		Command:    ev.Command,
 		DiffText:   ev.DiffText,
+		TurnID:     s.currentTurnID,
 	}
 	idx := len(s.snap.Entries)
 	s.snap.Entries = append(s.snap.Entries, ent)
@@ -2383,6 +2746,9 @@ func cloneEntries(src []Entry) []Entry {
 		}
 		if out[i].Activity != nil {
 			out[i].Activity = cloneActivityCard(out[i].Activity)
+		}
+		if out[i].Metrics != nil {
+			out[i].Metrics = out[i].Metrics.clone()
 		}
 	}
 	return out
@@ -2601,6 +2967,7 @@ func (s *Session) upsertActivityLocked(act ActivityCard) string {
 		Timestamp:     now,
 		Activity:      &cp,
 		SubagentRunID: cp.ID,
+		TurnID:        s.currentTurnID,
 	}
 	s.activityIdx[cp.ID] = len(s.snap.Entries)
 	s.snap.Entries = append(s.snap.Entries, ent)

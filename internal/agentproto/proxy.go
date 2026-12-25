@@ -18,6 +18,7 @@ type ProxyActionRequest struct {
 	Label        string         `json:"label,omitempty"`
 	Allow        bool           `json:"allow,omitempty"`
 	BoolVal      bool           `json:"bool_val,omitempty"`
+	IntVal       int            `json:"int_val,omitempty"`
 	StrVal       string         `json:"str_val,omitempty"`
 	Cwd          string         `json:"cwd,omitempty"`
 	ToolKey      string         `json:"tool_key,omitempty"`
@@ -26,6 +27,10 @@ type ProxyActionRequest struct {
 	WidgetStatus string         `json:"widget_status,omitempty"`
 	WidgetResult map[string]any `json:"widget_result,omitempty"`
 	Activity     *ActivityCard  `json:"activity,omitempty"`
+	Artifact     *Artifact      `json:"artifact,omitempty"`
+	ArtifactID   string         `json:"artifact_id,omitempty"`
+	AnnotationID string         `json:"annotation_id,omitempty"`
+	Quote        string         `json:"quote,omitempty"`
 	SharedState  map[string]any `json:"shared_state,omitempty"`
 	PatchOps     []JSONPatchOp  `json:"patch_ops,omitempty"`
 	FromUser     bool           `json:"from_user,omitempty"`
@@ -34,11 +39,13 @@ type ProxyActionRequest struct {
 
 // ProxyActionResult carries the response of a ProxyActionRequest.
 type ProxyActionResult struct {
-	StrVal         string         `json:"str_val,omitempty"`
-	IntVal         int            `json:"int_val,omitempty"`
-	BoolVal        bool             `json:"bool_val,omitempty"`
-	RemoteSessions []SavedSession   `json:"remote_sessions,omitempty"`
-	SideThread     *SideThreadState `json:"side_thread,omitempty"`
+	StrVal         string              `json:"str_val,omitempty"`
+	IntVal         int                 `json:"int_val,omitempty"`
+	BoolVal        bool                `json:"bool_val,omitempty"`
+	RemoteSessions []SavedSession      `json:"remote_sessions,omitempty"`
+	SideThread     *SideThreadState    `json:"side_thread,omitempty"`
+	Artifact       *Artifact           `json:"artifact,omitempty"`
+	Annotation     *ArtifactAnnotation `json:"annotation,omitempty"`
 }
 
 // ProxyBackend abstracts a remote daemon RPC + detach-safe stream backing a

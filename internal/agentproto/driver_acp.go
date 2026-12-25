@@ -45,6 +45,8 @@ type acpDriver struct {
 	approvalOpts        map[string][]ApprovalOption
 	sideStreams         map[string]*acpSideStream
 	subagents           map[string]*ActivityCard
+	pendingToolCmd      map[string]string
+	lastCwd             string
 	closed              bool
 	supportsImagePrompt bool
 	modelConfigID       string
@@ -84,6 +86,8 @@ func (d *acpDriver) Start(ctx context.Context, tr Transport, opts SessionOpts, e
 	d.approvalOpts = map[string][]ApprovalOption{}
 	d.sideStreams = map[string]*acpSideStream{}
 	d.subagents = map[string]*ActivityCard{}
+	d.pendingToolCmd = map[string]string{}
+	d.lastCwd = strings.TrimSpace(opts.Cwd)
 	d.supportsImagePrompt = true
 
 	go d.readLoop()
@@ -473,6 +477,43 @@ func (d *acpDriver) Close() error {
 	return d.tr.Close()
 }
 
+func (d *acpDriver) currentCwd() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastCwd
+}
+
+func (d *acpDriver) emitCwdIfChanged(cwd string) {
+	c := strings.TrimSpace(cwd)
+	if c == "" {
+		return
+	}
+	d.mu.Lock()
+	changed := normalizeRuleCwd(c) != normalizeRuleCwd(d.lastCwd)
+	if changed {
+		d.lastCwd = c
+	}
+	d.mu.Unlock()
+	if changed {
+		d.emit(Event{Kind: "cwd", Cwd: c})
+	}
+}
+
+func extractACPToolCwd(m map[string]any) string {
+	if m == nil {
+		return ""
+	}
+	if c := strVal(m, "cwd", "workdir", "workingDirectory", "working_directory"); c != "" {
+		return c
+	}
+	if ri, ok := m["rawInput"].(map[string]any); ok {
+		if c := strVal(ri, "cwd", "workdir", "workingDirectory", "working_directory", "directory"); c != "" {
+			return c
+		}
+	}
+	return ""
+}
+
 func (d *acpDriver) readLoop() {
 	scanJSONLines(d.tr.Reader(), func(line []byte) {
 		var env rpcEnvelope
@@ -549,9 +590,15 @@ func (d *acpDriver) handleUpdate(raw json.RawMessage) {
 	kind := strVal(upd, "sessionUpdate", "type")
 	switch kind {
 	case "session_info_update":
+		if cwd := strVal(upd, "cwd"); cwd != "" {
+			d.emitCwdIfChanged(cwd)
+		}
 		if title := strVal(upd, "title", "name"); title != "" {
 			d.emit(Event{Kind: "session_title", Title: title, TitleAuthoritative: true})
 		} else if si := mapVal(upd, "sessionInfo"); si != nil {
+			if cwd := strVal(si, "cwd"); cwd != "" {
+				d.emitCwdIfChanged(cwd)
+			}
 			if title := strVal(si, "title", "name"); title != "" {
 				d.emit(Event{Kind: "session_title", Title: title, TitleAuthoritative: true})
 			}
@@ -606,6 +653,15 @@ func (d *acpDriver) handleUpdate(raw json.RawMessage) {
 			st = "running"
 		}
 		detail, cmd, targetPath, diffText := extractACPToolMeta(upd)
+		toolCwd := extractACPToolCwd(upd)
+		if toolCwd != "" {
+			d.emitCwdIfChanged(toolCwd)
+		}
+		if tid != "" && cmd != "" && (isShellCommandTool(strings.ToLower(tk)) || isShellCommandTool(strings.ToLower(title))) {
+			d.mu.Lock()
+			d.pendingToolCmd[tid] = cmd
+			d.mu.Unlock()
+		}
 		if isSubagentToolName(title) || isSubagentToolName(tk) {
 			rawMap, _ := upd["rawInput"].(map[string]any)
 			card := buildSubagentCardFromTool(tid, title, st, detail, rawMap)
@@ -625,15 +681,33 @@ func (d *acpDriver) handleUpdate(raw json.RawMessage) {
 			Command:    cmd,
 			TargetPath: targetPath,
 			DiffText:   diffText,
+			Cwd:        toolCwd,
 		})
 	case "tool_call_update":
 		tid := strVal(upd, "toolCallId", "id")
 		st := strVal(upd, "status")
 		title := strVal(upd, "title", "name")
 		detail, cmd, targetPath, diffText := extractACPToolMeta(upd)
+		toolCwd := extractACPToolCwd(upd)
 		d.mu.Lock()
 		prev, isSub := d.subagents[tid]
+		savedCmd := d.pendingToolCmd[tid]
+		if st == "completed" || st == "failed" {
+			delete(d.pendingToolCmd, tid)
+		}
 		d.mu.Unlock()
+		if toolCwd != "" {
+			d.emitCwdIfChanged(toolCwd)
+		} else if st == "completed" {
+			cdCmd := cmd
+			if cdCmd == "" {
+				cdCmd = savedCmd
+			}
+			if nextCwd := extractShellCdTarget(cdCmd, d.currentCwd(), false); nextCwd != "" {
+				d.emitCwdIfChanged(nextCwd)
+				toolCwd = nextCwd
+			}
+		}
 		if isSub || isSubagentToolName(title) {
 			card := ActivityCard{ID: "sub-" + tid, Kind: "subagent", Title: title, Status: normalizeActivityStatus(st)}
 			if prev != nil {
@@ -672,6 +746,7 @@ func (d *acpDriver) handleUpdate(raw json.RawMessage) {
 			Command:    cmd,
 			TargetPath: targetPath,
 			DiffText:   diffText,
+			Cwd:        toolCwd,
 		})
 	case "plan":
 		entries := sliceVal(upd, "entries", "steps")
@@ -693,16 +768,22 @@ func (d *acpDriver) handleUpdate(raw json.RawMessage) {
 		ctxTok := intVal(upd, "used", "contextTokens", "context_tokens")
 		ctxWin := intVal(upd, "size", "contextWindow", "context_window")
 		ctxPct := intVal(upd, "contextPercentage", "contextPct")
+		cacheRead := intVal(upd, "cacheReadTokens", "cache_read_tokens")
+		cacheWrite := intVal(upd, "cacheWriteTokens", "cache_write_tokens")
+		costUSD := floatVal(upd, "costUSD", "cost_usd", "total_cost_usd", "cost")
 		model := strVal(upd, "model")
 		d.emit(Event{
 			Kind:          "usage",
 			ContextWindow: ctxWin,
 			Usage: &Usage{
-				InputTokens:   inTok,
-				OutputTokens:  outTok,
-				ContextTokens: ctxTok,
-				ContextPct:    ctxPct,
-				Model:         model,
+				InputTokens:      inTok,
+				OutputTokens:     outTok,
+				ContextTokens:    ctxTok,
+				CacheReadTokens:  cacheRead,
+				CacheWriteTokens: cacheWrite,
+				ContextPct:       ctxPct,
+				CostUSD:          costUSD,
+				Model:            model,
 			},
 		})
 	case "available_commands_update":
@@ -729,6 +810,10 @@ func (d *acpDriver) handlePermission(rawID json.RawMessage, rawParams json.RawMe
 	detail, cmd, targetPath, diffText := extractACPToolMeta(tc)
 	if detail == "" {
 		detail = strVal(tc, "details")
+	}
+	reqCwd := firstNonEmpty(strVal(params, "cwd"), extractACPToolCwd(tc))
+	if reqCwd != "" {
+		d.emitCwdIfChanged(reqCwd)
 	}
 	risk, destructive := ClassifyApprovalRisk(toolName, title, strings.Join([]string{cmd, targetPath, detail}, " "))
 
@@ -776,6 +861,7 @@ func (d *acpDriver) handlePermission(rawID json.RawMessage, rawParams json.RawMe
 		Command:     cmd,
 		TargetPath:  targetPath,
 		DiffText:    diffText,
+		Cwd:         reqCwd,
 		RiskLevel:   risk,
 		Destructive: destructive,
 		Options:     opts,
@@ -938,6 +1024,9 @@ func (d *acpDriver) parseACPSessionMeta(raw json.RawMessage) {
 	var m map[string]any
 	if json.Unmarshal(raw, &m) != nil {
 		return
+	}
+	if cwd := strVal(m, "cwd"); cwd != "" {
+		d.emitCwdIfChanged(cwd)
 	}
 	if title := strVal(m, "title", "name"); title != "" {
 		d.emit(Event{Kind: "session_title", Title: title, TitleAuthoritative: true})

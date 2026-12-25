@@ -1,6 +1,7 @@
 package agentproto
 
 import (
+	"strings"
 	"time"
 	"unicode/utf8"
 )
@@ -23,10 +24,122 @@ type TurnMetrics struct {
 	TPSEstimated   bool    `json:"tps_estimated,omitempty"`   // true when derived from streamed chars rather than usage tokens
 	CacheHitPct    int     `json:"cache_hit_pct,omitempty"`   // 0..100 when cache denominator > 0
 	HasCacheStats  bool    `json:"has_cache_stats,omitempty"` // true when cache read/write counts were reported
+	CostUSD        float64 `json:"cost_usd,omitempty"`        // per-turn cost in USD (driver-reported or estimated)
 	AvgTPS         float64 `json:"avg_tps,omitempty"`         // rolling mean TPS over completed turns in this session
 	SampleTurns    int     `json:"sample_turns,omitempty"`    // number of completed turns in AvgTPS
 	Live           bool    `json:"live,omitempty"`            // true while the turn is active
 	Completed      bool    `json:"completed,omitempty"`       // true after turn_done
+}
+
+type modelTokenRates struct {
+	inPerM         float64
+	outPerM        float64
+	cacheReadPerM  float64
+	cacheWritePerM float64
+}
+
+// EstimateTurnCostUSD computes a fallback USD cost estimate for token usage u
+// on model using published per-million-token pricing when a protocol driver
+// does not report cost directly. Returns 0 for unrecognized/local models.
+func EstimateTurnCostUSD(model string, u Usage) float64 {
+	if strings.TrimSpace(model) == "" {
+		model = u.Model
+	}
+	rates, ok := lookupModelTokenRates(model)
+	if !ok {
+		return 0
+	}
+	inTok := max(u.InputTokens, 0)
+	outTok := max(u.OutputTokens, 0)
+	cacheRead := max(u.CacheReadTokens, 0)
+	cacheWrite := max(u.CacheWriteTokens, 0)
+	if inTok == 0 && outTok == 0 && cacheRead == 0 && cacheWrite == 0 {
+		return 0
+	}
+	return (float64(inTok)*rates.inPerM +
+		float64(outTok)*rates.outPerM +
+		float64(cacheRead)*rates.cacheReadPerM +
+		float64(cacheWrite)*rates.cacheWritePerM) / 1_000_000.0
+}
+
+func lookupModelTokenRates(model string) (modelTokenRates, bool) {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if m == "" {
+		return modelTokenRates{}, false
+	}
+	if _, after, ok := strings.Cut(m, "/"); ok && after != "" {
+		m = after
+	}
+	switch {
+	// Anthropic Claude
+	case strings.Contains(m, "opus-4-5") || strings.Contains(m, "opus-4.5") ||
+		strings.Contains(m, "opus-4-6") || strings.Contains(m, "opus-4.6"):
+		return modelTokenRates{inPerM: 5.0, outPerM: 25.0, cacheReadPerM: 0.50, cacheWritePerM: 6.25}, true
+	case strings.Contains(m, "opus"):
+		return modelTokenRates{inPerM: 15.0, outPerM: 75.0, cacheReadPerM: 1.50, cacheWritePerM: 18.75}, true
+	case strings.Contains(m, "sonnet"):
+		return modelTokenRates{inPerM: 3.0, outPerM: 15.0, cacheReadPerM: 0.30, cacheWritePerM: 3.75}, true
+	case strings.Contains(m, "haiku-4-5") || strings.Contains(m, "haiku-4.5"):
+		return modelTokenRates{inPerM: 1.0, outPerM: 5.0, cacheReadPerM: 0.10, cacheWritePerM: 1.25}, true
+	case strings.Contains(m, "haiku"):
+		return modelTokenRates{inPerM: 0.80, outPerM: 4.0, cacheReadPerM: 0.08, cacheWritePerM: 1.0}, true
+
+	// OpenAI / Codex
+	case strings.Contains(m, "gpt-5") || strings.Contains(m, "codex"):
+		switch {
+		case strings.Contains(m, "nano"):
+			return modelTokenRates{inPerM: 0.10, outPerM: 0.40, cacheReadPerM: 0.01, cacheWritePerM: 0.10}, true
+		case strings.Contains(m, "mini"):
+			return modelTokenRates{inPerM: 0.25, outPerM: 2.0, cacheReadPerM: 0.025, cacheWritePerM: 0.25}, true
+		case strings.Contains(m, "pro"):
+			return modelTokenRates{inPerM: 15.0, outPerM: 120.0, cacheReadPerM: 1.50, cacheWritePerM: 15.0}, true
+		default:
+			return modelTokenRates{inPerM: 1.25, outPerM: 10.0, cacheReadPerM: 0.125, cacheWritePerM: 1.25}, true
+		}
+	case strings.Contains(m, "gpt-4.1"):
+		switch {
+		case strings.Contains(m, "nano"):
+			return modelTokenRates{inPerM: 0.10, outPerM: 0.40, cacheReadPerM: 0.025, cacheWritePerM: 0.10}, true
+		case strings.Contains(m, "mini"):
+			return modelTokenRates{inPerM: 0.40, outPerM: 1.60, cacheReadPerM: 0.10, cacheWritePerM: 0.40}, true
+		default:
+			return modelTokenRates{inPerM: 2.0, outPerM: 8.0, cacheReadPerM: 0.50, cacheWritePerM: 2.0}, true
+		}
+	case strings.Contains(m, "gpt-4o"):
+		if strings.Contains(m, "mini") {
+			return modelTokenRates{inPerM: 0.15, outPerM: 0.60, cacheReadPerM: 0.075, cacheWritePerM: 0.15}, true
+		}
+		return modelTokenRates{inPerM: 2.50, outPerM: 10.0, cacheReadPerM: 1.25, cacheWritePerM: 2.50}, true
+	case strings.HasPrefix(m, "o4-mini") || strings.HasPrefix(m, "o3-mini"):
+		return modelTokenRates{inPerM: 1.10, outPerM: 4.40, cacheReadPerM: 0.275, cacheWritePerM: 1.10}, true
+	case strings.HasPrefix(m, "o3"):
+		return modelTokenRates{inPerM: 2.0, outPerM: 8.0, cacheReadPerM: 0.50, cacheWritePerM: 2.0}, true
+	case strings.HasPrefix(m, "o1"):
+		return modelTokenRates{inPerM: 15.0, outPerM: 60.0, cacheReadPerM: 7.50, cacheWritePerM: 15.0}, true
+
+	// Google Gemini
+	case strings.Contains(m, "gemini"):
+		switch {
+		case strings.Contains(m, "flash-lite"):
+			return modelTokenRates{inPerM: 0.075, outPerM: 0.30, cacheReadPerM: 0.019, cacheWritePerM: 0.075}, true
+		case strings.Contains(m, "flash"):
+			return modelTokenRates{inPerM: 0.15, outPerM: 0.60, cacheReadPerM: 0.0375, cacheWritePerM: 0.15}, true
+		default:
+			return modelTokenRates{inPerM: 1.25, outPerM: 10.0, cacheReadPerM: 0.31, cacheWritePerM: 1.25}, true
+		}
+
+	// Other common coding-agent providers
+	case strings.Contains(m, "deepseek"):
+		return modelTokenRates{inPerM: 0.27, outPerM: 1.10, cacheReadPerM: 0.07, cacheWritePerM: 0.27}, true
+	case strings.Contains(m, "kimi") || strings.Contains(m, "moonshot"):
+		return modelTokenRates{inPerM: 0.60, outPerM: 2.50, cacheReadPerM: 0.15, cacheWritePerM: 0.60}, true
+	case strings.Contains(m, "qwen"):
+		return modelTokenRates{inPerM: 0.40, outPerM: 1.20, cacheReadPerM: 0.10, cacheWritePerM: 0.40}, true
+	case strings.Contains(m, "glm"):
+		return modelTokenRates{inPerM: 0.50, outPerM: 2.0, cacheReadPerM: 0.12, cacheWritePerM: 0.50}, true
+	default:
+		return modelTokenRates{}, false
+	}
 }
 
 // clone returns a shallow copy of m (or nil if m is nil).
@@ -70,12 +183,14 @@ type turnTracker struct {
 	lastCumOut        int
 	lastCumCacheRead  int
 	lastCumCacheWrite int
+	lastCumCost       float64
 
 	// Cumulative counters captured at turn start.
 	baseCumIn         int
 	baseCumOut        int
 	baseCumCacheRead  int
 	baseCumCacheWrite int
+	baseCumCost       float64
 
 	// Per-turn exact deltas accumulated from per-turn usage events (Pi / Claude).
 	hasTurnUsage   bool
@@ -83,6 +198,7 @@ type turnTracker struct {
 	turnOut        int
 	turnCacheRead  int
 	turnCacheWrite int
+	turnCost       float64
 
 	// Per-turn deltas derived from cumulative usage events (Codex / ACP).
 	hasCumDelta   bool
@@ -90,10 +206,18 @@ type turnTracker struct {
 	cumOut        int
 	cumCacheRead  int
 	cumCacheWrite int
+	cumCost       float64
 
 	cacheInInput bool
+	model        string
 
 	samples []tpsSample
+}
+
+func (t *turnTracker) setModel(model string) {
+	if m := strings.TrimSpace(model); m != "" {
+		t.model = m
+	}
 }
 
 func (t *turnTracker) start(now time.Time) {
@@ -117,11 +241,12 @@ func (t *turnTracker) start(now time.Time) {
 	t.baseCumOut = t.lastCumOut
 	t.baseCumCacheRead = t.lastCumCacheRead
 	t.baseCumCacheWrite = t.lastCumCacheWrite
+	t.baseCumCost = t.lastCumCost
 
 	t.hasTurnUsage = false
-	t.turnIn, t.turnOut, t.turnCacheRead, t.turnCacheWrite = 0, 0, 0, 0
+	t.turnIn, t.turnOut, t.turnCacheRead, t.turnCacheWrite, t.turnCost = 0, 0, 0, 0, 0
 	t.hasCumDelta = false
-	t.cumIn, t.cumOut, t.cumCacheRead, t.cumCacheWrite = 0, 0, 0, 0
+	t.cumIn, t.cumOut, t.cumCacheRead, t.cumCacheWrite, t.cumCost = 0, 0, 0, 0, 0
 	t.cacheInInput = false
 }
 
@@ -220,12 +345,18 @@ func (t *turnTracker) onUsage(ev Event, last *TurnMetrics) bool {
 		return false
 	}
 	u := ev.Usage
+	if u.Model != "" {
+		t.model = u.Model
+	}
 	if ev.UsagePerTurn {
 		t.hasTurnUsage = true
 		t.turnIn += u.InputTokens
 		t.turnOut += u.OutputTokens
 		t.turnCacheRead += u.CacheReadTokens
 		t.turnCacheWrite += u.CacheWriteTokens
+		if u.CostUSD > 0 {
+			t.turnCost += u.CostUSD
+		}
 		return false
 	}
 	// Cumulative counters (default for Codex, ACP, Pi get_session_stats).
@@ -242,6 +373,9 @@ func (t *turnTracker) onUsage(ev Event, last *TurnMetrics) bool {
 	if u.CacheWriteTokens > 0 {
 		t.lastCumCacheWrite = u.CacheWriteTokens
 	}
+	if u.CostUSD > 0 {
+		t.lastCumCost = u.CostUSD
+	}
 	if t.active {
 		if u.OutputTokens > 0 && u.OutputTokens >= t.baseCumOut {
 			t.hasCumDelta = true
@@ -255,14 +389,20 @@ func (t *turnTracker) onUsage(ev Event, last *TurnMetrics) bool {
 			if u.CacheWriteTokens >= t.baseCumCacheWrite {
 				t.cumCacheWrite = u.CacheWriteTokens - t.baseCumCacheWrite
 			}
+			if u.CostUSD > 0 && u.CostUSD >= t.baseCumCost {
+				t.cumCost = u.CostUSD - t.baseCumCost
+			}
 		} else if u.OutputTokens > 0 && u.OutputTokens < t.baseCumOut {
 			// Session counters reset mid-turn.
-			t.baseCumIn, t.baseCumOut, t.baseCumCacheRead, t.baseCumCacheWrite = 0, 0, 0, 0
+			t.baseCumIn, t.baseCumOut, t.baseCumCacheRead, t.baseCumCacheWrite, t.baseCumCost = 0, 0, 0, 0, 0
 			t.hasCumDelta = true
 			t.cumIn = u.InputTokens
 			t.cumOut = u.OutputTokens
 			t.cumCacheRead = u.CacheReadTokens
 			t.cumCacheWrite = u.CacheWriteTokens
+			if u.CostUSD > 0 {
+				t.cumCost = u.CostUSD
+			}
 		}
 		return false
 	}
@@ -279,6 +419,9 @@ func (t *turnTracker) onUsage(ev Event, last *TurnMetrics) bool {
 		}
 		if u.CacheWriteTokens >= t.baseCumCacheWrite {
 			t.cumCacheWrite = u.CacheWriteTokens - t.baseCumCacheWrite
+		}
+		if u.CostUSD > 0 && u.CostUSD >= t.baseCumCost {
+			t.cumCost = u.CostUSD - t.baseCumCost
 		}
 		return true
 	}
@@ -328,19 +471,36 @@ func (t *turnTracker) snapshot(now time.Time, completed bool) *TurnMetrics {
 	}
 
 	inTok, outTok, cacheRead, cacheWrite := 0, 0, 0, 0
+	turnCost := 0.0
 	exactOut := false
 	switch {
 	case t.hasTurnUsage:
 		inTok, outTok, cacheRead, cacheWrite = t.turnIn, t.turnOut, t.turnCacheRead, t.turnCacheWrite
+		turnCost = t.turnCost
 		exactOut = outTok > 0
 	case t.hasCumDelta:
 		inTok, outTok, cacheRead, cacheWrite = t.cumIn, t.cumOut, t.cumCacheRead, t.cumCacheWrite
+		turnCost = t.cumCost
 		exactOut = outTok > 0
 	}
 	m.InputTokens = inTok
 	m.OutputTokens = outTok
 	m.CacheReadTok = cacheRead
 	m.CacheWriteTok = cacheWrite
+	if turnCost > 0 {
+		m.CostUSD = turnCost
+	} else if inTok > 0 || outTok > 0 || cacheRead > 0 || cacheWrite > 0 {
+		costIn := inTok
+		if t.cacheInInput && cacheRead > 0 {
+			costIn = max(inTok-cacheRead, 0)
+		}
+		m.CostUSD = EstimateTurnCostUSD(t.model, Usage{
+			InputTokens:      costIn,
+			OutputTokens:     outTok,
+			CacheReadTokens:  cacheRead,
+			CacheWriteTokens: cacheWrite,
+		})
+	}
 
 	if cacheRead > 0 || cacheWrite > 0 {
 		denom := inTok + cacheRead + cacheWrite
@@ -419,6 +579,20 @@ func (t *turnTracker) upgradeCompleted(last *TurnMetrics) *TurnMetrics {
 	m.OutputTokens = t.cumOut
 	m.CacheReadTok = t.cumCacheRead
 	m.CacheWriteTok = t.cumCacheWrite
+	if t.cumCost > 0 {
+		m.CostUSD = t.cumCost
+	} else if m.InputTokens > 0 || m.OutputTokens > 0 || m.CacheReadTok > 0 || m.CacheWriteTok > 0 {
+		costIn := m.InputTokens
+		if t.cacheInInput && m.CacheReadTok > 0 {
+			costIn = max(m.InputTokens-m.CacheReadTok, 0)
+		}
+		m.CostUSD = EstimateTurnCostUSD(t.model, Usage{
+			InputTokens:      costIn,
+			OutputTokens:     m.OutputTokens,
+			CacheReadTokens:  m.CacheReadTok,
+			CacheWriteTokens: m.CacheWriteTok,
+		})
+	}
 	if m.CacheReadTok > 0 || m.CacheWriteTok > 0 {
 		denom := m.InputTokens + m.CacheReadTok + m.CacheWriteTok
 		if t.cacheInInput {

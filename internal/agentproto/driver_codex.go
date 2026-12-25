@@ -65,11 +65,13 @@ type codexDriver struct {
 	activeTools     map[string]bool
 	completedTools  map[string]bool
 	closed          bool
-	mode           string
-	fastMode       bool
-	pendingCancel  bool
-	activeGoal     string
-	hasAuthTitle   atomic.Bool
+	mode            string
+	fastMode        bool
+	pendingCancel   bool
+	activeGoal      string
+	lastCwd         string
+	turnCompacted   bool
+	hasAuthTitle    atomic.Bool
 }
 
 var defaultCodexModes = []ModeOption{
@@ -150,6 +152,7 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 	d.toolBuf = map[string]*strings.Builder{}
 	d.activeTools = map[string]bool{}
 	d.completedTools = map[string]bool{}
+	d.lastCwd = strings.TrimSpace(opts.Cwd)
 
 	go d.readLoop()
 
@@ -177,12 +180,14 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 	var threadID string
 	var initTitle string
 	var initTitleAuth bool
+	var initCwd string
 	var resumedHistory []Entry
 	if rid := strings.TrimSpace(opts.ResumeSessionID); rid != "" {
 		if rres, rerr := d.call(ctx, "thread/resume", map[string]any{"threadId": rid}); rerr == nil {
 			var rp struct {
 				Thread struct {
 					ID         string `json:"id"`
+					Cwd        string `json:"cwd"`
 					Name       string `json:"name"`
 					ThreadName string `json:"threadName"`
 					Title      string `json:"title"`
@@ -195,6 +200,7 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 			if threadID == "" {
 				threadID = rid
 			}
+			initCwd = strings.TrimSpace(rp.Thread.Cwd)
 			if nm := firstNonEmpty(rp.Thread.Name, rp.Thread.ThreadName, rp.Thread.Title); nm != "" {
 				initTitle = nm
 				initTitleAuth = true
@@ -233,6 +239,7 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 		var parsed struct {
 			Thread struct {
 				ID         string `json:"id"`
+				Cwd        string `json:"cwd"`
 				Name       string `json:"name"`
 				ThreadName string `json:"threadName"`
 				Title      string `json:"title"`
@@ -243,6 +250,7 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 			return fmt.Errorf("codex thread/start invalid result: %s", string(res))
 		}
 		threadID = parsed.Thread.ID
+		initCwd = strings.TrimSpace(parsed.Thread.Cwd)
 		if nm := firstNonEmpty(parsed.Thread.Name, parsed.Thread.ThreadName, parsed.Thread.Title); nm != "" {
 			initTitle = nm
 			initTitleAuth = true
@@ -262,6 +270,9 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 		d.hasAuthTitle.Store(true)
 	}
 	emit(Event{Kind: "session_id", SessionID: threadID})
+	if initCwd != "" {
+		d.emitCwdIfChanged(initCwd)
+	}
 	if initTitle != "" {
 		emit(Event{Kind: "session_title", Title: initTitle, TitleAuthoritative: initTitleAuth})
 	}
@@ -462,6 +473,7 @@ func (d *codexDriver) SendPromptWithImages(ctx context.Context, text string, ima
 		cancelNow := d.pendingCancel
 		d.pendingCancel = false
 		d.mu.Unlock()
+		d.emit(Event{Kind: "turn_start", TurnID: parsed.Turn.ID})
 		if cancelNow {
 			_, _ = d.call(context.Background(), "turn/interrupt", map[string]any{
 				"threadId": tid,
@@ -945,6 +957,28 @@ func (d *codexDriver) currentThreadID() string {
 	return d.threadID
 }
 
+func (d *codexDriver) currentCwd() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastCwd
+}
+
+func (d *codexDriver) emitCwdIfChanged(cwd string) {
+	c := strings.TrimSpace(cwd)
+	if c == "" {
+		return
+	}
+	d.mu.Lock()
+	changed := normalizeRuleCwd(c) != normalizeRuleCwd(d.lastCwd)
+	if changed {
+		d.lastCwd = c
+	}
+	d.mu.Unlock()
+	if changed {
+		d.emit(Event{Kind: "cwd", Cwd: c})
+	}
+}
+
 func (d *codexDriver) refreshThreadTitle() {
 	tid := d.currentThreadID()
 	if tid == "" || d.hasAuthTitle.Load() {
@@ -1273,6 +1307,9 @@ func (d *codexDriver) readLoop() {
 			if d.sideStreamFor(evTID) != nil {
 				return
 			}
+			d.mu.Lock()
+			d.turnCompacted = false
+			d.mu.Unlock()
 			if turn := mapVal(params, "turn"); turn != nil {
 				if tid := strVal(turn, "id"); tid != "" {
 					d.mu.Lock()
@@ -1285,6 +1322,7 @@ func (d *codexDriver) readLoop() {
 						d.mainTurnIDs[tid] = true
 					}
 					d.mu.Unlock()
+					d.emit(Event{Kind: "turn_start", TurnID: tid})
 				}
 			}
 
@@ -1447,7 +1485,13 @@ func (d *codexDriver) readLoop() {
 			go d.fetchCatalog()
 
 		case "thread/compacted":
-			d.emit(Event{Kind: "system", Text: "Context compacted"})
+			d.mu.Lock()
+			already := d.turnCompacted
+			d.turnCompacted = false
+			d.mu.Unlock()
+			if !already {
+				d.emit(Event{Kind: "compacted", Text: "Context compacted"})
+			}
 
 		case "thread/goal/updated":
 			obj := strVal(params, "objective")
@@ -1492,6 +1536,7 @@ func (d *codexDriver) readLoop() {
 			d.mu.Lock()
 			d.turnID = ""
 			d.pendingCancel = false
+			d.turnCompacted = false
 			d.completedTools = map[string]bool{}
 			d.mu.Unlock()
 			d.emit(Event{Kind: "turn_done"})
@@ -1706,6 +1751,15 @@ func (d *codexDriver) handleItemEvent(item map[string]any, completed bool) {
 
 	case "commandExecution":
 		cmd := codexCommandString(item["command"])
+		itemCwd := strVal(item, "cwd", "workdir", "workingDirectory")
+		if itemCwd != "" {
+			d.emitCwdIfChanged(itemCwd)
+		} else if completed && st == "completed" {
+			if nextCwd := extractShellCdTarget(cmd, d.currentCwd(), false); nextCwd != "" {
+				d.emitCwdIfChanged(nextCwd)
+				itemCwd = nextCwd
+			}
+		}
 		name := codexSingleLineToolName(cmd, 80)
 		if name == "" {
 			name = "commandExecution"
@@ -1724,6 +1778,7 @@ func (d *codexDriver) handleItemEvent(item map[string]any, completed bool) {
 				ToolStatus: st,
 				Command:    cmd,
 				ToolDetail: det,
+				Cwd:        itemCwd,
 			})
 		} else {
 			d.markToolStarted(itemID)
@@ -1735,6 +1790,7 @@ func (d *codexDriver) handleItemEvent(item map[string]any, completed bool) {
 				ToolStatus: "running",
 				Command:    cmd,
 				ToolDetail: cmd,
+				Cwd:        itemCwd,
 			})
 		}
 
@@ -1895,7 +1951,10 @@ func (d *codexDriver) handleItemEvent(item map[string]any, completed bool) {
 
 	case "contextCompaction":
 		if completed {
-			d.emit(Event{Kind: "system", Text: "Context compacted"})
+			d.mu.Lock()
+			d.turnCompacted = true
+			d.mu.Unlock()
+			d.emit(Event{Kind: "compacted", Text: "Context compacted"})
 		}
 
 	default:
@@ -2153,8 +2212,10 @@ func (d *codexDriver) handleExecOrFileApproval(rawID json.RawMessage, method str
 	targetPath := grantRoot
 	diffText := strVal(params, "diff")
 	var detailParts []string
-	if cwd := strVal(params, "cwd"); cwd != "" {
-		detailParts = append(detailParts, "cwd: "+cwd)
+	reqCwd := strVal(params, "cwd", "workdir", "workingDirectory")
+	if reqCwd != "" {
+		d.emitCwdIfChanged(reqCwd)
+		detailParts = append(detailParts, "cwd: "+reqCwd)
 	}
 	if reason := strVal(params, "reason"); reason != "" {
 		detailParts = append(detailParts, reason)
@@ -2235,6 +2296,7 @@ func (d *codexDriver) handleExecOrFileApproval(rawID json.RawMessage, method str
 		Command:     cmdText,
 		TargetPath:  targetPath,
 		DiffText:    diffText,
+		Cwd:         reqCwd,
 		RiskLevel:   risk,
 		Destructive: destructive,
 		Options: []ApprovalOption{
@@ -2714,6 +2776,7 @@ func parseCodexTurns(turns []any) []Entry {
 		if !ok {
 			continue
 		}
+		turnID := strVal(tm, "id")
 		for _, rawItem := range sliceVal(tm, "items") {
 			im, ok := rawItem.(map[string]any)
 			if !ok {
@@ -2730,15 +2793,15 @@ func parseCodexTurns(turns []any) []Entry {
 					}
 				}
 				if t := strings.TrimSpace(b.String()); t != "" {
-					out = append(out, Entry{ID: nextID("cx-u"), Kind: EntryUser, Text: t})
+					out = append(out, Entry{ID: nextID("cx-u"), Kind: EntryUser, Text: t, TurnID: turnID})
 				}
 			case "agentMessage":
 				if t := strVal(im, "text"); t != "" {
-					out = append(out, Entry{ID: nextID("cx-a"), Kind: EntryAssistant, Text: t})
+					out = append(out, Entry{ID: nextID("cx-a"), Kind: EntryAssistant, Text: t, TurnID: turnID})
 				}
 			case "reasoning":
 				if t := strVal(im, "summary", "text"); t != "" {
-					out = append(out, Entry{ID: nextID("cx-r"), Kind: EntryThought, Text: t})
+					out = append(out, Entry{ID: nextID("cx-r"), Kind: EntryThought, Text: t, TurnID: turnID})
 				}
 			case "commandExecution":
 				cmd := codexCommandString(im["command"])
@@ -2758,6 +2821,7 @@ func parseCodexTurns(turns []any) []Entry {
 					ToolStatus: normalizeCodexToolStatus(strVal(im, "status"), true),
 					Command:    cmd,
 					ToolDetail: det,
+					TurnID:     turnID,
 				})
 			case "fileChange":
 				name, det, targetPath := codexFileChangeSummary(im)
@@ -2772,6 +2836,7 @@ func parseCodexTurns(turns []any) []Entry {
 					ToolStatus: normalizeCodexToolStatus(strVal(im, "status"), true),
 					TargetPath: targetPath,
 					ToolDetail: det,
+					TurnID:     turnID,
 				})
 			case "mcpToolCall", "dynamicToolCall":
 				typ := strVal(im, "type")
@@ -2786,6 +2851,7 @@ func parseCodexTurns(turns []any) []Entry {
 					ToolKind:   typ,
 					ToolStatus: normalizeCodexToolStatus(strVal(im, "status"), true),
 					ToolDetail: strVal(im, "aggregatedOutput", "output", "result"),
+					TurnID:     turnID,
 				})
 			case "collabAgentToolCall":
 				card := codexCollabCard(im, true)
@@ -2794,6 +2860,7 @@ func parseCodexTurns(turns []any) []Entry {
 					Kind:          EntryActivity,
 					Activity:      &card,
 					SubagentRunID: card.ID,
+					TurnID:        turnID,
 				})
 			}
 		}

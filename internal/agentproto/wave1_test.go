@@ -224,17 +224,20 @@ func TestPerDirectoryAllowAlwaysRulesAndDestructiveAlwaysPrompts(t *testing.T) {
 	if err := s.RespondApproval("a-1", "always", "Allow Always", true); err != nil {
 		t.Fatal(err)
 	}
-	if !s.AllowAlwaysRule(`d:/proja/`, "bash") {
-		t.Fatal("expected normalized per-dir Allow Always rule recorded")
+	if !s.AllowAlwaysRule(`d:/proja/`, "bash:go test") {
+		t.Fatalf("expected normalized per-dir Allow Always rule 'bash:go test' recorded, got %+v", s.AllowAlwaysRules())
+	}
+	if s.AllowAlwaysRule(`d:/proja/`, "bash") {
+		t.Fatal("tightened approvalToolKey must not record wildcard 'bash' rule")
 	}
 
-	// Next non-destructive bash request is auto-approved.
+	// Next non-destructive matching `go test` request is auto-approved.
 	s.applyEvent(Event{
 		Kind:       "approval_request",
 		ApprovalID: "a-2",
 		ToolName:   "bash",
-		Text:       "Run go vet",
-		Command:    "go vet ./...",
+		Text:       "Run go test pkg",
+		Command:    "go test ./internal/agentproto",
 		Options: []ApprovalOption{
 			{ID: "once", Label: "Allow", Kind: "allow_once"},
 			{ID: "deny", Label: "Deny", Kind: "reject"},
@@ -243,6 +246,23 @@ func TestPerDirectoryAllowAlwaysRulesAndDestructiveAlwaysPrompts(t *testing.T) {
 	if s.Snapshot().PendingApproval != nil {
 		t.Fatal("expected non-destructive matching approval to auto-approve")
 	}
+
+	// Unrelated subcommand (`go vet`) must NOT auto-approve under `bash:go test`.
+	s.applyEvent(Event{
+		Kind:       "approval_request",
+		ApprovalID: "a-2b",
+		ToolName:   "bash",
+		Text:       "Run go vet",
+		Command:    "go vet ./...",
+		Options: []ApprovalOption{
+			{ID: "once", Label: "Allow", Kind: "allow_once"},
+			{ID: "deny", Label: "Deny", Kind: "reject"},
+		},
+	})
+	if pa := s.Snapshot().PendingApproval; pa == nil || pa.ApprovalID != "a-2b" {
+		t.Fatalf("unrelated command 'go vet' must prompt instead of auto-approving under 'bash:go test': %+v", pa)
+	}
+	_ = s.RespondApproval("a-2b", "once", "Allow", true)
 
 	// Destructive bash request MUST still prompt despite Allow Always rule!
 	s.applyEvent(Event{
@@ -264,14 +284,14 @@ func TestPerDirectoryAllowAlwaysRulesAndDestructiveAlwaysPrompts(t *testing.T) {
 	// Responding Allow Always to destructive op must NOT record a rule.
 	s.ClearAllowAlways()
 	_ = s.RespondApproval("a-3", "always", "Allow Always", true)
-	if s.AllowAlwaysRule(`D:\projA`, "bash") {
+	if s.AllowAlwaysRule(`D:\projA`, "bash:rm") || s.AllowAlwaysRule(`D:\projA`, "bash") {
 		t.Fatal("destructive op must never record Allow Always rule")
 	}
 
 	// Changing Cwd clears cached rules.
-	s.RecordAllowAlways(`D:\projA`, "bash")
+	s.RecordAllowAlways(`D:\projA`, "bash:go test")
 	s.SetCwd(`D:\projB`)
-	if s.AllowAlwaysRule(`D:\projA`, "bash") || s.AllowAlwaysRule(`D:\projB`, "bash") {
+	if s.AllowAlwaysRule(`D:\projA`, "bash:go test") || s.AllowAlwaysRule(`D:\projB`, "bash:go test") {
 		t.Fatal("SetCwd should clear cached Allow Always rules")
 	}
 }

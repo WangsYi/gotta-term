@@ -193,7 +193,8 @@ func SpawnTransport(ctx context.Context, opts SessionOpts) (Transport, error) {
 	}
 
 	if strings.HasPrefix(targetID, "ssh:") {
-		script := buildPosixAgentExecScript(argv, opts.Cwd)
+		extraEnv := sessionExtraEnv(opts)
+		script := buildPosixAgentExecScriptWithEnv(argv, opts.Cwd, extraEnv)
 		remoteLine := "sh -c " + posixSingleQuote(script)
 		if opts.SSHStarter != nil {
 			stdin, stdout, stderr, waitFn, closeFn, err := opts.SSHStarter.StartExec(remoteLine)
@@ -206,9 +207,10 @@ func SpawnTransport(ctx context.Context, opts SessionOpts) (Transport, error) {
 		host := strings.TrimPrefix(targetID, "ssh:")
 		sshExe := resolveSSHExecutable()
 		cmd := exec.Command(sshExe, "-T", "-o", "BatchMode=yes", host, remoteLine)
-		return startExecCmd(cmd, sessionExtraEnv(opts))
+		return startExecCmd(cmd, extraEnv)
 	}
 
+	extraEnv := sessionExtraEnv(opts)
 	var cmd *exec.Cmd
 	switch {
 	case targetID == "local":
@@ -240,7 +242,7 @@ func SpawnTransport(ctx context.Context, opts SessionOpts) (Transport, error) {
 		if wslCwd == "" {
 			wslCwd = "~"
 		}
-		script := buildPosixAgentExecScript(argv, wslCwd)
+		script := buildPosixAgentExecScriptWithEnv(argv, wslCwd, extraEnv)
 		cmd = exec.Command("wsl.exe", "-d", distro, "--", "sh", "-c", script)
 
 	default:
@@ -248,7 +250,6 @@ func SpawnTransport(ctx context.Context, opts SessionOpts) (Transport, error) {
 	}
 
 	_ = ctx // process lifetime is governed explicitly by Transport.Close()
-	extraEnv := sessionExtraEnv(opts)
 	if targetID == "local" && runtime.GOOS != "windows" && strings.ContainsRune(argv[0], filepath.Separator) {
 		if binDir := filepath.Dir(argv[0]); binDir != "" && binDir != "." {
 			extraEnv = prependPathEnv(extraEnv, binDir)
@@ -292,9 +293,42 @@ func sessionExtraEnv(opts SessionOpts) []string {
 	return env
 }
 
+func mergeEnv(base, extra []string) []string {
+	if len(extra) == 0 {
+		return base
+	}
+	out := append([]string(nil), base...)
+	idxByKey := make(map[string]int, len(out))
+	normKey := func(k string) string {
+		if runtime.GOOS == "windows" {
+			return strings.ToUpper(k)
+		}
+		return k
+	}
+	for i, kv := range out {
+		if k, _, ok := strings.Cut(kv, "="); ok && k != "" {
+			idxByKey[normKey(k)] = i
+		}
+	}
+	for _, kv := range extra {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || strings.TrimSpace(k) == "" {
+			continue
+		}
+		nk := normKey(k)
+		if idx, exists := idxByKey[nk]; exists {
+			out[idx] = kv
+		} else {
+			idxByKey[nk] = len(out)
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
 func startExecCmd(cmd *exec.Cmd, extraEnv []string) (Transport, error) {
 	if len(extraEnv) > 0 {
-		cmd.Env = append(os.Environ(), extraEnv...)
+		cmd.Env = mergeEnv(os.Environ(), extraEnv)
 	}
 	hideWindow(cmd)
 	stdout, err := cmd.StdoutPipe()
@@ -370,6 +404,24 @@ func posixCdExpr(dir string) string {
 // quietly captures login-shell PATH, appends common user CLI tool paths, changes
 // directory safely (supporting "~" and "~/..."), and execs argv directly over stdio.
 func buildPosixAgentExecScript(argv []string, cwd string) string {
+	return buildPosixAgentExecScriptWithEnv(argv, cwd, nil)
+}
+
+func isValidPosixEnvKey(k string) bool {
+	if k == "" {
+		return false
+	}
+	for i := 0; i < len(k); i++ {
+		c := k[i]
+		ok := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_' || (i > 0 && c >= '0' && c <= '9')
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+func buildPosixAgentExecScriptWithEnv(argv []string, cwd string, extraEnv []string) string {
 	var b strings.Builder
 	// Probe the user's interactive login shell PATH quietly with sentinels and
 	// </dev/null 2>/dev/null. Interactive mode matters for custom node installs
@@ -382,6 +434,17 @@ func buildPosixAgentExecScript(argv []string, cwd string) string {
 	b.WriteString(`PATH="$PATH:$HOME/.pi/agent/bin:$HOME/.agy/bin:$HOME/.opencode/bin:$HOME/.claude/local:$HOME/.kimi-code/bin:$HOME/.bun/bin:$HOME/.volta/bin:$HOME/.local/share/pnpm:$HOME/.local/share/mise/shims:$HOME/.local/share/fnm/aliases/default/bin:$HOME/.asdf/shims:$HOME/.local/bin:$HOME/.npm-global/bin:$HOME/.cargo/bin:/opt/homebrew/bin:/usr/local/bin"; `)
 	b.WriteString(`for d in "$HOME"/.nvm/versions/node/*/bin /usr/share/nvm/versions/node/*/bin "$HOME"/.local/share/fnm/node-versions/*/installation/bin "$HOME"/.local/share/pi-node/*/bin; do [ -d "$d" ] && PATH="$PATH:$d"; done; `)
 	b.WriteString(`export PATH; `)
+	for _, kv := range extraEnv {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok || !isValidPosixEnvKey(k) || k == "PATH" {
+			continue
+		}
+		b.WriteString("export ")
+		b.WriteString(k)
+		b.WriteByte('=')
+		b.WriteString(posixSingleQuote(v))
+		b.WriteString("; ")
+	}
 	if strings.TrimSpace(cwd) != "" {
 		b.WriteString("cd ")
 		b.WriteString(posixCdExpr(cwd))

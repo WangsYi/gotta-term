@@ -29,6 +29,10 @@ type SavedSession struct {
 	Title           string    `json:"title,omitempty"`
 	Model           string    `json:"model,omitempty"`
 	MessageCount    int       `json:"message_count,omitempty"`
+	InputTokens     int       `json:"input_tokens,omitempty"`
+	OutputTokens    int       `json:"output_tokens,omitempty"`
+	CacheReadTokens int       `json:"cache_read_tokens,omitempty"`
+	CostUSD         float64   `json:"cost_usd,omitempty"`
 	UpdatedAt       time.Time `json:"updated_at"`
 	Source          string    `json:"source,omitempty"` // "gotta" | "claude" | "pi" | "codex"
 }
@@ -204,6 +208,18 @@ func (h *HistoryStore) Record(rec SavedSession) {
 			}
 			if rec.MessageCount == 0 {
 				rec.MessageCount = h.sessions[i].MessageCount
+			}
+			if rec.InputTokens < h.sessions[i].InputTokens {
+				rec.InputTokens = h.sessions[i].InputTokens
+			}
+			if rec.OutputTokens < h.sessions[i].OutputTokens {
+				rec.OutputTokens = h.sessions[i].OutputTokens
+			}
+			if rec.CacheReadTokens < h.sessions[i].CacheReadTokens {
+				rec.CacheReadTokens = h.sessions[i].CacheReadTokens
+			}
+			if rec.CostUSD < h.sessions[i].CostUSD {
+				rec.CostUSD = h.sessions[i].CostUSD
 			}
 			h.sessions[i] = rec
 			found = true
@@ -409,6 +425,18 @@ func (h *HistoryStore) listWithHomeImpl(agentID, targetID, cwd, home, excludeSes
 			}
 			if s.MessageCount > cur.MessageCount {
 				cur.MessageCount = s.MessageCount
+			}
+			if s.InputTokens > cur.InputTokens {
+				cur.InputTokens = s.InputTokens
+			}
+			if s.OutputTokens > cur.OutputTokens {
+				cur.OutputTokens = s.OutputTokens
+			}
+			if s.CacheReadTokens > cur.CacheReadTokens {
+				cur.CacheReadTokens = s.CacheReadTokens
+			}
+			if s.CostUSD > cur.CostUSD {
+				cur.CostUSD = s.CostUSD
 			}
 			if s.UpdatedAt.After(cur.UpdatedAt) {
 				cur.UpdatedAt = s.UpdatedAt

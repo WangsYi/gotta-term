@@ -92,6 +92,35 @@ func intVal(m map[string]any, keys ...string) int {
 	return 0
 }
 
+func floatVal(m map[string]any, keys ...string) float64 {
+	for _, k := range keys {
+		if m == nil {
+			return 0
+		}
+		if v, ok := m[k]; ok && v != nil {
+			switch n := v.(type) {
+			case float64:
+				return n
+			case float32:
+				return float64(n)
+			case int:
+				return float64(n)
+			case int64:
+				return float64(n)
+			case json.Number:
+				if x, err := n.Float64(); err == nil {
+					return x
+				}
+			case string:
+				if x, err := strconv.ParseFloat(n, 64); err == nil {
+					return x
+				}
+			}
+		}
+	}
+	return 0
+}
+
 func mapVal(m map[string]any, keys ...string) map[string]any {
 	for _, k := range keys {
 		if m == nil {
