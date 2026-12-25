@@ -101,9 +101,11 @@ fi
 rm -rf build/.staging-* build/.tmp-base resources/daemon
 mkdir -p "$OUT_DIR" resources/daemon
 
-# Cross-compile standalone remote daemon assets for Linux SSH targets.
+# Cross-compile standalone remote daemon assets for Linux and macOS SSH targets.
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 "$GO" build -ldflags="-s -w -X gotta/internal/config.Version=$VERSION" -o resources/daemon/gotta-daemon-linux-amd64 ./cmd/gotta-daemon
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 "$GO" build -ldflags="-s -w -X gotta/internal/config.Version=$VERSION" -o resources/daemon/gotta-daemon-linux-arm64 ./cmd/gotta-daemon
+CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 "$GO" build -ldflags="-s -w -X gotta/internal/config.Version=$VERSION" -o resources/daemon/gotta-daemon-darwin-amd64 ./cmd/gotta-daemon
+CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 "$GO" build -ldflags="-s -w -X gotta/internal/config.Version=$VERSION" -o resources/daemon/gotta-daemon-darwin-arm64 ./cmd/gotta-daemon
 
 has_shim=0
 if setup_makensis_shim; then

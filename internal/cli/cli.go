@@ -1,11 +1,14 @@
 // Package cli implements Gotta's Rex-style programmatic command-line interface
 // (`status`, `ls`, `new`, `run`, `split`, `capture`, `wait`, `send`, `send-key`,
-// `inspect`, `rename`, `close`, `kill`, `resume`, `agent`, `skill`, `server`).
+// `events`, `inspect`, `rename`, `close`, `kill`, `focus`, `zoom`, `swap`,
+// `resize`, `notify`, `open`, `whoami`, `resume`, `agent`, `api`, `hosts`,
+// `forward`, `skill`, `server`).
 package cli
 
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -14,17 +17,37 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"gotta/internal/agentcli"
 	"gotta/internal/config"
 	"gotta/internal/daemon"
 	"gotta/internal/settings"
 	"gotta/internal/sshconn"
 )
 
+// Rex-compatible process exit codes.
+const (
+	ExitOK          = 0
+	ExitFailure     = 1
+	ExitUsage       = 2
+	ExitNotFound    = 3
+	ExitUnreachable = 4
+	ExitInterrupted = 130
+)
+
 type globalOpts struct {
 	server   string
 	jsonOut  bool
+	quiet    bool
+	all      bool
 	stateDir string
+}
+
+// stringSliceFlag implements flag.Value for repeatable flags (e.g. --env K=V, -L spec).
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string { return strings.Join(*s, ",") }
+func (s *stringSliceFlag) Set(v string) error {
+	*s = append(*s, v)
+	return nil
 }
 
 // IsCLICommand reports whether argv[1] invokes a programmatic CLI subcommand
@@ -32,18 +55,23 @@ type globalOpts struct {
 func IsCLICommand(arg string) bool {
 	switch arg {
 	case "-h", "--help", "-v", "--version",
-		"-S", "--server", "--json", "--state-dir",
+		"-S", "--server", "--json", "--state-dir", "-q", "--quiet", "--all",
 		"status", "ls", "ps", "new", "run", "split",
-		"capture", "wait", "send", "send-key", "inspect",
+		"capture", "wait", "send", "send-key", "events", "inspect",
 		"rename", "close", "kill", "resume",
-		"agent", "skill", "server", "version", "help":
+		"focus", "zoom", "swap", "resize", "notify", "open", "whoami",
+		"agent", "api", "hosts", "forward", "skill", "server",
+		"version", "help":
 		return true
 	}
 	return strings.HasPrefix(arg, "--server=") || strings.HasPrefix(arg, "--state-dir=")
 }
 
-// Run executes the programmatic Gotta CLI and returns a process exit code.
+// Run executes the programmatic Gotta CLI and returns a Rex-compatible exit code.
 func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if stdout == nil {
 		stdout = os.Stdout
 	}
@@ -53,7 +81,7 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	opts, sub, rest, err := parseGlobal(args)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 2
+		return ExitUsage
 	}
 	if opts.server == "" {
 		if env := strings.TrimSpace(os.Getenv("GOTTA_HOST")); env != "" && env != "local" {
@@ -69,14 +97,14 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 	switch sub {
 	case "", "help", "-h", "--help":
 		printHelp(stdout)
-		return 0
+		return ExitOK
 	case "version", "-v", "--version":
 		if opts.jsonOut {
 			writeJSON(stdout, map[string]string{"version": config.CurrentVersion()})
 		} else {
 			fmt.Fprintf(stdout, "gotta v%s\n", config.CurrentVersion())
 		}
-		return 0
+		return ExitOK
 	case "status":
 		return runStatus(ctx, opts, stdout, stderr)
 	case "ls", "ps":
@@ -91,6 +119,8 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runCapture(ctx, opts, rest, stdout, stderr)
 	case "wait":
 		return runWait(ctx, opts, rest, stdout, stderr)
+	case "events":
+		return runEvents(ctx, opts, rest, stdout, stderr)
 	case "send":
 		return runSend(ctx, opts, rest, stdin, stdout, stderr)
 	case "send-key":
@@ -101,37 +131,55 @@ func Run(ctx context.Context, args []string, stdin io.Reader, stdout, stderr io.
 		return runRename(ctx, opts, rest, stdout, stderr)
 	case "close", "kill":
 		return runKill(ctx, opts, rest, stdout, stderr)
+	case "focus":
+		return runFocus(ctx, opts, rest, stdout, stderr)
+	case "zoom":
+		return runZoom(ctx, opts, rest, stdout, stderr)
+	case "swap":
+		return runSwap(ctx, opts, rest, stdout, stderr)
+	case "resize":
+		return runResize(ctx, opts, rest, stdout, stderr)
+	case "notify":
+		return runNotify(ctx, opts, rest, stdout, stderr)
+	case "open":
+		return runOpen(ctx, opts, rest, stdout, stderr)
+	case "whoami":
+		return runWhoami(ctx, opts, stdout, stderr)
 	case "resume":
 		return runResume(ctx, opts, rest, stdout, stderr)
 	case "agent":
-		return runAgent(ctx, opts, rest, stdout, stderr)
+		return runAgent(ctx, opts, rest, stdin, stdout, stderr)
+	case "api":
+		return runAPI(ctx, opts, rest, stdin, stdout, stderr)
+	case "hosts":
+		return runHosts(ctx, opts, rest, stdout, stderr)
+	case "forward":
+		return runForward(ctx, opts, rest, stdout, stderr)
 	case "skill":
-		return runSkill(opts, rest, stdout, stderr)
+		return runSkill(ctx, opts, rest, stdout, stderr)
 	case "server":
 		return runServer(ctx, opts, rest, stdout, stderr)
 	default:
 		fmt.Fprintf(stderr, "gotta: unknown command %q (try `gotta help`)\n", sub)
-		return 2
+		return ExitUsage
 	}
 }
 
 func parseGlobal(args []string) (opts globalOpts, sub string, rest []string, err error) {
 	var rem []string
-	afterDash := false
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
-			afterDash = true
 			rem = append(rem, args[i:]...)
 			break
-		}
-		if afterDash {
-			rem = append(rem, a)
-			continue
 		}
 		switch {
 		case a == "--json":
 			opts.jsonOut = true
+		case a == "-q" || a == "--quiet":
+			opts.quiet = true
+		case a == "--all":
+			opts.all = true
 		case a == "-S" || a == "--server":
 			if i+1 >= len(args) {
 				return opts, "", nil, fmt.Errorf("%s requires a host value", a)
@@ -158,15 +206,99 @@ func parseGlobal(args []string) (opts globalOpts, sub string, rest []string, err
 	return opts, rem[0], rem[1:], nil
 }
 
+// parseFlagsFlexible reorders known flag tokens before positional args up to
+// `--` so invocations like `gotta capture job1 --trim` and `gotta send p "hi" --submit`
+// parse flags identically to flag-first invocations.
+func parseFlagsFlexible(fs *flag.FlagSet, args []string) error {
+	var flagArgs []string
+	var posArgs []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			posArgs = append(posArgs, args[i:]...)
+			break
+		}
+		if len(a) > 1 && a[0] == '-' {
+			raw := strings.TrimPrefix(strings.TrimPrefix(a, "-"), "-")
+			name, _, hasEq := strings.Cut(raw, "=")
+			if f := fs.Lookup(name); f != nil {
+				flagArgs = append(flagArgs, a)
+				if !hasEq && !isBoolFlag(f) && i+1 < len(args) {
+					i++
+					flagArgs = append(flagArgs, args[i])
+				}
+				continue
+			}
+			// Let fs.Parse reject unknown flags when before positionals, or keep
+			// flag-like tokens if no positionals exist yet.
+			if len(posArgs) == 0 {
+				flagArgs = append(flagArgs, a)
+				continue
+			}
+		}
+		posArgs = append(posArgs, a)
+	}
+	combined := append(flagArgs, posArgs...)
+	return fs.Parse(combined)
+}
+
+func isBoolFlag(f *flag.Flag) bool {
+	type boolFlagger interface {
+		IsBoolFlag() bool
+	}
+	bf, ok := f.Value.(boolFlagger)
+	return ok && bf.IsBoolFlag()
+}
+
+type unreachableError struct{ err error }
+
+func (e unreachableError) Error() string { return e.err.Error() }
+func (e unreachableError) Unwrap() error { return e.err }
+
+func exitCodeForError(err error) int {
+	if err == nil {
+		return ExitOK
+	}
+	if errors.Is(err, context.Canceled) {
+		return ExitInterrupted
+	}
+	var ue unreachableError
+	if errors.As(err, &ue) {
+		return ExitUnreachable
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return ExitFailure
+	}
+	msg := strings.ToLower(err.Error())
+	if strings.Contains(msg, "not found") ||
+		strings.Contains(msg, "is ambiguous") ||
+		strings.Contains(msg, "ambiguous ") ||
+		strings.Contains(msg, "no panes available") ||
+		strings.Contains(msg, "empty session target") ||
+		strings.Contains(msg, "agent target is empty") {
+		return ExitNotFound
+	}
+	if strings.Contains(msg, "connection refused") ||
+		strings.Contains(msg, "daemon connection unavailable") ||
+		strings.Contains(msg, "ssh dial") {
+		return ExitUnreachable
+	}
+	return ExitFailure
+}
+
 func connectExisting(ctx context.Context, opts globalOpts) (*daemon.Client, func(), error) {
 	if opts.server == "" || opts.server == "local" {
 		cli, err := daemon.DialStateDir(ctx, opts.stateDir)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, unreachableError{err: err}
 		}
 		return cli, func() { _ = cli.Close() }, nil
 	}
-	return connectRemote(ctx, opts)
+	cli, done, err := connectRemote(ctx, opts)
+	if err != nil {
+		return nil, nil, unreachableError{err: err}
+	}
+	return cli, done, nil
 }
 
 func ensureClient(ctx context.Context, opts globalOpts) (*daemon.Client, func(), error) {
@@ -177,11 +309,15 @@ func ensureClient(ctx context.Context, opts globalOpts) (*daemon.Client, func(),
 			AutoResume: autoResume,
 		})
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, unreachableError{err: err}
 		}
 		return cli, func() { _ = cli.Close() }, nil
 	}
-	return connectRemote(ctx, opts)
+	cli, done, err := connectRemote(ctx, opts)
+	if err != nil {
+		return nil, nil, unreachableError{err: err}
+	}
+	return cli, done, nil
 }
 
 func connectRemote(ctx context.Context, opts globalOpts) (*daemon.Client, func(), error) {
@@ -191,10 +327,6 @@ func connectRemote(ctx context.Context, opts globalOpts) (*daemon.Client, func()
 		return nil, nil, fmt.Errorf("ssh dial %s: %w", opts.server, err)
 	}
 	autoDeploy := true
-	if dir, err := config.Dir(); err == nil && dir != "" {
-		// Read current setting when initialized, otherwise default true.
-		_ = dir
-	}
 	v := settings.Current().Values()
 	if v.SchemaVersion != 0 {
 		autoDeploy = v.RemoteDaemonAutoDeploy
@@ -216,63 +348,110 @@ func connectRemote(ctx context.Context, opts globalOpts) (*daemon.Client, func()
 	return cli, cleanup, nil
 }
 
+func validateSplitDir(dir string) bool {
+	switch dir {
+	case "left", "right", "above", "below":
+		return true
+	}
+	return false
+}
+
+func validateEnvPairs(pairs []string) error {
+	for _, kv := range pairs {
+		k, _, ok := strings.Cut(kv, "=")
+		if !ok || strings.TrimSpace(k) == "" {
+			return fmt.Errorf("invalid --env %q (expected KEY=VALUE)", kv)
+		}
+	}
+	return nil
+}
+
+func parseWaitTimeout(forDur string, timeoutSec int) (time.Duration, error) {
+	if strings.TrimSpace(forDur) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(forDur))
+		if err != nil || d <= 0 {
+			return 0, fmt.Errorf("invalid --for duration %q", forDur)
+		}
+		return d, nil
+	}
+	if timeoutSec > 0 {
+		return time.Duration(timeoutSec) * time.Second, nil
+	}
+	return 0, nil
+}
+
 func runStatus(ctx context.Context, opts globalOpts, stdout, stderr io.Writer) int {
 	cli, done, err := connectExisting(ctx, opts)
 	if err != nil {
 		if opts.jsonOut {
 			writeJSON(stdout, map[string]any{"running": false, "host": opts.server, "error": err.Error()})
-			return 0
+			return ExitUnreachable
 		}
 		fmt.Fprintf(stdout, "daemon (%s): stopped (%v)\n", opts.server, err)
-		return 1
+		return ExitUnreachable
 	}
 	defer done()
 	info, err := cli.ServerInfo(ctx)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
 	}
 	if opts.jsonOut {
 		writeJSON(stdout, map[string]any{"running": true, "server": info})
-		return 0
+		return ExitOK
 	}
-	fmt.Fprintf(stdout, "daemon (%s): running pid=%d addr=%s sessions=%d panes=%d resumes=%d version=%s\n",
-		info.Host, info.PID, info.Addr, info.Sessions, info.Panes, info.Resumes, info.Version)
-	return 0
+	extra := ""
+	if info.WebAPIAddr != "" {
+		extra = " web=" + info.WebAPIAddr
+	}
+	fmt.Fprintf(stdout, "daemon (%s): running pid=%d addr=%s%s sessions=%d panes=%d agents=%d resumes=%d version=%s\n",
+		info.Host, info.PID, info.Addr, extra, info.Sessions, info.Panes, info.AgentSessions, info.Resumes, info.Version)
+	return ExitOK
 }
 
 func runList(ctx context.Context, opts globalOpts, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("ls", stderr)
 	sessFilter := fs.String("session", "", "filter by session ID or label")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	shortSess := fs.String("s", "", "filter by session ID or label (shorthand)")
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		return ExitUsage
+	}
+	filter := firstNonEmpty(*shortSess, *sessFilter)
+	if opts.all {
+		filter = ""
 	}
 	cli, done, err := connectExisting(ctx, opts)
 	if err != nil {
 		if opts.jsonOut {
 			writeJSON(stdout, []daemon.PaneInfo{})
-			return 0
+			return ExitUnreachable
 		}
 		fmt.Fprintln(stderr, "daemon not running (run `gotta server start` or `gotta new`)")
-		return 1
+		return ExitUnreachable
 	}
 	defer done()
 
-	panes, err := cli.ListPanes(ctx, *sessFilter)
+	panes, err := cli.ListPanes(ctx, filter)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
+	}
+	if opts.quiet {
+		for _, p := range panes {
+			fmt.Fprintln(stdout, p.ID)
+		}
+		return ExitOK
 	}
 	if opts.jsonOut {
 		if panes == nil {
 			panes = []daemon.PaneInfo{}
 		}
 		writeJSON(stdout, panes)
-		return 0
+		return ExitOK
 	}
 	if len(panes) == 0 {
 		fmt.Fprintln(stdout, "(no panes)")
-		return 0
+		return ExitOK
 	}
 	tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(tw, "ID\tLABEL\tSESSION\tSTATE\tAGENT\tPID\tCWD\tTITLE")
@@ -288,6 +467,11 @@ func runList(ctx context.Context, opts globalOpts, args []string, stdout, stderr
 			} else {
 				ag = p.Status.State
 			}
+			if p.Status.Progress >= 0 {
+				ag += fmt.Sprintf("(%d%%)", p.Status.Progress)
+			}
+		} else if p.ProgressState > 0 && p.Progress >= 0 {
+			ag = fmt.Sprintf("prog:%d%%", p.Progress)
 		}
 		lbl := p.Label
 		if lbl == "" {
@@ -301,115 +485,173 @@ func runList(ctx context.Context, opts globalOpts, args []string, stdout, stderr
 			p.ID, lbl, p.SessionID, state, ag, p.PID, p.Cwd, title)
 	}
 	_ = tw.Flush()
-	return 0
+	return ExitOK
 }
 
 func runNew(ctx context.Context, opts globalOpts, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("new", stderr)
 	cwd := fs.String("cwd", "", "working directory")
-	sh := fs.String("shell", "", "shell name (pwsh, powershell, gitbash, wsl:<distro>, or binary)")
+	sh := fs.String("shell", "", "shell name (pwsh, powershell, gitbash, wsl:<distro>, none, or binary)")
 	sess := fs.String("session", "", "session ID or label")
+	shortSess := fs.String("s", "", "session ID or label (shorthand)")
 	label := fs.String("label", "", "pane label")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	keepOpen := fs.Bool("keep-open", false, "keep pane metadata/capture after exit")
+	var envs stringSliceFlag
+	fs.Var(&envs, "env", "extra environment variable KEY=VALUE (repeatable)")
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		return ExitUsage
 	}
-	if *label == "" && fs.NArg() > 0 {
-		*label = fs.Arg(0)
+	if err := validateEnvPairs(envs); err != nil {
+		fmt.Fprintln(stderr, err)
+		return ExitUsage
+	}
+	pos := fs.Args()
+	var cmdArgs []string
+	if *label == "" && len(pos) > 0 && !strings.HasPrefix(pos[0], "-") {
+		// If `--` was used to pass a command directly, check raw args.
+		if idx := indexOfArg(args, "--"); idx >= 0 {
+			cmdArgs = args[idx+1:]
+		} else {
+			*label = pos[0]
+			if len(pos) > 1 {
+				cmdArgs = pos[1:]
+			}
+		}
+	} else if len(pos) > 0 {
+		cmdArgs = pos
+	}
+	if strings.EqualFold(strings.TrimSpace(*sh), "none") && len(cmdArgs) == 0 {
+		fmt.Fprintln(stderr, "--shell none requires a command")
+		return ExitUsage
 	}
 	cli, done, err := ensureClient(ctx, opts)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
 	}
 	defer done()
 
 	p, err := cli.CreatePane(ctx, daemon.CreatePaneRequest{
-		Session: *sess,
-		Label:   *label,
-		Shell:   *sh,
-		Cwd:     *cwd,
+		Session:  firstNonEmpty(*shortSess, *sess),
+		Label:    *label,
+		Shell:    *sh,
+		Command:  cmdArgs,
+		Cwd:      *cwd,
+		KeepOpen: *keepOpen,
+		Env:      envs,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
+	}
+	if opts.quiet {
+		fmt.Fprintln(stdout, p.ID)
+		return ExitOK
 	}
 	if opts.jsonOut {
 		writeJSON(stdout, p)
 	} else {
 		fmt.Fprintln(stdout, p.ID)
 	}
-	return 0
+	return ExitOK
+}
+
+func indexOfArg(args []string, needle string) int {
+	for i, a := range args {
+		if a == needle {
+			return i
+		}
+	}
+	return -1
 }
 
 func runExec(ctx context.Context, opts globalOpts, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("run", stderr)
 	label := fs.String("label", "", "label to assign to the created pane")
 	sess := fs.String("session", "", "session ID or label")
-	splitDir := fs.String("split", "", "open live GUI split next to source pane: right|below")
+	shortSess := fs.String("s", "", "session ID or label (shorthand)")
+	splitDir := fs.String("split", "", "open live GUI split next to source pane: left|right|above|below")
+	ratio := fs.Float64("ratio", 0, "split ratio in [0.1, 0.9]")
 	sourcePane := fs.String("pane", "", "source pane ID/label for --split (defaults to $GOTTA_PANE)")
+	shortPane := fs.String("b", "", "source pane ID/label (shorthand)")
 	cwd := fs.String("cwd", "", "working directory")
+	sh := fs.String("shell", "", "shell override or none")
 	focus := fs.Bool("focus", true, "focus the split pane in GUI")
 	keepOpen := fs.Bool("keep-open", false, "keep pane metadata/capture after process exits")
 	waitExit := fs.Bool("wait", false, "wait for command completion")
+	forDur := fs.String("for", "", "wait timeout as Go duration (e.g. 30s, 5m)")
 	timeoutSec := fs.Int("timeout", 0, "wait timeout in seconds (0 = unlimited)")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	var envs stringSliceFlag
+	fs.Var(&envs, "env", "extra environment variable KEY=VALUE (repeatable)")
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		return ExitUsage
 	}
 	cmdArgs := fs.Args()
 	if len(cmdArgs) == 0 {
 		fmt.Fprintln(stderr, "usage: gotta run [flags] [--] <command...>")
-		return 2
+		return ExitUsage
 	}
-	if *splitDir != "" && *splitDir != "right" && *splitDir != "below" {
-		fmt.Fprintf(stderr, "invalid --split %q (want right or below)\n", *splitDir)
-		return 2
+	if *splitDir != "" && !validateSplitDir(*splitDir) {
+		fmt.Fprintf(stderr, "invalid --split %q (want left|right|above|below)\n", *splitDir)
+		return ExitUsage
+	}
+	if *ratio != 0 && (*ratio < 0.1 || *ratio > 0.9) {
+		fmt.Fprintf(stderr, "invalid --ratio %v (want 0.1..0.9)\n", *ratio)
+		return ExitUsage
+	}
+	if err := validateEnvPairs(envs); err != nil {
+		fmt.Fprintln(stderr, err)
+		return ExitUsage
+	}
+	waitDur, err := parseWaitTimeout(*forDur, *timeoutSec)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return ExitUsage
 	}
 
 	cli, done, err := ensureClient(ctx, opts)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
 	}
 	defer done()
 
 	p, err := cli.CreatePane(ctx, daemon.CreatePaneRequest{
-		Session:  *sess,
+		Session:  firstNonEmpty(*shortSess, *sess),
 		Label:    *label,
+		Shell:    *sh,
 		Command:  cmdArgs,
 		Cwd:      *cwd,
 		KeepOpen: *keepOpen,
+		Env:      envs,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
 	}
 
 	if *splitDir != "" {
-		src := *sourcePane
-		if src == "" {
-			src = os.Getenv("GOTTA_PANE")
-		}
+		src := firstNonEmpty(*shortPane, *sourcePane, os.Getenv("GOTTA_PANE"))
 		_ = cli.EmitUIAction(ctx, daemon.UIAction{
 			Kind:         "split",
 			SessionID:    p.SessionID,
 			PaneID:       p.ID,
 			SourcePaneID: src,
 			SplitDir:     *splitDir,
+			Ratio:        *ratio,
 			Focus:        *focus,
 		})
 	}
 
 	if *waitExit {
-		var timeoutMs int64
-		if *timeoutSec > 0 {
-			timeoutMs = int64(*timeoutSec) * 1000
-		}
-		wres, werr := cli.Wait(ctx, daemon.WaitRequest{Target: p.ID, TimeoutMs: timeoutMs})
+		wres, werr := cli.Wait(ctx, daemon.WaitRequest{Target: p.ID, TimeoutMs: waitDur.Milliseconds()})
 		if werr != nil {
 			fmt.Fprintln(stderr, werr)
-			return 1
+			return exitCodeForError(werr)
 		}
-		if opts.jsonOut {
+		if opts.quiet {
+			fmt.Fprintln(stdout, p.ID)
+		} else if opts.jsonOut {
 			insp, _ := cli.InspectPane(ctx, p.ID)
 			writeJSON(stdout, map[string]any{"pane": insp, "exit_code": wres.ExitCode})
 		} else {
@@ -418,44 +660,68 @@ func runExec(ctx context.Context, opts globalOpts, args []string, stdout, stderr
 		return wres.ExitCode
 	}
 
-	if opts.jsonOut {
+	if opts.quiet {
+		fmt.Fprintln(stdout, p.ID)
+	} else if opts.jsonOut {
 		writeJSON(stdout, p)
 	} else {
 		fmt.Fprintln(stdout, p.ID)
 	}
-	return 0
+	return ExitOK
 }
 
 func runSplit(ctx context.Context, opts globalOpts, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("split", stderr)
-	splitDir := fs.String("split", "right", "split direction: right|below")
+	splitDir := fs.String("split", "right", "split direction: left|right|above|below")
+	ratio := fs.Float64("ratio", 0, "split ratio in [0.1, 0.9]")
 	label := fs.String("label", "", "label for the new pane")
 	sess := fs.String("session", "", "session ID or label")
+	shortSess := fs.String("s", "", "session ID or label (shorthand)")
 	sourcePane := fs.String("pane", "", "source pane ID/label (defaults to $GOTTA_PANE)")
+	shortPane := fs.String("b", "", "source pane ID/label (shorthand)")
 	cwd := fs.String("cwd", "", "working directory")
-	sh := fs.String("shell", "", "shell name")
+	sh := fs.String("shell", "", "shell name or none")
 	focus := fs.Bool("focus", true, "focus the split pane")
 	keepOpen := fs.Bool("keep-open", false, "keep pane after exit")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	waitExit := fs.Bool("wait", false, "wait for command completion")
+	forDur := fs.String("for", "", "wait timeout as Go duration (e.g. 30s, 5m)")
+	timeoutSec := fs.Int("timeout", 0, "wait timeout in seconds")
+	var envs stringSliceFlag
+	fs.Var(&envs, "env", "extra environment variable KEY=VALUE (repeatable)")
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		return ExitUsage
 	}
-	if *splitDir != "right" && *splitDir != "below" {
-		fmt.Fprintf(stderr, "invalid --split %q (want right or below)\n", *splitDir)
-		return 2
+	if !validateSplitDir(*splitDir) {
+		fmt.Fprintf(stderr, "invalid --split %q (want left|right|above|below)\n", *splitDir)
+		return ExitUsage
+	}
+	if *ratio != 0 && (*ratio < 0.1 || *ratio > 0.9) {
+		fmt.Fprintf(stderr, "invalid --ratio %v (want 0.1..0.9)\n", *ratio)
+		return ExitUsage
+	}
+	if err := validateEnvPairs(envs); err != nil {
+		fmt.Fprintln(stderr, err)
+		return ExitUsage
+	}
+	if strings.EqualFold(strings.TrimSpace(*sh), "none") && len(fs.Args()) == 0 {
+		fmt.Fprintln(stderr, "--shell none requires a command")
+		return ExitUsage
+	}
+	waitDur, err := parseWaitTimeout(*forDur, *timeoutSec)
+	if err != nil {
+		fmt.Fprintln(stderr, err)
+		return ExitUsage
 	}
 
 	cli, done, err := ensureClient(ctx, opts)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
 	}
 	defer done()
 
-	src := *sourcePane
-	if src == "" {
-		src = os.Getenv("GOTTA_PANE")
-	}
-	sessionTarget := *sess
+	src := firstNonEmpty(*shortPane, *sourcePane, os.Getenv("GOTTA_PANE"))
+	sessionTarget := firstNonEmpty(*shortSess, *sess)
 	dir := *cwd
 	if src != "" && (sessionTarget == "" || dir == "") {
 		if sp, ierr := cli.InspectPane(ctx, src); ierr == nil {
@@ -475,10 +741,11 @@ func runSplit(ctx context.Context, opts globalOpts, args []string, stdout, stder
 		Command:  fs.Args(),
 		Cwd:      dir,
 		KeepOpen: *keepOpen,
+		Env:      envs,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
 	}
 
 	_ = cli.EmitUIAction(ctx, daemon.UIAction{
@@ -487,15 +754,35 @@ func runSplit(ctx context.Context, opts globalOpts, args []string, stdout, stder
 		PaneID:       p.ID,
 		SourcePaneID: src,
 		SplitDir:     *splitDir,
+		Ratio:        *ratio,
 		Focus:        *focus,
 	})
 
-	if opts.jsonOut {
+	if *waitExit {
+		wres, werr := cli.Wait(ctx, daemon.WaitRequest{Target: p.ID, TimeoutMs: waitDur.Milliseconds()})
+		if werr != nil {
+			fmt.Fprintln(stderr, werr)
+			return exitCodeForError(werr)
+		}
+		if opts.quiet {
+			fmt.Fprintln(stdout, p.ID)
+		} else if opts.jsonOut {
+			insp, _ := cli.InspectPane(ctx, p.ID)
+			writeJSON(stdout, map[string]any{"pane": insp, "exit_code": wres.ExitCode})
+		} else {
+			fmt.Fprintf(stdout, "%s exit=%d\n", p.ID, wres.ExitCode)
+		}
+		return wres.ExitCode
+	}
+
+	if opts.quiet {
+		fmt.Fprintln(stdout, p.ID)
+	} else if opts.jsonOut {
 		writeJSON(stdout, p)
 	} else {
 		fmt.Fprintln(stdout, p.ID)
 	}
-	return 0
+	return ExitOK
 }
 
 func runCapture(ctx context.Context, opts globalOpts, args []string, stdout, stderr io.Writer) int {
@@ -504,15 +791,22 @@ func runCapture(ctx context.Context, opts globalOpts, args []string, stdout, std
 	shortPane := fs.String("b", "", "pane ID or label (shorthand)")
 	lines := fs.Int("lines", 0, "number of trailing lines (0 = all)")
 	trim := fs.Bool("trim", false, "trim trailing blank lines")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	unwrap := fs.Bool("unwrap", false, "join soft-wrapped lines")
+	format := fs.String("format", "text", "output format: text|vt")
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		return ExitUsage
+	}
+	fmtNorm := strings.ToLower(strings.TrimSpace(*format))
+	if fmtNorm != "" && fmtNorm != "text" && fmtNorm != "vt" {
+		fmt.Fprintf(stderr, "invalid --format %q (want text or vt)\n", *format)
+		return ExitUsage
 	}
 	target := firstNonEmpty(*shortPane, *paneFlag, fs.Arg(0), os.Getenv("GOTTA_PANE"))
 
 	cli, done, err := connectExisting(ctx, opts)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
 	}
 	defer done()
 
@@ -520,57 +814,21 @@ func runCapture(ctx context.Context, opts globalOpts, args []string, stdout, std
 		Target: target,
 		Lines:  *lines,
 		Trim:   *trim,
+		Format: fmtNorm,
+		Unwrap: *unwrap,
 	})
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
 	}
 	if opts.jsonOut {
 		writeJSON(stdout, res)
-		return 0
+		return ExitOK
 	}
 	if res.Text != "" {
 		fmt.Fprintln(stdout, res.Text)
 	}
-	return 0
-}
-
-func runWait(ctx context.Context, opts globalOpts, args []string, stdout, stderr io.Writer) int {
-	fs := newFlagSet("wait", stderr)
-	paneFlag := fs.String("pane", "", "pane ID or label")
-	shortPane := fs.String("b", "", "pane ID or label (shorthand)")
-	timeoutSec := fs.Int("timeout", 0, "timeout in seconds (0 = unlimited)")
-	if err := fs.Parse(args); err != nil {
-		return 2
-	}
-	target := firstNonEmpty(*shortPane, *paneFlag, fs.Arg(0))
-	if target == "" {
-		fmt.Fprintln(stderr, "usage: gotta wait [-b|--pane] <target> [--timeout sec]")
-		return 2
-	}
-
-	cli, done, err := connectExisting(ctx, opts)
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	defer done()
-
-	var timeoutMs int64
-	if *timeoutSec > 0 {
-		timeoutMs = int64(*timeoutSec) * 1000
-	}
-	res, err := cli.Wait(ctx, daemon.WaitRequest{Target: target, TimeoutMs: timeoutMs})
-	if err != nil {
-		fmt.Fprintln(stderr, err)
-		return 1
-	}
-	if opts.jsonOut {
-		writeJSON(stdout, res)
-	} else {
-		fmt.Fprintf(stdout, "%s exit=%d\n", res.PaneID, res.ExitCode)
-	}
-	return res.ExitCode
+	return ExitOK
 }
 
 func runSend(ctx context.Context, opts globalOpts, args []string, stdin io.Reader, stdout, stderr io.Writer) int {
@@ -578,8 +836,9 @@ func runSend(ctx context.Context, opts globalOpts, args []string, stdin io.Reade
 	paneFlag := fs.String("pane", "", "pane ID or label")
 	shortPane := fs.String("b", "", "pane ID or label (shorthand)")
 	enter := fs.Bool("enter", false, "append Enter (CR) after text")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	submit := fs.Bool("submit", false, "paste + CR unified submit for coding agents")
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		return ExitUsage
 	}
 
 	target := firstNonEmpty(*shortPane, *paneFlag)
@@ -605,33 +864,38 @@ func runSend(ctx context.Context, opts globalOpts, args []string, stdin io.Reade
 		}
 	}
 	if target == "" {
-		fmt.Fprintln(stderr, "usage: gotta send [-b|--pane target] <text> [--enter]")
-		return 2
+		fmt.Fprintln(stderr, "usage: gotta send [-b|--pane target] <text> [--enter|--submit]")
+		return ExitUsage
 	}
 
 	cli, done, err := connectExisting(ctx, opts)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
 	}
 	defer done()
 
-	if err := cli.Send(ctx, daemon.SendRequest{Target: target, Text: text, Enter: *enter}); err != nil {
+	if err := cli.Send(ctx, daemon.SendRequest{
+		Target: target,
+		Text:   text,
+		Enter:  *enter,
+		Submit: *submit,
+	}); err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
 	}
 	if opts.jsonOut {
-		writeJSON(stdout, map[string]any{"ok": true, "target": target})
+		writeJSON(stdout, map[string]any{"ok": true, "target": target, "submit": *submit})
 	}
-	return 0
+	return ExitOK
 }
 
 func runSendKey(ctx context.Context, opts globalOpts, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("send-key", stderr)
 	paneFlag := fs.String("pane", "", "pane ID or label")
 	shortPane := fs.String("b", "", "pane ID or label (shorthand)")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		return ExitUsage
 	}
 
 	target := firstNonEmpty(*shortPane, *paneFlag)
@@ -644,77 +908,85 @@ func runSendKey(ctx context.Context, opts globalOpts, args []string, stdout, std
 	}
 	if target == "" || len(keys) == 0 {
 		fmt.Fprintln(stderr, "usage: gotta send-key [-b|--pane target] <key...>")
-		return 2
+		return ExitUsage
 	}
 
 	cli, done, err := connectExisting(ctx, opts)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
 	}
 	defer done()
 
 	if err := cli.SendKey(ctx, target, keys...); err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
 	}
 	if opts.jsonOut {
 		writeJSON(stdout, map[string]any{"ok": true, "target": target, "keys": keys})
 	}
-	return 0
+	return ExitOK
 }
 
 func runInspect(ctx context.Context, opts globalOpts, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("inspect", stderr)
 	paneFlag := fs.String("pane", "", "pane ID or label")
 	shortPane := fs.String("b", "", "pane ID or label (shorthand)")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		return ExitUsage
 	}
 	target := firstNonEmpty(*shortPane, *paneFlag, fs.Arg(0), os.Getenv("GOTTA_PANE"))
 
 	cli, done, err := connectExisting(ctx, opts)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
 	}
 	defer done()
 
 	p, err := cli.InspectPane(ctx, target)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
 	}
 	if opts.jsonOut {
 		writeJSON(stdout, p)
-		return 0
+		return ExitOK
 	}
-	fmt.Fprintf(stdout, "id=%s label=%q session=%s pid=%d running=%v exit=%d cwd=%q title=%q\n",
-		p.ID, p.Label, p.SessionID, p.PID, p.Running, p.ExitCode, p.Cwd, p.Title)
+	fmt.Fprintf(stdout, "id=%s label=%q session=%s pid=%d running=%v exit=%d cols=%d rows=%d cwd=%q title=%q\n",
+		p.ID, p.Label, p.SessionID, p.PID, p.Running, p.ExitCode, p.Cols, p.Rows, p.Cwd, p.Title)
 	if p.Status.State != "" {
-		fmt.Fprintf(stdout, "status: state=%s app=%s kind=%s msg=%q\n",
-			p.Status.State, p.Status.App, p.Status.Kind, p.Status.Msg)
+		fmt.Fprintf(stdout, "status: state=%s app=%s kind=%s title=%q msg=%q progress=%d\n",
+			p.Status.State, p.Status.App, p.Status.Kind, p.Status.Title, p.Status.Msg, p.Status.Progress)
+	}
+	if len(p.SubStatuses) > 0 {
+		for k, st := range p.SubStatuses {
+			fmt.Fprintf(stdout, "  sub[%s]: state=%s app=%s kind=%s msg=%q\n", k, st.State, st.App, st.Kind, st.Msg)
+		}
+	}
+	if p.ProgressState > 0 {
+		fmt.Fprintf(stdout, "progress: state=%d value=%d\n", p.ProgressState, p.Progress)
 	}
 	if p.Resume != nil {
 		fmt.Fprintf(stdout, "resume: argv=%v cwd=%q\n", p.Resume.Argv, p.Resume.Cwd)
 	}
-	return 0
+	return ExitOK
 }
 
 func runRename(ctx context.Context, opts globalOpts, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("rename", stderr)
 	isSess := fs.Bool("session", false, "rename session instead of pane")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		return ExitUsage
 	}
 	if fs.NArg() < 2 {
 		fmt.Fprintln(stderr, "usage: gotta rename [--session] <target> <new-label>")
-		return 2
+		return ExitUsage
 	}
 	cli, done, err := connectExisting(ctx, opts)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
 	}
 	defer done()
 
@@ -722,43 +994,43 @@ func runRename(ctx context.Context, opts globalOpts, args []string, stdout, stde
 		s, err := cli.RenameSession(ctx, fs.Arg(0), fs.Arg(1))
 		if err != nil {
 			fmt.Fprintln(stderr, err)
-			return 1
+			return exitCodeForError(err)
 		}
 		if opts.jsonOut {
 			writeJSON(stdout, s)
 		} else {
 			fmt.Fprintf(stdout, "%s label=%s\n", s.ID, s.Label)
 		}
-		return 0
+		return ExitOK
 	}
 	p, err := cli.RenamePane(ctx, fs.Arg(0), fs.Arg(1))
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
 	}
 	if opts.jsonOut {
 		writeJSON(stdout, p)
 	} else {
 		fmt.Fprintf(stdout, "%s label=%s\n", p.ID, p.Label)
 	}
-	return 0
+	return ExitOK
 }
 
 func runKill(ctx context.Context, opts globalOpts, args []string, stdout, stderr io.Writer) int {
 	fs := newFlagSet("kill", stderr)
 	isSess := fs.Bool("session", false, "kill session instead of pane")
-	if err := fs.Parse(args); err != nil {
-		return 2
+	if err := parseFlagsFlexible(fs, args); err != nil {
+		return ExitUsage
 	}
 	target := firstNonEmpty(fs.Arg(0), os.Getenv("GOTTA_PANE"))
 	if target == "" {
 		fmt.Fprintln(stderr, "usage: gotta kill [--session] <target>")
-		return 2
+		return ExitUsage
 	}
 	cli, done, err := connectExisting(ctx, opts)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
 	}
 	defer done()
 
@@ -769,12 +1041,12 @@ func runKill(ctx context.Context, opts globalOpts, args []string, stdout, stderr
 	}
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
 	}
 	if opts.jsonOut {
 		writeJSON(stdout, map[string]any{"ok": true, "target": target})
 	}
-	return 0
+	return ExitOK
 }
 
 func runResume(ctx context.Context, opts globalOpts, args []string, stdout, stderr io.Writer) int {
@@ -787,7 +1059,7 @@ func runResume(ctx context.Context, opts globalOpts, args []string, stdout, stde
 	cli, done, err := connectExisting(ctx, opts)
 	if err != nil {
 		fmt.Fprintln(stderr, err)
-		return 1
+		return exitCodeForError(err)
 	}
 	defer done()
 
@@ -796,23 +1068,29 @@ func runResume(ctx context.Context, opts globalOpts, args []string, stdout, stde
 		list, err := cli.ListResumes(ctx)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
-			return 1
+			return exitCodeForError(err)
+		}
+		if opts.quiet {
+			for _, r := range list {
+				fmt.Fprintln(stdout, r.ID)
+			}
+			return ExitOK
 		}
 		if opts.jsonOut {
 			if list == nil {
 				list = []daemon.ResumeInfo{}
 			}
 			writeJSON(stdout, list)
-			return 0
+			return ExitOK
 		}
 		if len(list) == 0 {
 			fmt.Fprintln(stdout, "(no saved OSC 7577 resume records)")
-			return 0
+			return ExitOK
 		}
 		for _, r := range list {
 			fmt.Fprintf(stdout, "%s\tlabel=%q\tcwd=%q\targv=%v\n", r.ID, r.Label, r.Cwd, r.Argv)
 		}
-		return 0
+		return ExitOK
 	case "clear":
 		id := ""
 		if len(rest) > 0 {
@@ -820,12 +1098,12 @@ func runResume(ctx context.Context, opts globalOpts, args []string, stdout, stde
 		}
 		if err := cli.ClearResume(ctx, id); err != nil {
 			fmt.Fprintln(stderr, err)
-			return 1
+			return exitCodeForError(err)
 		}
 		if opts.jsonOut {
 			writeJSON(stdout, map[string]bool{"ok": true})
 		}
-		return 0
+		return ExitOK
 	default:
 		req := daemon.RestoreResumeRequest{All: sub == "all"}
 		if !req.All {
@@ -834,7 +1112,7 @@ func runResume(ctx context.Context, opts globalOpts, args []string, stdout, stde
 		panes, err := cli.RestoreResumes(ctx, req)
 		if err != nil {
 			fmt.Fprintln(stderr, err)
-			return 1
+			return exitCodeForError(err)
 		}
 		if opts.jsonOut {
 			writeJSON(stdout, panes)
@@ -843,225 +1121,7 @@ func runResume(ctx context.Context, opts globalOpts, args []string, stdout, stde
 				fmt.Fprintf(stdout, "resumed %s label=%q\n", p.ID, p.Label)
 			}
 		}
-		return 0
-	}
-}
-
-func runAgent(ctx context.Context, opts globalOpts, args []string, stdout, stderr io.Writer) int {
-	sub := "list"
-	var rest []string
-	if len(args) > 0 {
-		sub = args[0]
-		rest = args[1:]
-	}
-	switch sub {
-	case "list", "ls":
-		list := agentcli.DetectLocal(ctx)
-		if opts.jsonOut {
-			writeJSON(stdout, list)
-			return 0
-		}
-		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "ID\tNAME\tINSTALLED\tOSC7501\tPATH")
-		for _, a := range list {
-			p := a.Path
-			if p == "" {
-				p = "-"
-			}
-			fmt.Fprintf(tw, "%s\t%s\t%v\t%v\t%s\n", a.Preset.ID, a.Preset.Name, a.Installed, a.Preset.SupportsOSC7501, p)
-		}
-		_ = tw.Flush()
-		return 0
-	case "run":
-		fs := newFlagSet("agent run", stderr)
-		cwd := fs.String("cwd", "", "working directory")
-		label := fs.String("label", "", "pane label")
-		sess := fs.String("session", "", "session ID or label")
-		splitDir := fs.String("split", "", "open live GUI split: right|below")
-		yolo := fs.Bool("yolo", false, "pass preset YOLO/unattended flags")
-		prompt := fs.String("prompt", "", "initial prompt to pass to the agent")
-		focus := fs.Bool("focus", true, "focus split pane")
-		if err := fs.Parse(rest); err != nil {
-			return 2
-		}
-		if fs.NArg() == 0 {
-			fmt.Fprintln(stderr, "usage: gotta agent run <preset> [--cwd DIR] [--label NAME] [--yolo] [--prompt ...]")
-			return 2
-		}
-		presetID := fs.Arg(0)
-		det, ok := agentcli.ResolvePreset(presetID)
-		if !ok {
-			fmt.Fprintf(stderr, "unknown agent preset %q\n", presetID)
-			return 2
-		}
-		if opts.server == "local" && !det.Installed {
-			fmt.Fprintf(stderr, "%s (%s) is not installed locally\n", det.Preset.Name, det.Preset.ID)
-			return 1
-		}
-		cmd := agentcli.BuildCommand(det.Preset, det.Path, agentcli.LaunchOptions{
-			Yolo:      *yolo,
-			Prompt:    *prompt,
-			ExtraArgs: fs.Args()[1:],
-		})
-		if *label == "" {
-			*label = det.Preset.ID
-		}
-		cli, done, err := ensureClient(ctx, opts)
-		if err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		defer done()
-
-		p, err := cli.CreatePane(ctx, daemon.CreatePaneRequest{
-			Session: *sess,
-			Label:   *label,
-			Command: cmd,
-			Cwd:     *cwd,
-		})
-		if err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		if *splitDir != "" {
-			_ = cli.EmitUIAction(ctx, daemon.UIAction{
-				Kind:         "split",
-				SessionID:    p.SessionID,
-				PaneID:       p.ID,
-				SourcePaneID: os.Getenv("GOTTA_PANE"),
-				SplitDir:     *splitDir,
-				Focus:        *focus,
-			})
-		}
-		if opts.jsonOut {
-			writeJSON(stdout, p)
-		} else {
-			fmt.Fprintln(stdout, p.ID)
-		}
-		return 0
-	default:
-		fmt.Fprintf(stderr, "unknown `gotta agent` subcommand %q\n", sub)
-		return 2
-	}
-}
-
-func runSkill(opts globalOpts, args []string, stdout, stderr io.Writer) int {
-	sub := "status"
-	var rest []string
-	if len(args) > 0 {
-		sub = args[0]
-		rest = args[1:]
-	}
-	switch sub {
-	case "status":
-		st := agentcli.SkillStatus("")
-		if opts.jsonOut {
-			writeJSON(stdout, st)
-			return 0
-		}
-		tw := tabwriter.NewWriter(stdout, 0, 2, 2, ' ', 0)
-		fmt.Fprintln(tw, "AGENT\tNAME\tINSTALLED\tCURRENT\tPATH")
-		for _, s := range st {
-			fmt.Fprintf(tw, "%s\t%s\t%v\t%v\t%s\n", s.Agent, s.Name, s.Installed, s.Current, s.Path)
-		}
-		_ = tw.Flush()
-		return 0
-	case "setup":
-		fs := newFlagSet("skill setup", stderr)
-		agentList := fs.String("agent", "all", "comma-separated agent ids or all")
-		dryRun := fs.Bool("dry-run", false, "preview changes without writing files")
-		uninstall := fs.Bool("uninstall", false, "remove installed Gotta skills")
-		if err := fs.Parse(rest); err != nil {
-			return 2
-		}
-		res, err := agentcli.SetupSkills("", agentcli.SkillSetupOptions{
-			Agents:    strings.Split(*agentList, ","),
-			DryRun:    *dryRun,
-			Uninstall: *uninstall,
-		})
-		if err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		if opts.jsonOut {
-			writeJSON(stdout, res)
-			return 0
-		}
-		for _, r := range res {
-			fmt.Fprintf(stdout, "%-10s %-10s %s\n", r.Agent, r.Action, r.Path)
-		}
-		return 0
-	default:
-		fmt.Fprintf(stderr, "unknown `gotta skill` subcommand %q (want setup|status)\n", sub)
-		return 2
-	}
-}
-
-func runServer(ctx context.Context, opts globalOpts, args []string, stdout, stderr io.Writer) int {
-	sub := "status"
-	var rest []string
-	if len(args) > 0 {
-		sub = args[0]
-		rest = args[1:]
-	}
-	switch sub {
-	case "status":
-		return runStatus(ctx, opts, stdout, stderr)
-	case "start":
-		cli, done, err := ensureClient(ctx, opts)
-		if err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		defer done()
-		info, _ := cli.ServerInfo(ctx)
-		if opts.jsonOut {
-			writeJSON(stdout, info)
-		} else if info != nil {
-			fmt.Fprintf(stdout, "started (%s) pid=%d addr=%s\n", info.Host, info.PID, info.Addr)
-		}
-		return 0
-	case "stop":
-		cli, done, err := connectExisting(ctx, opts)
-		if err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		defer done()
-		if err := cli.Shutdown(ctx); err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		if opts.jsonOut {
-			writeJSON(stdout, map[string]bool{"stopped": true})
-		} else {
-			fmt.Fprintln(stdout, "stopped")
-		}
-		return 0
-	case "connect":
-		if len(rest) == 0 {
-			fmt.Fprintln(stderr, "usage: gotta server connect <ssh-host>")
-			return 2
-		}
-		opts.server = rest[0]
-		cctx, cancel := context.WithTimeout(ctx, 20*time.Second)
-		defer cancel()
-		cli, done, err := connectRemote(cctx, opts)
-		if err != nil {
-			fmt.Fprintln(stderr, err)
-			return 1
-		}
-		defer done()
-		info, _ := cli.ServerInfo(cctx)
-		if opts.jsonOut {
-			writeJSON(stdout, info)
-		} else if info != nil {
-			fmt.Fprintf(stdout, "connected %s pid=%d panes=%d\n", info.Host, info.PID, info.Panes)
-		}
-		return 0
-	default:
-		fmt.Fprintf(stderr, "unknown `gotta server` subcommand %q\n", sub)
-		return 2
+		return ExitOK
 	}
 }
 
@@ -1086,8 +1146,18 @@ func writeJSON(w io.Writer, v any) {
 	_ = enc.Encode(v)
 }
 
+func writeNDJSON(w io.Writer, v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	_, err = w.Write(b)
+	return err
+}
+
 func printHelp(w io.Writer) {
-	fmt.Fprint(w, `gotta - Rex-style persistent terminal multiplexer & agent control CLI
+	fmt.Fprint(w, `gotta - Rex-parity persistent terminal multiplexer & agent control CLI
 
 Usage:
   gotta [global flags] <command> [args...]
@@ -1096,24 +1166,40 @@ Global flags:
   -S, --server <host>     Target host ("local" or SSH host; defaults to $GOTTA_HOST or local)
       --state-dir <dir>   Override daemon state directory
       --json              Emit machine-readable JSON output
+  -q, --quiet             Print resource IDs only
+      --all               Include all sessions/events
+
+Exit codes:
+  0 success | 1 failure/timeout | 2 usage error | 3 not found/ambiguous | 4 daemon unreachable | 130 SIGINT
 
 Commands:
-  status                  Show daemon server status
-  ls, ps                  List active and background panes
-  new [label]             Create a new persistent shell pane
-  run [flags] [--] cmd    Run command in a daemon pane (supports --label, --split, --wait)
-  split [flags] [-- cmd]  Split a pane live in attached GUI and daemon
-  capture [target]        Read plain-text screen and scrollback output
-  wait [target]           Wait until a pane exits and return its exit code
-  send [target] <text>    Send text (optional --enter) to a pane
-  send-key [target] keys  Send named keys (Enter, Ctrl+C, Esc, Up, Down, ...)
-  inspect [target]        Inspect pane metadata, OSC 7501 status, and OSC 7577 resume
-  rename <target> <label> Assign or update a pane (or --session) label
-  kill, close <target>    Terminate a pane (or --session)
-  resume [list|all|id]    List or restore saved OSC 7577 programs
-  agent list|run          Detect external coding-agent CLIs or launch one
-  skill setup|status      Install or inspect Gotta SKILL.md for Claude/Codex/Gemini/OpenCode/Pi
-  server start|stop|status|connect <host>
-  version                 Print version
+  status                        Show daemon server status
+  ls, ps                        List active and background panes
+  new [label]                   Create a new persistent shell pane
+  run [flags] [--] cmd          Run command in a daemon pane (--split left|right|above|below, --ratio, --env, --shell, --wait, --for)
+  split [flags] [-- cmd]        Split a pane live in attached GUI and daemon
+  capture [target]              Read VT screen/scrollback (--format text|vt, --unwrap, --trim, --lines N)
+  wait [target]                 Wait for exit, --pattern <regex>, or --status <state> (--for DUR, --json)
+  events                        Stream real-time daemon events (-s/--session, --all, --json NDJSON)
+  send [target] <text>          Send literal text (--enter or --submit) to a pane
+  send-key [target] <keys...>   Send named keys (Enter, Ctrl+C, Esc, Tab, Up, Down, ...)
+  inspect [target]              Inspect pane metadata, OSC 7501 status hierarchy, progress, and OSC 7577 resume
+  rename [--session] <t> <lbl>  Assign or update a pane or session label
+  kill, close [--session] <t>   Terminate a pane or session
+  focus <pane|next|prev|dir>    Focus a pane or direction in attached GUI
+  zoom [--on|--off] [pane]      Toggle or set pane zoom in attached GUI
+  swap <pane1> <pane2>          Swap two panes in attached GUI
+  resize <pane> <cols> <rows>   Resize a pane PTY & screen buffer
+  notify <title> [body]         Send a desktop notification via attached GUI
+  open <url|path>               Open a URL or file path on the attached client
+  whoami                        Show current server, host, session, pane, agent, and version context
+  resume [list|all|id|clear]    List, clear, or policy-restore saved OSC 7577 programs
+  agent ls|presets|inspect|send|approve|stop|rename|kill|run
+  api list|describe|call        Self-documenting daemon RPC introspection & raw calls
+  hosts ls|check [host...]      List ~/.ssh/config hosts and probe SSH/daemon reachability
+  forward -L ... | open <port>  Auto-reconnecting SSH TCP port forwarding
+  skill status|show|setup       Install, show, or remotely deploy Gotta SKILL.md & Claude hook
+  server status|start|stop|logs|connect|install
+  version                       Print version
 `)
 }

@@ -81,11 +81,13 @@ type CreatePaneRequest struct {
 	Env      []string `json:"env,omitempty"`
 }
 
-// CaptureRequest retrieves ANSI-stripped screen/scrollback text from a pane.
+// CaptureRequest retrieves ANSI-stripped screen/scrollback text or raw VT replay from a pane.
 type CaptureRequest struct {
 	Target string `json:"target"`
 	Lines  int    `json:"lines,omitempty"`
 	Trim   bool   `json:"trim,omitempty"`
+	Format string `json:"format,omitempty"` // "text" (default) or "vt"
+	Unwrap bool   `json:"unwrap,omitempty"`
 }
 
 // CaptureResult holds the captured pane text.
@@ -99,6 +101,7 @@ type SendRequest struct {
 	Target string `json:"target"`
 	Text   string `json:"text"`
 	Enter  bool   `json:"enter,omitempty"`
+	Submit bool   `json:"submit,omitempty"` // paste + CR unified submit for coding agents
 }
 
 // SendKeyRequest sends one or more named keys to a pane's PTY input.
@@ -154,7 +157,14 @@ type CreateAgentRequest struct {
 	HandoffContext  string                 `json:"handoff_context,omitempty"`
 	HandoffNotice   string                 `json:"handoff_notice,omitempty"`
 	MCPServers      []map[string]any       `json:"mcp_servers,omitempty"`
+	ClaudeMCPConfig string                 `json:"claude_mcp_config,omitempty"`
 	ExtraEnv        []string               `json:"extra_env,omitempty"`
+}
+
+// APIDescribeRequest requests schema documentation for one daemon RPC method.
+type APIDescribeRequest struct {
+	Method string `json:"method"`
+	Target string `json:"target,omitempty"`
 }
 
 // CreateAgentResult returns metadata and the initial snapshot of a newly created daemon agent.

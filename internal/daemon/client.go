@@ -381,9 +381,39 @@ func (c *Client) ClearResume(ctx context.Context, id string) error {
 	return c.call(ctx, "resume.clear", TargetRequest{Target: id}, nil)
 }
 
-// EmitUIAction sends an advisory layout request to any live GUI subscribing to events.
+// EmitUIAction sends an advisory layout/UI request to any live GUI subscribing to events.
 func (c *Client) EmitUIAction(ctx context.Context, act UIAction) error {
 	return c.call(ctx, "ui.action", act, nil)
+}
+
+// ListAPI returns self-documenting schemas for all daemon RPC methods.
+func (c *Client) ListAPI(ctx context.Context) ([]RPCMethodDoc, error) {
+	var out []RPCMethodDoc
+	return out, c.call(ctx, "api.list", nil, &out)
+}
+
+// DescribeAPI returns full documentation for one daemon RPC method.
+func (c *Client) DescribeAPI(ctx context.Context, method string) (*RPCMethodDoc, error) {
+	var out RPCMethodDoc
+	return &out, c.call(ctx, "api.describe", APIDescribeRequest{Method: method}, &out)
+}
+
+// CallRaw invokes an arbitrary RPC method with raw JSON params and returns the
+// raw JSON result payload (used by `gotta api call`).
+func (c *Client) CallRaw(ctx context.Context, method string, params json.RawMessage) (json.RawMessage, error) {
+	var raw any
+	if len(params) > 0 {
+		var tmp any
+		if err := json.Unmarshal(params, &tmp); err != nil {
+			return nil, fmt.Errorf("invalid json params: %w", err)
+		}
+		raw = tmp
+	}
+	var out json.RawMessage
+	if err := c.call(ctx, method, raw, &out); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // SubscribeEvents opens a streaming event channel closed when ctx is canceled or

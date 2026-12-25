@@ -12,16 +12,44 @@ import (
 const (
 	stateFileName  = "daemon.json"
 	resumeFileName = "resume.json"
+	logFileName    = "daemon.log"
+	maxLogBytes    = 5 << 20
 )
 
 // DaemonState records the active daemon's listener address, bearer token, and PID.
 type DaemonState struct {
-	Addr      string `json:"addr"`
-	Token     string `json:"token"`
-	PID       int    `json:"pid"`
-	Version   string `json:"version"`
-	Host      string `json:"host"`
-	StartedAt string `json:"started_at"`
+	Addr       string `json:"addr"`
+	WebAPIAddr string `json:"web_api_addr,omitempty"`
+	Token      string `json:"token"`
+	PID        int    `json:"pid"`
+	Version    string `json:"version"`
+	Host       string `json:"host"`
+	StartedAt  string `json:"started_at"`
+}
+
+// LogFilePath returns the path to daemon.log inside stateDir.
+func LogFilePath(stateDir string) string {
+	if stateDir == "" {
+		stateDir = DefaultStateDir()
+	}
+	return filepath.Join(stateDir, logFileName)
+}
+
+func appendDaemonLog(stateDir, line string) {
+	if stateDir == "" || line == "" {
+		return
+	}
+	path := LogFilePath(stateDir)
+	_ = os.MkdirAll(filepath.Dir(path), 0o700)
+	if fi, err := os.Stat(path); err == nil && fi.Size() > maxLogBytes {
+		_ = os.Rename(path, path+".1")
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	_, _ = f.WriteString(line)
+	_ = f.Close()
 }
 
 func randomHex(bytesN int) string {

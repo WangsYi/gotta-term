@@ -17,6 +17,7 @@ func main() {
 		stateDir   = flag.String("state-dir", "", "directory for daemon.json and resume.json")
 		host       = flag.String("host", "", "host label reported by this daemon")
 		autoResume = flag.Bool("auto-resume", false, "automatically restore saved OSC 7577 programs on startup")
+		httpListen = flag.String("http-listen", "", "opt-in Companion HTTP+SSE listen address (e.g. 127.0.0.1:7500)")
 		showVer    = flag.Bool("version", false, "print daemon version and exit")
 	)
 	flag.Parse()
@@ -40,6 +41,7 @@ func main() {
 		Host:       h,
 		Version:    config.CurrentVersion(),
 		AutoResume: *autoResume,
+		HTTPListen: *httpListen,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"os"
 	"sort"
 	"strings"
@@ -21,11 +22,13 @@ import (
 
 // Options configures a daemon Server.
 type Options struct {
-	StateDir   string
-	Host       string
-	Version    string
-	AutoResume bool
-	Token      string
+	StateDir     string
+	Host         string
+	Version      string
+	AutoResume   bool
+	Token        string
+	HTTPListen   string        // optional opt-in Companion HTTP + SSE listen address (off when empty)
+	ResumePolicy *ResumePolicy // optional override; nil loads resume_policy.toml / defaults
 }
 
 // Server owns persistent daemon sessions, panes, scrollback, and RPC listeners.
@@ -43,8 +46,15 @@ type Server struct {
 	ln      net.Listener
 	resumes *ResumeStore
 
-	mu       sync.Mutex
-	closed   bool
+	mu                sync.Mutex
+	closed            bool
+	logMu             sync.Mutex
+	logClosed         bool
+	resumePolicy      ResumePolicy
+	webLn             net.Listener
+	webSrv            *http.Server
+	webAddr           string
+	webCancel         context.CancelFunc
 	sessions          map[string]*daemonSession
 	sesOrder          []string // session IDs in creation order
 	panes             map[string]*daemonPane
@@ -82,39 +92,83 @@ func NewServer(opts Options) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("daemon: listen: %w", err)
 	}
-	s := &Server{
-		stateDir:   opts.StateDir,
-		host:       opts.Host,
-		version:    opts.Version,
-		autoResume: opts.AutoResume,
-		token:      opts.Token,
-		startedAt:  time.Now().UTC(),
-		pid:        os.Getpid(),
-		epoch:      uint64(time.Now().UTC().UnixNano()),
-		ln:         ln,
-		resumes:    loadResumeStore(opts.StateDir),
-		sessions:   map[string]*daemonSession{},
-		panes:      map[string]*daemonPane{},
-		agents:     map[string]*daemonAgent{},
-		evSubs:     map[uint64]chan Event{},
-		shutdownCh: make(chan struct{}),
+	policy := LoadResumePolicy(opts.StateDir)
+	if opts.ResumePolicy != nil {
+		policy = opts.ResumePolicy.Clone()
 	}
-	if err := writeState(s.stateDir, DaemonState{
-		Addr:      ln.Addr().String(),
-		Token:     s.token,
-		PID:       s.pid,
-		Version:   s.version,
-		Host:      s.host,
-		StartedAt: s.startedAt.Format(time.RFC3339),
-	}); err != nil {
+	s := &Server{
+		stateDir:     opts.StateDir,
+		host:         opts.Host,
+		version:      opts.Version,
+		autoResume:   opts.AutoResume,
+		token:        opts.Token,
+		startedAt:    time.Now().UTC(),
+		pid:          os.Getpid(),
+		epoch:        uint64(time.Now().UTC().UnixNano()),
+		ln:           ln,
+		resumes:      loadResumeStore(opts.StateDir),
+		resumePolicy: policy,
+		sessions:     map[string]*daemonSession{},
+		panes:        map[string]*daemonPane{},
+		agents:       map[string]*daemonAgent{},
+		evSubs:       map[uint64]chan Event{},
+		shutdownCh:   make(chan struct{}),
+	}
+	if err := s.persistState(); err != nil {
 		_ = ln.Close()
 		return nil, err
+	}
+	s.logf("daemon.started host=%s pid=%d addr=%s version=%s", s.host, s.pid, s.Addr(), s.version)
+	if strings.TrimSpace(opts.HTTPListen) != "" {
+		if err := s.EnableWebAPI(opts.HTTPListen); err != nil {
+			_ = s.Close()
+			return nil, err
+		}
 	}
 	if s.autoResume {
 		_, _ = s.restoreResumes(RestoreResumeRequest{All: true})
 	}
 	go s.acceptLoop()
 	return s, nil
+}
+
+func (s *Server) persistState() error {
+	s.mu.Lock()
+	webAddr := s.webAddr
+	s.mu.Unlock()
+	return writeState(s.stateDir, DaemonState{
+		Addr:       s.ln.Addr().String(),
+		WebAPIAddr: webAddr,
+		Token:      s.token,
+		PID:        s.pid,
+		Version:    s.version,
+		Host:       s.host,
+		StartedAt:  s.startedAt.Format(time.RFC3339),
+	})
+}
+
+func (s *Server) logf(format string, args ...any) {
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	if s.logClosed {
+		return
+	}
+	ts := time.Now().UTC().Format(time.RFC3339)
+	appendDaemonLog(s.stateDir, fmt.Sprintf("%s %s\n", ts, fmt.Sprintf(format, args...)))
+}
+
+// SetResumePolicy replaces the active OSC 7577 ResumePolicy at runtime.
+func (s *Server) SetResumePolicy(pol ResumePolicy) {
+	s.mu.Lock()
+	s.resumePolicy = pol.Clone()
+	s.mu.Unlock()
+}
+
+// ResumePolicy returns a copy of the active OSC 7577 ResumePolicy.
+func (s *Server) ResumePolicy() ResumePolicy {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resumePolicy.Clone()
 }
 
 // Addr returns the daemon's bound TCP address (127.0.0.1:<port>).
@@ -162,9 +216,34 @@ func (s *Server) Close() error {
 	s.paneOrd = nil
 	s.agents = map[string]*daemonAgent{}
 	s.agentOrd = nil
+	webSrv := s.webSrv
+	webLn := s.webLn
+	webCancel := s.webCancel
+	s.webSrv = nil
+	s.webLn = nil
+	s.webAddr = ""
+	s.webCancel = nil
 	s.mu.Unlock()
 
+	if webCancel != nil {
+		webCancel()
+	}
+	if webSrv != nil {
+		webSrv.SetKeepAlivesEnabled(false)
+		wctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		if err := webSrv.Shutdown(wctx); err != nil {
+			_ = webSrv.Close()
+		}
+		cancel()
+	}
+	if webLn != nil {
+		_ = webLn.Close()
+	}
 	_ = s.ln.Close()
+	s.logf("daemon.stopped host=%s pid=%d", s.host, s.pid)
+	s.logMu.Lock()
+	s.logClosed = true
+	s.logMu.Unlock()
 	for _, p := range panes {
 		_ = p.Kill()
 	}
@@ -468,25 +547,13 @@ func (s *Server) dispatchRPC(ctx context.Context, method string, raw json.RawMes
 		if err := unmarshalParams(raw, &req); err != nil {
 			return nil, err
 		}
-		dp, err := s.resolvePane(req.Target)
-		if err != nil {
-			return nil, err
-		}
-		return CaptureResult{PaneID: dp.id, Text: dp.screen.Capture(req.Lines, req.Trim)}, nil
+		return s.capturePane(req)
 	case "pane.send":
 		var req SendRequest
 		if err := unmarshalParams(raw, &req); err != nil {
 			return nil, err
 		}
-		dp, err := s.resolvePane(req.Target)
-		if err != nil {
-			return nil, err
-		}
-		payload := req.Text
-		if req.Enter {
-			payload += "\r"
-		}
-		_, err = dp.Write([]byte(payload))
+		err := s.sendPane(req)
 		return map[string]bool{"ok": err == nil}, err
 	case "pane.send_key":
 		var req SendKeyRequest
@@ -605,12 +672,109 @@ func (s *Server) dispatchRPC(ctx context.Context, method string, raw json.RawMes
 		if err := unmarshalParams(raw, &act); err != nil {
 			return nil, err
 		}
+		if err := validateUIAction(&act); err != nil {
+			return nil, err
+		}
 		act.Host = s.host
 		s.emit(Event{Type: "ui.action", Host: s.host, SessionID: act.SessionID, PaneID: act.PaneID, Action: &act})
 		return map[string]bool{"ok": true}, nil
+	case "api.list":
+		return listAPIMethods(), nil
+	case "api.describe":
+		var req APIDescribeRequest
+		if err := unmarshalParams(raw, &req); err != nil {
+			return nil, err
+		}
+		name := strings.TrimSpace(req.Method)
+		if name == "" {
+			name = strings.TrimSpace(req.Target)
+		}
+		return describeAPIMethod(name)
 	default:
 		return nil, fmt.Errorf("unknown rpc method %q", method)
 	}
+}
+
+func (s *Server) capturePane(req CaptureRequest) (CaptureResult, error) {
+	dp, err := s.resolvePane(req.Target)
+	if err != nil {
+		return CaptureResult{}, err
+	}
+	switch strings.ToLower(strings.TrimSpace(req.Format)) {
+	case "", "text":
+		return CaptureResult{
+			PaneID: dp.id,
+			Text:   dp.screen.CaptureWithOptions(req.Lines, req.Trim, req.Unwrap),
+		}, nil
+	case "vt":
+		text := string(dp.ring.Snapshot())
+		if req.Trim || req.Lines > 0 {
+			lines := strings.Split(text, "\n")
+			if req.Trim {
+				for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+					lines = lines[:len(lines)-1]
+				}
+			}
+			if req.Lines > 0 && len(lines) > req.Lines {
+				lines = lines[len(lines)-req.Lines:]
+			}
+			text = strings.Join(lines, "\n")
+		}
+		return CaptureResult{PaneID: dp.id, Text: text}, nil
+	default:
+		return CaptureResult{}, fmt.Errorf("invalid capture format %q (want text or vt)", req.Format)
+	}
+}
+
+func (s *Server) sendPane(req SendRequest) error {
+	dp, err := s.resolvePane(req.Target)
+	if err != nil {
+		return err
+	}
+	if req.Submit {
+		if req.Text != "" {
+			if _, err := dp.Write([]byte(req.Text)); err != nil {
+				return err
+			}
+			// Brief flush gap lets TUI coding agents separate pasted prompt from CR submit.
+			time.Sleep(15 * time.Millisecond)
+		}
+		_, err = dp.Write([]byte("\r"))
+		return err
+	}
+	payload := req.Text
+	if req.Enter {
+		payload += "\r"
+	}
+	_, err = dp.Write([]byte(payload))
+	return err
+}
+
+func validateUIAction(act *UIAction) error {
+	act.Kind = strings.ToLower(strings.TrimSpace(act.Kind))
+	switch act.Kind {
+	case "split", "tab", "focus", "zoom", "swap", "notify", "open":
+	default:
+		return fmt.Errorf("invalid ui.action kind %q", act.Kind)
+	}
+	if act.SplitDir != "" {
+		act.SplitDir = strings.ToLower(strings.TrimSpace(act.SplitDir))
+		switch act.SplitDir {
+		case "left", "right", "above", "below":
+		default:
+			return fmt.Errorf("invalid split_dir %q (want left|right|above|below)", act.SplitDir)
+		}
+	}
+	if act.Ratio != 0 && (act.Ratio < 0.1 || act.Ratio > 0.9) {
+		return fmt.Errorf("invalid ratio %v (want 0.1..0.9)", act.Ratio)
+	}
+	if act.ZoomMode != "" {
+		act.ZoomMode = strings.ToLower(strings.TrimSpace(act.ZoomMode))
+		if act.ZoomMode != "on" && act.ZoomMode != "off" {
+			return fmt.Errorf("invalid zoom_mode %q (want \"\", \"on\", or \"off\")", act.ZoomMode)
+		}
+	}
+	return nil
 }
 
 func (s *Server) serverInfo() ServerInfo {
@@ -618,11 +782,13 @@ func (s *Server) serverInfo() ServerInfo {
 	sessN := len(s.sessions)
 	paneN := len(s.panes)
 	agentN := len(s.agents)
+	webAddr := s.webAddr
 	s.mu.Unlock()
 	return ServerInfo{
 		Version:       s.version,
 		Host:          s.host,
 		Addr:          s.Addr(),
+		WebAPIAddr:    webAddr,
 		PID:           s.pid,
 		AutoResume:    s.autoResume,
 		Epoch:         s.epoch,
@@ -825,6 +991,7 @@ func (s *Server) createPane(req CreatePaneRequest) (*PaneInfo, error) {
 	s.mu.Unlock()
 
 	info := dp.info()
+	s.logf("pane.created id=%s label=%q session=%s pid=%d", dp.id, dp.label, ds.id, dp.pid)
 	s.emit(Event{Type: "pane.created", Host: s.host, SessionID: ds.id, PaneID: dp.id, Pane: &info})
 	return &info, nil
 }
@@ -878,6 +1045,7 @@ func (s *Server) killPane(target string) error {
 
 func (s *Server) restoreResumes(req RestoreResumeRequest) ([]PaneInfo, error) {
 	var targets []ResumeInfo
+	explicitOne := !req.All && req.ID != ""
 	if req.All || req.ID == "" {
 		targets = s.resumes.List()
 	} else if r, ok := s.resumes.Get(req.ID); ok {
@@ -885,13 +1053,22 @@ func (s *Server) restoreResumes(req RestoreResumeRequest) ([]PaneInfo, error) {
 	} else {
 		return nil, fmt.Errorf("resume record %q not found", req.ID)
 	}
+	policy := s.ResumePolicy()
 	seen := make(map[string]bool, len(targets))
 	out := make([]PaneInfo, 0, len(targets))
 	for _, r := range targets {
 		if len(r.Argv) == 0 {
 			continue
 		}
-		dedupKey := strings.ToLower(strings.TrimSpace(r.Cwd)) + "\x00" + strings.Join(r.Argv, "\x00")
+		sanitizedArgv, allowed, reason := policy.Evaluate(r.Argv, r.Cwd)
+		if !allowed {
+			s.logf("resume.blocked id=%s reason=%q", r.ID, reason)
+			if explicitOne {
+				return nil, fmt.Errorf("resume blocked by policy: %s", reason)
+			}
+			continue
+		}
+		dedupKey := strings.ToLower(strings.TrimSpace(r.Cwd)) + "\x00" + strings.Join(sanitizedArgv, "\x00")
 		if seen[dedupKey] {
 			s.resumes.Delete(r.ID)
 			continue
@@ -904,13 +1081,14 @@ func (s *Server) restoreResumes(req RestoreResumeRequest) ([]PaneInfo, error) {
 		info, err := s.createPane(CreatePaneRequest{
 			Session: sess,
 			Label:   r.Label,
-			Command: r.Argv,
+			Command: sanitizedArgv,
 			Cwd:     r.Cwd,
 		})
 		if err != nil {
 			continue
 		}
 		s.resumes.Delete(r.ID)
+		s.logf("resume.restored old_id=%s new_pane=%s argv=%v", r.ID, info.ID, sanitizedArgv)
 		out = append(out, *info)
 	}
 	return out, nil

@@ -53,20 +53,23 @@ type daemonPane struct {
 	screen *ScreenBuffer
 	osc    *oscScanner
 
-	mu       sync.Mutex
-	label    string
-	title    string
-	cwd      string
-	cols     int
-	rows     int
-	running  bool
-	killed   bool
-	exitCode int
-	exitedAt *time.Time
-	epoch    uint64
-	revision uint64
-	status   ProgramStatus
-	resume   *ResumeInfo
+	mu            sync.Mutex
+	label         string
+	title         string
+	cwd           string
+	cols          int
+	rows          int
+	running       bool
+	killed        bool
+	exitCode      int
+	exitedAt      *time.Time
+	epoch         uint64
+	revision      uint64
+	status        ProgramStatus
+	subStatuses   map[string]ProgramStatus
+	progressState int
+	progress      int
+	resume        *ResumeInfo
 
 	subsMu sync.Mutex
 	subs   map[uint64]chan []byte
@@ -134,8 +137,9 @@ func spawnDaemonPane(srv *Server, p spawnPaneParams) (*daemonPane, error) {
 		epoch:     srv.epoch,
 		revision:  srv.nextRevision(),
 		status:    ProgramStatus{Progress: -1},
+		progress:  -1,
 		ring:      NewRingBuffer(defaultRingSize),
-		screen:    NewScreenBuffer(),
+		screen:    NewScreenBufferSize(p.cols, p.rows),
 		subs:      map[uint64]chan []byte{},
 		exited:    make(chan struct{}),
 	}
@@ -173,12 +177,32 @@ func spawnDaemonPane(srv *Server, p spawnPaneParams) (*daemonPane, error) {
 				go func() { _, _ = dp.Write([]byte(statusCapabilityReply)) }()
 			}
 		},
-		onStatus: func(st ProgramStatus) {
+		onSubState: func(st ProgramStatus, subs map[string]ProgramStatus) {
 			dp.mu.Lock()
 			dp.status = st
+			dp.subStatuses = cloneSubStatuses(subs)
 			dp.revision = srv.nextRevision()
 			dp.mu.Unlock()
 			srv.emit(Event{Type: "pane.status", Host: srv.host, SessionID: dp.sessionID, PaneID: dp.id, Pane: dp.infoPtr()})
+		},
+		onProgress: func(state, progress int) {
+			dp.mu.Lock()
+			dp.progressState = state
+			dp.progress = progress
+			dp.revision = srv.nextRevision()
+			dp.mu.Unlock()
+			srv.emit(Event{Type: "pane.progress", Host: srv.host, SessionID: dp.sessionID, PaneID: dp.id, Pane: dp.infoPtr()})
+		},
+		onNotify: func(note PaneNotify) {
+			cp := note
+			srv.emit(Event{
+				Type:      "pane.notify",
+				Host:      srv.host,
+				SessionID: dp.sessionID,
+				PaneID:    dp.id,
+				Pane:      dp.infoPtr(),
+				Notify:    &cp,
+			})
 		},
 		onResume: func(spec *ResumeInfo) {
 			dp.mu.Lock()
@@ -257,6 +281,21 @@ func (p *daemonPane) waitLoop() {
 	p.running = false
 	p.exitCode = code
 	p.exitedAt = &now
+	if p.status.State == "working" || p.status.State == "blocked" {
+		p.status = ProgramStatus{Progress: -1}
+	}
+	for k, st := range p.subStatuses {
+		if st.State == "working" || st.State == "blocked" {
+			delete(p.subStatuses, k)
+		}
+	}
+	if len(p.subStatuses) == 0 {
+		p.subStatuses = nil
+	}
+	if p.progressState != 0 {
+		p.progressState = 0
+		p.progress = -1
+	}
 	hadResume := p.resume != nil
 	if code == 0 && hadResume {
 		p.resume = nil
@@ -267,6 +306,7 @@ func (p *daemonPane) waitLoop() {
 	if code == 0 && hadResume {
 		p.srv.resumes.Delete(p.id)
 	}
+	p.srv.logf("pane.exited id=%s label=%q exit=%d", p.id, p.label, code)
 	close(p.exited)
 	p.closeAllSubs()
 
@@ -360,6 +400,7 @@ func (p *daemonPane) Resize(cols, rows, width, height int) error {
 	}
 	running := p.running
 	p.mu.Unlock()
+	p.screen.Resize(cols, rows)
 	if !running {
 		return nil
 	}
@@ -412,8 +453,22 @@ func (p *daemonPane) info() PaneInfo {
 		Epoch:         p.epoch,
 		Revision:      p.revision,
 		Status:        p.status,
+		SubStatuses:   cloneSubStatuses(p.subStatuses),
+		ProgressState: p.progressState,
+		Progress:      p.progress,
 		Resume:        resCopy,
 	}
+}
+
+func cloneSubStatuses(in map[string]ProgramStatus) map[string]ProgramStatus {
+	if len(in) == 0 {
+		return nil
+	}
+	out := make(map[string]ProgramStatus, len(in))
+	for k, v := range in {
+		out[k] = v
+	}
+	return out
 }
 
 func (p *daemonPane) infoPtr() *PaneInfo {

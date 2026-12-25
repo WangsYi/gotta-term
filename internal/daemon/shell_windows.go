@@ -13,12 +13,16 @@ import (
 )
 
 func resolveCommand(sh string, command []string, dir string) (path string, args []string, extraEnv []string, resolvedDir string, err error) {
+	shTrim := strings.TrimSpace(sh)
 	if len(command) == 0 {
-		path, args, extraEnv, err = shell.CommandFor(sh)
+		if strings.EqualFold(shTrim, "none") {
+			return "", nil, nil, "", fmt.Errorf("daemon: --shell none requires a command")
+		}
+		path, args, extraEnv, err = shell.CommandFor(shTrim)
 		if err != nil {
 			return "", nil, nil, "", err
 		}
-		if strings.HasPrefix(sh, "wsl:") {
+		if strings.HasPrefix(shTrim, "wsl:") {
 			if dir == "" {
 				dir = "~"
 			}
@@ -29,6 +33,47 @@ func resolveCommand(sh string, command []string, dir string) (path string, args 
 	}
 
 	resolvedDir = startDir(dir)
+	if shTrim != "" && !strings.EqualFold(shTrim, "none") {
+		if distro, ok := strings.CutPrefix(shTrim, "wsl:"); ok {
+			wslBin := "wsl.exe"
+			if p, lookErr := exec.LookPath(wslBin); lookErr == nil {
+				wslBin = p
+			}
+			wslArgs := []string{"wsl.exe"}
+			if distro != "" {
+				wslArgs = append(wslArgs, "-d", distro)
+			}
+			if dir != "" {
+				wslArgs = append(wslArgs, "--cd", dir)
+			}
+			wslArgs = append(wslArgs, "--exec")
+			wslArgs = append(wslArgs, command...)
+			return wslBin, wslArgs, nil, "", nil
+		}
+		shPath, _, shEnv, shErr := shell.CommandFor(shTrim)
+		if shErr == nil && shPath != "" {
+			base := strings.ToLower(filepath.Base(shPath))
+			switch {
+			case base == "cmd.exe" || base == "cmd":
+				cmdArgs := make([]string, 0, len(command)+3)
+				cmdArgs = append(cmdArgs, filepath.Base(shPath), "/d", "/c")
+				cmdArgs = append(cmdArgs, command...)
+				return shPath, cmdArgs, shEnv, resolvedDir, nil
+			case strings.Contains(base, "bash") || base == "sh.exe" || base == "sh":
+				cmdArgs := make([]string, 0, len(command)+4)
+				cmdArgs = append(cmdArgs, filepath.Base(shPath), "-lc", `exec "$@"`, "_")
+				cmdArgs = append(cmdArgs, command...)
+				return shPath, cmdArgs, shEnv, resolvedDir, nil
+			case strings.Contains(base, "pwsh") || strings.Contains(base, "powershell"):
+				var quoted []string
+				for _, a := range command {
+					quoted = append(quoted, "'"+strings.ReplaceAll(a, "'", "''")+"'")
+				}
+				cmdArgs := []string{filepath.Base(shPath), "-NoLogo", "-Command", "& " + strings.Join(quoted, " ")}
+				return shPath, cmdArgs, shEnv, resolvedDir, nil
+			}
+		}
+	}
 	exe := command[0]
 	if _, statErr := os.Stat(exe); statErr != nil {
 		if p, lookErr := exec.LookPath(exe); lookErr == nil {

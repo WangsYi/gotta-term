@@ -316,7 +316,10 @@ func TestDaemonLifecycleDetachReattachWaitCapture(t *testing.T) {
 
 func TestDaemonResumeRestoreEndToEnd(t *testing.T) {
 	dir := t.TempDir()
-	srv, err := NewServer(Options{StateDir: dir, Host: "local"})
+	pol := DefaultResumePolicy()
+	pol.Programs["cmd"] = ProgramResumeRule{Enabled: true}
+	pol.Programs["sh"] = ProgramResumeRule{Enabled: true}
+	srv, err := NewServer(Options{StateDir: dir, Host: "local", ResumePolicy: &pol})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -357,7 +360,10 @@ func TestDaemonResumeRestoreEndToEnd(t *testing.T) {
 
 func TestKillPaneClearsResumeAndRestoreDeduplicates(t *testing.T) {
 	dir := t.TempDir()
-	srv, err := NewServer(Options{StateDir: dir, Host: "local"})
+	pol := DefaultResumePolicy()
+	pol.Programs["cmd"] = ProgramResumeRule{Enabled: true}
+	pol.Programs["sh"] = ProgramResumeRule{Enabled: true}
+	srv, err := NewServer(Options{StateDir: dir, Host: "local", ResumePolicy: &pol})
 	if err != nil {
 		t.Fatal(err)
 	}

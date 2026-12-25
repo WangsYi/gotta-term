@@ -12,8 +12,12 @@ import (
 
 func resolveCommand(sh string, command []string, dir string) (path string, args []string, extraEnv []string, resolvedDir string, err error) {
 	resolvedDir = startDir(dir)
+	shTrim := strings.TrimSpace(sh)
 	if len(command) == 0 {
-		bin := strings.TrimSpace(sh)
+		if strings.EqualFold(shTrim, "none") {
+			return "", nil, nil, "", fmt.Errorf("daemon: --shell none requires a command")
+		}
+		bin := shTrim
 		if bin == "" {
 			bin = strings.TrimSpace(os.Getenv("SHELL"))
 		}
@@ -27,6 +31,21 @@ func resolveCommand(sh string, command []string, dir string) (path string, args 
 		}
 		base := filepath.Base(bin)
 		return bin, []string{base, "-l", "-i"}, nil, resolvedDir, nil
+	}
+
+	if shTrim != "" && !strings.EqualFold(shTrim, "none") {
+		bin := shTrim
+		if !strings.ContainsRune(bin, '/') {
+			if p, lookErr := exec.LookPath(bin); lookErr == nil {
+				bin = p
+			} else {
+				return "", nil, nil, "", fmt.Errorf("daemon: shell %q not found: %w", shTrim, lookErr)
+			}
+		}
+		outArgs := make([]string, 0, len(command)+4)
+		outArgs = append(outArgs, filepath.Base(bin), "-c", `exec "$@"`, "_")
+		outArgs = append(outArgs, command...)
+		return bin, outArgs, nil, resolvedDir, nil
 	}
 
 	exe := command[0]

@@ -219,6 +219,18 @@ func (s *Server) createAgent(req CreateAgentRequest) (*CreateAgentResult, error)
 		targetID = "local"
 	}
 
+	agentID := "ag-" + randomHex(4)
+	sessionID := strings.TrimSpace(req.ParentSessionID)
+	if sessionID == "" {
+		sessionID = "default"
+	}
+	extraEnv := mergeEnvPairs([]string{
+		"GOTTA_SERVER=" + s.Addr(),
+		"GOTTA_HOST=" + s.host,
+		"GOTTA_SESSION=" + sessionID,
+		"GOTTA_AGENT=" + agentID,
+	}, req.ExtraEnv)
+
 	opts := agentproto.SessionOpts{
 		Agent:           preset,
 		BinaryPath:      strings.TrimSpace(req.BinaryPath),
@@ -236,7 +248,8 @@ func (s *Server) createAgent(req CreateAgentRequest) (*CreateAgentResult, error)
 		HandoffContext:  req.HandoffContext,
 		HandoffNotice:   req.HandoffNotice,
 		MCPServers:      req.MCPServers,
-		ExtraEnv:        req.ExtraEnv,
+		ClaudeMCPConfig: strings.TrimSpace(req.ClaudeMCPConfig),
+		ExtraEnv:        extraEnv,
 	}
 
 	factory := s.newAgentSessionFn
@@ -248,7 +261,6 @@ func (s *Server) createAgent(req CreateAgentRequest) (*CreateAgentResult, error)
 		return nil, err
 	}
 
-	agentID := "ag-" + randomHex(4)
 	label := strings.TrimSpace(req.Label)
 	da := newDaemonAgent(s, agentID, label, preset.ID, targetID, sess)
 
@@ -271,6 +283,28 @@ func (s *Server) createAgent(req CreateAgentRequest) (*CreateAgentResult, error)
 		Info:     info,
 		Snapshot: sess.Snapshot(),
 	}, nil
+}
+
+// mergeEnvPairs merges KEY=VALUE slices in order; later entries override earlier keys.
+func mergeEnvPairs(groups ...[]string) []string {
+	var out []string
+	for _, g := range groups {
+		for _, kv := range g {
+			name, _, ok := strings.Cut(kv, "=")
+			if !ok || strings.TrimSpace(name) == "" {
+				continue
+			}
+			kept := out[:0]
+			for _, cur := range out {
+				cname, _, _ := strings.Cut(cur, "=")
+				if !envKeyEqual(cname, name) {
+					kept = append(kept, cur)
+				}
+			}
+			out = append(kept, kv)
+		}
+	}
+	return out
 }
 
 func (s *Server) resolveAgent(target string) (*daemonAgent, error) {
