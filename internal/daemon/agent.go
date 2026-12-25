@@ -416,12 +416,18 @@ func (s *Server) agentAction(req AgentActionRequest) (*AgentActionResult, error)
 		err = sess.EditQueuedPrompt(r.QueueID, r.Text)
 	case "steer_queued":
 		err = sess.SteerQueuedPrompt(r.QueueID)
+	case "move_queued":
+		res.BoolVal = sess.MoveQueuedPrompt(r.QueueID, r.IntVal)
+	case "drain_queue":
+		err = sess.DrainQueue()
 	case "remove_queued":
 		sess.RemoveQueuedPrompt(r.QueueID)
 	case "clear_queue":
 		sess.ClearQueue()
 	case "record_allow_always":
 		sess.RecordAllowAlways(r.Cwd, r.ToolKey)
+	case "revoke_allow_always":
+		sess.RevokeAllowAlways(r.ToolKey)
 	case "clear_allow_always":
 		sess.ClearAllowAlways()
 	case "respond_approval":
@@ -500,6 +506,19 @@ func (s *Server) agentAction(req AgentActionRequest) (*AgentActionResult, error)
 		if r.Activity != nil {
 			res.StrVal = sess.UpsertActivity(*r.Activity)
 		}
+	case "upsert_artifact":
+		if r.Artifact != nil {
+			art := sess.UpsertArtifact(r.Artifact.ID, r.Artifact.Title, r.Artifact.Kind, r.Artifact.Lang, r.Artifact.Content, r.Artifact.Summary)
+			res.Artifact = &art
+		}
+	case "add_artifact_annotation":
+		ann, ok := sess.AddArtifactAnnotation(r.ArtifactID, r.IntVal, r.Quote, r.Text)
+		res.BoolVal = ok
+		if ok {
+			res.Annotation = &ann
+		}
+	case "resolve_artifact_annotation":
+		res.BoolVal = sess.ResolveArtifactAnnotation(r.ArtifactID, r.AnnotationID)
 	case "set_shared_state":
 		sess.SetSharedStateSnapshot(r.SharedState)
 	case "patch_shared_state":

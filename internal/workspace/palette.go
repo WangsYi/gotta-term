@@ -108,9 +108,13 @@ func Palette(c *ui.Context, w *Workspace, th *theme.Theme) {
 					// Search input row
 					ui.Row(c).Padding(10, 14).Gap(8).AlignItems(ui.Center).Children(func() {
 						ui.Icon(c, icons.Search).Size(15, 15).TextColor(t.TextMuted).Shrink(0)
+						ph := i18n.T("gotta.sidebar.search") + "…"
+						if st.mode == "goto" {
+							ph = i18n.T("gotta.goto.placeholder")
+						}
 						inp := ui.TextInput(c, &st.query).Grow(1).FontSize(fonts.Scale(fonts.SizeSubtitle)).
 							Radius(7).Background(theme.InputBg(t)).Border(1, theme.CardBorder(t)).
-							Placeholder(i18n.T("gotta.sidebar.search") + "…").
+							Placeholder(ph).
 							OnSubmit(func() { w.paletteEnter() }).
 							OnChange(func() {
 								st.idx = 0
@@ -171,8 +175,12 @@ func Palette(c *ui.Context, w *Workspace, th *theme.Theme) {
 							ui.Text(c, i18n.T("gotta.palette.files_loading")).TextColor(t.TextMuted).FontSize(fonts.Scale(fonts.SizeItem))
 						})
 					} else if len(items) == 0 {
+						emptyMsg := i18n.T("gotta.find.no_results")
+						if st.mode == "goto" {
+							emptyMsg = i18n.T("gotta.goto.empty")
+						}
 						ui.Box(c).Padding(18, 16).Children(func() {
-							ui.Text(c, i18n.T("gotta.find.no_results")).TextColor(t.TextMuted).FontSize(fonts.Scale(fonts.SizeItem))
+							ui.Text(c, emptyMsg).TextColor(t.TextMuted).FontSize(fonts.Scale(fonts.SizeItem))
 						})
 					}
 					ui.Box(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
@@ -398,6 +406,26 @@ func (w *Workspace) OpenPalette() {
 	}
 }
 
+// OpenGoToPalette opens the Palette directly in Quick Switcher ("goto") mode
+// prioritizing agents, tabs, panes, background daemon sessions, and files.
+func (w *Workspace) OpenGoToPalette() {
+	w.pal = paletteState{wantFocus: true, mode: "goto", tab: palTabAll}
+	w.paletteOpen = true
+	w.startPaletteFileWalk()
+	if w.invalidate != nil {
+		w.invalidate()
+	}
+}
+
+// OpenFilesPalette opens the Palette directly in Files search mode.
+func (w *Workspace) OpenFilesPalette() {
+	w.OpenPalette()
+	w.enterFilesMode()
+	if w.invalidate != nil {
+		w.invalidate()
+	}
+}
+
 // ClosePalette dismisses it.
 func (w *Workspace) ClosePalette() {
 	st := &w.pal
@@ -589,11 +617,13 @@ func fuzzyScore(query, cand string) int {
 func paletteItems(w *Workspace) []paletteItem {
 	var items []paletteItem
 	v := settings.Current().Values()
+	seenAction := map[string]bool{}
 	for _, b := range keymap.Defaults {
 		b := b
 		if b.Action == "terminal:copy" {
 			continue // no selection API to copy through; Ctrl+C does it
 		}
+		seenAction[b.Action] = true
 		items = append(items, paletteItem{
 			ID: b.Action, Title: b.Label(), Hint: keymap.Display(w.EffectiveChord(b.Action)),
 			run: func(w *Workspace) { w.Run(b.Action); w.paletteOpen = false },
@@ -662,14 +692,26 @@ func paletteItems(w *Workspace) []paletteItem {
 			run: func(w *Workspace) { _ = w.SplitSSH(DirV, h.Alias); w.paletteOpen = false },
 		})
 	}
-	items = append(items,
-		paletteItem{
+	if !seenAction["session:new"] {
+		items = append(items, paletteItem{
 			ID: "session:new", Title: i18n.T("gotta.newsession.title"),
 			run: func(w *Workspace) { w.paletteOpen = false; w.OpenNewSession("", "") },
-		},
-		paletteItem{
+		})
+	}
+	if !seenAction["workspace:overview"] {
+		items = append(items, paletteItem{
 			ID: "workspace:overview", Title: i18n.T("gotta.palette.overview"),
 			run: func(w *Workspace) { w.paletteOpen = false; w.OpenOverviewPage() },
+		})
+	}
+	items = append(items,
+		paletteItem{
+			ID: "tab:pin", Title: i18n.T("workspace.tab.pin_tab"),
+			run: func(w *Workspace) { w.paletteOpen = false; w.Run("tab:pin") },
+		},
+		paletteItem{
+			ID: "session:stop", Title: i18n.T("gotta.proto.stop"),
+			run: func(w *Workspace) { w.paletteOpen = false; w.Run("session:stop") },
 		},
 		paletteItem{
 			ID: "workspace:mcp", Title: i18n.T("gotta.palette.open_mcp"),
@@ -825,6 +867,7 @@ func agentSearchItems(w *Workspace, query string) []paletteItem {
 
 func workspaceSearchItems(w *Workspace, query string) []paletteItem {
 	var out []paletteItem
+	attached := map[string]bool{}
 	for ti, tb := range w.Tabs {
 		if tb == nil {
 			continue
@@ -833,6 +876,13 @@ func workspaceSearchItems(w *Workspace, query string) []paletteItem {
 		tabTitle := tb.Title()
 		for pi, n := range tb.Leaves() {
 			n := n
+			if n.DaemonPaneID != "" {
+				h := n.DaemonHost
+				if h == "" {
+					h = "local"
+				}
+				attached[h+"\x00"+n.DaemonPaneID] = true
+			}
 			lbl := n.paneLabel()
 			if n.DaemonLabel != "" {
 				lbl = n.DaemonLabel
@@ -863,6 +913,41 @@ func workspaceSearchItems(w *Workspace, query string) []paletteItem {
 			})
 		}
 	}
+	if w.daemon != nil {
+		for _, host := range w.daemon.hosts {
+			snap, ok := w.daemon.snaps[host]
+			if !ok || !snap.Connected {
+				continue
+			}
+			for _, p := range snap.Panes {
+				if attached[host+"\x00"+p.ID] {
+					continue
+				}
+				p := p
+				h := host
+				title := firstNonEmpty(p.Label, p.Title, p.ID)
+				hint := i18n.T("gotta.sidebar.bg_badge")
+				if h != "" && h != "local" {
+					hint += " · " + h
+				}
+				hay := title + " " + p.Cwd + " " + p.ID + " " + h
+				if query != "" && fuzzyScore(query, hay) < 0 {
+					continue
+				}
+				out = append(out, paletteItem{
+					ID:      "bgpane:" + h + ":" + p.ID,
+					Title:   title,
+					Hint:    hint,
+					Section: i18n.T("gotta.palette.workspaces_section"),
+					Kind:    "workspace",
+					run: func(w *Workspace) {
+						w.ReattachBackgroundPane(h, p.ID)
+						w.paletteOpen = false
+					},
+				})
+			}
+		}
+	}
 	return out
 }
 
@@ -881,11 +966,15 @@ func unifiedSearch(w *Workspace, st *paletteState, query string) []paletteItem {
 	var out []paletteItem
 	out = append(out, agentSearchItems(w, query)...)
 	out = append(out, workspaceSearchItems(w, query)...)
-	if query != "" {
+	if st.mode == "goto" || query != "" {
 		w.startPaletteFileWalk()
 		files := fileSearchItems(w, query, st.fileIdx)
-		if len(files) > 8 {
-			files = files[:8]
+		limit := 8
+		if st.mode == "goto" {
+			limit = 12
+		}
+		if len(files) > limit {
+			files = files[:limit]
 		}
 		for i := range files {
 			files[i].Kind = "file"
@@ -893,7 +982,9 @@ func unifiedSearch(w *Workspace, st *paletteState, query string) []paletteItem {
 		}
 		out = append(out, files...)
 	}
-	out = append(out, paletteSearch(w, query)...)
+	if st.mode != "goto" {
+		out = append(out, paletteSearch(w, query)...)
+	}
 	return out
 }
 

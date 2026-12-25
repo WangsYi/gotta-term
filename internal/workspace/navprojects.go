@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"fmt"
+	"sort"
 	"strings"
 	"time"
 
@@ -13,9 +14,55 @@ import (
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
+	"gotta/internal/session"
 	"gotta/internal/settings"
 	"gotta/internal/theme"
 )
+
+// renderProgressBar draws a sleek 2px live progress bar at the bottom of a
+// clipped tab pill or sidebar row, or a zero-size placeholder when hidden so
+// sibling positional element IDs stay stable.
+func renderProgressBar(c *ui.Context, u *ui.Theme, state, pct int) {
+	if state <= 0 {
+		ui.Box(c).Size(0, 0)
+		return
+	}
+	col := u.Accent
+	switch state {
+	case session.ProgressError:
+		col = theme.StatusError(u)
+	case session.ProgressPaused:
+		col = theme.StatusBlocked(u)
+	case session.ProgressNormal, session.ProgressIndeterminate:
+		col = theme.StatusWorking(u)
+	}
+	frac := float32(pct) / 100
+	if state == session.ProgressIndeterminate {
+		frac = 0.45
+	} else if frac < 0 {
+		frac = 0
+	} else if frac > 1 {
+		frac = 1
+	}
+	lbl := fmt.Sprintf("progress:%d:%d", state, pct)
+	ui.Box(c).Absolute().Left(2).Right(2).Bottom(0).Height(2).PassThrough().Label(lbl).
+		Draw(func(p *ui.Painter, r ui.Rect) {
+			if r.W <= 0 || r.H <= 0 {
+				return
+			}
+			p.Fill(r, col.Alpha(0.18), 1)
+			fillW := r.W * frac
+			if state == session.ProgressIndeterminate {
+				off := (r.W - fillW) * 0.5
+				p.Fill(ui.Rect{X: r.X + off, Y: r.Y, W: fillW, H: r.H}, col.Alpha(0.85), 1)
+			} else if fillW > 0 {
+				if fillW < 2 {
+					fillW = 2
+				}
+				p.Fill(ui.Rect{X: r.X, Y: r.Y, W: fillW, H: r.H}, col, 1)
+			}
+		})
+}
 
 func agentBrandColor(u *ui.Theme, agentID string) ui.Color {
 	id, ok := findPresetOrAlias(agentID)
@@ -738,7 +785,7 @@ func (w *Workspace) navProjectRow(c *ui.Context, u *ui.Theme, p sidebarProject, 
 		// session icons sit visibly indented beneath the project name.
 		sessIndent := indent + 30
 		for _, s := range p.sessions {
-			w.navProjectSessionRow(c, u, s, sessIndent)
+			w.navProjectSessionRow(c, u, s, sessIndent+float32(s.depth)*14)
 		}
 		for _, bg := range p.background {
 			w.navProjectBackgroundRow(c, u, bg, sessIndent)
@@ -786,6 +833,7 @@ func (w *Workspace) navProjectSessionRow(c *ui.Context, u *ui.Theme, s sidebarSe
 	if pkSt.Tab == theme.TabTonalPill {
 		rowRad = pkSt.PillRadius
 	}
+	pgState, pgPct := w.tabProgress(s.tab)
 	ui.Box(c).FillWidth().Radius(rowRad).Clip().Children(func() {
 		if active && (pkSt.Tab == theme.TabRail || pkSt.Tab == theme.TabUnderline) {
 			barW := float32(2)
@@ -796,6 +844,18 @@ func (w *Workspace) navProjectSessionRow(c *ui.Context, u *ui.Theme, s sidebarSe
 			}
 			ui.Box(c).Absolute().Left(0).Top(barTop).Bottom(barTop).Width(barW).
 				Radius(barW / 2).Background(u.Accent).PassThrough()
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
+		if s.depth > 0 {
+			railX := indent - 8
+			if railX < 4 {
+				railX = 4
+			}
+			ui.Box(c).Absolute().Left(railX).Top(3).Bottom(3).Width(1).
+				Background(theme.ChromeDivider(u)).PassThrough()
+		} else {
+			ui.Box(c).Size(0, 0)
 		}
 		navRow(c, navRowSpec{
 			height: 29,
@@ -909,15 +969,19 @@ func (w *Workspace) navProjectSessionRow(c *ui.Context, u *ui.Theme, s sidebarSe
 				ui.Text(c, stripInlineBackticks(s.title)).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(weight).
 					TextColor(fg).SingleLine().Ellipsis("…").Grow(1).MinWidth(48)
 
-				if s.unread && !active {
+				if s.unread {
 					ui.Box(c).Size(6, 6).Radius(3).Background(u.Accent).Shrink(0).
 						Tooltip(i18n.T("gotta.sidebar.unread"))
+				} else {
+					ui.Box(c).Size(0, 0)
 				}
 				if s.leafCount > 1 {
 					ui.Row(c).Padding(1, 5).Radius(5).Background(u.Text.Alpha(0.07)).Shrink(2).Children(func() {
 						ui.Text(c, fmt.Sprintf("%d", s.leafCount)).FontSize(fonts.Scale(fonts.SizeBadge)).
 							TextColor(u.TextMuted).SingleLine()
 					})
+				} else {
+					ui.Box(c).Size(0, 0)
 				}
 				renderStatusDot(c, u, s.state)
 				pinIcon := icons.Bookmark
@@ -936,6 +1000,7 @@ func (w *Workspace) navProjectSessionRow(c *ui.Context, u *ui.Theme, s sidebarSe
 				})
 			},
 		})
+		renderProgressBar(c, u, pgState, pgPct)
 	})
 }
 
@@ -952,6 +1017,10 @@ func (w *Workspace) navProjectBackgroundRow(c *ui.Context, u *ui.Theme, bg sideb
 		id = bg.daemonPane.ID
 		lbl = bg.daemonPane.Label
 		cwd = bg.daemonPane.Cwd
+	}
+	pgState, pgPct := 0, -1
+	if bg.daemonPane != nil {
+		pgState, pgPct = w.daemonPaneProgress(bg.daemonHost, bg.daemonPane.ID)
 	}
 	ui.Box(c).FillWidth().Radius(7).Clip().Children(func() {
 		navRow(c, navRowSpec{
@@ -1012,5 +1081,460 @@ func (w *Workspace) navProjectBackgroundRow(c *ui.Context, u *ui.Theme, bg sideb
 				})
 			},
 		})
+		renderProgressBar(c, u, pgState, pgPct)
+	})
+}
+
+type activityItem struct {
+	tabIdx        int
+	tab           *Tab
+	node          *PaneNode
+	daemonHost    string
+	daemonPaneID  string
+	daemonAgentID string
+	sessionName   string
+	title         string
+	agentID       string
+	state         string
+	msg           string
+	where         string
+	bucket        string // "attention", "working", "done", "idle"
+	progressState int
+	progressPct   int
+	unread        bool
+}
+
+func activityBucketOf(state string) string {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "blocked", "error":
+		return "attention"
+	case "working", "starting":
+		return "working"
+	case "done":
+		return "done"
+	default:
+		return "idle"
+	}
+}
+
+func activityBucketRank(bucket string) int {
+	switch bucket {
+	case "attention":
+		return 0
+	case "working":
+		return 1
+	case "done":
+		return 2
+	default:
+		return 3
+	}
+}
+
+func activityStateSubRank(state string) int {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "blocked":
+		return 0
+	case "error":
+		return 1
+	case "working":
+		return 2
+	case "starting":
+		return 3
+	case "done":
+		return 4
+	default:
+		return 5
+	}
+}
+
+func (w *Workspace) activityItems(q string) []activityItem {
+	q = strings.ToLower(strings.TrimSpace(q))
+	var out []activityItem
+	attachedPanes := map[string]bool{}
+	attachedAgents := map[string]bool{}
+
+	for ti, tb := range w.Tabs {
+		if tb == nil || isUtilityTab(tb) {
+			continue
+		}
+		for _, n := range tb.Leaves() {
+			if n == nil || n.Leaf == nil || isUtilityLeaf(n.Leaf) {
+				continue
+			}
+			h := n.DaemonHost
+			if h == "" {
+				h = "local"
+			}
+			if n.DaemonPaneID != "" {
+				attachedPanes[h+"\x00"+n.DaemonPaneID] = true
+			}
+			if n.DaemonAgentID != "" {
+				attachedAgents[h+"\x00"+n.DaemonAgentID] = true
+			}
+			tID, dir := w.leafTargetAndDir(n)
+			sessName := projectDisplayName(tID, dir)
+			where := w.navPaneWhere(tb, n)
+			ag := w.navAgentFor(tb, n)
+			agentID, state, msg := "", "", ""
+			if ag != nil {
+				agentID = ag.name
+				state = strings.ToLower(strings.TrimSpace(ag.state))
+				msg = ag.msg
+			}
+			title := strings.TrimSpace(tb.Title())
+			if len(tb.Leaves()) > 1 {
+				if lbl := firstNonEmpty(n.DaemonLabel, n.paneLabel()); lbl != "" {
+					title = lbl
+				}
+			}
+			if msg != "" {
+				title = navAgentTitle(msg, title, agentID)
+			} else if title == "" {
+				title = firstNonEmpty(agentID, sessName, "Terminal")
+			}
+			if !outlineHit(q, title, agentID, state, msg, where, sessName) {
+				continue
+			}
+			pgSt, pgPct := w.paneProgress(n)
+			out = append(out, activityItem{
+				tabIdx:        ti,
+				tab:           tb,
+				node:          n,
+				sessionName:   sessName,
+				title:         title,
+				agentID:       agentID,
+				state:         state,
+				msg:           msg,
+				where:         where,
+				bucket:        activityBucketOf(state),
+				progressState: pgSt,
+				progressPct:   pgPct,
+				unread:        tb.Unread,
+			})
+		}
+	}
+
+	if w.daemon != nil {
+		for _, host := range w.daemon.hosts {
+			snap, ok := w.daemon.snaps[host]
+			if !ok || !snap.Connected {
+				continue
+			}
+			where := host
+			if host == "local" {
+				where = localSourceName()
+			}
+			for _, p := range snap.Panes {
+				if attachedPanes[host+"\x00"+p.ID] {
+					continue
+				}
+				state := strings.ToLower(strings.TrimSpace(p.Status.State))
+				agentID := p.Status.App
+				title := firstNonEmpty(p.Status.Msg, p.Label, p.Title, p.ID)
+				tID := "local"
+				if host != "local" {
+					tID = "ssh:" + host
+				}
+				sessName := projectDisplayName(tID, p.Cwd)
+				if !outlineHit(q, title, agentID, state, p.Status.Msg, where, sessName, p.ID) {
+					continue
+				}
+				pgSt, pgPct := w.daemonPaneProgress(host, p.ID)
+				out = append(out, activityItem{
+					tabIdx:        -1,
+					daemonHost:    host,
+					daemonPaneID:  p.ID,
+					sessionName:   sessName,
+					title:         title,
+					agentID:       agentID,
+					state:         state,
+					msg:           p.Status.Msg,
+					where:         where,
+					bucket:        activityBucketOf(state),
+					progressState: pgSt,
+					progressPct:   pgPct,
+				})
+			}
+			for _, a := range snap.Agents {
+				if attachedAgents[host+"\x00"+a.ID] {
+					continue
+				}
+				state := strings.ToLower(strings.TrimSpace(string(a.State)))
+				title := firstNonEmpty(a.Title, a.Label, a.AgentName, a.AgentID, a.ID)
+				tID := a.TargetID
+				if host != "local" {
+					tID = "ssh:" + host
+				}
+				sessName := projectDisplayName(tID, a.Cwd)
+				if !outlineHit(q, title, a.AgentID, state, a.Activity, where, sessName, a.ID) {
+					continue
+				}
+				out = append(out, activityItem{
+					tabIdx:        -1,
+					daemonHost:    host,
+					daemonAgentID: a.ID,
+					sessionName:   sessName,
+					title:         title,
+					agentID:       a.AgentID,
+					state:         state,
+					msg:           a.Activity,
+					where:         where,
+					bucket:        activityBucketOf(state),
+				})
+			}
+		}
+	}
+
+	sort.SliceStable(out, func(i, j int) bool {
+		ri, rj := activityStateSubRank(out[i].state), activityStateSubRank(out[j].state)
+		if ri != rj {
+			return ri < rj
+		}
+		return strings.ToLower(out[i].title) < strings.ToLower(out[j].title)
+	})
+	return out
+}
+
+// navActivityView renders the Rex Activity Mode sidebar grouping live panes
+// and agents either by Priority (Needs Attention / Working / Done / Idle) or
+// by Session/Project.
+func (w *Workspace) navActivityView(c *ui.Context, u *ui.Theme) {
+	items := w.activityItems(w.outlineQ())
+	sv := settings.Current().Values()
+	bySession := strings.EqualFold(strings.TrimSpace(sv.SidebarActivityGroup), "session")
+	st := theme.CurrentStyle()
+
+	ui.Scroll(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().ClipY().Children(func() {
+		ui.Column(c).FillWidth().Padding(4, 6, 4, 6).Gap(2).Children(func() {
+			// Compact header strip: ACTIVITY + count + icon-only Priority/Session group toggle.
+			ui.Row(c).Height(navRowHHead).FillWidth().Padding(0, 6).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Icon(c, icons.Activity).Size(12, 12).TextColor(u.Accent).Shrink(0)
+				ui.Text(c, i18n.T("gotta.activity.title")).FontSize(fonts.Scale(fonts.SizeCaption)).
+					FontWeight(600).TextColor(u.TextMuted).SingleLine().Grow(1).MinWidth(48)
+				if len(items) > 0 {
+					ui.Text(c, fmt.Sprintf("%d", len(items))).FontSize(fonts.Scale(fonts.SizeBadge)).
+						TextColor(u.TextMuted.Alpha(0.75)).SingleLine().Shrink(0)
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
+				grpTip := i18n.T("gotta.activity.group_priority")
+				grpIcon := icons.LayoutGrid
+				grpCol := u.TextMuted.Alpha(0.85)
+				grpBtn := ui.Row(c).Size(22, 22).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Shrink(0)
+				if bySession {
+					grpTip = i18n.T("gotta.activity.group_session")
+					grpIcon = icons.ListTree
+					grpBtn = grpBtn.Background(theme.PillActive(u))
+					grpCol = u.Accent
+				} else if grpBtn.Hovered() {
+					grpBtn = grpBtn.Background(theme.PillHover(u))
+					grpCol = u.Text
+				}
+				grpBtn.Tooltip(grpTip).Label(grpTip).OnClick(func() {
+					w.ToggleActivityGroup()
+				}).Children(func() {
+					ui.Icon(c, grpIcon).Size(12, 12).TextColor(grpCol)
+				})
+			})
+
+			if len(items) == 0 {
+				w.outlineHint(c, u, i18n.T("gotta.activity.empty"))
+				return
+			}
+
+			if bySession {
+				type sessGrp struct {
+					name   string
+					rank   int
+					items  []activityItem
+				}
+				byName := map[string]*sessGrp{}
+				var order []string
+				for _, it := range items {
+					name := it.sessionName
+					if name == "" {
+						name = "Local"
+					}
+					g, ok := byName[name]
+					if !ok {
+						g = &sessGrp{name: name, rank: activityBucketRank(it.bucket)}
+						byName[name] = g
+						order = append(order, name)
+					}
+					if r := activityBucketRank(it.bucket); r < g.rank {
+						g.rank = r
+					}
+					g.items = append(g.items, it)
+				}
+				sort.SliceStable(order, func(i, j int) bool {
+					gi, gj := byName[order[i]], byName[order[j]]
+					if gi.rank != gj.rank {
+						return gi.rank < gj.rank
+					}
+					return strings.ToLower(gi.name) < strings.ToLower(gj.name)
+				})
+				for _, name := range order {
+					g := byName[name]
+					w.navActivityGroup(c, u, "act:sess:"+name, g.name, u.Accent, g.items)
+				}
+				return
+			}
+
+			buckets := []struct {
+				key   string
+				label string
+				col   ui.Color
+			}{
+				{"attention", i18n.T("gotta.activity.needs_attention"), theme.StatusBlocked(u)},
+				{"working", i18n.T("gotta.activity.working"), theme.StatusWorking(u)},
+				{"done", i18n.T("gotta.activity.done"), theme.StatusDone(u)},
+				{"idle", i18n.T("gotta.activity.idle"), theme.StatusIdle(u)},
+			}
+			for _, b := range buckets {
+				var sub []activityItem
+				for _, it := range items {
+					if it.bucket == b.key {
+						sub = append(sub, it)
+					}
+				}
+				if len(sub) == 0 {
+					continue
+				}
+				w.navActivityGroup(c, u, "act:prio:"+b.key, b.label, b.col, sub)
+			}
+		})
+	})
+}
+
+func (w *Workspace) navActivityGroup(c *ui.Context, u *ui.Theme, foldKey, title string, dotCol ui.Color, items []activityItem) {
+	open := w.foldOpen(foldKey, true)
+	ui.Box(c).FillWidth().Radius(6).Clip().Children(func() {
+		navRow(c, navRowSpec{
+			height: 24,
+			indent: 4,
+			bg: func(st navRowState) ui.Color {
+				if st.hover {
+					return theme.PillHover(u)
+				}
+				return ui.Transparent
+			},
+			click: func() { w.toggleOutlineFold(foldKey, true) },
+			build: func(navRowState) {
+				chev := icons.ChevEnd
+				if open {
+					chev = icons.ChevDown
+				}
+				ui.Icon(c, chev).Size(9, 9).TextColor(u.TextMuted.Alpha(0.55)).Shrink(0)
+				ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
+				ui.Text(c, title).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).
+					TextColor(u.TextMuted).SingleLine().Ellipsis("…").Grow(1).MinWidth(40)
+				ui.Text(c, fmt.Sprintf("%d", len(items))).FontSize(fonts.Scale(fonts.SizeBadge)).
+					TextColor(u.TextMuted.Alpha(0.75)).SingleLine().Shrink(0)
+			},
+		})
+	})
+	if !open {
+		return
+	}
+	for _, it := range items {
+		w.navActivityRow(c, u, it)
+	}
+}
+
+func (w *Workspace) navActivityRow(c *ui.Context, u *ui.Theme, it activityItem) {
+	active := it.tab != nil && it.tabIdx == w.Active && (it.node == nil || it.tab.Focused == it.node)
+	activate := func() {
+		switch {
+		case it.daemonAgentID != "":
+			w.ReattachBackgroundAgent(it.daemonHost, it.daemonAgentID)
+		case it.daemonPaneID != "":
+			w.ReattachBackgroundPane(it.daemonHost, it.daemonPaneID)
+		case it.tab != nil:
+			w.Activate(it.tabIdx)
+			if it.node != nil {
+				it.tab.Focused = it.node
+				if it.node.Leaf != nil {
+					if foc, ok := it.node.Leaf.(interface{ Focus() }); ok {
+						foc.Focus()
+					}
+				}
+			}
+			w.changed()
+		}
+	}
+	var menu func(*ui.Menu)
+	if it.tab != nil && it.tabIdx >= 0 && it.tabIdx < len(w.Tabs) {
+		idx := it.tabIdx
+		menu = func(m *ui.Menu) { w.tabMenu(m, idx) }
+	} else if it.daemonAgentID != "" || it.daemonPaneID != "" {
+		item := it
+		menu = func(m *ui.Menu) {
+			if m.Item(i18n.T("gotta.daemon.reattach")).Chosen() {
+				activate()
+			}
+			m.Separator()
+			if m.Item(i18n.T("gotta.daemon.kill_bg")).Chosen() {
+				if item.daemonAgentID != "" {
+					w.KillBackgroundAgent(item.daemonHost, item.daemonAgentID)
+				} else if item.daemonPaneID != "" {
+					w.KillBackgroundPane(item.daemonHost, item.daemonPaneID)
+				}
+			}
+		}
+	}
+
+	ui.Box(c).FillWidth().Radius(7).Clip().Children(func() {
+		navRow(c, navRowSpec{
+			height: 29,
+			indent: 18,
+			tip:    navAgentTooltip(firstNonEmpty(it.agentID, it.title), it.state, it.where, it.msg),
+			click:  activate,
+			menu:   menu,
+			bg: func(st navRowState) ui.Color {
+				if active {
+					return pillRowActiveBg(u)
+				}
+				if st.hover {
+					return theme.PillHover(u)
+				}
+				if it.state == "blocked" {
+					return theme.StatusBlocked(u).Alpha(0.08)
+				}
+				return ui.Transparent
+			},
+			build: func(navRowState) {
+				if it.agentID != "" {
+					ui.Icon(c, icons.ForAgent(it.agentID)).Size(14, 14).
+						TextColor(agentBrandColor(u, it.agentID)).Shrink(0)
+				} else {
+					ui.Icon(c, icons.Terminal).Size(13, 13).TextColor(u.TextMuted).Shrink(0)
+				}
+				fg := u.Text.Alpha(0.92)
+				if it.bucket == "idle" && !active && !it.unread {
+					fg = u.TextMuted
+				}
+				ui.Text(c, stripInlineBackticks(it.title)).FontSize(fonts.Scale(fonts.SizeCaption)).
+					FontWeight(500).TextColor(fg).SingleLine().Ellipsis("…").Grow(1).MinWidth(48)
+				if it.unread {
+					ui.Box(c).Size(6, 6).Radius(3).Background(u.Accent).Shrink(0)
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
+				if it.daemonPaneID != "" || it.daemonAgentID != "" {
+					ui.Row(c).Padding(1, 5).Radius(5).Background(u.Text.Alpha(0.06)).Shrink(2).Children(func() {
+						ui.Text(c, i18n.T("gotta.sidebar.bg_badge")).FontSize(fonts.Scale(fonts.SizeBadge)).
+							TextColor(u.TextMuted).SingleLine()
+					})
+				} else if it.sessionName != "" {
+					ui.Text(c, it.sessionName).FontSize(fonts.Scale(fonts.SizeBadge)).
+						TextColor(u.TextMuted.Alpha(0.68)).SingleLine().Ellipsis("…").Shrink(3)
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
+				renderStatusDot(c, u, it.state)
+			},
+		})
+		renderProgressBar(c, u, it.progressState, it.progressPct)
 	})
 }

@@ -4,12 +4,14 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
+	"github.com/egoist/mygo/ui/editor"
 
 	"gotta/internal/agentproto"
 	"gotta/internal/editorpane"
@@ -901,6 +903,7 @@ func (w *Workspace) topTabPill(c *ui.Context, th *theme.Theme, i int, width floa
 	}
 	hov := el.Hovered()
 	showClose := active || hov
+	pgState, pgPct := w.tabProgress(tab)
 
 	el.Children(func() {
 		if active {
@@ -917,6 +920,7 @@ func (w *Workspace) topTabPill(c *ui.Context, th *theme.Theme, i int, width floa
 					ui.Text(c, string([]rune(title)[0])).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(t.TextMuted)
 				}
 			})
+			renderProgressBar(c, t, pgState, pgPct)
 			return
 		}
 		ui.Row(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).
@@ -982,11 +986,13 @@ func (w *Workspace) topTabPill(c *ui.Context, th *theme.Theme, i int, width floa
 			ui.Spacer(c)
 
 			dotAlpha := float32(0)
-			if tab.Unread && !active && !showClose {
+			if tab.Unread && !showClose {
 				dotAlpha = 1
 			}
 			ui.Box(c).Key("tab-unread").Size(6, 6).Radius(3).Background(t.Accent).Opacity(dotAlpha).Shrink(0)
 		})
+
+		renderProgressBar(c, t, pgState, pgPct)
 
 		closeAlpha := float32(0)
 		if showClose {
@@ -1301,8 +1307,12 @@ func (w *Workspace) tabMenu(m *ui.Menu, i int) {
 	if m.Item(pinLabel).Chosen() {
 		w.TogglePinTab(i)
 	}
-	if i != w.Active && m.Item(i18n.T("gotta.sidebar.mark_unread")).Chosen() {
-		w.MarkTabUnread(i)
+	unreadLabel := i18n.T("gotta.tab.mark_unread")
+	if t.Unread {
+		unreadLabel = i18n.T("gotta.tab.clear_unread")
+	}
+	if m.Item(unreadLabel).Chosen() {
+		w.ToggleTabUnread(i)
 	}
 	if m.Item(i18n.T("workspace.tab.rename_tab")).Chosen() {
 		w.editTabName(t)
@@ -1345,8 +1355,24 @@ func (w *Workspace) tabMenu(m *ui.Menu, i int) {
 	m.Separator()
 	if t.Focused != nil {
 		if ap, ok := t.Focused.Leaf.(*AgentSessionPane); ok {
+			if ap.Sess != nil {
+				st := ap.Sess.Meta().State
+				if st == agentproto.StateWorking || st == agentproto.StateBlocked || st == agentproto.StateStarting {
+					if m.Item(i18n.T("gotta.proto.stop")).Chosen() {
+						w.stopLeafSession(t.Focused)
+					}
+				}
+				if m.Item(i18n.T("gotta.agent.fork")).Chosen() {
+					w.ForkAgentSession(ap, "")
+				}
+			}
 			if m.Item(i18n.T("gotta.agent.restart_session")).Chosen() {
 				w.RestartAgentSession(ap)
+			}
+			m.Separator()
+		} else if tp, ok := t.Focused.Leaf.(*termview.Pane); ok && !tp.Exited() {
+			if m.Item(i18n.T("gotta.proto.stop")).Chosen() {
+				w.stopLeafSession(t.Focused)
 			}
 			m.Separator()
 		}
@@ -1544,10 +1570,66 @@ func (w *Workspace) shortcutable(b keymap.Binding) string {
 	if strings.HasPrefix(b.Action, "editor:") && w.focusedEditor() == nil {
 		return ""
 	}
-	if strings.HasPrefix(b.Action, "terminal:") && w.focusedTerm() == nil {
-		return ""
+	if strings.HasPrefix(b.Action, "terminal:") {
+		if b.Action == "terminal:find" {
+			if w.focusedTerm() == nil && !w.focusedSupportsFind() {
+				return ""
+			}
+		} else if w.focusedTerm() == nil {
+			return ""
+		}
 	}
 	return chord
+}
+
+func (w *Workspace) focusedSupportsFind() bool {
+	t := w.ActiveTab()
+	if t == nil || t.Focused == nil || t.Focused.Leaf == nil {
+		return false
+	}
+	_, ok := t.Focused.Leaf.(interface{ OpenFind() })
+	return ok
+}
+
+func (w *Workspace) promptEditorGotoLine(ep *editorpane.Pane) {
+	if ep == nil {
+		return
+	}
+	if gl, ok := any(ep).(interface{ OpenGoToLine() }); ok {
+		gl.OpenGoToLine()
+		return
+	}
+	f := ep.Active()
+	if f == nil {
+		return
+	}
+	w.promptText(i18n.T("gotta.editor.goto_line"), "line[:col]", i18n.T("gotta.editor.goto_line"), func(val string) {
+		val = strings.TrimSpace(val)
+		if val == "" {
+			return
+		}
+		lineStr, colStr, _ := strings.Cut(val, ":")
+		line, err := strconv.Atoi(strings.TrimSpace(lineStr))
+		if err != nil || line < 1 {
+			return
+		}
+		col := 1
+		if cStr := strings.TrimSpace(colStr); cStr != "" {
+			if cVal, cerr := strconv.Atoi(cStr); cerr == nil && cVal >= 1 {
+				col = cVal
+			}
+		}
+		if f.St != nil {
+			f.St.GoTo(editor.Pos{Line: line - 1, Col: col - 1})
+			ep.Focus()
+			w.changed()
+			return
+		}
+		if f.Path != "" {
+			_ = ep.OpenFileFS(f.FS, f.Path, line, col)
+			w.changed()
+		}
+	})
 }
 
 func (w *Workspace) focusedAgentPane() *AgentSessionPane {
@@ -1590,8 +1672,34 @@ func (w *Workspace) Run(action string) {
 		w.OpenNewSession("", "")
 	case "workspace:overview":
 		w.OpenOverviewPage()
+	case "workspace:activity-mode":
+		w.ToggleActivityMode()
+	case "agent:next-attention":
+		w.NextAttentionAgent()
+	case "pane:go-to":
+		w.OpenGoToPalette()
+	case "file:open-palette":
+		w.OpenFilesPalette()
+	case "tab:toggle-unread":
+		w.ToggleTabUnread(w.Active)
+	case "tab:pin":
+		w.TogglePinTab(w.Active)
+	case "session:stop":
+		w.StopFocusedSession()
 	case "session:close":
 		w.closePaneAction(t)
+	case "terminal:find":
+		if tp := w.focusedTerm(); tp != nil {
+			tp.OpenFind()
+		} else if t != nil && t.Focused != nil && t.Focused.Leaf != nil {
+			if fp, ok := t.Focused.Leaf.(interface{ OpenFind() }); ok {
+				fp.OpenFind()
+			}
+		}
+	case "terminal:copy-mode":
+		if tp := w.focusedTerm(); tp != nil {
+			tp.ToggleCopyMode()
+		}
 	case "terminal:paste":
 		if tp := w.focusedTerm(); tp != nil {
 			tp.Paste()
@@ -1650,6 +1758,14 @@ func (w *Workspace) Run(action string) {
 		w.NavNext()
 	case "pane:prev", "pane:cycle-prev":
 		w.NavPrev()
+	case "pane:resize-left":
+		w.ResizeFocusedPane(DirH, -0.05)
+	case "pane:resize-right":
+		w.ResizeFocusedPane(DirH, 0.05)
+	case "pane:resize-up":
+		w.ResizeFocusedPane(DirV, -0.05)
+	case "pane:resize-down":
+		w.ResizeFocusedPane(DirV, 0.05)
 	case "pane:maximize":
 		w.ToggleMaximize()
 	case "window:new":
@@ -1678,9 +1794,7 @@ func (w *Workspace) Run(action string) {
 		}
 	case "editor:goto-line":
 		if ep := w.focusedEditor(); ep != nil {
-			// the editor's own Ctrl+G find-line UI isn't in MyGo's editor
-			// yet; the find bar covers in-file navigation.
-			_ = ep
+			w.promptEditorGotoLine(ep)
 		}
 	case "window:close":
 		w.RequestCloseWindow()

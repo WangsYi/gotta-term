@@ -5,6 +5,7 @@
 package workspace
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,7 +24,9 @@ import (
 	"gotta/internal/gitcmd"
 	"gotta/internal/i18n"
 	"gotta/internal/mcphub"
+	"gotta/internal/notify"
 	"gotta/internal/session"
+	"gotta/internal/settings"
 	"gotta/internal/sshconfig"
 	"gotta/internal/sshconn"
 	"gotta/internal/termview"
@@ -234,6 +237,7 @@ type Workspace struct {
 	// OSC 7501 status has no msg/title (and whose window title stays pinned
 	// to its first prompt) still reflects the task it is working on now.
 	paneTask     map[*PaneNode]string
+	cliAgentPrev map[*PaneNode]string
 	muxStates    map[*PaneNode]*muxState
 	muxCollapsed map[*PaneNode]bool
 	muxMiss      map[*PaneNode]time.Time
@@ -253,10 +257,12 @@ type Workspace struct {
 	remAsk   *remoteDaemonAsk
 
 	// Kettu Project-first navigation & session history.
-	projects    []ProjectRef
-	navHistory  []*Tab
-	navCursor   int
-	navSuppress bool
+	projects         []ProjectRef
+	projectUpdatedAt map[string]time.Time
+	navHistory       []*Tab
+	navCursor        int
+	navSuppress      bool
+	lastAttentionKey string
 
 	// Built-in Loopback MCP Hub.
 	mcpMu    sync.Mutex
@@ -282,6 +288,8 @@ type Workspace struct {
 	// Test seams.
 	onOpenURL       func(string)
 	resumeAgentHook func(LaunchAgentRequest)
+	forkAgentHook   func(LaunchAgentRequest)
+	winFocusedFn    func() bool
 }
 
 func (w *Workspace) markStateDirty() {
@@ -376,6 +384,11 @@ func (w *Workspace) AddTab(dir string) error {
 
 // AddTabShell opens a tab on an explicit shell in the current workspace.
 func (w *Workspace) AddTabShell(sh, dir string) error {
+	if pane, info, ok := w.newDaemonBackedLocalPane(sh, dir); ok {
+		t := w.pushTabIn(pane, "", w.curSpaceKey())
+		w.stampLocalDaemonLeaf(t, t.Focused, sh, dir, info)
+		return nil
+	}
 	pane, err := w.newPaneIn(sh, dir)
 	if err != nil {
 		return err
@@ -729,6 +742,11 @@ func NewTabWith(pc PaneContent) *Tab {
 }
 
 func (w *Workspace) addTab(sh, dir string) error {
+	if pane, info, ok := w.newDaemonBackedLocalPane(sh, dir); ok {
+		t := w.pushTabIn(pane, "", w.curSpaceKey())
+		w.stampLocalDaemonLeaf(t, t.Focused, sh, dir, info)
+		return nil
+	}
 	pane, err := w.newPaneIn(sh, dir)
 	if err != nil {
 		return err
@@ -752,7 +770,40 @@ func (w *Workspace) pushTabIn(pane PaneContent, rename, space string) *Tab {
 	w.Tabs = append(w.Tabs, t)
 	pane.OnExit(func() { w.post(func() { w.paneExited(t, pane) }) })
 	w.Activate(indexOfTab(w.Tabs, t))
+	if !isUtilityLeaf(pane) {
+		tID, dir := w.leafTargetAndDir(leaf)
+		w.touchProject(tID, dir)
+	}
 	return t
+}
+
+func (w *Workspace) isWindowFocused() bool {
+	if w == nil {
+		return false
+	}
+	if w.winFocusedFn != nil {
+		return w.winFocusedFn()
+	}
+	if w.Win != nil {
+		return w.Win.IsFocused()
+	}
+	return true
+}
+
+func (w *Workspace) isPaneFocusedAndWindowFocused(p PaneContent) bool {
+	if w == nil || p == nil || !w.isWindowFocused() {
+		return false
+	}
+	at := w.ActiveTab()
+	return at != nil && at.Focused != nil && at.Focused.Leaf == p
+}
+
+func (w *Workspace) isLeafFocusedAndWindowFocused(t *Tab, n *PaneNode) bool {
+	if w == nil || t == nil || n == nil || !w.isWindowFocused() {
+		return false
+	}
+	at := w.ActiveTab()
+	return at != nil && at == t && at.Focused == n
 }
 
 // wireTerminalPane hooks a terminal pane into the workspace.
@@ -760,18 +811,47 @@ func (w *Workspace) wireTerminalPane(tp *termview.Pane) {
 	tp.OnOpenLink = w.OpenLink
 	tp.OnBlank = func(m *ui.Menu) { w.paneMenuFor(tp, m) }
 	tp.OnSubmit = func(cmd string) { w.syncSubmit(tp, cmd) }
+	tp.OnCopy = func(text string) {
+		w.writeClip(text)
+		w.say(i18n.T("gotta.copymode.copied"))
+	}
 	// A terminal answers the pointer itself, so the box around it never
 	// sees a click: without these a click on a pane's terminal — a
 	// herdr attach most of all — would leave the keyboard beside it.
 	tp.OnFocusRequest = func() { w.focusPaneOf(tp) }
 	tp.OnFocusSettled = func() { w.changed() }
-	tp.SetWinFocused(func() bool {
-		if w.Win != nil {
-			return w.Win.IsFocused()
-		}
-		return true
-	})
+	tp.SetWinFocused(w.isWindowFocused)
 	s := tp.Sess
+	if s != nil {
+		s.SetOnNotify(func(title, body string, urgency int) {
+			w.post(func() {
+				nc := settings.Current().Values().Notifications
+				if !nc.Enabled || !nc.OnCLIAgent {
+					return
+				}
+				if w.isPaneFocusedAndWindowFocused(tp) {
+					return
+				}
+				nt := strings.TrimSpace(title)
+				if nt == "" {
+					if tb, n := w.tabOfPane(tp); n != nil && strings.TrimSpace(n.DaemonLabel) != "" {
+						nt = n.DaemonLabel
+					} else if tb != nil && strings.TrimSpace(tb.Title()) != "" {
+						nt = tb.Title()
+					} else {
+						nt = "Gotta"
+					}
+				}
+				notify.Send(notify.Event{
+					Kind:    notify.KindTerminal,
+					Title:   nt,
+					Body:    body,
+					Urgency: urgency,
+					Sound:   nc.Sound,
+				})
+			})
+		})
+	}
 	if s.SSHHost != "" && s.PasteDest == nil {
 		w.configureRemotePasteDest(s, s.SSHHost, "")
 	}
@@ -981,6 +1061,10 @@ func (w *Workspace) Activate(i int) {
 	}
 	w.Active = i
 	w.Tabs[i].Unread = false
+	if f := w.Tabs[i].Focused; f != nil && f.Leaf != nil && !isUtilityLeaf(f.Leaf) {
+		tID, dir := w.leafTargetAndDir(f)
+		w.touchProject(tID, dir)
+	}
 	w.rememberSpaceTab(w.Tabs[i])
 	w.recordNavVisit(w.Tabs[i])
 	w.markStateDirty()
@@ -1260,13 +1344,142 @@ func (w *Workspace) MarkTabUnread(i int) {
 	w.changed()
 }
 
+// ToggleTabUnread toggles the unread indicator on tab i.
+func (w *Workspace) ToggleTabUnread(i int) {
+	if i < 0 || i >= len(w.Tabs) || w.Tabs[i] == nil {
+		return
+	}
+	w.Tabs[i].Unread = !w.Tabs[i].Unread
+	w.changed()
+}
+
+// ToggleActivityMode flips the sidebar between Project Tree and Rex Activity Mode.
+func (w *Workspace) ToggleActivityMode() {
+	var next bool
+	settings.Current().Set(func(v *settings.Values) {
+		v.SidebarActivityMode = !v.SidebarActivityMode
+		next = v.SidebarActivityMode
+	})
+	if next && !w.explorerOpen {
+		w.explorerOpen = true
+	}
+	w.changed()
+}
+
+// ToggleActivityGroup flips Activity Mode grouping between "priority" and "session".
+func (w *Workspace) ToggleActivityGroup() {
+	settings.Current().Set(func(v *settings.Values) {
+		if strings.EqualFold(strings.TrimSpace(v.SidebarActivityGroup), "session") {
+			v.SidebarActivityGroup = "priority"
+		} else {
+			v.SidebarActivityGroup = "session"
+		}
+	})
+	w.changed()
+}
+
+// ResizeFocusedPane adjusts the nearest ancestor split matching dir (DirH or DirV)
+// by deltaRatio (e.g. ±0.05), clamped to [0.15, 0.85] (15%..85%).
+func (w *Workspace) ResizeFocusedPane(dir int, deltaRatio float32) bool {
+	t := w.ActiveTab()
+	if t == nil || t.Focused == nil {
+		return false
+	}
+	cur := t.Focused
+	for {
+		parent, _ := t.parentOf(cur)
+		if parent == nil {
+			return false
+		}
+		if parent.Dir == dir {
+			pct := parent.Percent
+			if pct <= 0 {
+				pct = 50
+			}
+			pct += deltaRatio * 100
+			if pct < 15 {
+				pct = 15
+			}
+			if pct > 85 {
+				pct = 85
+			}
+			if pct != parent.Percent {
+				parent.Percent = pct
+				w.markStateDirty()
+				w.changed()
+				return true
+			}
+			return false
+		}
+		cur = parent
+	}
+}
+
+// StopFocusedSession stops the currently focused leaf session (StopSession hook,
+// structured agent Cancel, or Ctrl+C to a terminal pane).
+func (w *Workspace) StopFocusedSession() {
+	t := w.ActiveTab()
+	if t == nil || t.Focused == nil {
+		return
+	}
+	w.stopLeafSession(t.Focused)
+}
+
+func (w *Workspace) stopLeafSession(n *PaneNode) {
+	if n == nil || n.Leaf == nil {
+		return
+	}
+	if stopper, ok := n.Leaf.(interface{ StopSession() }); ok {
+		stopper.StopSession()
+		return
+	}
+	if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap != nil && ap.Sess != nil {
+		_ = ap.Sess.Cancel()
+		w.changed()
+		return
+	}
+	if tp, ok := n.Leaf.(*termview.Pane); ok && tp != nil && tp.Sess != nil {
+		tp.Sess.SendInput([]byte{0x03})
+		return
+	}
+}
+
+func sliceForkEntries(entries []agentproto.Entry, upToEntryID string) (prior []agentproto.Entry, turnID string) {
+	if len(entries) == 0 {
+		return nil, ""
+	}
+	limit := len(entries)
+	if upToEntryID != "" {
+		for i, e := range entries {
+			if e.ID == upToEntryID {
+				limit = i + 1
+				turnID = strings.TrimSpace(e.TurnID)
+				break
+			}
+		}
+	}
+	prior = make([]agentproto.Entry, limit)
+	copy(prior, entries[:limit])
+	if turnID == "" {
+		for i := limit - 1; i >= 0; i-- {
+			if tid := strings.TrimSpace(prior[i].TurnID); tid != "" {
+				turnID = tid
+				break
+			}
+		}
+	}
+	return prior, turnID
+}
+
 // ForkAgentSession builds fork context from src up to upToEntryID and launches
-// a new structured agent session tab with ParentSessionID and seeded context.
+// a new structured agent session tab with ParentSessionID, PriorEntries, and
+// native Fork turn preservation when supported so forked chats never open blank.
 func (w *Workspace) ForkAgentSession(src *AgentSessionPane, upToEntryID string) {
 	if src == nil || src.Sess == nil {
 		return
 	}
 	snap := src.Sess.Snapshot()
+	priorEntries, turnID := sliceForkEntries(snap.Entries, upToEntryID)
 	forkCtx := src.Sess.BuildForkContext(upToEntryID)
 	label := strings.TrimSpace(src.CustomLabel)
 	if label == "" {
@@ -1275,7 +1488,7 @@ func (w *Workspace) ForkAgentSession(src *AgentSessionPane, upToEntryID string) 
 	if label != "" {
 		label += " (fork)"
 	}
-	w.LaunchStructuredAgent(LaunchAgentRequest{
+	req := LaunchAgentRequest{
 		TargetID:        src.TargetID,
 		AgentID:         src.AgentID,
 		BinaryPath:      src.BinPath,
@@ -1284,11 +1497,37 @@ func (w *Workspace) ForkAgentSession(src *AgentSessionPane, upToEntryID string) 
 		Model:           snap.Usage.Model,
 		ThinkingLevel:   snap.ThinkingLevel,
 		ParentSessionID: snap.SessionID,
+		PriorEntries:    priorEntries,
 		HandoffContext:  forkCtx,
 		HandoffNotice:   i18n.T("gotta.agent.fork"),
 		DraftPrompt:     "",
 		Placement:       "tab",
-	})
+	}
+	launch := func(r LaunchAgentRequest) {
+		if w.forkAgentHook != nil {
+			w.forkAgentHook(r)
+			return
+		}
+		w.LaunchStructuredAgent(r)
+	}
+	if snap.Capabilities.Fork {
+		sess := src.Sess
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+			forkedID, err := sess.Fork(ctx, turnID)
+			cancel()
+			w.post(func() {
+				r := req
+				if err == nil && strings.TrimSpace(forkedID) != "" {
+					r.ResumeSessionID = strings.TrimSpace(forkedID)
+					r.HandoffContext = ""
+				}
+				launch(r)
+			})
+		}()
+		return
+	}
+	launch(req)
 }
 
 // stripInlineBackticks removes markdown inline backtick delimiters from
@@ -1608,8 +1847,22 @@ func (t *Tab) Split(w *Workspace, dir int, second bool) error {
 		return nil
 	}
 	var pane PaneContent
+	var daemonPaneID, daemonLabel, daemonCwd string
+	var usedDaemon bool
 	var err error
 	var targetID, cwd string
+	makeLocal := func(sh, dirPath string) (PaneContent, error) {
+		if dp, info, ok := w.newDaemonBackedLocalPane(sh, dirPath); ok {
+			usedDaemon = true
+			if info != nil {
+				daemonPaneID = info.ID
+				daemonLabel = info.Label
+				daemonCwd = info.Cwd
+			}
+			return dp, nil
+		}
+		return w.newPaneIn(sh, dirPath)
+	}
 	switch leaf := t.Focused.Leaf.(type) {
 	case *termview.Pane:
 		if leaf.Sess.SSHHost != "" {
@@ -1625,6 +1878,8 @@ func (t *Tab) Split(w *Workspace, dir int, second bool) error {
 			sh := w.Shell
 			if id := leaf.Sess.ShellID(); id != "" {
 				sh = id
+			} else if strings.HasPrefix(t.Focused.TargetID, "wsl:") {
+				sh = t.Focused.TargetID
 			}
 			targetID = "local"
 			if strings.HasPrefix(sh, "wsl:") {
@@ -1636,7 +1891,7 @@ func (t *Tab) Split(w *Workspace, dir int, second bool) error {
 					cwd = pDir
 				}
 			}
-			pane, err = w.newPaneIn(sh, cwd)
+			pane, err = makeLocal(sh, cwd)
 		}
 	case *AgentSessionPane:
 		targetID = strings.TrimSpace(leaf.TargetID)
@@ -1653,9 +1908,9 @@ func (t *Tab) Split(w *Workspace, dir int, second bool) error {
 		case strings.HasPrefix(targetID, "ssh:"):
 			pane, err = w.makeSSHPaneIn(strings.TrimPrefix(targetID, "ssh:"), nil, cwd)
 		case strings.HasPrefix(targetID, "wsl:"):
-			pane, err = w.newPaneIn(targetID, cwd)
+			pane, err = makeLocal(targetID, cwd)
 		default:
-			pane, err = w.newPaneIn(w.Shell, cwd)
+			pane, err = makeLocal(w.Shell, cwd)
 		}
 	default:
 		targetID, cwd = w.activeProjectTargetAndDir(t.Focused)
@@ -1663,12 +1918,12 @@ func (t *Tab) Split(w *Workspace, dir int, second bool) error {
 		case strings.HasPrefix(targetID, "ssh:"):
 			pane, err = w.makeSSHPaneIn(strings.TrimPrefix(targetID, "ssh:"), nil, cwd)
 		case strings.HasPrefix(targetID, "wsl:"):
-			pane, err = w.newPaneIn(targetID, cwd)
+			pane, err = makeLocal(targetID, cwd)
 		default:
 			if strings.HasPrefix(cwd, "/") && !strings.HasPrefix(cwd, "//wsl") {
 				cwd = ""
 			}
-			pane, err = w.newPaneIn(w.Shell, cwd)
+			pane, err = makeLocal(w.Shell, cwd)
 		}
 	}
 	if err != nil {
@@ -1677,12 +1932,23 @@ func (t *Tab) Split(w *Workspace, dir int, second bool) error {
 	}
 	w.insertLeafBeside(t, t.Focused, dir, second, pane)
 	if t.Focused != nil {
+		if usedDaemon {
+			t.Focused.DaemonHost = "local"
+			t.Focused.DaemonPaneID = daemonPaneID
+			t.Focused.DaemonLabel = daemonLabel
+		}
 		if targetID != "" {
 			t.Focused.TargetID = targetID
 		}
-		if cwd != "" {
+		if daemonCwd != "" {
+			t.Focused.DaemonCwd = daemonCwd
+		} else if cwd != "" {
 			t.Focused.DaemonCwd = cwd
 		}
+	}
+	if usedDaemon {
+		w.markStateDirty()
+		w.refreshDaemonHost("local")
 	}
 	return nil
 }

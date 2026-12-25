@@ -29,6 +29,8 @@ import (
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
+	"gotta/internal/notify"
+	"gotta/internal/settings"
 	"gotta/internal/termview"
 	"gotta/internal/theme"
 )
@@ -77,9 +79,16 @@ func navAgentRank(e navAgentEntry) int {
 	return 4
 }
 
-// navAgentEntries collects active pane agents and puts them in watching order.
+// navAgentEntries collects active pane agents filtered by the sidebar query
+// and puts them in watching order.
 func (w *Workspace) navAgentEntries() []navAgentEntry {
-	q := w.outlineQ()
+	return w.allAgentEntries(w.outlineQ())
+}
+
+// allAgentEntries collects active pane and background daemon agents matching q
+// (pass "" for all agents regardless of sidebar filter).
+func (w *Workspace) allAgentEntries(q string) []navAgentEntry {
+	q = strings.ToLower(strings.TrimSpace(q))
 	var rows []navAgentEntry
 	for ti, t := range w.Tabs {
 		if t == nil {
@@ -188,6 +197,180 @@ func (w *Workspace) navAgentEntries() []navAgentEntry {
 	}
 	sort.SliceStable(rows, func(i, j int) bool { return navAgentLess(rows[i], rows[j]) })
 	return rows
+}
+
+func attentionStateRank(state string) int {
+	switch strings.ToLower(strings.TrimSpace(state)) {
+	case "blocked":
+		return 0
+	case "error":
+		return 1
+	case "done":
+		return 2
+	}
+	return 99
+}
+
+func attentionEntryKey(e navAgentEntry) string {
+	switch {
+	case e.node != nil:
+		return fmt.Sprintf("leaf:%p", e.node)
+	case e.daemonAgentID != "":
+		return fmt.Sprintf("dag:%s:%s", e.daemonHost, e.daemonAgentID)
+	case e.daemonPaneID != "":
+		return fmt.Sprintf("dp:%s:%s", e.daemonHost, e.daemonPaneID)
+	default:
+		return e.name + ":" + e.where
+	}
+}
+
+// NextAttentionAgent jumps to the next agent needing attention
+// (blocked > error > done), cycling across structured AgentSessionPane leaves,
+// CLI/terminal panes, and background daemon panes/agents.
+func (w *Workspace) NextAttentionAgent() bool {
+	entries := w.allAgentEntries("")
+	var cands []navAgentEntry
+	for _, e := range entries {
+		if attentionStateRank(e.state) < 99 {
+			cands = append(cands, e)
+		}
+	}
+	if len(cands) == 0 {
+		w.lastAttentionKey = ""
+		w.say(i18n.T("gotta.attention.none"))
+		return false
+	}
+	sort.SliceStable(cands, func(i, j int) bool {
+		ri, rj := attentionStateRank(cands[i].state), attentionStateRank(cands[j].state)
+		if ri != rj {
+			return ri < rj
+		}
+		return navAgentLess(cands[i], cands[j])
+	})
+
+	curIdx := -1
+	at := w.ActiveTab()
+	if at != nil && at.Focused != nil {
+		for i, e := range cands {
+			if e.tab == at && e.node == at.Focused {
+				curIdx = i
+				break
+			}
+		}
+	}
+	if curIdx < 0 && w.lastAttentionKey != "" {
+		for i, e := range cands {
+			if attentionEntryKey(e) == w.lastAttentionKey {
+				curIdx = i
+				break
+			}
+		}
+	}
+	pickIdx := 0
+	if curIdx >= 0 {
+		pickIdx = (curIdx + 1) % len(cands)
+	}
+	pick := cands[pickIdx]
+	w.lastAttentionKey = attentionEntryKey(pick)
+	switch {
+	case pick.daemonAgentID != "":
+		w.ReattachBackgroundAgent(pick.daemonHost, pick.daemonAgentID)
+	case pick.daemonPaneID != "":
+		w.ReattachBackgroundPane(pick.daemonHost, pick.daemonPaneID)
+	case pick.tab != nil:
+		w.Activate(pick.ti)
+		pick.tab.Focused = pick.node
+		if pick.node != nil && pick.node.Leaf != nil {
+			if foc, ok := pick.node.Leaf.(interface{ Focus() }); ok {
+				foc.Focus()
+			}
+		}
+		w.changed()
+	}
+	return true
+}
+
+// checkCLIAgentNotifications detects CLI/terminal agent state transitions into
+// blocked/done/error (via OSC 7501 or screen rules) and fires desktop
+// notifications gated by Notifications.Enabled && Notifications.OnCLIAgent and
+// active window/pane focus. UI thread only.
+func (w *Workspace) checkCLIAgentNotifications() {
+	if w.cliAgentPrev == nil {
+		w.cliAgentPrev = map[*PaneNode]string{}
+	}
+	live := map[*PaneNode]bool{}
+	nc := settings.Current().Values().Notifications
+	for _, tb := range w.Tabs {
+		if tb == nil {
+			continue
+		}
+		for _, n := range tb.Leaves() {
+			if n == nil || n.Leaf == nil {
+				continue
+			}
+			// Structured AgentSessionPane handles its own notifications.
+			if _, isStruct := n.Leaf.(*AgentSessionPane); isStruct {
+				continue
+			}
+			live[n] = true
+			ag := w.navAgentFor(tb, n)
+			curState := ""
+			if ag != nil {
+				curState = strings.ToLower(strings.TrimSpace(ag.state))
+			}
+			prevState, seen := w.cliAgentPrev[n]
+			w.cliAgentPrev[n] = curState
+			if curState == "" || curState == prevState {
+				continue
+			}
+			if !nc.Enabled || !nc.OnCLIAgent {
+				continue
+			}
+			if w.isLeafFocusedAndWindowFocused(tb, n) {
+				continue
+			}
+			var shouldNotify bool
+			urgency := notify.UrgencyNormal
+			switch curState {
+			case "blocked":
+				shouldNotify = nc.OnApproval
+				urgency = notify.UrgencyCritical
+			case "error":
+				shouldNotify = nc.OnError
+				urgency = notify.UrgencyCritical
+			case "done":
+				shouldNotify = nc.OnTurnDone && (!seen || prevState == "working" || prevState == "blocked" || prevState == "")
+				urgency = notify.UrgencyNormal
+			}
+			if !shouldNotify {
+				continue
+			}
+			title := strings.TrimSpace(ag.name)
+			if n.DaemonLabel != "" {
+				title = n.DaemonLabel
+			} else if tb.Title() != "" && title != "" {
+				title = title + " · " + tb.Title()
+			} else if title == "" {
+				title = tb.Title()
+			}
+			body := strings.TrimSpace(stripInlineBackticks(ag.msg))
+			if body == "" {
+				body = agentStateLabel(curState)
+			}
+			notify.Send(notify.Event{
+				Kind:    notify.KindCLIAgent,
+				Title:   title,
+				Body:    body,
+				Urgency: urgency,
+				Sound:   nc.Sound,
+			})
+		}
+	}
+	for n := range w.cliAgentPrev {
+		if !live[n] {
+			delete(w.cliAgentPrev, n)
+		}
+	}
 }
 
 // navAgentLess is the list's order: the state that needs a person first,
@@ -440,6 +623,12 @@ func (w *Workspace) navAgentRow(c *ui.Context, u *ui.Theme, r navAgentEntry) {
 			}
 		}
 	}
+	pgState, pgPct := 0, -1
+	if r.node != nil {
+		pgState, pgPct = w.paneProgress(r.node)
+	} else if r.daemonPaneID != "" {
+		pgState, pgPct = w.daemonPaneProgress(r.daemonHost, r.daemonPaneID)
+	}
 	ui.Box(c).FillWidth().Padding(1, 6, 1, 6).Children(func() {
 		ui.Box(c).FillWidth().Radius(7).Clip().Children(func() {
 			navRow(c, navRowSpec{
@@ -476,6 +665,7 @@ func (w *Workspace) navAgentRow(c *ui.Context, u *ui.Theme, r navAgentEntry) {
 					renderStatusDot(c, u, r.state)
 				},
 			})
+			renderProgressBar(c, u, pgState, pgPct)
 		})
 	})
 }

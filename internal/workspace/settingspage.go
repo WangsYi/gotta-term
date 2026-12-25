@@ -9,6 +9,7 @@ import (
 
 	"gotta/internal/agentcli"
 	"gotta/internal/config"
+	"gotta/internal/daemon"
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
@@ -54,8 +55,11 @@ var settingToggles = []settingToggle{
 	{"Multiplexer integration (tmux)", "terminal mux tmux outline", func(v *settings.Values) bool { return v.MuxTmux }, func(v *settings.Values, b bool) { v.MuxTmux = b }},
 	{"Multiplexer integration (zellij)", "terminal mux zellij outline", func(v *settings.Values) bool { return v.MuxZellij }, func(v *settings.Values, b bool) { v.MuxZellij = b }},
 	{"Persistent background daemon", "agents daemon persistent background", func(v *settings.Values) bool { return v.DaemonEnabled }, func(v *settings.Values, b bool) { v.DaemonEnabled = b }},
+	{"Persistent GUI tabs by default", "agents daemon gui tabs persistent default", func(v *settings.Values) bool { return v.DaemonDefaultForGUITabs }, func(v *settings.Values, b bool) { v.DaemonDefaultForGUITabs = b }},
 	{"Auto-resume daemon sessions", "agents daemon auto resume", func(v *settings.Values) bool { return v.DaemonAutoResume }, func(v *settings.Values, b bool) { v.DaemonAutoResume = b }},
+	{"Strip dangerous flags on resume", "agents daemon resume policy strip dangerous flags", func(v *settings.Values) bool { return v.ResumeStripDangerousFlags }, func(v *settings.Values, b bool) { v.ResumeStripDangerousFlags = b }},
 	{"Auto-deploy remote daemon", "agents daemon remote ssh deploy", func(v *settings.Values) bool { return v.RemoteDaemonAutoDeploy }, func(v *settings.Values, b bool) { v.RemoteDaemonAutoDeploy = b }},
+	{"Activity mode sidebar", "appearance sidebar activity mode priority session", func(v *settings.Values) bool { return v.SidebarActivityMode }, func(v *settings.Values, b bool) { v.SidebarActivityMode = b }},
 	{"Expose AG-UI MCP tools", "agents mcp agui widget gotta-ui", func(v *settings.Values) bool { return v.AgentExposeUIMCP }, func(v *settings.Values, b bool) { v.AgentExposeUIMCP = b }},
 	{"Explorer hidden files", "editor project explorer hidden files", func(v *settings.Values) bool { return v.EditorShowHiddenFiles }, func(v *settings.Values, b bool) { v.EditorShowHiddenFiles = b }},
 	{"Explorer file sizes", "editor project explorer file sizes", func(v *settings.Values) bool { return v.EditorShowFileSizes }, func(v *settings.Values, b bool) { v.EditorShowFileSizes = b }},
@@ -67,6 +71,8 @@ var settingToggles = []settingToggle{
 	{"Notify on approval requests", "notifications approval permission 审批通知", func(v *settings.Values) bool { return v.Notifications.OnApproval }, func(v *settings.Values, b bool) { v.Notifications.OnApproval = b }},
 	{"Notify when an agent finishes", "notifications turn done finished 完成通知", func(v *settings.Values) bool { return v.Notifications.OnTurnDone }, func(v *settings.Values, b bool) { v.Notifications.OnTurnDone = b }},
 	{"Notify on errors", "notifications error failed 出错通知", func(v *settings.Values) bool { return v.Notifications.OnError }, func(v *settings.Values, b bool) { v.Notifications.OnError = b }},
+	{"Notify on CLI & terminal agents", "notifications cli terminal osc 7501 终端代理通知", func(v *settings.Values) bool { return v.Notifications.OnCLIAgent }, func(v *settings.Values, b bool) { v.Notifications.OnCLIAgent = b }},
+	{"Unread badge count", "notifications badge count unread attention 角标计数", func(v *settings.Values) bool { return v.Notifications.BadgeCount }, func(v *settings.Values, b bool) { v.Notifications.BadgeCount = b }},
 	{"Play notification sound", "notifications sound audio 提示音", func(v *settings.Values) bool { return v.Notifications.Sound }, func(v *settings.Values, b bool) { v.Notifications.Sound = b }},
 	{"Automatically check for updates", "about auto check updates 自动检查更新", func(v *settings.Values) bool { return v.AutoCheckUpdates }, func(v *settings.Values, b bool) { v.AutoCheckUpdates = b }},
 }
@@ -87,10 +93,11 @@ type SettingsPane struct {
 	edFontBuf   float64
 	edLineBuf   float64
 	chatFontBuf float64
-	uiBuf       float64
-	zoomBuf   float64
-	divWidBuf float64
-	mirrorBuf string
+	uiBuf           float64
+	zoomBuf         float64
+	divWidBuf       float64
+	mirrorBuf       string
+	webCompanionBuf string
 
 	// themesHnd measures the themes grid container for responsive columns.
 	themesHnd ui.Handle
@@ -176,6 +183,9 @@ func (s *SettingsPane) syncBuffers(v settings.Values) {
 	}
 	if !s.synced || s.lastSynced.UpdateMirror != v.UpdateMirror {
 		s.mirrorBuf = v.UpdateMirror
+	}
+	if !s.synced || s.lastSynced.DaemonWebCompanionAddr != v.DaemonWebCompanionAddr {
+		s.webCompanionBuf = v.DaemonWebCompanionAddr
 	}
 	s.lastSynced = v
 	s.synced = true
@@ -689,6 +699,8 @@ func (s *SettingsPane) resetCurrentPage() {
 			v.ChatWidth = def.ChatWidth
 			v.ChatFontSize = def.ChatFontSize
 			v.PromptSuggestions = def.PromptSuggestions
+			v.SidebarActivityMode = def.SidebarActivityMode
+			v.SidebarActivityGroup = def.SidebarActivityGroup
 			v.Language = def.Language
 		case "Terminal":
 			v.RestoreSession = def.RestoreSession
@@ -703,7 +715,10 @@ func (s *SettingsPane) resetCurrentPage() {
 			v.AgentWorkingSendMode = def.AgentWorkingSendMode
 			v.AgentExposeUIMCP = def.AgentExposeUIMCP
 			v.DaemonEnabled = def.DaemonEnabled
+			v.DaemonDefaultForGUITabs = def.DaemonDefaultForGUITabs
 			v.DaemonAutoResume = def.DaemonAutoResume
+			v.DaemonWebCompanionAddr = def.DaemonWebCompanionAddr
+			v.ResumeStripDangerousFlags = def.ResumeStripDangerousFlags
 			v.RemoteDaemonAutoDeploy = def.RemoteDaemonAutoDeploy
 		case "Voice":
 			v.VoiceEnabled = def.VoiceEnabled
@@ -824,7 +839,7 @@ func (s *SettingsPane) appearanceWidgets(v settings.Values) []widget {
 			render: s.textSection,
 		},
 		{
-			terms:  "appearance panes dim inactive divider color width thickness chat width font size text narrow normal wide full prompt suggest ghost tab cursor blink window opacity transparency blur acrylic 分隔线 聊天宽度 对话字号 聊天字号 文字大小 正文字号 宽度 铺满 预测 提示 自动补全 光标 不透明度 亚克力",
+			terms:  "appearance panes dim inactive divider color width thickness chat width font size text narrow normal wide full prompt suggest ghost tab cursor blink window opacity transparency blur acrylic sidebar activity mode group priority session 分隔线 聊天宽度 对话字号 聊天字号 文字大小 正文字号 宽度 铺满 预测 提示 自动补全 光标 不透明度 亚克力 侧栏 活动 模式 优先级 会话",
 			header: i18n.T("gotta.settings.cat_panes"),
 			render: s.panesAndWindowSection,
 		},
@@ -1328,6 +1343,26 @@ func (s *SettingsPane) panesAndWindowSection(c *ui.Context) {
 	rowDivider(c, t)
 	s.switchRow(c, t, i18n.T("gotta.settings.modal_blur"), i18n.T("gotta.settings.modal_blur_desc"), v.ModalBlur, false,
 		func(vv *settings.Values, b bool) { vv.ModalBlur = b })
+	rowDivider(c, t)
+	s.switchRow(c, t, i18n.T("gotta.settings.sidebar_activity_mode"), i18n.T("gotta.settings.sidebar_activity_mode_desc"), v.SidebarActivityMode, false,
+		func(vv *settings.Values, b bool) { vv.SidebarActivityMode = b })
+	rowDivider(c, t)
+	settingRow(c, t, i18n.T("gotta.settings.sidebar_activity_group"), i18n.T("gotta.settings.sidebar_activity_group_desc"), func() {
+		grpIdx := 0
+		if strings.EqualFold(strings.TrimSpace(v.SidebarActivityGroup), "session") {
+			grpIdx = 1
+		}
+		styledSegment(c, t, []string{
+			i18n.T("gotta.activity.group_priority"),
+			i18n.T("gotta.activity.group_session"),
+		}, grpIdx, func(i int) {
+			mode := "priority"
+			if i == 1 {
+				mode = "session"
+			}
+			settings.Current().Set(func(vv *settings.Values) { vv.SidebarActivityGroup = mode })
+		})
+	})
 }
 
 // --- Terminal ----------------------------------------------------------------
@@ -1427,18 +1462,101 @@ func (s *SettingsPane) agentsWidgets(v settings.Values) []widget {
 			},
 		},
 		{
-			terms:  "daemon persistent background osc 7577 resume remote ssh cli agent skill setup claude codex gemini opencode pi 持久化 守护 技能",
+			terms:  "daemon persistent background gui tabs web companion http api token osc 7577 resume policy strip dangerous flags remote ssh cli agent skill setup claude codex gemini opencode pi 持久化 守护 技能 标签 伴侣 监听 策略 高危",
 			header: i18n.T("gotta.settings.cat_daemon"),
 			render: func(c *ui.Context) {
 				t := c.Theme()
 				s.switchRow(c, t, i18n.T("gotta.features.daemon_enabled"), i18n.T("gotta.settings.daemon_enabled_desc"), v.DaemonEnabled, false,
 					func(vv *settings.Values, b bool) { vv.DaemonEnabled = b })
 				rowDivider(c, t)
+				s.switchRow(c, t, i18n.T("gotta.settings.daemon_gui_tabs"), i18n.T("gotta.settings.daemon_gui_tabs_desc"), v.DaemonDefaultForGUITabs, !v.DaemonEnabled,
+					func(vv *settings.Values, b bool) { vv.DaemonDefaultForGUITabs = b })
+				rowDivider(c, t)
 				s.switchRow(c, t, i18n.T("gotta.features.daemon_auto_resume"), i18n.T("gotta.settings.daemon_resume_desc"), v.DaemonAutoResume, !v.DaemonEnabled,
 					func(vv *settings.Values, b bool) { vv.DaemonAutoResume = b })
 				rowDivider(c, t)
+				s.switchRow(c, t, i18n.T("gotta.resume.strip_dangerous"), i18n.T("gotta.resume.strip_dangerous_desc"), v.ResumeStripDangerousFlags, !v.DaemonEnabled,
+					func(vv *settings.Values, b bool) {
+						vv.ResumeStripDangerousFlags = b
+						stateDir := daemon.DefaultStateDir()
+						if s.W != nil {
+							stateDir = s.W.daemonStateDir()
+						}
+						syncResumePolicyFile(stateDir, b)
+					})
+				rowDivider(c, t)
 				s.switchRow(c, t, i18n.T("gotta.features.daemon_remote_deploy"), i18n.T("gotta.settings.daemon_deploy_desc"), v.RemoteDaemonAutoDeploy, !v.DaemonEnabled,
 					func(vv *settings.Values, b bool) { vv.RemoteDaemonAutoDeploy = b })
+				rowDivider(c, t)
+				settingRow(c, t, i18n.T("gotta.settings.web_companion_addr"), i18n.T("gotta.settings.web_companion_addr_desc"), func() {
+					ti := ui.TextInput(c.Key("daemon-web-companion-addr"), &s.webCompanionBuf).
+						Placeholder(i18n.T("gotta.companion.addr_placeholder")).
+						Width(230)
+					ti.OnChange(func() {
+						val := strings.TrimSpace(s.webCompanionBuf)
+						settings.Current().Set(func(vv *settings.Values) { vv.DaemonWebCompanionAddr = val })
+					}).OnSubmit(func() {
+						val := strings.TrimSpace(s.webCompanionBuf)
+						settings.Current().Set(func(vv *settings.Values) { vv.DaemonWebCompanionAddr = val })
+						if s.W != nil {
+							s.W.ApplyWebCompanionAddr(val)
+						}
+					})
+				})
+				liveURL := ""
+				tok := ""
+				if s.W != nil {
+					liveURL = s.W.LocalWebCompanionURL()
+					tok = s.W.LocalDaemonToken()
+				}
+				ui.Row(c).FillWidth().MinHeight(34).Padding(2, 0, 8, 0).Gap(8).AlignItems(ui.Center).Children(func() {
+					dot := t.TextMuted.Alpha(0.45)
+					lbl := i18n.T("gotta.companion.stopped")
+					if liveURL != "" {
+						dot = theme.StatusDone(t)
+						lbl = i18n.T("gotta.companion.running", liveURL)
+					}
+					ui.Box(c).Size(6, 6).Radius(3).Background(dot).Shrink(0)
+					ui.Text(c, lbl).Font(fonts.MonoStack("")).FontSize(fonts.Scale(fonts.SizeBadge)).
+						TextColor(t.TextMuted).Grow(1).SingleLine().Ellipsis("…")
+					if liveURL != "" && s.W != nil {
+						openBtn := ui.Row(c).Size(24, 24).Radius(theme.CurrentStyle().ControlRadius).
+							Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).
+							Tooltip(i18n.T("gotta.companion.open_url")).Label(i18n.T("gotta.companion.open_url"))
+						fg := t.TextMuted
+						if openBtn.Hovered() {
+							openBtn = openBtn.Background(theme.PillHover(t))
+							fg = t.Accent
+						}
+						urlCopy := liveURL
+						openBtn.OnClick(func() {
+							s.W.openExternalURL(urlCopy)
+						}).Children(func() {
+							ui.Icon(c, icons.Globe).Size(13, 13).TextColor(fg)
+						})
+					} else {
+						ui.Box(c).Size(0, 0)
+					}
+					if tok != "" && s.W != nil {
+						cpBtn := ui.Row(c).Size(24, 24).Radius(theme.CurrentStyle().ControlRadius).
+							Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).
+							Tooltip(i18n.T("gotta.companion.copy_token")).Label(i18n.T("gotta.companion.copy_token"))
+						fg := t.TextMuted
+						if cpBtn.Hovered() {
+							cpBtn = cpBtn.Background(theme.PillHover(t))
+							fg = t.Text
+						}
+						tokCopy := tok
+						cpBtn.OnClick(func() {
+							s.W.writeClip(tokCopy)
+							s.W.say(i18n.T("gotta.companion.token_copied"))
+						}).Children(func() {
+							ui.Icon(c, icons.Copy).Size(13, 13).TextColor(fg)
+						})
+					} else {
+						ui.Box(c).Size(0, 0)
+					}
+				})
 				rowDivider(c, t)
 
 				localUp, bgCount, remoteHosts, resumeCount := s.W.daemonStats()
@@ -1617,7 +1735,7 @@ func (s *SettingsPane) notificationsWidgets(v settings.Values) []widget {
 			},
 		},
 		{
-			terms:  "notifications approval done error sound 审批 完成 出错 提示音",
+			terms:  "notifications approval done error cli agent terminal osc badge count unread sound 审批 完成 出错 终端 代理 角标 未读 提示音",
 			header: i18n.T("gotta.settings.notify_events"),
 			render: func(c *ui.Context) {
 				t := c.Theme()
@@ -1629,6 +1747,12 @@ func (s *SettingsPane) notificationsWidgets(v settings.Values) []widget {
 				rowDivider(c, t)
 				s.switchRow(c, t, i18n.T("gotta.settings.notify_error"), "", n.OnError, dis,
 					func(vv *settings.Values, b bool) { vv.Notifications.OnError = b })
+				rowDivider(c, t)
+				s.switchRow(c, t, i18n.T("gotta.settings.notify_cli_agent"), i18n.T("gotta.settings.notify_cli_agent_desc"), n.OnCLIAgent, dis,
+					func(vv *settings.Values, b bool) { vv.Notifications.OnCLIAgent = b })
+				rowDivider(c, t)
+				s.switchRow(c, t, i18n.T("gotta.settings.notify_badge_count"), i18n.T("gotta.settings.notify_badge_count_desc"), n.BadgeCount, false,
+					func(vv *settings.Values, b bool) { vv.Notifications.BadgeCount = b })
 				rowDivider(c, t)
 				s.switchRow(c, t, i18n.T("gotta.settings.notify_sound"), "", n.Sound, dis,
 					func(vv *settings.Values, b bool) { vv.Notifications.Sound = b })

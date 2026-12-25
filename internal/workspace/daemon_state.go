@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -22,6 +23,7 @@ import (
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
+	"gotta/internal/notify"
 	"gotta/internal/session"
 	"gotta/internal/settings"
 	"gotta/internal/shell"
@@ -55,8 +57,13 @@ type agentUpgradeState struct {
 	UpdatedAt time.Time
 }
 
+type paneProgressState struct {
+	state int
+	pct   int
+}
+
 type daemonMgr struct {
-	mu      sync.Mutex
+	mu           sync.Mutex
 	local        *daemon.Client
 	remotes      map[string]*daemon.Client
 	cancels      map[string]context.CancelFunc
@@ -64,9 +71,11 @@ type daemonMgr struct {
 	connectingCh map[string]chan struct{}
 
 	// Snapshot caches owned by UI thread (updated via w.post).
-	hosts          []string // stable display order ("local", then remote hosts)
-	snaps          map[string]daemonHostSnap
-	agents         []agentcli.DetectedAgent
+	hosts            []string // stable display order ("local", then remote hosts)
+	snaps            map[string]daemonHostSnap
+	paneProgress     map[string]paneProgressState
+	stateDirOverride string
+	agents           []agentcli.DetectedAgent
 	skills         []agentcli.SkillTargetStatus
 	envProbes      map[string]agentcli.EnvProbeResult
 	envProbing     map[string]bool
@@ -111,6 +120,7 @@ func (w *Workspace) daemonMgrFor() *daemonMgr {
 			connecting:     map[string]bool{},
 			connectingCh:   map[string]chan struct{}{},
 			snaps:          map[string]daemonHostSnap{},
+			paneProgress:   map[string]paneProgressState{},
 			envProbes:      map[string]agentcli.EnvProbeResult{},
 			envProbing:     map[string]bool{},
 			latestVersions: map[string]agentcli.LatestInfo{},
@@ -120,6 +130,9 @@ func (w *Workspace) daemonMgrFor() *daemonMgr {
 			modelProbed:    map[string]bool{},
 			recentDirs:     map[string][]string{},
 		}
+	}
+	if w.daemon.paneProgress == nil {
+		w.daemon.paneProgress = map[string]paneProgressState{}
 	}
 	if w.daemon.envProbes == nil {
 		w.daemon.envProbes = map[string]agentcli.EnvProbeResult{}
@@ -173,6 +186,8 @@ func (w *Workspace) StartDaemon() {
 	if !sv.DaemonEnabled || os.Getenv("GOTTA_NO_DAEMON") != "" {
 		return
 	}
+	stateDir := w.daemonStateDir()
+	syncResumePolicyFile(stateDir, sv.ResumeStripDangerousFlags)
 	if w.daemonClient("local") != nil {
 		w.refreshDaemonHost("local")
 		return
@@ -185,10 +200,7 @@ func (w *Workspace) StartDaemon() {
 	})
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		cli, err := daemon.EnsureLocal(ctx, daemon.EnsureOpts{
-			StateDir:   daemon.DefaultStateDir(),
-			AutoResume: sv.DaemonAutoResume,
-		})
+		cli, err := ensureLocalDaemon(ctx, stateDir, sv.DaemonAutoResume, strings.TrimSpace(sv.DaemonWebCompanionAddr))
 		cancel()
 		if err != nil {
 			w.post(func() {
@@ -199,6 +211,346 @@ func (w *Workspace) StartDaemon() {
 		}
 		w.AttachDaemonClient("local", cli)
 	}()
+}
+
+func (w *Workspace) daemonStateDir() string {
+	if w != nil && w.daemon != nil && strings.TrimSpace(w.daemon.stateDirOverride) != "" {
+		return strings.TrimSpace(w.daemon.stateDirOverride)
+	}
+	return daemon.DefaultStateDir()
+}
+
+// LocalWebCompanionURL returns the running local daemon's Companion HTTP URL
+// (e.g. "http://127.0.0.1:7681"), or "" when the Web Companion API is stopped.
+func (w *Workspace) LocalWebCompanionURL() string {
+	addr := ""
+	if w != nil && w.daemon != nil {
+		if snap, ok := w.daemon.snaps["local"]; ok && strings.TrimSpace(snap.Info.WebAPIAddr) != "" {
+			addr = strings.TrimSpace(snap.Info.WebAPIAddr)
+		}
+	}
+	if addr == "" {
+		if st, err := daemon.ReadState(w.daemonStateDir()); err == nil && st != nil {
+			addr = strings.TrimSpace(st.WebAPIAddr)
+		}
+	}
+	if addr == "" {
+		return ""
+	}
+	if strings.HasPrefix(addr, "http://") || strings.HasPrefix(addr, "https://") {
+		return addr
+	}
+	return "http://" + addr
+}
+
+// LocalDaemonToken returns the local daemon's bearer token from daemon.json.
+func (w *Workspace) LocalDaemonToken() string {
+	st, err := daemon.ReadState(w.daemonStateDir())
+	if err != nil || st == nil {
+		return ""
+	}
+	return strings.TrimSpace(st.Token)
+}
+
+// ApplyWebCompanionAddr saves the updated Web Companion listen address and,
+// when the local daemon is idle (0 panes/agents), restarts it so the new
+// --http-listen address takes effect immediately.
+func (w *Workspace) ApplyWebCompanionAddr(addr string) {
+	addr = strings.TrimSpace(addr)
+	sv := settings.Current().Values()
+	if !sv.DaemonEnabled || os.Getenv("GOTTA_NO_DAEMON") != "" {
+		return
+	}
+	stateDir := w.daemonStateDir()
+	cli := w.daemonClient("local")
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+		defer cancel()
+		if cli != nil {
+			info, err := cli.ServerInfo(ctx)
+			if err == nil && info != nil {
+				if info.WebAPIAddr == addr || (addr != "" && strings.HasSuffix(info.WebAPIAddr, addr)) {
+					w.refreshDaemonHost("local")
+					return
+				}
+				if info.Panes > 0 || info.AgentSessions > 0 {
+					w.post(func() {
+						w.say(i18n.T("gotta.companion.title") + ": restart daemon when idle to apply address")
+					})
+					return
+				}
+				_ = cli.Shutdown(ctx)
+				_ = cli.Close()
+				time.Sleep(250 * time.Millisecond)
+			}
+		}
+		nextCli, err := ensureLocalDaemon(ctx, stateDir, sv.DaemonAutoResume, addr)
+		if err != nil {
+			w.post(func() { w.say(err.Error()) })
+			return
+		}
+		w.AttachDaemonClient("local", nextCli)
+	}()
+}
+
+// syncResumePolicyFile synchronizes settings.ResumeStripDangerousFlags into
+// <stateDir>/resume_policy.toml while preserving any user-configured sections.
+func syncResumePolicyFile(stateDir string, stripDangerous bool) {
+	stateDir = strings.TrimSpace(stateDir)
+	if stateDir == "" {
+		return
+	}
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		return
+	}
+	path := filepath.Join(stateDir, "resume_policy.toml")
+	valLine := "strip_dangerous_flags = true"
+	if !stripDangerous {
+		valLine = "strip_dangerous_flags = false"
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		_ = os.WriteFile(path, []byte(valLine+"\n"), 0o600)
+		return
+	}
+	lines := strings.Split(strings.ReplaceAll(string(b), "\r\n", "\n"), "\n")
+	inTop := true
+	replaced := false
+	firstSec := -1
+	for i, raw := range lines {
+		trim := strings.TrimSpace(raw)
+		if strings.HasPrefix(trim, "[") && strings.HasSuffix(trim, "]") {
+			if firstSec < 0 {
+				firstSec = i
+			}
+			inTop = false
+			continue
+		}
+		if inTop {
+			if k, _, ok := strings.Cut(trim, "="); ok && strings.TrimSpace(k) == "strip_dangerous_flags" {
+				lines[i] = valLine
+				replaced = true
+				break
+			}
+		}
+	}
+	if !replaced {
+		if firstSec >= 0 {
+			out := make([]string, 0, len(lines)+1)
+			out = append(out, lines[:firstSec]...)
+			out = append(out, valLine)
+			out = append(out, lines[firstSec:]...)
+			lines = out
+		} else {
+			lines = append([]string{valLine}, lines...)
+		}
+	}
+	outText := strings.TrimRight(strings.Join(lines, "\n"), "\n") + "\n"
+	if outText == string(b) {
+		return
+	}
+	_ = os.WriteFile(path, []byte(outText), 0o600)
+}
+
+func findHTTPDaemonBinary() string {
+	var names []string
+	if runtime.GOOS == "windows" {
+		names = []string{"gotta-daemon.exe", "gotta-cli.exe"}
+	} else {
+		names = []string{"gotta-daemon", "gotta-cli"}
+	}
+	if exe, err := os.Executable(); err == nil && exe != "" {
+		dir := filepath.Dir(exe)
+		for _, n := range names {
+			cand := filepath.Join(dir, n)
+			if st, serr := os.Stat(cand); serr == nil && !st.IsDir() {
+				return cand
+			}
+		}
+	}
+	for _, n := range names {
+		if p, err := exec.LookPath(n); err == nil && p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+func ensureLocalDaemon(ctx context.Context, stateDir string, autoResume bool, httpListen string) (*daemon.Client, error) {
+	if stateDir == "" {
+		stateDir = daemon.DefaultStateDir()
+	}
+	httpListen = strings.TrimSpace(httpListen)
+	if cli, err := daemon.DialStateDir(ctx, stateDir); err == nil {
+		if pingErr := cli.Ping(ctx); pingErr == nil {
+			if httpListen != "" {
+				if info, ierr := cli.ServerInfo(ctx); ierr == nil && info != nil &&
+					info.WebAPIAddr == "" && info.Panes == 0 && info.AgentSessions == 0 {
+					if bin := findHTTPDaemonBinary(); bin != "" {
+						_ = cli.Shutdown(ctx)
+						_ = cli.Close()
+						time.Sleep(200 * time.Millisecond)
+						if c2, err2 := spawnLocalDaemonHTTP(ctx, bin, stateDir, autoResume, httpListen); err2 == nil {
+							return c2, nil
+						}
+					} else {
+						return cli, nil
+					}
+				} else {
+					return cli, nil
+				}
+			} else {
+				return cli, nil
+			}
+		} else {
+			_ = cli.Close()
+		}
+	}
+	if httpListen != "" {
+		if bin := findHTTPDaemonBinary(); bin != "" {
+			if cli, err := spawnLocalDaemonHTTP(ctx, bin, stateDir, autoResume, httpListen); err == nil {
+				return cli, nil
+			}
+		}
+	}
+	return daemon.EnsureLocal(ctx, daemon.EnsureOpts{
+		StateDir:   stateDir,
+		AutoResume: autoResume,
+	})
+}
+
+func spawnLocalDaemonHTTP(ctx context.Context, bin, stateDir string, autoResume bool, httpListen string) (*daemon.Client, error) {
+	var args []string
+	base := strings.ToLower(filepath.Base(bin))
+	if !strings.HasPrefix(base, "gotta-daemon") {
+		args = append(args, "--daemon")
+	}
+	args = append(args, "--state-dir", stateDir)
+	if autoResume {
+		args = append(args, "--auto-resume")
+	}
+	if httpListen != "" {
+		args = append(args, "--http-listen", httpListen)
+	}
+	cmd := exec.Command(bin, args...)
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	go func() { _ = cmd.Wait() }()
+
+	deadline := time.Now().Add(6 * time.Second)
+	var lastErr error
+	for time.Now().Before(deadline) {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if cli, err := daemon.DialStateDir(ctx, stateDir); err == nil {
+			if pingErr := cli.Ping(ctx); pingErr == nil {
+				return cli, nil
+			}
+			_ = cli.Close()
+		} else {
+			lastErr = err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return nil, fmt.Errorf("daemon: timed out waiting for HTTP daemon (%v)", lastErr)
+}
+
+func (w *Workspace) localDaemonForGUITab() *daemon.Client {
+	if w == nil || os.Getenv("GOTTA_NO_DAEMON") != "" {
+		return nil
+	}
+	sv := settings.Current().Values()
+	if !sv.DaemonEnabled || !sv.DaemonDefaultForGUITabs {
+		return nil
+	}
+	return w.daemonClient("local")
+}
+
+func (w *Workspace) newDaemonBackedLocalPane(sh, dir string) (PaneContent, *daemon.PaneInfo, bool) {
+	cli := w.localDaemonForGUITab()
+	if cli == nil {
+		return nil, nil, false
+	}
+	cwd := strings.TrimSpace(dir)
+	if strings.HasPrefix(sh, "wsl:") {
+		cwd = resolvePOSIXCwd(cwd)
+	} else if cwd != "" {
+		if st, err := os.Stat(cwd); err != nil || !st.IsDir() {
+			cwd = ""
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+	defer cancel()
+	info, err := cli.CreatePane(ctx, daemon.CreatePaneRequest{
+		Shell: sh,
+		Cwd:   cwd,
+		Cols:  120,
+		Rows:  32,
+	})
+	if err != nil || info == nil {
+		return nil, nil, false
+	}
+	st, pInfo, err := cli.Attach(ctx, info.ID, 120, 32, true)
+	if err != nil {
+		_ = cli.KillPane(ctx, info.ID)
+		return nil, nil, false
+	}
+	if pInfo != nil {
+		info = pInfo
+	}
+	sess, err := session.NewStream(st, 120, 32)
+	if err != nil {
+		_ = st.Close()
+		_ = cli.KillPane(ctx, info.ID)
+		return nil, nil, false
+	}
+	initCwd := strings.TrimSpace(cwd)
+	if initCwd == "" && info != nil {
+		initCwd = strings.TrimSpace(info.Cwd)
+	}
+	if initCwd != "" {
+		sess.SetInitialCWD(initCwd)
+	}
+	targetID := "local"
+	if strings.HasPrefix(sh, "wsl:") {
+		targetID = sh
+	}
+	w.configureRemotePasteDest(sess, "local", targetID)
+	tp, err := termview.NewOn(sess, w.CurrentTheme())
+	if err != nil {
+		sess.Close()
+		_ = cli.KillPane(ctx, info.ID)
+		return nil, nil, false
+	}
+	w.wireTerminalPane(tp)
+	return tp, info, true
+}
+
+func (w *Workspace) stampLocalDaemonLeaf(t *Tab, n *PaneNode, sh, dir string, info *daemon.PaneInfo) {
+	if n == nil || info == nil {
+		return
+	}
+	n.DaemonHost = "local"
+	n.DaemonPaneID = info.ID
+	n.DaemonLabel = info.Label
+	if strings.TrimSpace(info.Cwd) != "" {
+		n.DaemonCwd = strings.TrimSpace(info.Cwd)
+	} else if strings.TrimSpace(dir) != "" {
+		n.DaemonCwd = strings.TrimSpace(dir)
+	}
+	if strings.HasPrefix(sh, "wsl:") {
+		n.TargetID = sh
+	} else {
+		n.TargetID = "local"
+	}
+	if n.DaemonCwd != "" {
+		w.touchProject(n.TargetID, n.DaemonCwd)
+	}
+	w.markStateDirty()
+	w.refreshDaemonHost("local")
+	_ = t
 }
 
 // AttachDaemonClient binds an already-connected daemon.Client ("local" or SSH
@@ -655,9 +1007,37 @@ func (w *Workspace) watchDaemonEvents(ctx context.Context, host string, cli *dae
 }
 
 func (w *Workspace) handleDaemonEvent(host string, cli *daemon.Client, ev daemon.Event) {
-	if ev.Type == "ui.action" && ev.Action != nil && ev.Action.Kind == "split" {
-		act := *ev.Action
-		go w.handleDaemonSplitAction(host, cli, act)
+	if host == "" {
+		host = "local"
+	}
+	switch ev.Type {
+	case "ui.action":
+		if ev.Action != nil {
+			act := *ev.Action
+			w.handleDaemonUIAction(host, cli, act)
+		}
+		return
+	case "pane.notify":
+		if ev.Notify != nil {
+			note := *ev.Notify
+			paneID := ev.PaneID
+			var paneCopy *daemon.PaneInfo
+			if ev.Pane != nil {
+				cp := *ev.Pane
+				paneCopy = &cp
+			}
+			w.post(func() {
+				w.handleDaemonPaneNotify(host, paneID, paneCopy, note)
+			})
+		}
+		return
+	case "pane.progress":
+		if ev.Pane != nil {
+			p := *ev.Pane
+			w.post(func() {
+				w.handleDaemonPaneProgress(host, p)
+			})
+		}
 		return
 	}
 	if ev.Type == "pane.updated" && ev.Pane != nil {
@@ -665,18 +1045,27 @@ func (w *Workspace) handleDaemonEvent(host string, cli *daemon.Client, ev daemon
 		w.post(func() {
 			dm := w.daemonMgrFor()
 			snap := dm.snaps[host]
+			prevState := ""
 			for i := range snap.Panes {
 				if snap.Panes[i].ID == p.ID {
 					if snap.Panes[i].Epoch != 0 && !p.IsNewerThan(snap.Panes[i]) {
 						return
 					}
+					prevState = strings.ToLower(strings.TrimSpace(snap.Panes[i].Status.State))
 					snap.Panes[i] = p
 					dm.snaps[host] = snap
 					break
 				}
 			}
-			if n := w.findDaemonLeaf(host, p.ID); n != nil {
-				n.DaemonLabel = p.Label
+			w.storeDaemonPaneProgress(host, p.ID, p.ProgressState, p.Progress)
+			leaf := w.findDaemonLeaf(host, p.ID)
+			if leaf != nil {
+				leaf.DaemonLabel = p.Label
+			} else {
+				newState := strings.ToLower(strings.TrimSpace(p.Status.State))
+				if newState != "" && newState != prevState {
+					w.maybeNotifyBackgroundCLIAgent(host, p, prevState, newState)
+				}
 			}
 		})
 	}
@@ -704,15 +1093,15 @@ func (w *Workspace) handleDaemonEvent(host string, cli *daemon.Client, ev daemon
 						snap.Agents = append(snap.Agents, a)
 					}
 					dm.snaps[host] = snap
-				if !isGenericAgentLabel(a.Label, a.AgentID, a.AgentName) {
-					if n := w.findDaemonAgentLeaf(host, a.ID); n != nil {
-						n.DaemonLabel = a.Label
+					if !isGenericAgentLabel(a.Label, a.AgentID, a.AgentName) {
+						if n := w.findDaemonAgentLeaf(host, a.ID); n != nil {
+							n.DaemonLabel = a.Label
+						}
+					} else if n := w.findDaemonAgentLeaf(host, a.ID); n != nil {
+						if isGenericAgentLabel(n.DaemonLabel, a.AgentID, a.AgentName) {
+							n.DaemonLabel = ""
+						}
 					}
-				} else if n := w.findDaemonAgentLeaf(host, a.ID); n != nil {
-					if isGenericAgentLabel(n.DaemonLabel, a.AgentID, a.AgentName) {
-						n.DaemonLabel = ""
-					}
-				}
 					w.changed()
 				}
 			case "agent.removed":
@@ -734,8 +1123,39 @@ func (w *Workspace) handleDaemonEvent(host string, cli *daemon.Client, ev daemon
 	w.refreshDaemonHost(host)
 }
 
+func firstNonEmpty(vals ...string) string {
+	for _, s := range vals {
+		if t := strings.TrimSpace(s); t != "" {
+			return t
+		}
+	}
+	return ""
+}
+
+func (w *Workspace) handleDaemonUIAction(host string, cli *daemon.Client, act daemon.UIAction) {
+	if host == "" {
+		host = firstNonEmpty(act.Host, "local")
+	}
+	switch strings.ToLower(strings.TrimSpace(act.Kind)) {
+	case "split":
+		go w.handleDaemonSplitAction(host, cli, act)
+	case "tab":
+		go w.handleDaemonTabAction(host, cli, act)
+	case "focus":
+		w.post(func() { w.applyDaemonFocusAction(host, act) })
+	case "zoom":
+		w.post(func() { w.applyDaemonZoomAction(host, act) })
+	case "swap":
+		w.post(func() { w.applyDaemonSwapAction(host, act) })
+	case "notify":
+		w.post(func() { w.applyDaemonNotifyAction(act) })
+	case "open":
+		w.post(func() { w.applyDaemonOpenAction(host, act) })
+	}
+}
+
 func (w *Workspace) handleDaemonSplitAction(host string, cli *daemon.Client, act daemon.UIAction) {
-	if act.PaneID == "" {
+	if act.PaneID == "" || cli == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -752,18 +1172,7 @@ func (w *Workspace) handleDaemonSplitAction(host string, cli *daemon.Client, act
 		var targetTab *Tab
 		var targetNode *PaneNode
 		if act.SourcePaneID != "" {
-			for _, tb := range w.Tabs {
-				for _, l := range tb.Leaves() {
-					if l.DaemonPaneID == act.SourcePaneID && (l.DaemonHost == "" || l.DaemonHost == host) {
-						targetTab = tb
-						targetNode = l
-						break
-					}
-				}
-				if targetNode != nil {
-					break
-				}
-			}
+			targetTab, targetNode = w.findDaemonTabAndLeaf(host, act.SourcePaneID)
 		}
 		if targetTab == nil {
 			targetTab = w.ActiveTab()
@@ -772,10 +1181,492 @@ func (w *Workspace) handleDaemonSplitAction(host string, cli *daemon.Client, act
 			}
 		}
 		dir := DirH
-		if act.SplitDir == "below" {
-			dir = DirV
+		splitFirst := false
+		switch strings.ToLower(strings.TrimSpace(act.SplitDir)) {
+		case "left":
+			dir, splitFirst = DirH, true
+		case "right", "":
+			dir, splitFirst = DirH, false
+		case "above", "up":
+			dir, splitFirst = DirV, true
+		case "below", "down":
+			dir, splitFirst = DirV, false
 		}
-		go w.attachAndMountPane(cli, host, info, targetTab, targetNode, dir, act.Focus)
+		go w.attachAndMountPaneWithOpts(cli, host, info, launchMountOpts{
+			label:      info.Label,
+			splitTab:   targetTab,
+			splitNode:  targetNode,
+			dir:        dir,
+			splitFirst: splitFirst,
+			splitRatio: act.Ratio,
+			noFocus:    !act.Focus,
+		})
+	})
+}
+
+func (w *Workspace) handleDaemonTabAction(host string, cli *daemon.Client, act daemon.UIAction) {
+	if act.PaneID == "" {
+		return
+	}
+	if cli == nil {
+		w.post(func() {
+			if tb, n := w.findDaemonTabAndLeaf(host, act.PaneID); tb != nil && act.Focus {
+				w.Activate(indexOf(w.Tabs, tb))
+				tb.Focused = n
+				w.changed()
+			}
+		})
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	info, err := cli.InspectPane(ctx, act.PaneID)
+	if err != nil {
+		return
+	}
+	w.post(func() {
+		if tb, n := w.findDaemonTabAndLeaf(host, act.PaneID); tb != nil {
+			if act.Focus {
+				w.Activate(indexOf(w.Tabs, tb))
+				tb.Focused = n
+				w.changed()
+			}
+			return
+		}
+		go w.attachAndMountPaneWithOpts(cli, host, info, launchMountOpts{
+			label:   info.Label,
+			noFocus: !act.Focus,
+		})
+	})
+}
+
+func (w *Workspace) findDaemonTargetTabAndLeaf(host, target string) (*Tab, *PaneNode) {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return nil, nil
+	}
+	if tb, n := w.findDaemonTabAndLeaf(host, target); tb != nil {
+		return tb, n
+	}
+	if tb, n := w.findDaemonAgentTabAndLeaf(host, target); tb != nil {
+		return tb, n
+	}
+	if host == "" {
+		host = "local"
+	}
+	for _, tb := range w.Tabs {
+		if tb == nil {
+			continue
+		}
+		for _, n := range tb.Leaves() {
+			nh := n.DaemonHost
+			if nh == "" {
+				nh = "local"
+			}
+			if nh == host && n.DaemonLabel != "" && strings.EqualFold(n.DaemonLabel, target) {
+				return tb, n
+			}
+		}
+	}
+	return nil, nil
+}
+
+func (w *Workspace) applyDaemonFocusAction(host string, act daemon.UIAction) {
+	target := firstNonEmpty(act.TargetPaneID, act.PaneID)
+	if target == "" {
+		return
+	}
+	switch strings.ToLower(target) {
+	case "next":
+		if t := w.ActiveTab(); t != nil && t.LeafCount() > 1 {
+			w.NavNext()
+		} else if len(w.Tabs) > 1 {
+			w.Activate((w.Active + 1) % len(w.Tabs))
+		}
+		return
+	case "prev":
+		if t := w.ActiveTab(); t != nil && t.LeafCount() > 1 {
+			w.NavPrev()
+		} else if len(w.Tabs) > 1 {
+			w.Activate((w.Active - 1 + len(w.Tabs)) % len(w.Tabs))
+		}
+		return
+	case "left":
+		if t := w.ActiveTab(); t != nil {
+			t.NavigatePane(w, 0)
+		}
+		return
+	case "right":
+		if t := w.ActiveTab(); t != nil {
+			t.NavigatePane(w, 1)
+		}
+		return
+	case "up":
+		if t := w.ActiveTab(); t != nil {
+			t.NavigatePane(w, 2)
+		}
+		return
+	case "down":
+		if t := w.ActiveTab(); t != nil {
+			t.NavigatePane(w, 3)
+		}
+		return
+	}
+	if tb, n := w.findDaemonTargetTabAndLeaf(host, target); tb != nil && n != nil {
+		w.Activate(indexOf(w.Tabs, tb))
+		tb.Focused = n
+		if foc, ok := n.Leaf.(interface{ Focus() }); ok {
+			foc.Focus()
+		}
+		w.changed()
+		return
+	}
+	// If unattached background daemon pane/agent matches, reattach and focus it.
+	if w.daemon != nil {
+		if snap, ok := w.daemon.snaps[host]; ok {
+			for _, p := range snap.Panes {
+				if p.ID == target || (p.Label != "" && strings.EqualFold(p.Label, target)) {
+					w.ReattachBackgroundPane(host, p.ID)
+					return
+				}
+			}
+			for _, a := range snap.Agents {
+				if a.ID == target || (a.Label != "" && strings.EqualFold(a.Label, target)) {
+					w.ReattachBackgroundAgent(host, a.ID)
+					return
+				}
+			}
+		}
+	}
+}
+
+func (w *Workspace) applyDaemonZoomAction(host string, act daemon.UIAction) {
+	var tb *Tab
+	if id := firstNonEmpty(act.PaneID, act.TargetPaneID); id != "" {
+		if t, n := w.findDaemonTargetTabAndLeaf(host, id); t != nil && n != nil {
+			w.Activate(indexOf(w.Tabs, t))
+			t.Focused = n
+			tb = t
+		}
+	}
+	if tb == nil {
+		tb = w.ActiveTab()
+	}
+	if tb == nil {
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(act.ZoomMode)) {
+	case "on":
+		if tb.LeafCount() > 1 {
+			tb.Maxed = true
+		}
+	case "off":
+		tb.Maxed = false
+	default:
+		if tb.LeafCount() > 1 {
+			tb.Maxed = !tb.Maxed
+		} else {
+			tb.Maxed = false
+		}
+	}
+	w.changed()
+}
+
+func (w *Workspace) applyDaemonSwapAction(host string, act daemon.UIAction) {
+	idA := firstNonEmpty(act.PaneID, act.SourcePaneID)
+	idB := strings.TrimSpace(act.TargetPaneID)
+	if idA == "" || idB == "" || idA == idB {
+		return
+	}
+	tabA, nodeA := w.findDaemonTargetTabAndLeaf(host, idA)
+	tabB, nodeB := w.findDaemonTargetTabAndLeaf(host, idB)
+	if nodeA == nil || nodeB == nil || nodeA == nodeB || nodeA.Leaf == nil || nodeB.Leaf == nil {
+		return
+	}
+	nodeA.Leaf, nodeB.Leaf = nodeB.Leaf, nodeA.Leaf
+	nodeA.DaemonHost, nodeB.DaemonHost = nodeB.DaemonHost, nodeA.DaemonHost
+	nodeA.DaemonPaneID, nodeB.DaemonPaneID = nodeB.DaemonPaneID, nodeA.DaemonPaneID
+	nodeA.DaemonAgentID, nodeB.DaemonAgentID = nodeB.DaemonAgentID, nodeA.DaemonAgentID
+	nodeA.DaemonLabel, nodeB.DaemonLabel = nodeB.DaemonLabel, nodeA.DaemonLabel
+	nodeA.DaemonCwd, nodeB.DaemonCwd = nodeB.DaemonCwd, nodeA.DaemonCwd
+	nodeA.TargetID, nodeB.TargetID = nodeB.TargetID, nodeA.TargetID
+	nodeA.pendingRestore, nodeB.pendingRestore = nodeB.pendingRestore, nodeA.pendingRestore
+	nodeA.reattaching, nodeB.reattaching = nodeB.reattaching, nodeA.reattaching
+	nodeA.detachOnly, nodeB.detachOnly = nodeB.detachOnly, nodeA.detachOnly
+	nodeA.confKey, nodeB.confKey = "", ""
+
+	w.swapNodeMeta(nodeA, nodeB)
+	swapNodeMap(w.cliAgentPrev, nodeA, nodeB)
+
+	if tabA != tabB {
+		w.wireLeaf(tabA, nodeA)
+		w.wireLeaf(tabB, nodeB)
+	}
+	w.markStateDirty()
+	w.changed()
+}
+
+func (w *Workspace) applyDaemonNotifyAction(act daemon.UIAction) {
+	title := strings.TrimSpace(act.Title)
+	body := strings.TrimSpace(act.Body)
+	if title == "" && body == "" {
+		return
+	}
+	notice := title
+	if body != "" {
+		if notice != "" {
+			notice += ": " + body
+		} else {
+			notice = body
+		}
+	}
+	w.say(notice)
+	nc := settings.Current().Values().Notifications
+	if nc.Enabled {
+		nt := title
+		if nt == "" {
+			nt = "Gotta"
+		}
+		notify.Send(notify.Event{
+			Kind:    notify.KindTerminal,
+			Title:   nt,
+			Body:    body,
+			Urgency: notify.UrgencyNormal,
+			Sound:   nc.Sound,
+		})
+	}
+}
+
+func (w *Workspace) applyDaemonOpenAction(host string, act daemon.UIAction) {
+	raw := strings.TrimSpace(act.URL)
+	if raw == "" {
+		return
+	}
+	low := strings.ToLower(raw)
+	if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") || strings.HasPrefix(low, "mailto:") {
+		w.openExternalURL(raw)
+		return
+	}
+	pathSpec := raw
+	if strings.HasPrefix(low, "file://") {
+		p := strings.TrimPrefix(raw, "file://")
+		if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+			p = p[1:]
+		}
+		pathSpec = filepath.FromSlash(p)
+	}
+	baseDir := ""
+	if srcID := firstNonEmpty(act.PaneID, act.SourcePaneID); srcID != "" {
+		if _, n := w.findDaemonTargetTabAndLeaf(host, srcID); n != nil && n.Leaf != nil {
+			baseDir = strings.TrimSpace(n.Leaf.CWD())
+			if baseDir == "" {
+				baseDir = strings.TrimSpace(n.DaemonCwd)
+			}
+		}
+	}
+	if baseDir == "" {
+		baseDir = w.focusedCWD()
+	}
+	p := pathSpec
+	line, col := 0, 0
+	if m := linkLoc.FindStringSubmatch(pathSpec); m != nil {
+		p = m[1]
+		line = atoiOr(m[2], 0)
+		col = atoiOr(m[3], 0)
+	}
+	p, _ = expandHome(p)
+	if !filepath.IsAbs(p) && baseDir != "" {
+		p = filepath.Join(baseDir, p)
+	}
+	if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+		if oerr := w.OpenPath(p, line, col); oerr != nil {
+			w.say(oerr.Error())
+		}
+		return
+	}
+	if strings.Contains(raw, "://") {
+		w.openExternalURL(raw)
+		return
+	}
+	if w.OpenLink(raw) {
+		return
+	}
+	w.say("open: " + raw)
+}
+
+func (w *Workspace) handleDaemonPaneNotify(host, paneID string, pane *daemon.PaneInfo, note daemon.PaneNotify) {
+	nc := settings.Current().Values().Notifications
+	if !nc.Enabled || !nc.OnCLIAgent {
+		return
+	}
+	tb, leaf := w.findDaemonTabAndLeaf(host, paneID)
+	if leaf != nil && w.isLeafFocusedAndWindowFocused(tb, leaf) {
+		return
+	}
+	title := strings.TrimSpace(note.Title)
+	if title == "" {
+		if leaf != nil && strings.TrimSpace(leaf.DaemonLabel) != "" {
+			title = leaf.DaemonLabel
+		} else if pane != nil && strings.TrimSpace(pane.Label) != "" {
+			title = pane.Label
+		} else if pane != nil && strings.TrimSpace(pane.Title) != "" {
+			title = pane.Title
+		} else {
+			title = "Gotta"
+		}
+	}
+	notify.Send(notify.Event{
+		Kind:    notify.KindTerminal,
+		Title:   title,
+		Body:    note.Body,
+		Urgency: note.Urgency,
+		Sound:   nc.Sound,
+	})
+}
+
+func (w *Workspace) storeDaemonPaneProgress(host, paneID string, state, pct int) {
+	if paneID == "" {
+		return
+	}
+	if host == "" {
+		host = "local"
+	}
+	dm := w.daemonMgrFor()
+	key := host + "\x00" + paneID
+	if state <= 0 {
+		delete(dm.paneProgress, key)
+	} else {
+		dm.paneProgress[key] = paneProgressState{state: state, pct: pct}
+	}
+}
+
+func (w *Workspace) handleDaemonPaneProgress(host string, p daemon.PaneInfo) {
+	if host == "" {
+		host = "local"
+	}
+	dm := w.daemonMgrFor()
+	snap := dm.snaps[host]
+	for i := range snap.Panes {
+		if snap.Panes[i].ID == p.ID {
+			if snap.Panes[i].Epoch != 0 && !p.IsNewerThan(snap.Panes[i]) {
+				return
+			}
+			snap.Panes[i].ProgressState = p.ProgressState
+			snap.Panes[i].Progress = p.Progress
+			snap.Panes[i].Epoch = p.Epoch
+			snap.Panes[i].Revision = p.Revision
+			dm.snaps[host] = snap
+			break
+		}
+	}
+	w.storeDaemonPaneProgress(host, p.ID, p.ProgressState, p.Progress)
+	w.changed()
+}
+
+func (w *Workspace) daemonPaneProgress(host, paneID string) (int, int) {
+	if w == nil || w.daemon == nil || paneID == "" {
+		return 0, -1
+	}
+	if host == "" {
+		host = "local"
+	}
+	if pg, ok := w.daemon.paneProgress[host+"\x00"+paneID]; ok && pg.state > 0 {
+		return pg.state, pg.pct
+	}
+	if snap, ok := w.daemon.snaps[host]; ok {
+		for _, p := range snap.Panes {
+			if p.ID == paneID && p.ProgressState > 0 {
+				return p.ProgressState, p.Progress
+			}
+		}
+	}
+	return 0, -1
+}
+
+func (w *Workspace) paneProgress(n *PaneNode) (int, int) {
+	if w == nil || n == nil {
+		return 0, -1
+	}
+	if tp, ok := n.Leaf.(*termview.Pane); ok && tp != nil && tp.Sess != nil {
+		if st, pct := tp.Sess.Progress(); st > 0 {
+			return st, pct
+		}
+	}
+	if n.DaemonPaneID != "" {
+		if st, pct := w.daemonPaneProgress(n.DaemonHost, n.DaemonPaneID); st > 0 {
+			return st, pct
+		}
+	}
+	if ps, ok := w.paneTold[n]; ok && ps.Said() && ps.Progress >= 0 && (ps.State == "working" || ps.State == "blocked") {
+		return session.ProgressNormal, ps.Progress
+	}
+	return 0, -1
+}
+
+func progressUrgencyRank(state int) int {
+	switch state {
+	case session.ProgressError:
+		return 4
+	case session.ProgressPaused:
+		return 3
+	case session.ProgressNormal:
+		return 2
+	case session.ProgressIndeterminate:
+		return 1
+	}
+	return 0
+}
+
+func (w *Workspace) tabProgress(t *Tab) (int, int) {
+	if w == nil || t == nil {
+		return 0, -1
+	}
+	bestState, bestPct, bestRank := 0, -1, 0
+	for _, n := range t.Leaves() {
+		st, pct := w.paneProgress(n)
+		if st <= 0 {
+			continue
+		}
+		r := progressUrgencyRank(st)
+		if r > bestRank || (r == bestRank && n == t.Focused) {
+			bestState, bestPct, bestRank = st, pct, r
+		}
+	}
+	return bestState, bestPct
+}
+
+func (w *Workspace) maybeNotifyBackgroundCLIAgent(host string, p daemon.PaneInfo, prevState, newState string) {
+	nc := settings.Current().Values().Notifications
+	if !nc.Enabled || !nc.OnCLIAgent {
+		return
+	}
+	var shouldNotify bool
+	urgency := notify.UrgencyNormal
+	switch newState {
+	case "blocked":
+		shouldNotify = nc.OnApproval
+		urgency = notify.UrgencyCritical
+	case "error":
+		shouldNotify = nc.OnError
+		urgency = notify.UrgencyCritical
+	case "done":
+		shouldNotify = nc.OnTurnDone && (prevState == "working" || prevState == "blocked" || prevState == "")
+		urgency = notify.UrgencyNormal
+	}
+	if !shouldNotify {
+		return
+	}
+	title := firstNonEmpty(p.Status.App, p.Label, p.Title, p.ID)
+	if host != "" && host != "local" {
+		title += " · " + host
+	}
+	body := strings.TrimSpace(stripInlineBackticks(firstNonEmpty(p.Status.Msg, p.Status.Title, agentStateLabel(newState))))
+	notify.Send(notify.Event{
+		Kind:    notify.KindCLIAgent,
+		Title:   title,
+		Body:    body,
+		Urgency: urgency,
+		Sound:   nc.Sound,
 	})
 }
 
@@ -840,6 +1731,7 @@ func (w *Workspace) refreshDaemonHost(host string) {
 				Resumes:        resumes,
 			}
 			for _, p := range merged {
+				w.storeDaemonPaneProgress(host, p.ID, p.ProgressState, p.Progress)
 				if n := w.findDaemonLeaf(host, p.ID); n != nil {
 					n.DaemonLabel = p.Label
 				}
@@ -2139,6 +3031,9 @@ type launchMountOpts struct {
 	splitTab      *Tab
 	splitNode     *PaneNode
 	dir           int
+	splitFirst    bool
+	splitRatio    float64
+	noFocus       bool
 	onFail        func(error)
 }
 
@@ -2411,6 +3306,7 @@ func (w *Workspace) attachAndMountPane(cli *daemon.Client, host string, info *da
 		splitTab:  splitTab,
 		splitNode: splitNode,
 		dir:       dir,
+		noFocus:   !focus,
 	})
 }
 
@@ -2529,11 +3425,11 @@ func (w *Workspace) mountLaunchedPane(pane PaneContent, host, paneID string, opt
 		return
 	}
 	if opts.splitTab != nil && indexOf(w.Tabs, opts.splitTab) >= 0 {
-		w.mountSplitPane(opts.splitTab, opts.splitNode, pane, host, paneID, opts.label, opts.dir, true)
-		if opts.splitTab.Focused != nil {
-			opts.splitTab.Focused.DaemonAgentID = opts.daemonAgentID
-			opts.splitTab.Focused.DaemonCwd = opts.projectDir
-			opts.splitTab.Focused.TargetID = opts.targetID
+		newLeaf := w.mountSplitPaneOpts(opts.splitTab, opts.splitNode, pane, host, paneID, opts.label, opts.dir, !opts.splitFirst, opts.splitRatio, !opts.noFocus)
+		if newLeaf != nil {
+			newLeaf.DaemonAgentID = opts.daemonAgentID
+			newLeaf.DaemonCwd = opts.projectDir
+			newLeaf.TargetID = opts.targetID
 		}
 		if opts.projectDir != "" {
 			w.AddProject(opts.targetID, opts.projectDir)
@@ -2541,6 +3437,7 @@ func (w *Workspace) mountLaunchedPane(pane PaneContent, host, paneID string, opt
 		w.markStateDirty()
 		return
 	}
+	prevActive := w.Active
 	tb := w.pushTabIn(pane, opts.label, w.curSpaceKey())
 	if tb != nil && tb.Focused != nil {
 		tb.Focused.DaemonHost = host
@@ -2550,6 +3447,9 @@ func (w *Workspace) mountLaunchedPane(pane PaneContent, host, paneID string, opt
 		tb.Focused.DaemonCwd = opts.projectDir
 		tb.Focused.TargetID = opts.targetID
 	}
+	if opts.noFocus && prevActive >= 0 && prevActive < len(w.Tabs) && w.Tabs[prevActive] != tb {
+		w.Activate(prevActive)
+	}
 	if opts.projectDir != "" {
 		w.AddProject(opts.targetID, opts.projectDir)
 	}
@@ -2557,14 +3457,28 @@ func (w *Workspace) mountLaunchedPane(pane PaneContent, host, paneID string, opt
 }
 
 func (w *Workspace) mountSplitPane(t *Tab, target *PaneNode, pane PaneContent, host, paneID, label string, dir int, focus bool) {
+	w.mountSplitPaneOpts(t, target, pane, host, paneID, label, dir, true, 0, focus)
+}
+
+func (w *Workspace) mountSplitPaneOpts(t *Tab, target *PaneNode, pane PaneContent, host, paneID, label string, dir int, second bool, ratio float64, focus bool) *PaneNode {
 	if t == nil {
-		return
+		return nil
 	}
 	if target == nil || target.Leaf == nil {
 		target = t.Focused
 	}
 	if target == nil || target.Leaf == nil {
-		return
+		return nil
+	}
+	pct := float32(50)
+	if ratio > 0 {
+		if ratio < 0.1 {
+			ratio = 0.1
+		}
+		if ratio > 0.9 {
+			ratio = 0.9
+		}
+		pct = float32(ratio * 100)
 	}
 	newLeaf := &PaneNode{
 		Leaf:         pane,
@@ -2576,14 +3490,23 @@ func (w *Workspace) mountSplitPane(t *Tab, target *PaneNode, pane PaneContent, h
 	old.hnd = ui.Handle{}
 	old.dragH = ui.Handle{}
 	old.confKey = ""
-	*target = PaneNode{Dir: dir, Percent: 50}
-	target.Ch[0] = &old
-	target.Ch[1] = newLeaf
+	oldPtr := &old
+	*target = PaneNode{Dir: dir, Percent: pct}
+	if second {
+		target.Ch[0] = oldPtr
+		target.Ch[1] = newLeaf
+	} else {
+		target.Ch[0] = newLeaf
+		target.Ch[1] = oldPtr
+	}
 	pane.OnExit(func() { w.post(func() { w.paneExited(t, pane) }) })
 	if focus {
 		t.Focused = newLeaf
+	} else if t.Focused == target {
+		t.Focused = oldPtr
 	}
 	w.changed()
+	return newLeaf
 }
 
 func (w *Workspace) tryRebuildDaemonLeaf(ns *NodeState) *PaneNode {

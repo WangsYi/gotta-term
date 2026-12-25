@@ -62,28 +62,54 @@ func (w *Workspace) sideCardHeader(c *ui.Context, u *ui.Theme) {
 
 			ui.Spacer(c)
 
-			entries := w.navAgentEntries()
-			blockedCnt, workingCnt := 0, 0
+			sv := settings.Current().Values()
+			actTip := i18n.T("gotta.activity.toggle")
+			actBtn := ui.Row(c).Size(24, 24).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
+				Cursor(ui.CursorPointer).Tooltip(actTip).Label(actTip)
+			actFg := u.TextMuted
+			if sv.SidebarActivityMode {
+				actBtn = actBtn.Background(theme.PillActive(u))
+				actFg = u.Accent
+			} else if actBtn.Hovered() {
+				actBtn = actBtn.Background(theme.PillHover(u))
+				actFg = u.Text
+			}
+			actBtn.OnClick(func() {
+				w.ToggleActivityMode()
+			}).Children(func() {
+				ui.Icon(c, icons.Activity).Size(13, 13).TextColor(actFg)
+			})
+
+			entries := w.allAgentEntries("")
+			blockedCnt, errorCnt, workingCnt := 0, 0, 0
 			for _, e := range entries {
 				switch e.state {
 				case "blocked":
 					blockedCnt++
+				case "error":
+					errorCnt++
 				case "working":
 					workingCnt++
 				}
 			}
+			attentionCnt := blockedCnt + errorCnt
 			_, bgCount, _, _ := w.daemonStats()
 			overviewBadge := workingCnt + bgCount
 			overviewAlert := false
-			if blockedCnt > 0 {
-				overviewBadge = blockedCnt
+			if attentionCnt > 0 {
+				overviewBadge = attentionCnt
 				overviewAlert = true
+			}
+			if !sv.Notifications.BadgeCount {
+				overviewBadge = 0
 			}
 			at := w.ActiveTab()
 			isOverview := at != nil && at.Focused != nil && func() bool { _, ok := at.Focused.Leaf.(*OverviewPane); return ok }()
 			ovTitle := i18n.T("gotta.overview.title")
 			ovTip := ovTitle
-			if overviewBadge > 0 {
+			if attentionCnt > 0 {
+				ovTip = fmt.Sprintf("%s — %s", ovTitle, i18n.T("gotta.attention.badge_tip", attentionCnt))
+			} else if overviewBadge > 0 {
 				ovTip = fmt.Sprintf("%s (%d)", ovTitle, overviewBadge)
 			}
 			ovBtn := ui.Row(c).Size(24, 24).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
@@ -104,6 +130,9 @@ func (w *Workspace) sideCardHeader(c *ui.Context, u *ui.Theme) {
 					bgCol := u.Accent
 					if overviewAlert {
 						bgCol = theme.StatusBlocked(u)
+						if blockedCnt == 0 && errorCnt > 0 {
+							bgCol = theme.StatusError(u)
+						}
 					}
 					badgeLbl := fmt.Sprintf("%d", overviewBadge)
 					if overviewBadge > 99 {
@@ -114,6 +143,8 @@ func (w *Workspace) sideCardHeader(c *ui.Context, u *ui.Theme) {
 						ui.Text(c, badgeLbl).FontSize(fonts.Scale(9)).FontWeight(700).
 							TextColor(u.AccentText).SingleLine()
 					})
+				} else {
+					ui.Box(c).Size(0, 0)
 				}
 			})
 
@@ -138,14 +169,19 @@ func (w *Workspace) OutlineOpen() {
 	w.changed()
 }
 
-// outlineView renders Kettu's Project-first left navigator directly beneath the header icons.
+// outlineView renders Kettu's Project-first left navigator (or Rex Activity Mode)
+// directly beneath the header icons.
 func (w *Workspace) outlineView(c *ui.Context, u *ui.Theme) {
 	ui.Box(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().Clip().Background(theme.SidebarBg(u)).Children(func() {
 		ui.Column(c).Fill().Children(func() {
 			if w.outlineQuery != "" {
 				w.outlineActiveFilterChip(c, u)
 			}
-			w.navAgentsSplit(c, u, func() { w.navProjectsTree(c, u) })
+			if settings.Current().Values().SidebarActivityMode {
+				w.navActivityView(c, u)
+			} else {
+				w.navAgentsSplit(c, u, func() { w.navProjectsTree(c, u) })
+			}
 			w.outlineFooter(c, u)
 			w.sidebarFooter(c, u)
 			w.maybeMuxPoll()
@@ -405,8 +441,12 @@ func (w *Workspace) outlineTabMenu(m *ui.Menu, i int, t *Tab) {
 	if m.Item(i18n.T("gotta.outline.pin")).Checked(t.Pinned).Chosen() {
 		w.TogglePinTab(i)
 	}
-	if i != w.Active && m.Item(i18n.T("gotta.sidebar.mark_unread")).Chosen() {
-		w.MarkTabUnread(i)
+	unreadLabel := i18n.T("gotta.tab.mark_unread")
+	if t.Unread {
+		unreadLabel = i18n.T("gotta.tab.clear_unread")
+	}
+	if m.Item(unreadLabel).Chosen() {
+		w.ToggleTabUnread(i)
 	}
 	if t.Focused != nil {
 		if ag := w.navAgentFor(t, t.Focused); ag != nil && ag.state == "error" {
@@ -633,6 +673,7 @@ func (w *Workspace) maybeMuxPoll() {
 					delete(w.paneRuleMiss, n)
 				}
 			}
+			w.checkCLIAgentNotifications()
 			w.muxBusy = false
 			if w.muxAgain {
 				w.muxAgain = false

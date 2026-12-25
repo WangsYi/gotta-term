@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"gotta/internal/agentproto"
 	"gotta/internal/daemon"
@@ -22,30 +23,35 @@ type ProjectRef struct {
 }
 
 type sidebarSession struct {
-	tabIdx     int
-	tab        *Tab
-	node       *PaneNode
-	title      string
-	agentID    string
-	state      string // "", "blocked", "working", "done", "error", "idle"
-	leafCount  int
-	pinned     bool
-	unread     bool
-	daemonHost  string
-	daemonPane  *daemon.PaneInfo
-	daemonAgent *daemon.AgentInfo
-	projectKey  string
+	tabIdx          int
+	tab             *Tab
+	node            *PaneNode
+	title           string
+	agentID         string
+	state           string // "", "blocked", "working", "done", "error", "idle"
+	leafCount       int
+	pinned          bool
+	unread          bool
+	sessionID       string
+	parentSessionID string
+	depth           int
+	lastUpdated     time.Time
+	daemonHost      string
+	daemonPane      *daemon.PaneInfo
+	daemonAgent     *daemon.AgentInfo
+	projectKey      string
 }
 
 type sidebarProject struct {
-	key        string
-	targetID   string
-	dir        string
-	name       string
-	envLabel   string
-	explicit   bool
-	sessions   []sidebarSession
-	background []sidebarSession
+	key         string
+	targetID    string
+	dir         string
+	name        string
+	envLabel    string
+	explicit    bool
+	lastUpdated time.Time
+	sessions    []sidebarSession
+	background  []sidebarSession
 }
 
 func projectKey(targetID, dir string) string {
@@ -284,6 +290,25 @@ func (w *Workspace) dedupeProjects() {
 	w.projects = out
 }
 
+// touchProject records recent activity on (targetID, dir) so projects sort
+// by most-recently-updated in the sidebar.
+func (w *Workspace) touchProject(targetID, dir string) {
+	if w == nil {
+		return
+	}
+	if targetID == "" {
+		targetID = "local"
+	}
+	norm := w.canonicalProjectDir(targetID, dir)
+	if norm == "" || norm == "." {
+		return
+	}
+	if w.projectUpdatedAt == nil {
+		w.projectUpdatedAt = map[string]time.Time{}
+	}
+	w.projectUpdatedAt[projectKey(targetID, norm)] = time.Now()
+}
+
 // AddProject registers (targetID, dir) in the sidebar's Projects list if not
 // already present.
 func (w *Workspace) AddProject(targetID, dir string) {
@@ -294,6 +319,7 @@ func (w *Workspace) AddProject(targetID, dir string) {
 	if norm == "" || norm == "." {
 		return
 	}
+	w.touchProject(targetID, norm)
 	for i := range w.projects {
 		if w.sameProject(w.projects[i].TargetID, w.projects[i].Dir, targetID, norm) {
 			if (w.projects[i].Dir == "~" || strings.HasPrefix(w.projects[i].Dir, "~/")) && strings.HasPrefix(norm, "/") {
@@ -422,13 +448,35 @@ func (w *Workspace) sessionSummaryForTab(tabIdx int, t *Tab) (sess sidebarSessio
 	}
 	targetID, dir := w.leafTargetAndDir(n)
 	title := strings.TrimSpace(t.Title())
-	var agID, state string
+	var agID, state, sessionID, parentSessionID string
+	var lastUpdated time.Time
 	if n != nil {
 		if ag := w.navAgentFor(t, n); ag != nil {
 			agID = ag.name
 			state = ag.state
 			if title == "" || strings.EqualFold(title, "shell") {
 				title = ag.name
+			}
+		}
+		if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap != nil && ap.Sess != nil {
+			snap := ap.Sess.Snapshot()
+			sessionID = strings.TrimSpace(snap.SessionID)
+			parentSessionID = strings.TrimSpace(snap.ParentSessionID)
+			lastUpdated = snap.StartedAt
+			for i := len(snap.Entries) - 1; i >= 0; i-- {
+				if !snap.Entries[i].Timestamp.IsZero() {
+					if snap.Entries[i].Timestamp.After(lastUpdated) {
+						lastUpdated = snap.Entries[i].Timestamp
+					}
+					break
+				}
+			}
+		}
+		if sessionID == "" {
+			if n.DaemonAgentID != "" {
+				sessionID = n.DaemonAgentID
+			} else if n.DaemonPaneID != "" {
+				sessionID = n.DaemonPaneID
 			}
 		}
 		if title == "" && n.DaemonLabel != "" {
@@ -448,15 +496,18 @@ func (w *Workspace) sessionSummaryForTab(tabIdx int, t *Tab) (sess sidebarSessio
 		title = "Terminal"
 	}
 	sess = sidebarSession{
-		tabIdx:    tabIdx,
-		tab:       t,
-		node:      n,
-		title:     title,
-		agentID:   agID,
-		state:     state,
-		leafCount: t.LeafCount(),
-		pinned:    t.Pinned,
-		unread:    t.Unread,
+		tabIdx:          tabIdx,
+		tab:             t,
+		node:            n,
+		title:           title,
+		agentID:         agID,
+		state:           state,
+		leafCount:       t.LeafCount(),
+		pinned:          t.Pinned,
+		unread:          t.Unread,
+		sessionID:       sessionID,
+		parentSessionID: parentSessionID,
+		lastUpdated:     lastUpdated,
 	}
 	return sess, targetID, dir
 }
@@ -528,12 +579,13 @@ func (w *Workspace) sidebarProjects(query string) (pinned []sidebarSession, proj
 			}
 		}
 		p := &sidebarProject{
-			key:      k,
-			targetID: targetID,
-			dir:      norm,
-			name:     projectDisplayName(targetID, norm),
-			envLabel: shortProjectEnvLabel(targetID),
-			explicit: explicit,
+			key:         k,
+			targetID:    targetID,
+			dir:         norm,
+			name:        projectDisplayName(targetID, norm),
+			envLabel:    shortProjectEnvLabel(targetID),
+			explicit:    explicit,
+			lastUpdated: w.projectUpdatedAt[k],
 		}
 		byKey[k] = p
 		order = append(order, k)
@@ -571,6 +623,9 @@ func (w *Workspace) sidebarProjects(query string) (pinned []sidebarSession, proj
 		sess, targetID, dir := w.sessionSummaryForTab(idx, t)
 		proj := ensureProj(targetID, dir, false)
 		sess.projectKey = proj.key
+		if sess.lastUpdated.After(proj.lastUpdated) {
+			proj.lastUpdated = sess.lastUpdated
+		}
 		if q != "" && !strings.Contains(strings.ToLower(sess.title+" "+proj.name+" "+proj.dir+" "+proj.envLabel+" "+sess.agentID), q) {
 			continue
 		}
@@ -613,14 +668,23 @@ func (w *Workspace) sidebarProjects(query string) (pinned []sidebarSession, proj
 				if agID == "" && len(pi.Command) > 0 {
 					agID, _ = findPresetOrAlias(filepath.Base(pi.Command[0]))
 				}
+				bgUpdated := pi.CreatedAt
+				if pi.Status.At.After(bgUpdated) {
+					bgUpdated = pi.Status.At
+				}
+				if bgUpdated.After(proj.lastUpdated) {
+					proj.lastUpdated = bgUpdated
+				}
 				bg := sidebarSession{
-					tabIdx:     -1,
-					title:      title,
-					agentID:    agID,
-					state:      strings.ToLower(strings.TrimSpace(pi.Status.State)),
-					daemonHost: host,
-					daemonPane: &pi,
-					projectKey: proj.key,
+					tabIdx:      -1,
+					title:       title,
+					agentID:     agID,
+					state:       strings.ToLower(strings.TrimSpace(pi.Status.State)),
+					sessionID:   pi.ID,
+					lastUpdated: bgUpdated,
+					daemonHost:  host,
+					daemonPane:  &pi,
+					projectKey:  proj.key,
 				}
 				if q != "" && !strings.Contains(strings.ToLower(bg.title+" "+proj.name+" "+proj.dir+" "+proj.envLabel+" "+bg.agentID), q) {
 					continue
@@ -656,11 +720,16 @@ func (w *Workspace) sidebarProjects(query string) (pinned []sidebarSession, proj
 					title = ai.ID
 				}
 				aiCopy := ai
+				if ai.CreatedAt.After(proj.lastUpdated) {
+					proj.lastUpdated = ai.CreatedAt
+				}
 				bg := sidebarSession{
 					tabIdx:      -1,
 					title:       title,
 					agentID:     ai.AgentID,
 					state:       strings.ToLower(strings.TrimSpace(string(ai.State))),
+					sessionID:   firstNonEmpty(ai.SessionID, ai.ID),
+					lastUpdated: ai.CreatedAt,
 					daemonHost:  host,
 					daemonAgent: &aiCopy,
 					projectKey:  proj.key,
@@ -681,6 +750,9 @@ func (w *Workspace) sidebarProjects(query string) (pinned []sidebarSession, proj
 		if (hi > 0) != (hj > 0) {
 			return hi > 0
 		}
+		if !pi.lastUpdated.Equal(pj.lastUpdated) {
+			return pi.lastUpdated.After(pj.lastUpdated)
+		}
 		return strings.ToLower(pi.name) < strings.ToLower(pj.name)
 	})
 	for _, k := range order {
@@ -689,9 +761,72 @@ func (w *Workspace) sidebarProjects(query string) (pinned []sidebarSession, proj
 			!strings.Contains(strings.ToLower(p.name+" "+p.dir+" "+p.envLabel), q) {
 			continue
 		}
+		p.sessions = nestProjectSessions(p.sessions)
 		projects = append(projects, *p)
 	}
 	return pinned, projects
+}
+
+// nestProjectSessions orders child sessions (with ParentSessionID matching
+// another session in the same project) directly under their parent and stamps
+// visual nesting depth (clamped to 3).
+func nestProjectSessions(sessions []sidebarSession) []sidebarSession {
+	if len(sessions) < 2 {
+		return sessions
+	}
+	bySID := make(map[string]int, len(sessions))
+	for i, s := range sessions {
+		if s.sessionID != "" {
+			if _, exists := bySID[s.sessionID]; !exists {
+				bySID[s.sessionID] = i
+			}
+		}
+	}
+	children := make(map[int][]int)
+	isChild := make([]bool, len(sessions))
+	hasNested := false
+	for i, s := range sessions {
+		if s.parentSessionID == "" {
+			continue
+		}
+		if pidx, ok := bySID[s.parentSessionID]; ok && pidx != i {
+			children[pidx] = append(children[pidx], i)
+			isChild[i] = true
+			hasNested = true
+		}
+	}
+	if !hasNested {
+		return sessions
+	}
+	out := make([]sidebarSession, 0, len(sessions))
+	visited := make([]bool, len(sessions))
+	var walk func(idx, depth int)
+	walk = func(idx, depth int) {
+		if visited[idx] {
+			return
+		}
+		visited[idx] = true
+		cp := sessions[idx]
+		if depth > 3 {
+			depth = 3
+		}
+		cp.depth = depth
+		out = append(out, cp)
+		for _, ch := range children[idx] {
+			walk(ch, depth+1)
+		}
+	}
+	for i := range sessions {
+		if !isChild[i] {
+			walk(i, 0)
+		}
+	}
+	for i := range sessions {
+		if !visited[i] {
+			walk(i, 0)
+		}
+	}
+	return out
 }
 
 func wslDistroFromDaemonCommand(cmd []string) string {
