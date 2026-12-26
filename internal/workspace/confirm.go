@@ -38,7 +38,8 @@ const (
 // dialogColumn is the body every dialog of this window shares: its
 // width, its gaps, and the text size its labels and buttons inherit.
 func dialogColumn(c *ui.Context) ui.Element {
-	return ui.Column(c).Width(dialogWidth).Gap(12).FontSize(fonts.Scale(dialogTextSize))
+	return ui.Column(c).Key("dialog-body").Width(dialogWidth).Gap(12).
+		FontSize(fonts.Scale(dialogTextSize)).Transition(modalCardTransition())
 }
 
 // dialogButton is one of an ask's two buttons. A dangerous ask's
@@ -57,13 +58,15 @@ func dialogButton(c *ui.Context, label string, danger bool, onClick func()) {
 	bg := t.Danger
 	b := ui.Row(c).Center().Shrink(0).Focusable().AutoFocus().
 		Padding(t.Space(1.5), t.Space(3.5)).Radius(t.Radius).
-		Background(bg).Cursor(ui.CursorPointer)
+		Cursor(ui.CursorPointer)
+	btnBg := bg
 	switch {
 	case b.Pressed():
-		b = b.Background(bg.Alpha(0.78))
+		btnBg = bg.Alpha(0.78)
 	case b.Hovered():
-		b = b.Background(bg.Alpha(0.9))
+		btnBg = bg.Alpha(0.9)
 	}
+	b = animPressScale(animHoverBg(b, "bg", btnBg), "sc", true)
 	b.OnClick(onClick).HandleInput(func(ev ui.InputEvent) bool {
 		if ev.Kind == ui.InputKeyDown && (ev.Key == ui.KeyEnter || ev.Key == ui.KeySpace) {
 			onClick()

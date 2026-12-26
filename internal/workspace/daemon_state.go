@@ -67,8 +67,9 @@ type daemonMgr struct {
 	local        *daemon.Client
 	remotes      map[string]*daemon.Client
 	cancels      map[string]context.CancelFunc
-	connecting   map[string]bool
-	connectingCh map[string]chan struct{}
+	connecting    map[string]bool
+	connectingCh  map[string]chan struct{}
+	forceReattach map[string]bool
 
 	// Snapshot caches owned by UI thread (updated via w.post).
 	hosts            []string // stable display order ("local", then remote hosts)
@@ -688,6 +689,15 @@ func isSSHDisconnectedErr(err error) bool {
 		strings.Contains(low, "daemon connection unavailable")
 }
 
+func isSessionClosedErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "agentproto: session closed") ||
+		strings.Contains(low, "session closed")
+}
+
 // ConnectRemoteDaemon tunnels via sshconn pool to host's gotta-daemon.
 func (w *Workspace) ConnectRemoteDaemon(host string) {
 	w.connectRemoteDaemonOpt(host, false)
@@ -712,9 +722,22 @@ func (w *Workspace) connectRemoteDaemonOpt(host string, force bool) {
 	if dm.connectingCh == nil {
 		dm.connectingCh = map[string]chan struct{}{}
 	}
-	if dm.connecting[host] || (!force && dm.clientLocked(host) != nil) {
+	if dm.forceReattach == nil {
+		dm.forceReattach = map[string]bool{}
+	}
+	if dm.connecting[host] {
+		if force {
+			dm.forceReattach[host] = true
+		}
 		dm.mu.Unlock()
 		return
+	}
+	if !force && dm.clientLocked(host) != nil {
+		dm.mu.Unlock()
+		return
+	}
+	if force {
+		dm.forceReattach[host] = true
 	}
 	ch := make(chan struct{})
 	dm.connecting[host] = true
@@ -743,8 +766,12 @@ func (w *Workspace) connectRemoteDaemonOpt(host string, force bool) {
 			sc, _ = w.pool().Acquire(host, "", nil)
 		}
 		if err := sc.Dial(ctx, nil); err != nil {
+			dm.mu.Lock()
+			delete(dm.forceReattach, host)
+			dm.mu.Unlock()
 			w.post(func() {
 				dm.snaps[host] = daemonHostSnap{Host: host, Err: err.Error()}
+				w.clearHostReconnectPending(host)
 				w.say(i18n.T("gotta.daemon.connect_fail", host, err))
 				w.changed()
 			})
@@ -758,29 +785,25 @@ func (w *Workspace) connectRemoteDaemonOpt(host string, force bool) {
 			Version:    config.CurrentVersion(),
 		})
 		if err != nil {
+			dm.mu.Lock()
+			delete(dm.forceReattach, host)
+			dm.mu.Unlock()
 			w.post(func() {
 				dm.snaps[host] = daemonHostSnap{Host: host, Err: err.Error()}
+				w.clearHostReconnectPending(host)
 				w.say(i18n.T("gotta.daemon.connect_fail", host, err))
 				w.changed()
 			})
 			return
 		}
+		dm.mu.Lock()
+		doForce := force || dm.forceReattach[host]
+		delete(dm.forceReattach, host)
+		dm.mu.Unlock()
 		w.AttachDaemonClient(host, cli)
-		if force {
+		if doForce {
 			w.post(func() {
-				for _, tb := range w.Tabs {
-					if tb == nil {
-						continue
-					}
-					for _, n := range tb.Leaves() {
-						if n.DaemonHost == host && n.DaemonAgentID != "" && !n.reattaching {
-							if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap.Sess != nil && ap.Sess.IsDaemonBacked() {
-								n.reattaching = true
-								go w.reattachPendingAgentLeafOpt(host, cli, n, true)
-							}
-						}
-					}
-				}
+				w.recoverHostLeavesAfterReconnect(host, cli)
 			})
 		}
 		w.post(func() {
@@ -882,6 +905,7 @@ func (w *Workspace) RestartRemoteDaemon(host string) {
 	}
 	cli := w.daemonClient(host)
 	oldPID := w.daemonMgrFor().snaps[host].Info.PID
+	w.markHostReconnectPending(host, i18n.T("gotta.daemon.restarting", host))
 	w.say(i18n.T("gotta.daemon.restarting", host))
 	go func() {
 		if cli != nil {
@@ -2660,6 +2684,7 @@ type LaunchAgentRequest struct {
 	ReplaceNode              *PaneNode // when Placement == "replace", leaf to morph in-place
 	ReplaceKillDaemonHost    string    // optional old daemon host to kill before creating replacement
 	ReplaceKillDaemonAgentID string    // optional old daemon agent ID to kill before creating replacement
+	FallbackFreshOnResumeErr bool      // when automatic recovery fails with ResumeSessionID, retry fresh with handoff context
 }
 
 // LaunchAgent starts the requested agent (or plain shell when AgentID=="") on
@@ -3499,7 +3524,9 @@ func (w *Workspace) mountSplitPaneOpts(t *Tab, target *PaneNode, pane PaneConten
 		target.Ch[0] = newLeaf
 		target.Ch[1] = oldPtr
 	}
-	pane.OnExit(func() { w.post(func() { w.paneExited(t, pane) }) })
+	if _, isStruct := pane.(*AgentSessionPane); !isStruct {
+		pane.OnExit(func() { w.post(func() { w.paneExited(t, pane) }) })
+	}
 	if focus {
 		t.Focused = newLeaf
 	} else if t.Focused == target {
@@ -3854,25 +3881,37 @@ func (w *Workspace) resumeRestoredAgentLeaf(n *PaneNode, ns *NodeState, prior []
 		}
 	}
 	handoff := ""
-	if strings.TrimSpace(ns.AgentResumeToken) == "" && len(prior) > 0 {
-		if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap.Sess != nil {
+	binPath := ""
+	draftPrompt := ""
+	var draftFiles []string
+	var curAP *AgentSessionPane
+	if ap, ok := n.Leaf.(*AgentSessionPane); ok {
+		curAP = ap
+		binPath = strings.TrimSpace(ap.BinPath)
+		draftPrompt = ap.Prompt
+		draftFiles = ap.attachmentPaths()
+		if strings.TrimSpace(ns.AgentResumeToken) == "" && len(prior) > 0 && ap.Sess != nil {
 			handoff = ap.Sess.BuildForkContext("")
 		}
 	}
 	req := LaunchAgentRequest{
-		TargetID:        targetID,
-		AgentID:         ns.AgentID,
-		Cwd:             ns.Cwd,
-		Label:           ns.DaemonLabel,
-		Yolo:            ns.AgentYolo,
-		ResumeSessionID: strings.TrimSpace(ns.AgentResumeToken),
-		Model:           ns.AgentModel,
-		ThinkingLevel:   ns.AgentThinking,
-		PriorEntries:    prior,
-		HandoffContext:  handoff,
-		Placement:       "replace",
-		ReplaceTab:      owner,
-		ReplaceNode:     n,
+		TargetID:                 targetID,
+		AgentID:                  ns.AgentID,
+		BinaryPath:               binPath,
+		Cwd:                      ns.Cwd,
+		Label:                    ns.DaemonLabel,
+		Yolo:                     ns.AgentYolo,
+		ResumeSessionID:          strings.TrimSpace(ns.AgentResumeToken),
+		Model:                    ns.AgentModel,
+		ThinkingLevel:            ns.AgentThinking,
+		PriorEntries:             prior,
+		HandoffContext:           handoff,
+		DraftPrompt:              draftPrompt,
+		DraftFiles:               draftFiles,
+		Placement:                "replace",
+		ReplaceTab:               owner,
+		ReplaceNode:              n,
+		FallbackFreshOnResumeErr: true,
 	}
 	if w.resumeAgentHook != nil {
 		w.resumeAgentHook(req)
@@ -3881,7 +3920,120 @@ func (w *Workspace) resumeRestoredAgentLeaf(n *PaneNode, ns *NodeState, prior []
 	if flag.Lookup("test.v") != nil {
 		return
 	}
+	if curAP != nil {
+		curAP.resuming = true
+		curAP.pendingOp = "reconnect"
+		curAP.pendingLabel = i18n.T("gotta.composer.resuming")
+		curAP.pendingSince = time.Now()
+		curAP.queueErr = ""
+		w.changed()
+	}
 	w.LaunchStructuredAgent(req)
+}
+
+func leafMatchesRemoteHost(n *PaneNode, host string) bool {
+	if n == nil || host == "" || host == "local" {
+		return false
+	}
+	if strings.TrimSpace(n.DaemonHost) == host {
+		return true
+	}
+	if strings.TrimPrefix(strings.TrimSpace(n.TargetID), "ssh:") == host && strings.HasPrefix(strings.TrimSpace(n.TargetID), "ssh:") {
+		return true
+	}
+	if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap != nil {
+		if strings.TrimPrefix(strings.TrimSpace(ap.TargetID), "ssh:") == host && strings.HasPrefix(strings.TrimSpace(ap.TargetID), "ssh:") {
+			return true
+		}
+	}
+	return false
+}
+
+func (w *Workspace) markHostReconnectPending(host, label string) {
+	if w == nil || host == "" || host == "local" {
+		return
+	}
+	changed := false
+	for _, tb := range w.Tabs {
+		if tb == nil {
+			continue
+		}
+		for _, n := range tb.Leaves() {
+			if !leafMatchesRemoteHost(n, host) {
+				continue
+			}
+			if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap != nil {
+				ap.pendingOp = "reconnect"
+				ap.pendingLabel = label
+				ap.pendingSince = time.Now()
+				changed = true
+			}
+		}
+	}
+	if changed {
+		w.changed()
+	}
+}
+
+func (w *Workspace) clearHostReconnectPending(host string) {
+	if w == nil || host == "" || host == "local" {
+		return
+	}
+	for _, tb := range w.Tabs {
+		if tb == nil {
+			continue
+		}
+		for _, n := range tb.Leaves() {
+			if !leafMatchesRemoteHost(n, host) {
+				continue
+			}
+			if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap != nil && ap.pendingOp == "reconnect" {
+				ap.pendingOp = ""
+				ap.pendingLabel = ""
+				ap.pendingSince = time.Time{}
+				ap.resuming = false
+			}
+		}
+	}
+}
+
+func (w *Workspace) recoverHostLeavesAfterReconnect(host string, cli *daemon.Client) {
+	if w == nil || cli == nil || host == "" || host == "local" {
+		return
+	}
+	for _, tb := range w.Tabs {
+		if tb == nil {
+			continue
+		}
+		for _, n := range tb.Leaves() {
+			if !leafMatchesRemoteHost(n, host) || n.reattaching {
+				continue
+			}
+			if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap != nil && ap.Sess != nil {
+				if ap.resuming {
+					continue
+				}
+				if n.DaemonAgentID != "" && ap.Sess.IsDaemonBacked() {
+					n.reattaching = true
+					ap.pendingOp = "reconnect"
+					ap.pendingLabel = i18n.T("gotta.daemon.reconnecting_ssh", host)
+					ap.pendingSince = time.Now()
+					go w.reattachPendingAgentLeafOpt(host, cli, n, true)
+					continue
+				}
+				st := ap.Sess.Meta().State
+				if st == agentproto.StateExited || st == agentproto.StateError || n.DaemonHost == host {
+					w.RestartAgentSession(ap)
+				}
+				continue
+			}
+			if n.DaemonPaneID != "" && n.DaemonHost == host {
+				n.reattaching = true
+				go w.reattachPendingPaneLeaf(host, cli, n)
+			}
+		}
+	}
+	w.changed()
 }
 
 func (w *Workspace) reattachPendingPaneLeaf(host string, cli *daemon.Client, n *PaneNode) {
@@ -3986,6 +4138,11 @@ func (w *Workspace) reattachPendingAgentLeafOpt(host string, cli *daemon.Client,
 					return
 				}
 				if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap.Sess != nil {
+					if ap.pendingOp == "reconnect" {
+						ap.pendingOp = ""
+						ap.pendingLabel = ""
+						ap.pendingSince = time.Time{}
+					}
 					ap.Sess.MarkRemoteExited("Reconnect failed: " + err.Error())
 				}
 				w.changed()
@@ -4049,6 +4206,11 @@ func (w *Workspace) reattachPendingAgentLeafOpt(host string, cli *daemon.Client,
 				}
 			}
 			if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap.Sess != nil {
+				if ap.pendingOp == "reconnect" {
+					ap.pendingOp = ""
+					ap.pendingLabel = ""
+					ap.pendingSince = time.Time{}
+				}
 				ap.Sess.MarkRemoteExited(err.Error())
 			}
 			w.changed()

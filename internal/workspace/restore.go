@@ -674,7 +674,9 @@ func (w *Workspace) wireExit(t *Tab, n *PaneNode) {
 	}
 	if n.Leaf != nil {
 		p := n.Leaf
-		p.OnExit(func() { w.post(func() { w.paneExited(t, p) }) })
+		if _, isStruct := p.(*AgentSessionPane); !isStruct {
+			p.OnExit(func() { w.post(func() { w.paneExited(t, p) }) })
+		}
 		return
 	}
 	w.wireExit(t, n.Ch[0])

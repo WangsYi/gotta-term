@@ -64,7 +64,8 @@ func (w *Workspace) rightInspector(c *ui.Context, u *ui.Theme) {
 	ui.Column(c).Fill().MinWidth(0).Background(theme.SidebarBg(u)).Clip().Children(func() {
 		w.rightInspectorHeader(c, u)
 		ui.Box(c).Height(1).FillWidth().Background(theme.ChromeDivider(u))
-		ui.Column(c).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
+		ui.Column(c).Key(fmt.Sprintf("insp-pg:%d", w.rightPage)).Grow(1).Shrink(1).MinHeight(0).FillWidth().
+			Transition(pageFadeTransition()).Children(func() {
 			switch w.rightPage {
 			case rightGit:
 				w.gitView(c, u)
@@ -127,11 +128,12 @@ func (w *Workspace) rightInspectorHeader(c *ui.Context, u *ui.Theme) {
 		closeBtn := ui.Row(c).Size(20, 20).Radius(theme.CurrentStyle().ControlRadius).Justify(ui.Center).AlignItems(ui.Center).Shrink(0).
 			Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.explorer.collapse")).Label(i18n.T("gotta.explorer.collapse"))
 		closeCol := u.TextMuted
+		closeBg := ui.Transparent
 		if closeBtn.Hovered() {
-			closeBtn = closeBtn.Background(theme.PillHover(u))
+			closeBg = theme.PillHover(u)
 			closeCol = u.Text
 		}
-		closeBtn.OnClick(func() {
+		animHoverBg(closeBtn, "bg", closeBg).OnClick(func() {
 			w.rightOpen = false
 			w.changed()
 		}).Children(func() {
@@ -151,7 +153,8 @@ func (w *Workspace) inspectorPrimaryTab(c *ui.Context, u *ui.Theme, icon *ui.SVG
 	}
 	btn := ui.Column(c).Height(paneHeaderHeight).Padding(0, 3).Justify(ui.Center).
 		Cursor(ui.CursorPointer).Shrink(0).Tooltip(label).Label(label)
-	if !active && btn.Hovered() {
+	hov := btn.Hovered()
+	if !active && hov {
 		col = u.Text
 	}
 	pillBg := ui.Transparent
@@ -193,27 +196,42 @@ func (w *Workspace) inspectorPrimaryTab(c *ui.Context, u *ui.Theme, icon *ui.SVG
 				if badge > 0 {
 					ui.Row(c).Padding(0, 4).Radius(st.BadgeRadius).Background(theme.PillActive(u)).Shrink(0).Children(func() {
 						ui.Text(c, fmt.Sprintf("%d", badge)).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
-							FontWeight(600).TextColor(u.Accent).SingleLine()
+							FontWeight(600).TextColor(u.Accent).SingleLine().
+							ContentTransition(numericRollTransition())
 					})
 				} else {
 					ui.Box(c).Size(0, 0)
 				}
 			})
-			lineCol := ui.Transparent
-			if active {
-				lineCol = u.Accent
-			}
-			ui.Box(c).FillWidth().Height(2).Background(lineCol)
+			ui.Box(c).FillWidth().Height(2).Children(func() {
+				if active {
+					ui.Box(c).Key("insp-tab-plate").Fill().Radius(1).Background(u.Accent).
+						PassThrough().Transition(matchPlate(inspectorTabMatchKey{}))
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
+			})
 			return
 		}
-		pill := ui.Row(c).Height(22).Padding(0, 5).Gap(3).Radius(pillRad).
-			Background(pillBg).AlignItems(ui.Center).Clip()
-		if pillBd.A > 0 {
-			pill = pill.Border(1, pillBd)
+		hoverBg := ui.Transparent
+		if !active && hov {
+			hoverBg = theme.PillHover(u)
 		}
-		pill.Children(func() {
-			if active && st.Tab == theme.TabRail {
-				ui.Box(c).Width(2).Height(12).Background(u.Accent).Shrink(0)
+		pill := ui.Row(c).Height(22).Padding(0, 5).Gap(3).Radius(pillRad).
+			AlignItems(ui.Center).Clip()
+		animHoverBg(pill, "bg", hoverBg).Children(func() {
+			if active {
+				plate := ui.Box(c).Key("insp-tab-plate").Absolute().Top(0).Bottom(0).Left(0).Right(0).
+					Radius(pillRad).Background(pillBg).PassThrough().ZIndex(-1).
+					Transition(matchPlate(inspectorTabMatchKey{}))
+				if pillBd.A > 0 {
+					plate = plate.Border(1, pillBd)
+				}
+				if st.Tab == theme.TabRail {
+					plate.Children(func() {
+						ui.Box(c).Absolute().Left(0).Top(4).Bottom(4).Width(2).Background(u.Accent).PassThrough()
+					})
+				}
 			} else {
 				ui.Box(c).Size(0, 0)
 			}
@@ -227,7 +245,8 @@ func (w *Workspace) inspectorPrimaryTab(c *ui.Context, u *ui.Theme, icon *ui.SVG
 			if badge > 0 {
 				ui.Row(c).Padding(0, 4).Radius(st.BadgeRadius).Background(theme.PillActive(u)).Shrink(0).Children(func() {
 					ui.Text(c, fmt.Sprintf("%d", badge)).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
-						FontWeight(600).TextColor(u.Accent).SingleLine()
+						FontWeight(600).TextColor(u.Accent).SingleLine().
+						ContentTransition(numericRollTransition())
 				})
 			} else {
 				ui.Box(c).Size(0, 0)
@@ -238,21 +257,29 @@ func (w *Workspace) inspectorPrimaryTab(c *ui.Context, u *ui.Theme, icon *ui.SVG
 
 func (w *Workspace) inspectorIconTab(c *ui.Context, u *ui.Theme, icon *ui.SVG, label string, page int, badge int) {
 	active := w.rightPage == page
-	btn := ui.Row(c).Size(22, 22).Radius(theme.CurrentStyle().ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
+	rad := theme.CurrentStyle().ControlRadius
+	btn := ui.Row(c).Size(22, 22).Radius(rad).Justify(ui.Center).AlignItems(ui.Center).
 		Cursor(ui.CursorPointer).Shrink(0).Tooltip(label).Label(label)
 	icCol := u.TextMuted
+	btnBg := ui.Transparent
 	if active {
-		btn = btn.Background(theme.PillActive(u))
 		icCol = u.Accent
 	} else if btn.Hovered() {
-		btn = btn.Background(theme.PillHover(u))
+		btnBg = theme.PillHover(u)
 		icCol = u.Text
 	}
-	btn.OnClick(func() {
+	animHoverBg(btn, "bg", btnBg).OnClick(func() {
 		w.rightPage = page
 		w.rightOpen = true
 		w.changed()
 	}).Children(func() {
+		if active {
+			ui.Box(c).Key("insp-icon-plate").Absolute().Top(0).Bottom(0).Left(0).Right(0).
+				Radius(rad).Background(theme.PillActive(u)).PassThrough().ZIndex(-1).
+				Transition(matchPlate(inspectorIconTabMatchKey{}))
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
 		ui.Icon(c, icon).Size(12, 12).TextColor(icCol).Shrink(0)
 		if badge > 0 {
 			ui.Box(c).Absolute().Top(2).Right(2).Size(5, 5).Radius(3).Background(u.Accent)
@@ -413,7 +440,7 @@ func (w *Workspace) renderAgentInfoCard(c *ui.Context, u *ui.Theme, mono string,
 		ui.Row(c).FillWidth().AlignItems(ui.Center).Gap(6).Children(func() {
 			ui.Text(c, i18n.T("gotta.composer.ctx_usage")).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).Grow(1)
 			ui.Text(c, fmt.Sprintf("%d%%", pct)).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).
-				Font(mono).TextColor(u.Text).Shrink(0)
+				Font(mono).TextColor(u.Text).Shrink(0).ContentTransition(numericRollTransition())
 		})
 		barCol := u.Accent
 		if pct >= 85 {
@@ -427,12 +454,15 @@ func (w *Workspace) renderAgentInfoCard(c *ui.Context, u *ui.Theme, mono string,
 		} else if frac > 1 {
 			frac = 1
 		}
-		ui.Row(c).FillWidth().Height(4).Radius(2).Background(u.Border).Clip().Children(func() {
-			if frac > 0 {
-				ui.Box(c).Height(4).Grow(frac).Radius(2).Background(barCol)
+		barRow := ui.Row(c).FillWidth().Height(4).Radius(2).Background(u.Border).Clip()
+		animFrac := barRow.AnimateTo("frac", frac, animPop)
+		animBarCol := barRow.AnimateColor("barcol", barCol, animPop)
+		barRow.Children(func() {
+			if animFrac > 0.001 {
+				ui.Box(c).Height(4).Grow(animFrac).Radius(2).Background(animBarCol)
 			}
-			if frac < 1 {
-				ui.Box(c).Height(4).Grow(1 - frac)
+			if animFrac < 0.999 {
+				ui.Box(c).Height(4).Grow(1 - animFrac)
 			}
 		})
 		if window > 0 || used > 0 {

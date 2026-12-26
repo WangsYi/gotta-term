@@ -182,6 +182,32 @@ func TestQuickLaunchProjectFirstSearchAndInlineBrowse(t *testing.T) {
 	if !ql.open || ql.mode != quickLaunchModeLaunch {
 		t.Fatalf("expected Escape from browse to return to launch mode; open=%v mode=%q", ql.open, ql.mode)
 	}
+
+	// Single-clicking a folder row inside Quick Launch browse mode immediately navigates into it.
+	rootDir := t.TempDir()
+	childDir := filepath.Join(rootDir, "subproj")
+	if err := os.MkdirAll(filepath.Join(childDir, "nested"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w.OpenNewSessionBrowse("local")
+	ql = w.quickLaunch
+	ql.picker.OpenDirPickerForScene(rootDir, []string{"subproj"}, "")
+	tt.Frame()
+	if err := tt.Click("subproj"); err != nil {
+		t.Fatalf("single-click folder 'subproj' in browse mode: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		w.drainWork()
+		tt.Frame()
+		if strings.EqualFold(filepath.Clean(ql.picker.browseDir), filepath.Clean(childDir)) && !ql.picker.browseLoading && tt.HasText("nested") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.EqualFold(filepath.Clean(ql.picker.browseDir), filepath.Clean(childDir)) || !tt.HasText("nested") {
+		t.Fatalf("expected single-click to enter %q and show 'nested', got dir=%q texts=%v", childDir, ql.picker.browseDir, tt.Texts())
+	}
 }
 
 func TestWorkspaceUsesActualAgentSessionTitle(t *testing.T) {

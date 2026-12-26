@@ -796,12 +796,13 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 					ui.Text(c, i18n.T("gotta.overview.subtitle")).FontSize(fonts.Scale(fonts.SizeCaption)).
 						TextColor(u.TextMuted).Wrap()
 				})
-				newBtn := ui.Row(c).Height(32).Padding(0, 12).Gap(6).Radius(theme.CurrentStyle().ControlRadius).Background(u.Accent).
+				newBtn := ui.Row(c).Height(32).Padding(0, 12).Gap(6).Radius(theme.CurrentStyle().ControlRadius).
 					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+				newBg := u.Accent
 				if newBtn.Hovered() {
-					newBtn = newBtn.Background(u.Accent.Alpha(0.88))
+					newBg = u.Accent.Alpha(0.88)
 				}
-				newBtn.OnClick(func() {
+				animPressScale(animHoverBg(newBtn, "bg", newBg), "sc", true).OnClick(func() {
 					w.OpenNewSession("", "")
 				}).Children(func() {
 					ui.Icon(c, icons.Plus).Size(13, 13).TextColor(u.AccentText)
@@ -809,12 +810,13 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 						FontWeight(600).TextColor(u.AccentText).SingleLine()
 				})
 				hubBtn := ui.Row(c).Height(32).Padding(0, 12).Gap(6).Radius(theme.CurrentStyle().ControlRadius).
-					Background(theme.InputBg(u)).Border(theme.CurrentStyle().ControlBorderW, theme.CardBorder(u)).
+					Border(theme.CurrentStyle().ControlBorderW, theme.CardBorder(u)).
 					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+				hubBg := theme.InputBg(u)
 				if hubBtn.Hovered() {
-					hubBtn = hubBtn.Background(theme.PillHover(u))
+					hubBg = theme.PillHover(u)
 				}
-				hubBtn.OnClick(func() {
+				animPressScale(animHoverBg(hubBtn, "bg", hubBg), "sc", true).OnClick(func() {
 					w.OpenMachinesSettings("")
 				}).Children(func() {
 					ui.Icon(c, icons.Monitor).Size(13, 13).TextColor(u.TextMuted)
@@ -823,29 +825,23 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 				})
 			})
 
-			// Clickable KPI Filter Cards
+			// Clickable KPI Filter Cards with gliding active selection frame + rolling counters
 			ui.Row(c).FillWidth().Gap(10).Children(func() {
 				filterCard := func(filterID, title string, count int, sub string, col ui.Color) {
 					active := o.filter == filterID
-					bg := theme.ComposerBg(u)
-					bd := theme.CardBorder(u)
-					if active {
-						bg = theme.PillActive(u)
-						bd = u.Accent
-					}
 					st := theme.CurrentStyle()
 					card := ui.Column(c).Grow(1).Shrink(1).MinWidth(96).Radius(st.CardRadius).
-						Background(bg).Padding(11, 14).Gap(5).Cursor(ui.CursorPointer)
-					if active {
-						card = card.Border(1.5, bd)
-					} else if st.CardBorderWidth > 0 {
-						card = card.Border(st.CardBorderWidth, bd)
+						Padding(11, 14).Gap(5).Cursor(ui.CursorPointer)
+					cardBg := theme.ComposerBg(u)
+					if !active && card.Hovered() {
+						cardBg = theme.PillHover(u)
+					}
+					card = animHoverBg(card, "bg", cardBg)
+					if !active && st.CardBorderWidth > 0 {
+						card = card.Border(st.CardBorderWidth, theme.CardBorder(u))
 					}
 					if a := cardShadowAlpha(u, st); a > 0 {
 						card = card.Shadow(0, 2, 8, 0, ui.RGBA(0, 0, 0, a*0.65))
-					}
-					if !active && card.Hovered() {
-						card = card.Background(theme.PillHover(u))
 					}
 					card.OnClick(func() {
 						if o.filter == filterID && filterID != ovFilterAll {
@@ -856,10 +852,18 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 						o.selectedIdx = 0
 						w.changed()
 					}).Children(func() {
+						if active {
+							ui.Box(c).Key("ov-filter-plate").Absolute().Top(0).Bottom(0).Left(0).Right(0).
+								Radius(st.CardRadius).Background(theme.PillActive(u)).Border(1.5, u.Accent).
+								PassThrough().ZIndex(-1).Transition(matchPlate(overviewFilterMatchKey{}))
+						} else {
+							ui.Box(c).Size(0, 0)
+						}
 						ui.Text(c, title).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
 						ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
 							ui.Text(c, fmt.Sprintf("%d", count)).FontSize(fonts.Scale(fonts.SizeTitle)).
-								FontWeight(600).TextColor(col).SingleLine()
+								FontWeight(600).TextColor(col).SingleLine().
+								ContentTransition(numericRollTransition())
 							if sub != "" {
 								ui.Text(c, sub).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine()
 							}
@@ -903,12 +907,13 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 				})
 				if o.query != "" || o.filter != ovFilterAll {
 					clr := ui.Row(c).Height(28).Padding(0, 10).Radius(7).
-						Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+						Border(1, theme.CardBorder(u)).
 						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+					clrBg := theme.InputBg(u)
 					if clr.Hovered() {
-						clr = clr.Background(theme.PillHover(u))
+						clrBg = theme.PillHover(u)
 					}
-					clr.OnClick(func() {
+					animHoverBg(clr, "bg", clrBg).OnClick(func() {
 						o.query = ""
 						o.filter = ovFilterAll
 						o.selectedIdx = 0
@@ -922,13 +927,16 @@ func (o *OverviewPane) View(c *ui.Context) ui.Element {
 				}
 			})
 
-			if o.approvalErr != "" {
-				ui.Row(c).FillWidth().Padding(8, 12).Radius(8).
-					Background(theme.RiskDestructiveBg(u)).Children(func() {
+			ui.Column(c).FillWidth().Children(func() {
+				if o.approvalErr == "" {
+					return
+				}
+				ui.Row(c).Key("ov-approval-err").FillWidth().Padding(8, 12).Radius(8).
+					Background(theme.RiskDestructiveBg(u)).Transition(popSheetTransition()).Children(func() {
 					ui.Text(c, o.approvalErr).FontSize(fonts.Scale(fonts.SizeCaption)).
 						TextColor(theme.RiskDestructiveFg(u)).Wrap()
 				})
-			}
+			})
 
 			rowCursor := 0
 

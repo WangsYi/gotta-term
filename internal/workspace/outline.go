@@ -356,12 +356,18 @@ func (w *Workspace) outlineFooter(c *ui.Context, u *ui.Theme) {
 	case w.muxStatus != "":
 		line, col = w.muxStatus, theme.StatusBlocked(u)
 	}
-	if line == "" {
-		return
-	}
-	ui.Box(c).FillWidth().Height(1).Shrink(0).Background(theme.ChromeDivider(u))
-	ui.Row(c).FillWidth().Shrink(0).Padding(5, 10).Children(func() {
-		ui.Text(c, line).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(col).SingleLine().Ellipsis("…")
+	ui.Column(c).FillWidth().Shrink(0).Children(func() {
+		if line == "" {
+			return
+		}
+		ui.Column(c).Key("outline-notice").FillWidth().Shrink(0).
+			Transition(floatingPillTransition()).Children(func() {
+			ui.Box(c).FillWidth().Height(1).Shrink(0).Background(theme.ChromeDivider(u))
+			ui.Row(c).FillWidth().Shrink(0).Padding(5, 10).Children(func() {
+				ui.Text(c, line).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(col).
+					SingleLine().Ellipsis("…").ContentTransition(contentFadeTransition())
+			})
+		})
 	})
 }
 
@@ -369,10 +375,11 @@ func (w *Workspace) outlineFooter(c *ui.Context, u *ui.Theme) {
 func (w *Workspace) outlineButton(c *ui.Context, u *ui.Theme, icon *ui.SVG, tip string, on func()) {
 	b := ui.Row(c).Size(24, 24).Justify(ui.Center).AlignItems(ui.Center).Radius(3).
 		Cursor(ui.CursorPointer).Tooltip(tip)
+	bBg := ui.Transparent
 	if b.Hovered() {
-		b = b.Background(u.Background)
+		bBg = theme.PillHover(u)
 	}
-	b.OnClick(on).Children(func() {
+	animHoverBg(b, "bg", bBg).OnClick(on).Children(func() {
 		ui.Icon(c, icon).Size(13, 13).TextColor(u.TextMuted)
 	})
 }

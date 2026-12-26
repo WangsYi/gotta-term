@@ -827,11 +827,7 @@ func navCaret(c *ui.Context, u *ui.Theme, open bool, on func()) {
 		}
 		return false
 	}).Children(func() {
-		g := "▸"
-		if open {
-			g = "▾"
-		}
-		ui.Text(c, g).FontSize(fonts.Scale(fonts.SizeItem)).TextColor(u.TextMuted.Alpha(0.85)).TextAlign(ui.Center)
+		animChevron(c, open, 10, u.TextMuted.Alpha(0.85))
 	})
 }
 

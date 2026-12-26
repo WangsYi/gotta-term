@@ -586,11 +586,31 @@ func TestResumingResetOnEarlyReturnAndOverviewApprovalGuard(t *testing.T) {
 	if !ov.approvalSending[pa.ApprovalID] {
 		t.Fatalf("expected approvalID marked in-flight")
 	}
-	// With real Workspace, duplicate click while in-flight is ignored and completion clears approvalSending.
+	// With real Workspace, duplicate click while in-flight is ignored.
+	sess2 := agentproto.NewDemoSession(agentproto.Snapshot{
+		AgentID:  "pi",
+		Protocol: "pi-rpc",
+		TargetID: "local",
+		Cwd:      `E:\work\warp-go`,
+		State:    agentproto.StateBlocked,
+		PendingApproval: &agentproto.Entry{
+			ID:         "ap-ov-2",
+			Kind:       agentproto.EntryApproval,
+			ApprovalID: "perm-ov-2",
+			ToolName:   "bash",
+			Text:       "Run check?",
+			Options: []agentproto.ApprovalOption{
+				{ID: "allow_once", Label: "Allow", Kind: "allow_once"},
+				{ID: "reject", Label: "Deny", Kind: "reject"},
+			},
+		},
+	})
+	pane2 := NewAgentSessionPane(w, sess2, LaunchAgentRequest{TargetID: "local", AgentID: "pi", Cwd: `E:\work\warp-go`})
 	ov2 := NewOverviewPane(w)
-	ov2.approvalSending = map[string]bool{pa.ApprovalID: true}
-	ov2.respondApproval(pane, pa, true)
-	if sess.Snapshot().State != agentproto.StateBlocked {
+	pa2 := sess2.Snapshot().PendingApproval
+	ov2.approvalSending = map[string]bool{pa2.ApprovalID: true}
+	ov2.respondApproval(pane2, pa2, true)
+	if sess2.Snapshot().State != agentproto.StateBlocked {
 		t.Fatalf("duplicate respondApproval while in-flight should be ignored")
 	}
 }

@@ -570,7 +570,7 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 			case mdQuote:
 				ui.Row(c).FillWidth().Gap(10).Padding(2, 0).Children(func() {
 					ui.Box(c).Width(3).FillHeight().Radius(1.5).Background(u.Accent.Alpha(0.45))
-					ui.Column(c).Grow(1).Children(func() {
+					ui.Column(c).Grow(1).MinWidth(0).Children(func() {
 						renderInlineMarkdown(c, u, blk.text, fonts.ChatScale(fonts.SizeCaption), 400, u.TextMuted, cb)
 					})
 				})
@@ -597,7 +597,7 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 					default:
 						ui.Box(c).Size(5, 5).Margin(7, 4, 0, 4).Radius(2.5).Background(u.TextMuted.Alpha(0.75)).Shrink(0)
 					}
-					ui.Column(c).Grow(1).Children(func() {
+					ui.Column(c).Grow(1).MinWidth(0).Children(func() {
 						renderInlineMarkdown(c, u, blk.text, fonts.ChatScale(fonts.SizeItem), 400, u.Text, cb)
 					})
 				})
@@ -862,10 +862,49 @@ func parseMarkdownBlocksUncached(text string) []mdBlock {
 			continue
 		}
 
+		// Prevent an incomplete trailing line-start block marker (e.g. "#", "-",
+		// "`", "``", "1.") during streaming from briefly gluing onto the end of
+		// the previous paragraph and then jumping down once completed.
+		if len(para) > 0 && i == len(lines)-1 && isPartialStreamingBlockPrefix(tr) {
+			flushPara()
+		}
+
 		para = append(para, tr)
 	}
 	flushPara()
 	return out
+}
+
+func isPartialStreamingBlockPrefix(tr string) bool {
+	switch tr {
+	case "-", "*", "+", "`", "``", ">":
+		return true
+	}
+	if len(tr) >= 1 && len(tr) <= 6 {
+		allHash := true
+		for i := 0; i < len(tr); i++ {
+			if tr[i] != '#' {
+				allHash = false
+				break
+			}
+		}
+		if allHash {
+			return true
+		}
+	}
+	if len(tr) >= 2 && len(tr) <= 4 && tr[len(tr)-1] == '.' {
+		allDigit := true
+		for i := 0; i < len(tr)-1; i++ {
+			if tr[i] < '0' || tr[i] > '9' {
+				allDigit = false
+				break
+			}
+		}
+		if allDigit {
+			return true
+		}
+	}
+	return false
 }
 
 func isHRLine(tr string) bool {

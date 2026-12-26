@@ -61,7 +61,8 @@ func navCountChip(c *ui.Context, u *ui.Theme, tint ui.Color, n int, active bool,
 		r = r.Tooltip(tip)
 	}
 	r.Children(func() {
-		ui.Text(c, fmt.Sprint(n)).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).TextColor(fg).SingleLine()
+		ui.Text(c, fmt.Sprint(n)).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).TextColor(fg).SingleLine().
+			ContentTransition(numericRollTransition())
 	})
 }
 

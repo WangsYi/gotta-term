@@ -202,3 +202,63 @@ func TestDaemonSetNewAgentSessionFactoryHook(t *testing.T) {
 		t.Fatal("expected 0 initial agent sessions")
 	}
 }
+
+func TestDaemonShutdownMarksAttachedAgentExited(t *testing.T) {
+	mode := "fake-daemon-shutdown-test"
+	agentproto.RegisterProtocol(agentproto.ProtocolSpec{
+		ID:        mode,
+		NewDriver: func() agentproto.Driver { return &fakeAgentDriver{} },
+	})
+
+	dir := t.TempDir()
+	srv, err := NewServer(Options{StateDir: dir, Host: "dgx-head", Version: "0.2.25"})
+	if err != nil {
+		t.Fatalf("NewServer: %v", err)
+	}
+	srv.SetAgentSessionFactory(func(ctx context.Context, opts agentproto.SessionOpts) (*agentproto.Session, error) {
+		opts.Agent.StructuredMode = mode
+		pp := agentproto.NewPipePair()
+		return agentproto.NewSessionWithTransport(ctx, pp.Client, opts)
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cli, err := Dial(ctx, srv.Addr(), srv.Token())
+	if err != nil {
+		t.Fatalf("Dial: %v", err)
+	}
+	defer cli.Close()
+
+	created, err := cli.CreateAgent(ctx, CreateAgentRequest{
+		Label:   "Pi",
+		AgentID: "pi",
+		Cwd:     t.TempDir(),
+	})
+	if err != nil {
+		t.Fatalf("CreateAgent: %v", err)
+	}
+	sess, _, err := cli.AttachAgent(ctx, created.Info.ID)
+	if err != nil {
+		t.Fatalf("AttachAgent: %v", err)
+	}
+	defer sess.Close()
+
+	// Shutting down the daemon (as RestartRemoteDaemon does during upgrade)
+	// must broadcast exit to attached proxy sessions so they transition cleanly.
+	_ = srv.Close()
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if sess.Meta().State == agentproto.StateExited {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if got := sess.Meta().State; got != agentproto.StateExited {
+		t.Fatalf("state after daemon shutdown = %s, want exited", got)
+	}
+	err = sess.SendPrompt(ctx, "继续")
+	if err == nil || !strings.Contains(strings.ToLower(err.Error()), "session closed") {
+		t.Fatalf("SendPrompt after daemon shutdown = %v, want session closed error", err)
+	}
+}

@@ -685,10 +685,11 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 			if !w.explorerOpen {
 				sb := ui.Row(c).Key("sidebar-open-btn").Size(26, 26).Radius(ctrlRad).Justify(ui.Center).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.sidebar.toggle")).Label(i18n.T("gotta.sidebar.toggle"))
+				sbBg := ui.Transparent
 				if sb.Hovered() {
-					sb = sb.Background(theme.PillHover(u))
+					sbBg = theme.PillHover(u)
 				}
-				sb.OnClick(func() {
+				animHoverBg(sb, "bg", sbBg).OnClick(func() {
 					w.explorerOpen = true
 					w.changed()
 				}).Children(func() {
@@ -717,10 +718,11 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 			addBtn := ui.Row(c).Size(26, 26).Radius(ctrlRad).Justify(ui.Center).AlignItems(ui.Center).
 				Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.newsession.title")).
 				Label(i18n.T("gotta.newsession.title"))
+			addBg := ui.Transparent
 			if addBtn.Hovered() {
-				addBtn = addBtn.Background(theme.PillHover(u))
+				addBg = theme.PillHover(u)
 			}
-			addBtn.ContextMenu(w.newSessionMenu).OnClick(func() {
+			animHoverBg(addBtn, "bg", addBg).ContextMenu(w.newSessionMenu).OnClick(func() {
 				w.OpenNewSession("", "")
 			}).Children(func() {
 				ui.Icon(c, icons.Plus).Size(13, 13).TextColor(u.TextMuted)
@@ -733,11 +735,13 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 			canSplit := at != nil && at.Focused != nil && !isUtilityLeaf(at.Focused.Leaf)
 			splitR := ui.Row(c).Size(28, 28).Radius(ctrlRad).Justify(ui.Center).AlignItems(ui.Center).
 				Tooltip(i18n.T("terminal.menu.split_pane_right")).Label(i18n.T("terminal.menu.split_pane_right"))
+			splitRBg := ui.Transparent
 			if canSplit {
 				splitR = splitR.Cursor(ui.CursorPointer)
 				if splitR.Hovered() {
-					splitR = splitR.Background(theme.PillHover(u))
+					splitRBg = theme.PillHover(u)
 				}
+				splitR = animHoverBg(splitR, "bg", splitRBg)
 				splitR.OnClick(func() {
 					_ = at.Split(w, DirH, true)
 				})
@@ -750,11 +754,13 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 
 			splitD := ui.Row(c).Size(28, 28).Radius(ctrlRad).Justify(ui.Center).AlignItems(ui.Center).
 				Tooltip(i18n.T("terminal.menu.split_pane_down")).Label(i18n.T("terminal.menu.split_pane_down"))
+			splitDBg := ui.Transparent
 			if canSplit {
 				splitD = splitD.Cursor(ui.CursorPointer)
 				if splitD.Hovered() {
-					splitD = splitD.Background(theme.PillHover(u))
+					splitDBg = theme.PillHover(u)
 				}
+				splitD = animHoverBg(splitD, "bg", splitDBg)
 				splitD.OnClick(func() {
 					_ = at.Split(w, DirV, true)
 				})
@@ -794,14 +800,15 @@ func (w *Workspace) rightDrawerToggleButton(c *ui.Context, u *ui.Theme) {
 	btn := ui.Row(c).Size(28, 28).Radius(theme.CurrentStyle().ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
 		Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.inspector.toggle")).Label(i18n.T("gotta.inspector.toggle"))
 	icCol := u.TextMuted
+	btnBg := ui.Transparent
 	if w.rightOpen {
-		btn = btn.Background(theme.PillActive(u))
+		btnBg = theme.PillActive(u)
 		icCol = u.Accent
 	} else if btn.Hovered() {
-		btn = btn.Background(theme.PillHover(u))
+		btnBg = theme.PillHover(u)
 		icCol = u.Text
 	}
-	btn.OnClick(func() {
+	animHoverBg(btn, "bg", btnBg).OnClick(func() {
 		w.ToggleRightDrawer()
 	}).Children(func() {
 		ui.Icon(c, icons.PanelRight).Size(14, 14).TextColor(icCol)
@@ -1429,10 +1436,11 @@ func (w *Workspace) newTabButtons(c *ui.Context, th *theme.Theme) {
 	t := c.Theme()
 
 	plusEl := ui.Row(c).Size(28, 28).Radius(6).Margin(0, 2).Shrink(0).Justify(ui.Center).AlignItems(ui.Center)
+	plusBg := ui.Transparent
 	if plusEl.Hovered() {
-		plusEl = plusEl.Background(theme.PillHover(t))
+		plusBg = theme.PillHover(t)
 	}
-	plusEl.Children(func() {
+	animHoverBg(plusEl, "bg", plusBg).Children(func() {
 		ui.Icon(c, icons.Plus).Size(13, 13).TextColor(t.TextMuted)
 	}).Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.outline.new_tab")).HandleInput(func(ev ui.InputEvent) bool {
 		if ev.Kind == ui.InputPointerDown {

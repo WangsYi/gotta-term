@@ -768,7 +768,9 @@ func (w *Workspace) pushTabIn(pane PaneContent, rename, space string) *Tab {
 	t := &Tab{Root: leaf, Focused: leaf, Rename: rename, bounds: map[*PaneNode]ui.Rect{}, Space: space}
 	t.Space = w.spaceForTab(t.Space, t)
 	w.Tabs = append(w.Tabs, t)
-	pane.OnExit(func() { w.post(func() { w.paneExited(t, pane) }) })
+	if _, isStruct := pane.(*AgentSessionPane); !isStruct {
+		pane.OnExit(func() { w.post(func() { w.paneExited(t, pane) }) })
+	}
 	w.Activate(indexOfTab(w.Tabs, t))
 	if !isUtilityLeaf(pane) {
 		tID, dir := w.leafTargetAndDir(leaf)
@@ -2270,6 +2272,12 @@ func (w *Workspace) drainWork() {
 }
 
 func (w *Workspace) paneExited(t *Tab, pane PaneContent) {
+	if _, isStruct := pane.(*AgentSessionPane); isStruct {
+		// Structured agent chat panes keep their transcript and recovery/restart UI
+		// open when the underlying daemon or agent process exits.
+		w.changed()
+		return
+	}
 	if indexOfTab(w.Tabs, t) < 0 {
 		// The tab left the strip already — closed, torn off — and took
 		// its terminal with it when it did: only the pane's own session

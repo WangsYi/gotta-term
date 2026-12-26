@@ -494,7 +494,8 @@ func (w *Workspace) navAgentsHead(c *ui.Context, u *ui.Theme, rows []navAgentEnt
 						Background(errCol.Alpha(0.16)).Border(1, errCol.Alpha(0.32)).
 						Shrink(3).Children(func() {
 						ui.Text(c, fmt.Sprintf("%d %s", blocked, i18n.T("gotta.outline.blocked"))).
-							FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).TextColor(errCol).SingleLine()
+							FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).TextColor(errCol).SingleLine().
+							ContentTransition(numericRollTransition())
 					})
 				} else if len(rows) > 0 {
 					navCountChip(c, u, theme.StatusIdle(u), len(rows), false, "")
@@ -502,10 +503,11 @@ func (w *Workspace) navAgentsHead(c *ui.Context, u *ui.Theme, rows []navAgentEnt
 				ab := ui.Row(c).Size(20, 20).Radius(4).Justify(ui.Center).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.agent.launch_title")).
 					Label(i18n.T("gotta.agent.launch_title")).Shrink(3)
+				abBg := ui.Transparent
 				if ab.Hovered() {
-					ab = ab.Background(u.Text.Alpha(0.1))
+					abBg = u.Text.Alpha(0.1)
 				}
-				ab.PopoverMenuButton(w.agentsAddMenu).Children(func() {
+				animHoverBg(ab, "bg", abBg).PopoverMenuButton(w.agentsAddMenu).Children(func() {
 					ui.Icon(c, icons.Plus).Size(12, 12).TextColor(u.TextMuted)
 				})
 			},

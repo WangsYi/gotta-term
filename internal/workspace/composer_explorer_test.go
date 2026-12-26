@@ -233,8 +233,9 @@ func TestAgentComposerMarkdownImageSlashAndToggles(t *testing.T) {
 	}
 	tt.Key(0, ui.KeyEscape)
 	tt.Frame()
-	if pane.Prompt != "" {
-		t.Fatalf("expected KeyEscape to clear slash prompt, got %q", pane.Prompt)
+	if pane.Prompt != "/" || !pane.isPickerDismissed("slash", "/") {
+		t.Fatalf("expected KeyEscape to dismiss slash popup non-destructively while keeping '/', got prompt=%q dismissed=%v",
+			pane.Prompt, pane.isPickerDismissed("slash", "/"))
 	}
 
 	// Context occupancy pill and Mode picker render cleanly; Fast pill stays hidden when SupportsFastMode=false.

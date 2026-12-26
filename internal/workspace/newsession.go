@@ -652,6 +652,7 @@ func (ns *NewSessionPane) openDirPicker(sel envTarget) {
 // OpenDirPickerForScene opens the unified inline folder picker with
 // deterministic fixture entries for -tags scenes visual verification.
 func (ns *NewSessionPane) OpenDirPickerForScene(dir string, entries []string, query string) {
+	ns.browseSeq++
 	ns.browsingDir = true
 	ns.browseDir = dir
 	ns.browseEntries = entries
@@ -1152,10 +1153,9 @@ func (ns *NewSessionPane) renderDirColumn(c *ui.Context, u *ui.Theme, sel envTar
 					name := name
 					full := joinDirFor(curBrowse, name, sel.Kind)
 					selected := ns.dirSelected == name
-					row := ui.Row(c).FillWidth().Height(26).Padding(0, 4, 0, 7).Gap(5).
+					row := ui.Row(c).FillWidth().Height(26).Padding(0, 6, 0, 7).Gap(6).
 						Radius(5).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 					hov := row.Hovered()
-					dbl := row.DoubleClicked()
 					rowBg := ui.Transparent
 					if selected {
 						rowBg = theme.PillActive(u)
@@ -1163,11 +1163,12 @@ func (ns *NewSessionPane) renderDirColumn(c *ui.Context, u *ui.Theme, sel envTar
 						rowBg = theme.PillHover(u)
 					}
 					row = animHoverBg(row, "bg", rowBg)
-					if dbl && !ns.browseBusy {
-						ns.Cwd = full
-						ns.navigateDir(sel, full, true)
-					}
-					row.ContextMenu(func(m *ui.Menu) {
+					row.OnClick(func() {
+						if !ns.browseBusy {
+							ns.Cwd = full
+							ns.navigateDir(sel, full, true)
+						}
+					}).ContextMenu(func(m *ui.Menu) {
 						if m.Item(i18n.T("gotta.newsession.browse_open_dir")).Chosen() && !ns.browseBusy {
 							ns.Cwd = full
 							ns.navigateDir(sel, full, true)
@@ -1213,41 +1214,21 @@ func (ns *NewSessionPane) renderDirColumn(c *ui.Context, u *ui.Theme, sel envTar
 							}
 						}
 					}).Children(func() {
-						hit := ui.Row(c).Grow(1).MinWidth(0).FillHeight().Gap(6).
-							AlignItems(ui.Center).Cursor(ui.CursorPointer)
-						hit.OnClick(func() {
-							if !ns.browseBusy {
-								ns.dirSelected = name
-								w.changed()
-							}
-						}).Children(func() {
-							icCol := u.Accent.Alpha(0.88)
-							if strings.HasPrefix(name, ".") {
-								icCol = u.TextMuted.Alpha(0.65)
-							}
-							ui.Icon(c, icons.ProjectFolder).Size(12, 12).TextColor(icCol).Shrink(0)
-							ui.Text(c, name).FontSize(fonts.Scale(fonts.SizeBadge)).
-								FontWeight(500).TextColor(u.Text).
-								Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-						})
-						targetOp := float32(0)
+						icCol := u.Accent.Alpha(0.88)
+						if strings.HasPrefix(name, ".") {
+							icCol = u.TextMuted.Alpha(0.65)
+						}
+						ui.Icon(c, icons.ProjectFolder).Size(12, 12).TextColor(icCol).Shrink(0)
+						ui.Text(c, name).FontSize(fonts.Scale(fonts.SizeBadge)).
+							FontWeight(500).TextColor(u.Text).
+							Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+						targetOp := float32(0.28)
 						if selected || hov {
-							targetOp = 1
+							targetOp = 0.85
 						}
-						enterBtn := ui.Row(c).Size(18, 18).Radius(4).Justify(ui.Center).AlignItems(ui.Center).
-							Cursor(ui.CursorPointer).Shrink(0).
-							Tooltip(i18n.T("gotta.newsession.browse_open_dir"))
-						chevOp := enterBtn.AnimateTo("op", targetOp, animHover)
-						enterBtn = enterBtn.Opacity(chevOp)
-						if enterBtn.Hovered() {
-							enterBtn = enterBtn.Background(u.Text.Alpha(0.10))
-						}
-						enterBtn.OnClick(func() {
-							if !ns.browseBusy {
-								ns.Cwd = full
-								ns.navigateDir(sel, full, true)
-							}
-						}).Children(func() {
+						chevBox := ui.Row(c).Size(16, 16).Justify(ui.Center).AlignItems(ui.Center).Shrink(0)
+						chevOp := chevBox.AnimateTo("op", targetOp, animHover)
+						chevBox.Opacity(chevOp).Children(func() {
 							ui.Icon(c, icons.ChevEnd).Size(10, 10).TextColor(u.TextMuted)
 						})
 					})
@@ -3155,19 +3136,19 @@ func (ns *NewSessionPane) renderUnifiedDirPicker(c *ui.Context, u *ui.Theme, sel
 						name := name
 						full := joinDirFor(curBrowse, name, sel.Kind)
 						selected := ns.dirSelected == name
-						row := ui.Row(c).FillWidth().Height(28).Padding(0, 6, 0, 8).Gap(6).
+						row := ui.Row(c).FillWidth().Height(28).Padding(0, 8, 0, 8).Gap(7).
 							Radius(5).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 						hov := row.Hovered()
-						dbl := row.DoubleClicked()
 						if selected {
 							row = row.Background(theme.PillActive(u))
 						} else if hov {
 							row = row.Background(theme.PillHover(u))
 						}
-						if dbl && !ns.browseBusy {
-							ns.navigateDir(sel, full, true)
-						}
-						row.ContextMenu(func(m *ui.Menu) {
+						row.OnClick(func() {
+							if !ns.browseBusy {
+								ns.navigateDir(sel, full, true)
+							}
+						}).ContextMenu(func(m *ui.Menu) {
 							if m.Item(i18n.T("gotta.newsession.browse_open_dir")).Chosen() && !ns.browseBusy {
 								ns.navigateDir(sel, full, true)
 							}
@@ -3221,39 +3202,20 @@ func (ns *NewSessionPane) renderUnifiedDirPicker(c *ui.Context, u *ui.Theme, sel
 								}
 							}
 						}).Children(func() {
-							hit := ui.Row(c).Grow(1).MinWidth(0).FillHeight().Gap(7).
-								AlignItems(ui.Center).Cursor(ui.CursorPointer)
-							hit.OnClick(func() {
-								if !ns.browseBusy {
-									ns.dirSelected = name
-									w.changed()
-								}
-							}).Children(func() {
-								icCol := u.Accent.Alpha(0.88)
-								if strings.HasPrefix(name, ".") {
-									icCol = u.TextMuted.Alpha(0.65)
-								}
-								ui.Icon(c, icons.ProjectFolder).Size(13, 13).TextColor(icCol).Shrink(0)
-								ui.Text(c, name).FontSize(fonts.Scale(fonts.SizeBadge)).
-									FontWeight(500).TextColor(u.Text).
-									Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-							})
-							// Quick enter chevron (always visible on selected/hover for single-click drilling)
-							chevOp := float32(0)
+							icCol := u.Accent.Alpha(0.88)
+							if strings.HasPrefix(name, ".") {
+								icCol = u.TextMuted.Alpha(0.65)
+							}
+							ui.Icon(c, icons.ProjectFolder).Size(13, 13).TextColor(icCol).Shrink(0)
+							ui.Text(c, name).FontSize(fonts.Scale(fonts.SizeBadge)).
+								FontWeight(500).TextColor(u.Text).
+								Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+							chevOp := float32(0.28)
 							if selected || hov {
-								chevOp = 1
+								chevOp = 0.85
 							}
-							enterBtn := ui.Row(c).Size(20, 20).Radius(4).Justify(ui.Center).AlignItems(ui.Center).
-								Cursor(ui.CursorPointer).Shrink(0).Opacity(chevOp).
-								Tooltip(i18n.T("gotta.newsession.browse_open_dir"))
-							if enterBtn.Hovered() {
-								enterBtn = enterBtn.Background(u.Text.Alpha(0.10))
-							}
-							enterBtn.OnClick(func() {
-								if !ns.browseBusy {
-									ns.navigateDir(sel, full, true)
-								}
-							}).Children(func() {
+							ui.Row(c).Size(16, 16).Justify(ui.Center).AlignItems(ui.Center).
+								Shrink(0).Opacity(chevOp).Children(func() {
 								ui.Icon(c, icons.ChevEnd).Size(10, 10).TextColor(u.TextMuted)
 							})
 						})

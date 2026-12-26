@@ -3,14 +3,24 @@ package workspace
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/agentproto"
 	"gotta/internal/daemon"
 	"gotta/internal/i18n"
 	"gotta/internal/settings"
 )
+
+type stubProxyBackend struct{}
+
+func (stubProxyBackend) Action(context.Context, agentproto.ProxyActionRequest) (*agentproto.ProxyActionResult, error) {
+	return &agentproto.ProxyActionResult{}, nil
+}
+func (stubProxyBackend) CloseStream() error { return nil }
 
 func TestRestoreApplyDeduplicatesRemotePiTabs(t *testing.T) {
 	testStore(t)
@@ -332,5 +342,154 @@ func TestSidebarMachineUpgradeBadgeVisibleWhenUpgradePending(t *testing.T) {
 	badge := i18n.T("gotta.daemon.upgrade_badge")
 	if !tt.HasText(badge) {
 		t.Fatalf("expected upgrade badge %q on @dgx-head, got: %v", badge, tt.Texts())
+	}
+}
+
+func TestRecoverRemoteAgentAfterUpgradeAndSessionClosedSubmit(t *testing.T) {
+	testStore(t)
+	dir := t.TempDir()
+	srv, err := daemon.NewServer(daemon.Options{StateDir: dir, Host: "dgx-head"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dcancel()
+	cli, err := daemon.DialStateDir(dctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w := newWS(t)
+	w.AttachDaemonClient("dgx-head", cli)
+	defer w.DetachDaemons()
+	defer w.CloseSources()
+
+	// 1. After remote daemon upgrade, even an exited remote agent leaf whose
+	// DaemonAgentID was cleared is automatically recovered on reconnect.
+	exitedSess := agentproto.NewDemoSession(agentproto.Snapshot{
+		AgentID:       "pi",
+		TargetID:      "ssh:dgx-head",
+		Cwd:           "/home/wangs/llm",
+		SessionFile:   "/home/wangs/.pi/sessions/cleared.jsonl",
+		State:         agentproto.StateExited,
+		ThinkingLevel: "xhigh",
+		Usage:         agentproto.Usage{Model: "nemochonk-nano"},
+	})
+	pane := NewAgentSessionPane(w, exitedSess, LaunchAgentRequest{
+		AgentID:    "pi",
+		TargetID:   "ssh:dgx-head",
+		BinaryPath: "/home/wangs/.local/bin/pi",
+		Cwd:        "/home/wangs/llm",
+		Label:      "Pi",
+	})
+	pane.Prompt = "继续"
+	node := w.Tabs[0].Focused
+	node.Leaf = pane
+	node.TargetID = "ssh:dgx-head"
+	node.DaemonHost = "dgx-head"
+	node.DaemonAgentID = ""
+
+	var gotReq LaunchAgentRequest
+	called := false
+	w.resumeAgentHook = func(req LaunchAgentRequest) {
+		called = true
+		gotReq = req
+	}
+
+	w.recoverHostLeavesAfterReconnect("dgx-head", cli)
+	if !called {
+		t.Fatal("expected recoverHostLeavesAfterReconnect to restart exited remote agent leaf")
+	}
+	if gotReq.DraftPrompt != "继续" || !gotReq.FallbackFreshOnResumeErr || gotReq.BinaryPath != "/home/wangs/.local/bin/pi" {
+		t.Fatalf("unexpected recovery request: %+v", gotReq)
+	}
+
+	// 2. Submitting a prompt on a closed proxy session triggers recovery instead of
+	// permanently failing with raw "agentproto: session closed".
+	called = false
+	pane.resuming = false
+	pane.Prompt = "继续"
+	proxySess := agentproto.NewProxySession(agentproto.Snapshot{
+		AgentID:     "pi",
+		TargetID:    "ssh:dgx-head",
+		Cwd:         "/home/wangs/llm",
+		SessionFile: "/home/wangs/.pi/sessions/closed.jsonl",
+		State:       agentproto.StateIdle,
+	}, stubProxyBackend{})
+	proxySess.MarkRemoteExited("")
+	pane.Sess = proxySess
+
+	pane.submitPromptWithSteer(false)
+	waitCond(t, 3*time.Second, func() bool {
+		w.drainWork()
+		return called
+	}, "expected submit on closed remote session to trigger automatic restart recovery")
+	if gotReq.DraftPrompt != "继续" {
+		t.Fatalf("expected DraftPrompt preserved across closed-session recovery, got %q", gotReq.DraftPrompt)
+	}
+	if strings.Contains(strings.ToLower(pane.queueErr), "session closed") {
+		t.Fatalf("expected raw session closed error to be replaced by recovery, got queueErr=%q", pane.queueErr)
+	}
+}
+
+func TestStreamingLineWrapScrollAndMarkdownPrefixStability(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	defer w.CloseSources()
+
+	// 1. Streaming trailing partial block markers must not glue onto the previous paragraph.
+	blks := parseMarkdownBlocks("第一行内容\n-")
+	if len(blks) != 2 || blks[0].text != "第一行内容" || blks[1].text != "-" {
+		t.Fatalf("expected trailing '-' to start its own block rather than gluing to prev line, got %+v", blks)
+	}
+	blks2 := parseMarkdownBlocks("第一行内容\n##")
+	if len(blks2) != 2 || blks2[0].text != "第一行内容" || blks2[1].text != "##" {
+		t.Fatalf("expected trailing '##' to start its own block, got %+v", blks2)
+	}
+	blks3 := parseMarkdownBlocks("第一行内容\n1.")
+	if len(blks3) != 2 || blks3[0].text != "第一行内容" || blks3[1].text != "1." {
+		t.Fatalf("expected trailing '1.' to start its own block, got %+v", blks3)
+	}
+
+	// 2. Streaming text wrapping onto new lines must keep scroll.Y == scroll.MaxY on the SAME frame.
+	baseSnap := agentproto.Snapshot{
+		AgentID:   "pi",
+		AgentName: "Pi",
+		Protocol:  "Pi RPC",
+		TargetID:  "local",
+		Cwd:       t.TempDir(),
+		State:     agentproto.StateWorking,
+		Entries: []agentproto.Entry{
+			{ID: "u-1", Kind: agentproto.EntryUser, Text: "请输出长文本"},
+			{ID: "a-1", Kind: agentproto.EntryAssistant, Text: strings.Repeat("这是测试自动换行的输出内容段落。", 30)},
+		},
+	}
+	sess := agentproto.NewProxySession(baseSnap, nil)
+	pane := NewAgentSessionPane(w, sess, LaunchAgentRequest{
+		TargetID: "local",
+		AgentID:  "pi",
+		Cwd:      baseSnap.Cwd,
+	})
+	tt := ui.NewTester(func(c *ui.Context) { pane.View(c) }, 760, 420)
+	tt.Frame()
+	tt.Frame()
+	if pane.scroll.MaxY <= 0 {
+		t.Fatalf("expected scrollable timeline, got MaxY=%v", pane.scroll.MaxY)
+	}
+	if pane.scroll.Y != pane.scroll.MaxY {
+		t.Fatalf("initial scroll.Y=%v != MaxY=%v", pane.scroll.Y, pane.scroll.MaxY)
+	}
+
+	// Append text chunks that force multiple line wraps; verify EVERY SINGLE FRAME
+	// lands directly at scroll.Y == scroll.MaxY (no 1-frame jump behind bottom).
+	for step := 0; step < 5; step++ {
+		baseSnap.Entries[1].Text += "\n\n" + strings.Repeat("新增的一整段换行输出内容测试。", 8)
+		sess.ApplyRemoteSnapshot(baseSnap)
+		tt.Frame()
+		if pane.scroll.Y != pane.scroll.MaxY {
+			t.Fatalf("step %d: 1-frame scroll desync on line wrap: scroll.Y=%v != MaxY=%v", step, pane.scroll.Y, pane.scroll.MaxY)
+		}
 	}
 }

@@ -69,17 +69,29 @@ func (w *Workspace) renderArtifactsDrawer(c *ui.Context, u *ui.Theme) {
 				}
 				unresolved := countUnresolvedAnnotations(a.Annotations)
 				chip := ui.Row(c).Key("art-chip:"+a.ID).Height(24).Padding(0, 7).Gap(4).Radius(6).
-					Background(bg).Border(1, bd).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
 					Tooltip(a.Title)
-				if !selected && chip.Hovered() {
-					chip = chip.Background(theme.PillHover(u))
+				chipBg := theme.InputBg(u)
+				chipBd := theme.CardBorder(u)
+				if selected {
+					chipBg = ui.Transparent
+					chipBd = ui.Transparent
+				} else if chip.Hovered() {
+					chipBg = theme.PillHover(u)
 					fg = u.Text
 				}
-				chip.OnClick(func() {
+				animHoverBg(chip, "bg", chipBg).Border(1, chipBd).OnClick(func() {
 					ap.selectedArtifactID = a.ID
 					ap.selectedArtifactVer = 0
 					w.changed()
 				}).Children(func() {
+					if selected {
+						ui.Box(c).Key("art-chip-plate").Absolute().Top(0).Bottom(0).Left(0).Right(0).
+							Radius(6).Background(bg).Border(1, bd).PassThrough().ZIndex(-1).
+							Transition(matchPlate(artifactChipMatchKey{}))
+					} else {
+						ui.Box(c).Size(0, 0)
+					}
 					ui.Icon(c, artifactKindIcon(a.Kind)).Size(11, 11).TextColor(fg).Shrink(0)
 					ui.Text(c, singleLinePreview(a.Title, 20)).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
 						FontWeight(600).TextColor(fg).SingleLine()
@@ -110,11 +122,12 @@ func (w *Workspace) renderArtifactsDrawer(c *ui.Context, u *ui.Theme) {
 					Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
 					Tooltip(cpLbl).Label(cpLbl)
 				cpCol := u.TextMuted
+				cpBg := ui.Transparent
 				if cpBtn.Hovered() {
-					cpBtn = cpBtn.Background(theme.PillHover(u))
+					cpBg = theme.PillHover(u)
 					cpCol = u.Text
 				}
-				cpBtn.OnClick(func() {
+				animHoverBg(cpBtn, "bg", cpBg).OnClick(func() {
 					w.svc.WriteClipboard(activeContent)
 					w.say(i18n.T("gotta.proto.copied"))
 				}).Children(func() {
@@ -126,11 +139,12 @@ func (w *Workspace) renderArtifactsDrawer(c *ui.Context, u *ui.Theme) {
 					Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
 					Tooltip(expLbl).Label(expLbl)
 				expCol := u.TextMuted
+				expBg := ui.Transparent
 				if expBtn.Hovered() {
-					expBtn = expBtn.Background(theme.PillHover(u))
+					expBg = theme.PillHover(u)
 					expCol = u.Text
 				}
-				expBtn.OnClick(func() {
+				animHoverBg(expBtn, "bg", expBg).OnClick(func() {
 					if path, err := w.exportArtifactToFile(ap, art, activeVer, activeContent); err == nil {
 						w.say(i18n.T("gotta.artifact.export") + ": " + filepath.Base(path))
 					} else {
@@ -158,16 +172,28 @@ func (w *Workspace) renderArtifactsDrawer(c *ui.Context, u *ui.Theme) {
 							vFg = u.Accent
 						}
 						vb := ui.Row(c).Key(fmt.Sprintf("art-v:%s:%d", art.ID, vNum)).
-							Height(20).Padding(0, 6).Radius(4).Background(vBg).Border(1, vBd).
+							Height(20).Padding(0, 6).Radius(4).
 							AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-						if !isCur && vb.Hovered() {
-							vb = vb.Background(theme.PillHover(u))
+						vbBg := theme.InputBg(u)
+						vbBd := theme.CardBorder(u)
+						if isCur {
+							vbBg = ui.Transparent
+							vbBd = ui.Transparent
+						} else if vb.Hovered() {
+							vbBg = theme.PillHover(u)
 							vFg = u.Text
 						}
-						vb.OnClick(func() {
+						animHoverBg(vb, "bg", vbBg).Border(1, vbBd).OnClick(func() {
 							ap.selectedArtifactVer = vNum
 							w.changed()
 						}).Children(func() {
+							if isCur {
+								ui.Box(c).Key("art-ver-plate").Absolute().Top(0).Bottom(0).Left(0).Right(0).
+									Radius(4).Background(vBg).Border(1, vBd).PassThrough().ZIndex(-1).
+									Transition(matchPlate(artifactVerMatchKey{}))
+							} else {
+								ui.Box(c).Size(0, 0)
+							}
 							ui.Text(c, fmt.Sprintf("v%d", vNum)).Font(fonts.Family).
 								FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).
 								TextColor(vFg).SingleLine()
@@ -205,7 +231,8 @@ func (w *Workspace) renderArtifactsDrawer(c *ui.Context, u *ui.Theme) {
 						if len(art.Annotations) > 0 {
 							ui.Row(c).Padding(0, 5).Radius(4).Background(theme.PillActive(u)).Shrink(0).Children(func() {
 								ui.Text(c, fmt.Sprintf("%d", len(art.Annotations))).Font(fonts.Family).
-									FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).TextColor(u.Accent).SingleLine()
+									FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).TextColor(u.Accent).SingleLine().
+									ContentTransition(numericRollTransition())
 							})
 						} else {
 							ui.Box(c).Size(0, 0)
@@ -302,12 +329,13 @@ func (w *Workspace) renderArtifactsDrawer(c *ui.Context, u *ui.Theme) {
 
 						// 1-click "Send feedback to chat"
 						fbBtn := ui.Row(c).Height(24).Padding(0, 10).Gap(4).Radius(5).
-							Background(u.Accent).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+							AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
 							Tooltip(i18n.T("gotta.artifact.send_feedback")).Label(i18n.T("gotta.artifact.send_feedback"))
+						fbBg := u.Accent
 						if fbBtn.Hovered() {
-							fbBtn = fbBtn.Background(u.Accent.Alpha(0.86))
+							fbBg = u.Accent.Alpha(0.86)
 						}
-						fbBtn.OnClick(func() {
+						animPressScale(animHoverBg(fbBtn, "bg", fbBg), "sc", true).OnClick(func() {
 							w.sendArtifactFeedbackToChat(ap, art, activeVer)
 						}).Children(func() {
 							ui.Icon(c, icons.ArrowUp).Size(11, 11).TextColor(u.AccentText)

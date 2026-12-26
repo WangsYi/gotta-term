@@ -324,20 +324,22 @@ func (p *AgentSessionPane) renderAtPathPopup(c *ui.Context, u *ui.Theme, filter 
 		p.atIdx = 0
 	}
 	startIdx, _, _ := atTokenAtEnd(p.Prompt)
-	applyChatWidth(ui.Column(c).FillWidth(), chatMaxWidth()).Margin(0, 0, 6, 0).Padding(6, 6).Gap(2).Radius(10).
-		Background(theme.ComposerBg(u)).Border(1, theme.CardBorder(u)).Children(func() {
+	applyChatWidth(ui.Column(c).Key("at-path-popup").FillWidth(), chatMaxWidth()).Margin(0, 0, 6, 0).Padding(6, 6).Gap(2).Radius(10).
+		Background(theme.ComposerBg(u)).Border(1, theme.CardBorder(u)).
+		Transition(popSheetTransition()).Children(func() {
 		ui.Scroll(c).TrackScroll(&p.atScroll).FillWidth().MaxHeight(240).Children(func() {
 			ui.Column(c).FillWidth().Gap(2).Padding(0, 2).Children(func() {
 				for i, it := range hits {
 					i, it := i, it
 					row := ui.Row(c).Key("at:" + it.Rel).FillWidth().Height(28).Padding(0, 8).Gap(7).Radius(6).
 						AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					rBg := ui.Transparent
 					if i == p.atIdx {
-						row = row.Background(theme.PillActive(u))
+						rBg = theme.PillActive(u)
 					} else if row.Hovered() {
-						row = row.Background(theme.PillHover(u))
+						rBg = theme.PillHover(u)
 					}
-					row.OnClick(func() { p.applyAtPath(startIdx, it) }).Children(func() {
+					animHoverBg(row, "bg", rBg).OnClick(func() { p.applyAtPath(startIdx, it) }).Children(func() {
 						if svg, colored := icons.ForFile(it.Name, it.IsDir, false); svg != nil {
 							if colored {
 								ui.Image(c, svg).Size(14, 14).Shrink(0)

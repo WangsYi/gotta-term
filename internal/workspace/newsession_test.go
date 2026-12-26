@@ -316,21 +316,9 @@ func TestNewSessionRemoteTargetCwdAndFolderBrowser(t *testing.T) {
 		return !ns.browseLoading && tt.HasText("llm") && tt.HasText("work")
 	}, "remote folder browser did not load llm and work")
 
-	// Navigate into "work".
-	// Enter remote folder 'work' via the standard right-click Open action (single-click selects).
+	// Single-clicking remote folder 'work' enters it directly.
 	if err := tt.Click("work"); err != nil {
 		t.Fatalf("click remote folder 'work': %v", err)
-	}
-	tt.Frame()
-	if ns.dirSelected != "work" || ns.browseDir != "/home/wangs" {
-		t.Fatalf("single-click should select 'work' without entering: sel=%q dir=%q", ns.dirSelected, ns.browseDir)
-	}
-	if err := tt.RightClick("work"); err != nil {
-		t.Fatalf("right-click remote folder 'work': %v", err)
-	}
-	tt.Frame()
-	if err := tt.Click(i18n.T("gotta.newsession.browse_open_dir")); err != nil {
-		t.Fatalf("click open folder: %v", err)
 	}
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
@@ -342,7 +330,7 @@ func TestNewSessionRemoteTargetCwdAndFolderBrowser(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	if ns.browseDir != "/home/wangs/work" || !tt.HasText("gotta") {
-		t.Fatalf("expected browseDir=/home/wangs/work with 'gotta', got dir=%q texts=%v", ns.browseDir, tt.Texts())
+		t.Fatalf("expected single-click on 'work' to enter /home/wangs/work with 'gotta', got dir=%q texts=%v", ns.browseDir, tt.Texts())
 	}
 
 	// No redundant "Use this folder" button competes with the primary Launch button.

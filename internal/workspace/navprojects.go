@@ -419,11 +419,7 @@ func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 					},
 					click: func() { w.toggleOutlineFold(pinKey, true) },
 					build: func(navRowState) {
-						chev := icons.ChevEnd
-						if pinOpen {
-							chev = icons.ChevDown
-						}
-						ui.Icon(c, chev).Size(10, 10).TextColor(u.TextMuted.Alpha(0.65)).Shrink(0)
+						animChevron(c, pinOpen, 10, u.TextMuted.Alpha(0.65))
 						ui.Icon(c, icons.BookmarkFill).Size(12, 12).TextColor(u.Accent).Shrink(0)
 						ui.Text(c, i18n.T("gotta.sidebar.pinned")).FontSize(fonts.Scale(fonts.SizeCaption)).
 							FontWeight(600).TextColor(u.TextMuted).SingleLine().Grow(1).MinWidth(48)
@@ -432,7 +428,7 @@ func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 			})
 			if pinOpen {
 				for _, s := range pinned {
-					w.navProjectSessionRow(c, u, s, 20)
+					w.navProjectSessionRow(c, u, s, 20, false)
 				}
 			}
 		})
@@ -454,30 +450,28 @@ func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 				},
 				click: func() { w.toggleOutlineFold(projSectKey, true) },
 				build: func(navRowState) {
-					chev := icons.ChevEnd
-					if projSectOpen {
-						chev = icons.ChevDown
-					}
-					ui.Icon(c, chev).Size(10, 10).TextColor(u.TextMuted.Alpha(0.65)).Shrink(0)
+					animChevron(c, projSectOpen, 10, u.TextMuted.Alpha(0.65))
 					ui.Text(c, i18n.T("gotta.sidebar.projects")).FontSize(fonts.Scale(fonts.SizeCaption)).
 						FontWeight(600).TextColor(u.TextMuted).SingleLine().Grow(1).MinWidth(48)
 					if len(projects) > 0 {
 						ui.Text(c, fmt.Sprintf("%d", len(projects))).FontSize(fonts.Scale(fonts.SizeBadge)).
-							TextColor(u.TextMuted.Alpha(0.75)).SingleLine().Shrink(0)
+							TextColor(u.TextMuted.Alpha(0.75)).SingleLine().Shrink(0).
+							ContentTransition(numericRollTransition())
 					}
 					st := theme.CurrentStyle()
 					actTip := i18n.T("gotta.sidebar.active_only")
 					actCol := u.TextMuted.Alpha(0.78)
+					actBg := ui.Transparent
 					actBtn := ui.Row(c).Size(22, 22).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
 						Cursor(ui.CursorPointer).Shrink(0)
 					if w.projectsActiveOnly {
-						actBtn = actBtn.Background(theme.PillActive(u))
+						actBg = theme.PillActive(u)
 						actCol = u.Accent
 					} else if actBtn.Hovered() {
-						actBtn = actBtn.Background(theme.PillHover(u))
+						actBg = theme.PillHover(u)
 						actCol = u.Text
 					}
-					actBtn.Tooltip(actTip).Label(actTip).OnClick(func() {
+					animHoverBg(actBtn, "bg", actBg).Tooltip(actTip).Label(actTip).OnClick(func() {
 						w.projectsActiveOnly = !w.projectsActiveOnly
 						w.changed()
 					}).Children(func() {
@@ -485,17 +479,18 @@ func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 					})
 					grpTip := i18n.T("gotta.sidebar.group_by_machine")
 					grpCol := u.TextMuted.Alpha(0.78)
+					grpBg := ui.Transparent
 					grpBtn := ui.Row(c).Size(22, 22).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
 						Cursor(ui.CursorPointer).Shrink(0)
 					if grouped {
 						grpTip = i18n.T("gotta.sidebar.flat_projects")
-						grpBtn = grpBtn.Background(theme.PillActive(u))
+						grpBg = theme.PillActive(u)
 						grpCol = u.Accent
 					} else if grpBtn.Hovered() {
-						grpBtn = grpBtn.Background(theme.PillHover(u))
+						grpBg = theme.PillHover(u)
 						grpCol = u.Text
 					}
-					grpBtn.Tooltip(grpTip).Label(grpTip).OnClick(func() {
+					animHoverBg(grpBtn, "bg", grpBg).Tooltip(grpTip).Label(grpTip).OnClick(func() {
 						settings.Current().Set(func(v *settings.Values) {
 							v.SidebarGroupByMachine = !v.SidebarGroupByMachine
 						})
@@ -505,10 +500,11 @@ func (w *Workspace) navProjectsTree(c *ui.Context, u *ui.Theme) {
 					})
 					addBtn := ui.Row(c).Size(22, 22).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
 						Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.sidebar.add_project"))
+					addBg := ui.Transparent
 					if addBtn.Hovered() {
-						addBtn = addBtn.Background(theme.PillHover(u))
+						addBg = theme.PillHover(u)
 					}
-					addBtn.PopoverMenuButton(func(m *ui.Menu) {
+					animHoverBg(addBtn, "bg", addBg).PopoverMenuButton(func(m *ui.Menu) {
 						if m.Item(i18n.T("gotta.sidebar.add_local_project")).Chosen() {
 							go func() {
 								paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
@@ -571,11 +567,7 @@ func (w *Workspace) navMachineGroup(c *ui.Context, u *ui.Theme, mg machineProjec
 			},
 			click: func() { w.toggleOutlineFold(mk, true) },
 			build: func(st navRowState) {
-				chev := icons.ChevEnd
-				if open {
-					chev = icons.ChevDown
-				}
-				ui.Icon(c, chev).Size(8, 8).TextColor(u.TextMuted.Alpha(0.55)).Shrink(0)
+				animChevron(c, open, 8, u.TextMuted.Alpha(0.55))
 				icCol := u.TextMuted.Alpha(0.8)
 				lblCol := u.TextMuted
 				if mg.active {
@@ -595,16 +587,18 @@ func (w *Workspace) navMachineGroup(c *ui.Context, u *ui.Theme, mg machineProjec
 						upBtn := ui.Row(c).Height(18).Padding(0, 6).Gap(3).Radius(9).Justify(ui.Center).AlignItems(ui.Center).
 							Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip).Label(tip)
 						upContent := upFg
+						upBg := upFg.Alpha(0.22)
+						upBd := upFg.Alpha(0.65)
 						if upBtn.Hovered() {
-							upBtn = upBtn.Background(upFg).Border(1, upFg)
+							upBg = upFg
+							upBd = upFg
 							if u.Dark {
 								upContent = ui.Hex("#111111")
 							} else {
 								upContent = ui.Hex("#FFFFFF")
 							}
-						} else {
-							upBtn = upBtn.Background(upFg.Alpha(0.22)).Border(1, upFg.Alpha(0.65))
 						}
+						upBtn = animHoverBg(upBtn, "bg", upBg).Border(1, upBtn.AnimateColor("bd", upBd, animHover))
 						activeCnt := len(snap.Panes) + len(snap.Agents)
 						curVer := snap.Info.Version
 						upBtn.OnClick(func() {
@@ -634,18 +628,20 @@ func (w *Workspace) navMachineGroup(c *ui.Context, u *ui.Theme, mg machineProjec
 					ui.Box(c).Size(0, 0)
 				}
 				ui.Text(c, fmt.Sprintf("%d", len(mg.projects))).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
-					TextColor(u.TextMuted.Alpha(0.7)).SingleLine().Shrink(0)
+					TextColor(u.TextMuted.Alpha(0.7)).SingleLine().Shrink(0).
+					ContentTransition(numericRollTransition())
 				plusCol := u.TextMuted.Alpha(0.0)
 				if st.hover {
 					plusCol = u.TextMuted
 				}
 				pb := ui.Row(c).Size(18, 18).Radius(4).Justify(ui.Center).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.sidebar.new_in_machine", mg.label))
+				pbBg := ui.Transparent
 				if pb.Hovered() {
-					pb = pb.Background(theme.PillHover(u))
+					pbBg = theme.PillHover(u)
 					plusCol = u.Accent
 				}
-				pb.OnClick(func() {
+				animHoverBg(pb, "bg", pbBg).OnClick(func() {
 					w.OpenNewSessionBrowse(mg.targetID)
 				}).Children(func() {
 					ui.Icon(c, icons.Plus).Size(11, 11).TextColor(plusCol)
@@ -711,11 +707,7 @@ func (w *Workspace) navProjectRow(c *ui.Context, u *ui.Theme, p sidebarProject, 
 				}
 			},
 			build: func(st navRowState) {
-				chev := icons.ChevEnd
-				if open {
-					chev = icons.ChevDown
-				}
-				ui.Icon(c, chev).Size(9, 9).TextColor(u.TextMuted.Alpha(0.55)).Shrink(0)
+				animChevron(c, open, 9, u.TextMuted.Alpha(0.55))
 				folderCol := theme.StatusWorking(u).Alpha(0.78)
 				if activeProj {
 					folderCol = theme.StatusWorking(u)
@@ -742,11 +734,12 @@ func (w *Workspace) navProjectRow(c *ui.Context, u *ui.Theme, p sidebarProject, 
 					b := ui.Row(c).Size(18, 18).Radius(4).Justify(ui.Center).AlignItems(ui.Center).
 						Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip)
 					fg := u.TextMuted.Alpha(actAlpha)
+					bBg := ui.Transparent
 					if b.Hovered() {
-						b = b.Background(theme.PillHover(u))
+						bBg = theme.PillHover(u)
 						fg = u.Accent
 					}
-					b.OnClick(onClick).Children(func() {
+					animHoverBg(b, "bg", bBg).OnClick(onClick).Children(func() {
 						ui.Icon(c, ic).Size(11, 11).TextColor(fg)
 					})
 				}
@@ -767,11 +760,12 @@ func (w *Workspace) navProjectRow(c *ui.Context, u *ui.Theme, p sidebarProject, 
 				if st.hover || activeProj {
 					plusCol = u.TextMuted
 				}
+				pbBg := ui.Transparent
 				if pb.Hovered() {
-					pb = pb.Background(theme.PillHover(u))
+					pbBg = theme.PillHover(u)
 					plusCol = u.Accent
 				}
-				pb.PopoverMenuButton(func(m *ui.Menu) {
+				animHoverBg(pb, "bg", pbBg).PopoverMenuButton(func(m *ui.Menu) {
 					w.openProjectSessionMenu(m, p.targetID, p.dir)
 				}).Children(func() {
 					ui.Icon(c, icons.Plus).Size(11, 11).TextColor(plusCol)
@@ -785,7 +779,7 @@ func (w *Workspace) navProjectRow(c *ui.Context, u *ui.Theme, p sidebarProject, 
 		// session icons sit visibly indented beneath the project name.
 		sessIndent := indent + 30
 		for _, s := range p.sessions {
-			w.navProjectSessionRow(c, u, s, sessIndent+float32(s.depth)*14)
+			w.navProjectSessionRow(c, u, s, sessIndent+float32(s.depth)*14, true)
 		}
 		for _, bg := range p.background {
 			w.navProjectBackgroundRow(c, u, bg, sessIndent)
@@ -793,7 +787,7 @@ func (w *Workspace) navProjectRow(c *ui.Context, u *ui.Theme, p sidebarProject, 
 	}
 }
 
-func (w *Workspace) navProjectSessionRow(c *ui.Context, u *ui.Theme, s sidebarSession, indent float32) {
+func (w *Workspace) navProjectSessionRow(c *ui.Context, u *ui.Theme, s sidebarSession, indent float32, allowMatch bool) {
 	active := s.tabIdx == w.Active && s.tab != nil
 	if s.tab != nil && s.tab.editing {
 		ui.Box(c).FillWidth().Radius(7).Clip().Children(func() {
@@ -835,7 +829,23 @@ func (w *Workspace) navProjectSessionRow(c *ui.Context, u *ui.Theme, s sidebarSe
 	}
 	pgState, pgPct := w.tabProgress(s.tab)
 	ui.Box(c).FillWidth().Radius(rowRad).Clip().Children(func() {
-		if active && (pkSt.Tab == theme.TabRail || pkSt.Tab == theme.TabUnderline) {
+		if active && allowMatch {
+			plate := ui.Box(c).Key("nav-active-plate").Absolute().Top(0).Bottom(0).Left(0).Right(0).
+				Radius(rowRad).Background(pillRowActiveBg(u)).PassThrough().ZIndex(-1).
+				Transition(matchPlate(navActiveMatchKey{}))
+			if pkSt.Tab == theme.TabRail || pkSt.Tab == theme.TabUnderline {
+				barW := float32(2)
+				barTop := float32(4)
+				if pkSt.Tab == theme.TabUnderline {
+					barW = 3
+					barTop = 6
+				}
+				plate.Children(func() {
+					ui.Box(c).Absolute().Left(0).Top(barTop).Bottom(barTop).Width(barW).
+						Radius(barW / 2).Background(u.Accent).PassThrough()
+				})
+			}
+		} else if active && (pkSt.Tab == theme.TabRail || pkSt.Tab == theme.TabUnderline) {
 			barW := float32(2)
 			barTop := float32(4)
 			if pkSt.Tab == theme.TabUnderline {
@@ -893,6 +903,9 @@ func (w *Workspace) navProjectSessionRow(c *ui.Context, u *ui.Theme, s sidebarSe
 					return u.Accent.Alpha(0.22)
 				}
 				if active {
+					if allowMatch {
+						return ui.Transparent
+					}
 					return pillRowActiveBg(u)
 				}
 				if st.hover {
