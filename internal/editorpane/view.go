@@ -19,6 +19,7 @@ import (
 // footer like Warp's (cursor position, language, line ending, encoding).
 func (p *Pane) View(c *ui.Context) ui.Element {
 	p.svc = c.Services()
+	p.drainWork()
 	p.pollWatches()
 	p.drainOpens()
 	u := p.th.UI()
@@ -28,18 +29,30 @@ func (p *Pane) View(c *ui.Context) ui.Element {
 			ui.Text(c, i18n.T("gotta.editor.open_file_to_edit")).TextColor(u.TextMuted)
 		})
 	}
+	f := p.Active()
+	if f != nil {
+		p.lspCheckChanges(f)
+	}
 	return col.Children(func() {
 		if !p.tabsTop {
 			p.tabStrip(c, u)
+		} else {
+			ui.Box(c).Size(0, 0)
 		}
-		f := p.Active()
 		if f == nil {
 			return
 		}
+		p.breadcrumbBar(c, u, f)
 		if p.errMsg != "" {
-			ui.Row(c).Padding(3, 10).Background(u.Surface).Children(func() {
-				ui.Text(c, p.errMsg).TextColor(u.Danger).FontSize(fonts.Scale(fonts.SizeCaption))
+			ui.Row(c).Padding(3, 10).Background(u.Surface).AlignItems(ui.Center).Gap(6).Children(func() {
+				ui.Text(c, p.errMsg).TextColor(u.Danger).FontSize(fonts.Scale(fonts.SizeCaption)).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				p.iconBtn(c, u, icons.Close, tr("Dismiss", "关闭"), false, func() {
+					p.errMsg = ""
+					p.invalidate()
+				})
 			})
+		} else {
+			ui.Box(c).Size(0, 0)
 		}
 		if f.Conflict {
 			ui.Row(c).Gap(8).Padding(3, 10).Background(u.Surface).AlignItems(ui.Center).Children(func() {
@@ -50,7 +63,11 @@ func (p *Pane) View(c *ui.Context) ui.Element {
 					p.invalidate()
 				})
 			})
+		} else {
+			ui.Box(c).Size(0, 0)
 		}
+		p.inlineRenameBar(c, u, f)
+		p.signatureHelpStrip(c, u, f)
 		switch {
 		case f.Loading:
 			ui.Box(c).Grow(1).Center().Children(func() {
@@ -96,7 +113,10 @@ func (p *Pane) View(c *ui.Context) ui.Element {
 		default:
 			editor.View(c, f.St).Grow(1)
 		}
+		p.bottomDock(c, u, f)
 		p.footer(c, u, f)
+		p.codeActionsOverlay(c, u)
+		p.docSymbolsOverlay(c, u, f)
 	})
 }
 
@@ -246,7 +266,9 @@ func (p *Pane) footer(c *ui.Context, u *ui.Theme, f *File) {
 		}
 	}
 	ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
-	ui.Row(c).Gap(14).Padding(5, 12).Background(theme.SidebarBg(u)).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).Gap(10).Padding(4, 12).Background(theme.SidebarBg(u)).AlignItems(ui.Center).Children(func() {
+		p.footerLSPStatusPill(c, u, f)
+		p.footerDiagCounters(c, u, f)
 		ui.Text(c, fmt.Sprintf("%s  ·  %s", f.fs().Dir(f.Path), i18n.T("gotta.editor.files_count", len(p.files)))).
 			TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
 		switch f.Kind {
@@ -274,6 +296,8 @@ func (p *Pane) footer(c *ui.Context, u *ui.Theme, f *File) {
 				}
 				ui.Text(c, label).TextColor(u.Accent).FontSize(fonts.Scale(fonts.SizeCaption)).Cursor(ui.CursorPointer).
 					OnClick(func() { f.Preview = !f.Preview; p.invalidate() })
+			} else {
+				ui.Box(c).Size(0, 0)
 			}
 			ui.Text(c, i18n.T("gotta.editor.ln_col", pos.Line+1, pos.Col+1)).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
 			ui.Text(c, lang).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))

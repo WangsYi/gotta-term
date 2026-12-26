@@ -4,12 +4,14 @@ package editorpane
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -19,6 +21,7 @@ import (
 
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
+	"gotta/internal/lsp"
 	"gotta/internal/theme"
 	"gotta/internal/vfs"
 )
@@ -69,6 +72,28 @@ type File struct {
 	ImgH int
 	Bin  []byte // fileBinary's head bytes, hex-dumped
 	Size int64  // size on disk, shown in the footer
+
+	// LSP per-document state (UI thread only unless guarded).
+	lspOpened        bool
+	lspDocVersion    int
+	lastLSPVer       uint64
+	lastVisFirst     int
+	lastVisLast      int
+	lspDiags         []lsp.Diagnostic
+	symbols          []lsp.DocumentSymbol
+	inlayHints       []lsp.InlayHint
+	pullDiagResultID string
+	completionSeq    uint64
+	hoverSeq         uint64
+	inlaySeq         uint64
+	symbolSeq        uint64
+	sigSeq           uint64
+	diagSeq          uint64
+	compPendingItems []lsp.CompletionItem
+	compPendingSnap  string
+	compPendingStart int
+	compPendingOff   int
+	compPendingVer   uint64
 }
 
 func (f *File) fs() vfs.FS {
@@ -113,7 +138,72 @@ type Pane struct {
 	// OnMerged runs after a merge tab's "Save & Mark Resolved" — the
 	// workspace's `git add` hook. Args: the file's fs and path.
 	OnMerged func(fsys vfs.FS, path string)
-	md        markdown.Options // preview state (image cache)
+	md       markdown.Options // preview state (image cache)
+
+	// UI-thread work queue for off-thread LSP callbacks.
+	workMu    sync.Mutex
+	workQueue []func()
+
+	// Lifecycle context cancelled on Pane.Close() to abort in-flight LSP calls.
+	paneCtx    context.Context
+	paneCancel context.CancelFunc
+
+	// Debounce timers for document change sync and inlay refresh.
+	timerMu        sync.Mutex
+	debounceTimers map[*File]*time.Timer
+	inlayTimers    map[*File]*time.Timer
+
+	// LSP integration state.
+	lspMgr            *lsp.Manager
+	lspUnsub          func()
+	lspEnabled        bool
+	lspInlayHints     bool
+	lspFormatOnSave   bool
+	lspChangeDebounce time.Duration
+	onOpenLocation    func(path string, line, col int)
+	onOpenConfig      func(path string)
+	onCopyText        func(text string)
+
+	// Demo / probe state injected via ApplyDemoLSPState.
+	demoActive bool
+	demoStatus *lsp.ServerStatus
+	demoDiags  map[string][]lsp.Diagnostic
+
+	// Bottom dock state (Problems / References / Outline).
+	dockOpen          bool
+	dockTab           dockTabKind
+	dockProblemFilter int // 0 = all, 1 = errors only
+	refs              []refItem
+	refsSymbol        string
+
+	// Signature help floating strip.
+	sigHelp     *lsp.SignatureHelp
+	sigHelpFile *File
+	sigHelpLine int
+
+	// Inline Rename bar state.
+	renameOpen      bool
+	renameFile      *File
+	renamePos       lsp.Position
+	renameOrig      string
+	renameText      string
+	renameWantFocus bool
+	renameErr       string
+	renameBusy      bool
+
+	// Code Actions popover state.
+	codeActionsOpen    bool
+	codeActionsFile    *File
+	codeActions        []lsp.CodeAction
+	codeActionsSel     int
+	codeActionsLoading bool
+	codeActionsErr     string
+
+	// Document Symbols quick-jump popover state.
+	symJumpOpen      bool
+	symJumpQuery     string
+	symJumpSel       int
+	symJumpWantFocus bool
 }
 
 // isMarkdown reports whether the file previews as rendered markdown.
@@ -145,15 +235,23 @@ func New(th *theme.Theme) *Pane {
 	if th == nil {
 		th = theme.Dark
 	}
+	ctx, cancel := context.WithCancel(context.Background())
 	return &Pane{
-		active:     -1,
-		th:         th,
-		tabSize:    4,
-		lineNums:   editor.LineNumbersOn,
-		fontFamily: fonts.Stack,
-		fontSize:   fonts.DefaultEditorSize,
-		lineHeight: fonts.DefaultEditorLineHeight,
-		openRes:    make(chan openResult, 16),
+		active:            -1,
+		th:                th,
+		tabSize:           4,
+		lineNums:          editor.LineNumbersOn,
+		fontFamily:        fonts.Stack,
+		fontSize:          fonts.DefaultEditorSize,
+		lineHeight:        fonts.DefaultEditorLineHeight,
+		openRes:           make(chan openResult, 16),
+		paneCtx:           ctx,
+		paneCancel:        cancel,
+		debounceTimers:    make(map[*File]*time.Timer),
+		inlayTimers:       make(map[*File]*time.Timer),
+		lspEnabled:        true,
+		lspInlayHints:     true,
+		lspChangeDebounce: 150 * time.Millisecond,
 	}
 }
 
@@ -418,7 +516,7 @@ func (p *Pane) finishOpen(f *File, pr openProbe) {
 		return
 	}
 	buf := editor.NewBuffer(string(data)) // the buffer tracks CRLF
-	buf.SetLanguage(editor.LanguageFor(fsys.Base(abs)))
+	buf.SetLanguage(detectLanguage(fsys.Base(abs), buf.String()))
 	readOnly := fi.Size > maxEditableSize
 	if fsys.Local() {
 		if osfi, err := os.Stat(abs); err == nil {
@@ -434,24 +532,14 @@ func (p *Pane) finishOpen(f *File, pr openProbe) {
 		LineNumbers: p.lineNums,
 		Theme:       codeTheme(p.th),
 	}
-	// The engine draws a separator ahead of any ContextMenu items, so the
-	// hook goes on only for types a formatter covers.
-	if formattable(f.Name()) {
-		st.ContextMenu = func(m *ui.Menu) {
-			if m.Item(i18n.T("gotta.editor.format")).Disabled(readOnly).Chosen() {
-				if out, err := formatSource(f.Name(), f.Buf.String()); err != nil {
-					p.errMsg = err.Error()
-				} else {
-					f.Buf.Set(out) // one undo step
-				}
-				p.invalidate()
-			}
-		}
-	}
 	f.Buf, f.St, f.ReadOnly = buf, st, readOnly
+	f.lastLSPVer = buf.Version()
+	f.lspDocVersion = 1
 	f.Preview = isMarkdown(fsys.Base(abs))
+	p.syncEditorHooks(f)
 	// A new buffer's caret sits at its end; open at the top by default.
 	st.GoTo(editor.Pos{Line: max(pr.line-1, 0), Col: max(pr.col-1, 0)})
+	p.lspOpenFile(f)
 	p.invalidate()
 }
 
@@ -488,6 +576,9 @@ func (p *Pane) Save() error {
 	if f == nil || f.ReadOnly || f.Buf == nil {
 		return nil
 	}
+	if p.lspFormatOnSave {
+		p.formatBeforeSave(f)
+	}
 	var buf bytes.Buffer
 	if _, err := f.Buf.WriteTo(&buf); err != nil { // writes CRLF back
 		return err
@@ -500,6 +591,7 @@ func (p *Pane) Save() error {
 		f.ModTime, f.Size = fi.ModTime, fi.Size
 	}
 	f.Conflict = false
+	p.lspSaveFile(f)
 	p.invalidate()
 	return nil
 }
@@ -581,6 +673,17 @@ func (p *Pane) CloseTab(idx int) {
 // dropFile removes the file at idx, releasing its preview resources.
 func (p *Pane) dropFile(idx int) {
 	f := p.files[idx]
+	p.cancelFileTimers(f)
+	p.lspCloseFile(f)
+	if p.renameFile == f {
+		p.cancelRename()
+	}
+	if p.codeActionsFile == f {
+		p.closeCodeActions()
+	}
+	if p.sigHelpFile == f {
+		p.dismissSignatureHelp()
+	}
 	if f.Vid != nil {
 		f.Vid.Close()
 	}
@@ -668,7 +771,16 @@ func (p *Pane) CloseActive() { p.CloseTab(p.active) }
 // caller's check (HasDirty); self-initiated exit goes through
 // CloseTab's onExit instead.
 func (p *Pane) Close() {
+	if p.paneCancel != nil {
+		p.paneCancel()
+	}
+	p.stopAllTimers()
+	if p.lspUnsub != nil {
+		p.lspUnsub()
+		p.lspUnsub = nil
+	}
 	for _, f := range p.files {
+		p.lspCloseFile(f)
 		if f.Vid != nil {
 			f.Vid.Close()
 		}
@@ -738,9 +850,12 @@ func (p *Pane) reload(f *File) {
 		return
 	}
 	pos := f.St.CursorPos()
-	*f.Buf = *editor.NewBuffer(string(data))
-	f.Buf.SetLanguage(editor.LanguageFor(f.Name()))
-	f.St.GoTo(editor.Pos{Line: min(pos.Line, f.Buf.LineCount()-1), Col: pos.Col})
+	f.Buf.Reset(string(data))
+	f.Buf.SetLanguage(detectLanguage(f.Name(), f.Buf.String()))
+	maxLine := max(f.Buf.LineCount()-1, 0)
+	f.St.GoTo(editor.Pos{Line: min(pos.Line, maxLine), Col: pos.Col})
+	f.lastLSPVer = f.Buf.Version()
+	p.lspNotifyImmediateChange(f)
 }
 
 // --- PaneContent -----------------------------------------------------------
@@ -774,11 +889,18 @@ func (p *Pane) SetDim(bool)     {}
 func (p *Pane) SetFocused(bool) {}
 
 // SetInvalidate registers the repaint callback.
-func (p *Pane) SetInvalidate(fn func()) { p.onChange = fn }
+func (p *Pane) SetInvalidate(fn func()) {
+	p.workMu.Lock()
+	p.onChange = fn
+	p.workMu.Unlock()
+}
 
 func (p *Pane) invalidate() {
-	if p.onChange != nil {
-		p.onChange()
+	p.workMu.Lock()
+	fn := p.onChange
+	p.workMu.Unlock()
+	if fn != nil {
+		fn()
 	}
 }
 
