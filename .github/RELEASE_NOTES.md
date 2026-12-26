@@ -9,15 +9,18 @@
 - **`release-manifest.json`** — 版本与更新渠道清单。
 
 ### 本次更新
-- **CLI / 终端 / Daemon 全量对标 Rex**：
-  - `gotta-cli` 统一标准退出码（0/1/2/3/4/130，且 `wait`/`run --wait` 透传子进程退出码），新增 `events` 实时事件流、`send --submit`、`capture --format text|vt --unwrap`、`wait --for/--pattern/--status --json`、`focus`/`zoom`/`swap`/`resize`、`notify`/`open`、`whoami`、`agent ls|presets|inspect|send|approve|stop|rename|kill`、`api list|describe|call`、`hosts ls|check`、`forward -L|open`、`server logs|install`、`skill show|setup --server` 及全局 `-q`/`--all`。
-  - Daemon 与终端协议完整支持 **OSC 7501** 层级 `id` 与紧急度汇总、**OSC 9;4** 进度条（`pane.progress`）、**OSC 9/777/99** 桌面通知（`pane.notify`）、**OSC 7577** 恢复信任策略（`resume_policy.toml`，默认剥离危险参数）、升级无头 `ScreenBuffer` 光标定位、修复 daemon 托管 Claude 漏传 `ClaudeMCPConfig` 与 `GOTTA_*` 注入、新增可选 **HTTP/SSE Web Companion** 控制台（`--http-listen` / `daemon.web_companion_addr`），并新增 `gotta-skill-v2`（含 Claude `SessionStart` hook）与 macOS `darwin/{amd64,arm64}` 远端 daemon 交叉构建。
-  - 生产裸终端正式支持 `libghostty-vt` 页内搜索（`Ctrl+Shift+F`）与 **Vim 键盘复制模式**（`Ctrl+Shift+M`）；本地 GUI 标签/分屏默认走 `gotta-daemon` 持久化；新增侧栏 **Activity Mode**（`Ctrl+.`，支持优先级/会话分组）、2px 实时进度条、CLI Agent 桌面通知、**跳转下一个需关注 Agent**（`Alt+A`）、**手动标未读**（`Alt+U`）、**Go to Anything**（`Ctrl+P`）、Overview 快捷键（`Alt+O`）及全部 `ui.action` / 分屏缩放快捷键。
-- **结构化聊天与工作台全量对标 Kettu**：
-  - **审批安全与快捷操作**：破坏性操作审批新增二次确认护栏、空输入框支持单键 `Enter` 审批非破坏操作、实时 `cwd` 变化自动失效按目录 Allow-Always 并收紧命令前缀绑定、Info 面板支持查看与撤销 Allow-Always；修复窗口失焦通知判定并在后台完成/阻塞/报错时自动标未读。
-  - **输入框防丢失、Diff 高亮与 Artifacts**：发送失败自动保留草稿与附件、20 MiB 负载预检与大图自动压缩、`Esc` 关闭 `/`/`@`/`$` 弹窗不再清空草稿、支持聊天内搜索（`OpenFind`）、队列上下重排与取消后一键恢复排空（Drain Queue）；工具卡片与 Markdown ```` ```diff ```` 新增 `+/-` 高亮，输入框上方展示可折叠实时 `DiffSummary`；新增右侧 **Artifacts** 面板（版本切换、预览/导出、行内批注一键回填聊天框）与 `ui_create_artifact`/`ui_update_artifact` MCP 工具。
-  - **缓存过期环、用量汇总与 Overview 升级**：新增 Prompt 缓存过期倒计时环（5m/1h TTL）、上下文压缩计数、单轮耗时/TPS/费用、Turn Outline 跳转、窄屏自适应折叠与图标化精修；Overview“需要你处理”接入阻塞型 `ui_ask_form`、展开命令/Diff、`Allow Always`、`A`/`D` 快捷键、出错会话内联 `重试` 及今日 Token/缓存/费用汇总。
-- **缺陷修复**：修复真机打开 Overview 时 `HistoryStore.listWithHomeImpl` 重入 `h.mu` 自死锁问题，以及 daemon 解析 `OSC 7` 未剥离 `;gotta=<nonce>` 后缀导致工作目录异常的问题。
+- **全工作区流畅动效与微交互体验升级**：
+  - 统一扩展事件驱动、零空转帧耗且自动遵循系统 `ReduceMotion` 的动效体系，新增弹簧滑动激活底板（左侧活跃会话、右侧检查器 `文件/Git/性能` 及图标标签、概览 KPI 筛选卡、`/resume` 目录范围切换、模型选择器代理栏、交付物及版本胶囊）。
+  - 工作周期、推理、工具详情、执行计划、Diff 摘要与侧栏折叠箭头全面改为原地平滑旋转（0°↔90° / 0°↔180°）+ 滑入淡出展开，同时保持第 0 帧即点即响应。
+  - 上下文圆环、百分比、Token/TTFT/TPS、Git 变更数、项目/代理数量、搜索匹配计数支持平滑插值与数字滚动跳变；悬浮「回到底部」按钮、对话内搜索栏、`/` `$` `@` `/resume` 浮层、模型选择器气泡、通知条与图片灯箱均配备轻快入场/退场过渡与悬停/按压反馈。
+  - 缓存本地代理探测结果（5 秒 TTL），消除模型选择器动效期间每帧重复扫描本地路径造成的卡顿。
+- **远端守护进程升级恢复修复**：
+  - 修复点击远端 daemon 升级重启后持续报错 `agentproto: session closed` 的问题：升级重连后自动强制 reattach 并恢复同主机所有标签与分屏；发送消息命中已关闭会话时自动重建恢复并重发当前消息（远端旧会话不可恢复时支持平滑回退新建）。
+  - 修复结构化代理会话标签页在底层 daemon 升级或进程退出时被误自动关闭的问题，保留完整对话记录与草稿等待恢复。
+- **流式输出换行防闪烁**：
+  - 在同帧布局阶段同步完成贴底滚动对齐（覆盖流式文本换行、视口高度变化与输入框增高），消除换行时的 1 帧画面跳动；流式 Markdown 解析跳过尾部未闭合的块级前缀（`-` / `##` / `1.` / ```` ``` ````），避免文本短暂粘连上一段引发“文字飞跳”。
+- **文件夹选择器交互优化**：
+  - 支持单击文件夹直接进入下一级目录（保留右侧轻微 `>` 视觉提示，右键操作菜单不触发进入），并增加 `browseSeq` 防止异步目录切换竞态。
 
 ---
 
@@ -31,15 +34,18 @@
 - **`release-manifest.json`** — Version and channel manifest.
 
 ### What's New
-- **Rex parity for CLI, Terminal & Daemon**:
-  - Standardized Rex exit codes (`0`/`1`/`2`/`3`/`4`/`130`, child exit code on `wait`/`run --wait`) and expanded `gotta-cli` with global `-q`/`--all`, `events` NDJSON streaming, `send --submit`, `capture --format text|vt --unwrap`, `wait --for/--pattern/--status --json`, `focus`/`zoom`/`swap`/`resize`, `notify`/`open`, `whoami`, `agent ls|presets|inspect|send|approve|stop|rename|kill`, `api list|describe|call`, `hosts ls|check`, `forward -L|open`, `server logs|install`, and `skill show|setup --server`.
-  - Upgraded daemon & terminal protocols with hierarchical **OSC 7501** status rollup/cascading clear, **OSC 9;4** progress (`pane.progress`), **OSC 9/777/99** desktop notifications (`pane.notify`), **OSC 7577** resume trust policy (`resume_policy.toml` stripping dangerous flags by default), cursor-aware headless `ScreenBuffer`, fixed `CreateAgentRequest.ClaudeMCPConfig` & `GOTTA_*` env injection, opt-in **HTTP/SSE Web Companion** UI (`--http-listen` / `daemon.web_companion_addr`), `gotta-skill-v2` (with Claude `SessionStart` hook), and `darwin/{amd64,arm64}` remote daemon builds.
-  - Enabled `libghostty-vt` in-terminal search (`Ctrl+Shift+F`) and **Vim Keyboard Copy Mode** (`Ctrl+Shift+M`) on bare/daemon panes; defaulted local GUI tabs/splits to persistent `gotta-daemon`; added sidebar **Activity Mode** (`Ctrl+.`, priority/session grouping), 2px live progress bars, CLI agent desktop notifications, **Jump to Next Needs-Attention Agent** (`Alt+A`), **Mark Unread** (`Alt+U`), **Go to Anything** (`Ctrl+P`), Overview shortcut (`Alt+O`), and full `ui.action` & split-resize handling.
-- **Kettu parity for Structured Chat & Workbench**:
-  - **Approval safety & lifecycle**: 2-step confirmation guard for destructive approvals in chat & Overview, empty-composer single-key `Enter` approval for non-destructive prompts, live `cwd`-based Allow-Always invalidation with tightened command-prefix keys + Revoke UI in Inspector, focus-aware notification gating, and automatic background tab unread markers.
-  - **Composer resilience, inline diffs & Artifacts**: Preserved drafts & attachments on send failure, 20 MiB payload preflight with automatic image compression, non-destructive `Esc` on `/`/`@`/`$` pickers, in-chat search (`OpenFind`), prompt queue reorder & post-cancel Drain CTA; `+/-` diff tinting in tool cards, markdown ```` ```diff ```` fences, and collapsible live `DiffSummary`; new **Artifacts** right drawer tab (`v1..vN` versions, preview/export, inline annotations feeding back to composer) + `ui_create_artifact`/`ui_update_artifact` MCP tools.
-  - **Cache ring, usage & Overview upgrades**: Added Prompt Cache Expiry Ring (5m/1h TTL), compaction counter, per-turn metrics/cost, Turn Outline jump, narrow-width responsive composer & icon-first ghost controls; upgraded Overview "Needs You" inbox with `ui_ask_form` cards, expandable command/diff, `Allow Always`, `A`/`D` shortcuts, errored-session inline `Retry`, and daily Usage & Cost summary.
-- **Bug fixes**: Fixed a production UI self-deadlock in `HistoryStore.listWithHomeImpl` when opening Overview with cached `ResumeByFile` sessions, and stripped `;gotta=<nonce>` suffixes in daemon `parseOSC7Cwd`.
+- **Fluid animations & micro-interactions across the workbench**:
+  - Expanded Gotta's event-driven, zero-idle-CPU, `ReduceMotion`-aware motion system with spring-gliding active indicators across the sidebar session tree, right inspector (`Files`/`Git`/`Perf` & icon tabs), Overview KPI cards, `/resume` scope toggle, Model Picker agent rail, and Artifacts/version chips.
+  - Upgraded work-cycle, reasoning, tool detail, plan, diff summary, and sidebar disclosures to smooth in-place rotating chevrons (0°↔90° / 0°↔180°) with slide+fade reveals that stay clickable on frame 0.
+  - Added rolling numeric transitions for context `%`, token/TTFT/TPS counters, Git/project/agent/match badges, smooth arc interpolation on the context ring, crisp enter/exit motion for the floating Jump-to-Bottom pill, Find bar, inline `/`/`$`/`@`/`/resume` popups, Model Picker popover, toast footer, and Image Lightbox, plus smooth hover/press feedback.
+  - Added a 5s TTL cache for fallback local agent binary resolution in `AgentSessionPane.targetAgents` to eliminate per-frame filesystem `os.Stat` overhead while animating the Model Picker.
+- **Remote daemon upgrade recovery & `session closed` auto-recovery**:
+  - Fixed persistent `agentproto: session closed` errors after upgrading a remote daemon: reconnect now force-reattaches and recovers all tabs/splits for that host, and submitting into a closed session automatically recovers/recreates the session (with fresh-session fallback when remote resume fails) and replays the prompt.
+  - Prevented structured `*AgentSessionPane` tabs from auto-closing on daemon restart or process exit so conversation history and drafts stay intact.
+- **Streaming line-wrap anti-flicker**:
+  - Synced same-frame `ScrollIntoView(ScrollEnd)` on revision, viewport height, and composer length changes to eliminate 1-frame scroll jumps during line wraps; guarded partial trailing streaming Markdown block prefixes (`-`, `##`, `1.`, ```` ``` ````) so text no longer jumps between paragraphs mid-stream.
+- **Folder picker single-click navigation**:
+  - Clicking a directory row now enters it directly (retaining a subtle right chevron affordance while keeping right-click menus non-navigating), guarded by `browseSeq` against async race conditions.
 
 ### SHA-256 校验和 / Checksums
 ```
