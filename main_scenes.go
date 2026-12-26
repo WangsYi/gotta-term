@@ -608,6 +608,13 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		ws.DaemonUpgradeBadgeDemo("dgx-head")
 	case a == "perf-demo":
 		ws.PerfDemo()
+	case a == "editor-lsp-demo":
+		if err := ws.OpenEditorLSPDemo(); err != nil {
+			fmt.Printf("  editor-lsp-demo: %v\n", err)
+		}
+	case a == "project-explorer-demo":
+		demoDir := prepareProjectExplorerDemoDir()
+		ws.OpenProjectExplorerDemo(demoDir, "OrderService")
 	case strings.HasPrefix(a, "set:"):
 		kv := strings.TrimPrefix(a, "set:")
 		if k, v, ok := strings.Cut(kv, "="); ok {
@@ -668,4 +675,69 @@ func sceneSplitArg(rest string) (int, string) {
 		return workspace.DirH, strings.TrimPrefix(rest, "right:")
 	}
 	return workspace.DirH, rest
+}
+
+// prepareProjectExplorerDemoDir builds a deterministic temporary C# .sln +
+// .csproj solution for the `project-explorer-demo` scene hook.
+func prepareProjectExplorerDemoDir() string {
+	dir := filepath.Join(os.TempDir(), "gotta-proj-explorer-demo")
+	apiDir := filepath.Join(dir, "src", "Contoso.Api")
+	testDir := filepath.Join(dir, "tests", "Contoso.Tests")
+	_ = os.MkdirAll(apiDir, 0o755)
+	_ = os.MkdirAll(testDir, 0o755)
+
+	sln := "Microsoft Visual Studio Solution File, Format Version 12.00\r\n" +
+		`Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Contoso.Api", "src\Contoso.Api\Contoso.Api.csproj", "{11111111-1111-1111-1111-111111111111}"` + "\r\nEndProject\r\n" +
+		`Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Contoso.Tests", "tests\Contoso.Tests\Contoso.Tests.csproj", "{22222222-2222-2222-2222-222222222222}"` + "\r\nEndProject\r\n"
+	apiCSProj := `<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+</Project>
+`
+	testCSProj := `<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <IsPackable>false</IsPackable>
+  </PropertyGroup>
+  <ItemGroup>
+    <PackageReference Include="xunit" Version="2.9.0" />
+    <ProjectReference Include="..\..\src\Contoso.Api\Contoso.Api.csproj" />
+  </ItemGroup>
+</Project>
+`
+	programCS := `using System;
+
+namespace Contoso.Api;
+
+public sealed class OrderService
+{
+    public string ProcessOrder(string id, decimal total)
+    {
+        return $"Order {id}: {total:C}";
+    }
+}
+`
+	testsCS := `using Xunit;
+using Contoso.Api;
+
+namespace Contoso.Tests;
+
+public class OrderTests
+{
+    [Fact]
+    public void ProcessOrder_FormatsSummary()
+    {
+        var svc = new OrderService();
+        Assert.Contains("ORD-1", svc.ProcessOrder("ORD-1", 42.50m));
+    }
+}
+`
+	_ = os.WriteFile(filepath.Join(dir, "Contoso.sln"), []byte(sln), 0o644)
+	_ = os.WriteFile(filepath.Join(apiDir, "Contoso.Api.csproj"), []byte(apiCSProj), 0o644)
+	_ = os.WriteFile(filepath.Join(testDir, "Contoso.Tests.csproj"), []byte(testCSProj), 0o644)
+	_ = os.WriteFile(filepath.Join(apiDir, "Program.cs"), []byte(programCS), 0o644)
+	_ = os.WriteFile(filepath.Join(testDir, "OrderTests.cs"), []byte(testsCS), 0o644)
+	return dir
 }

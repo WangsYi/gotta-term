@@ -14,6 +14,7 @@ import (
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
+	"gotta/internal/project"
 	"gotta/internal/session"
 	"gotta/internal/settings"
 	"gotta/internal/theme"
@@ -675,6 +676,10 @@ func (w *Workspace) navProjectRow(c *ui.Context, u *ui.Theme, p sidebarProject, 
 	if mLabel != "" {
 		tip = mLabel + " · " + p.dir
 	}
+	projMeta, _ := w.projectManager().Get(project.ProjectID(p.targetID, p.dir))
+	if projMeta != nil && projMeta.KindLabel != "" && projMeta.Kind != project.KindGeneric {
+		tip = projMeta.KindLabel + " · " + tip
+	}
 
 	ui.Box(c).FillWidth().Radius(7).Clip().Children(func() {
 		navRow(c, navRowSpec{
@@ -695,8 +700,24 @@ func (w *Workspace) navProjectRow(c *ui.Context, u *ui.Theme, p sidebarProject, 
 					if m.Item(i18n.T("gotta.sidebar.open_in_files")).Chosen() {
 						w.OpenProjectInExplorer(p.targetID, p.dir)
 					}
+					if m.Item(i18n.T("gotta.project.search")).Chosen() {
+						w.OpenProjectSearchIn(p.targetID, p.dir)
+					}
 					if m.Item(i18n.T("gotta.sidebar.open_in_git")).Chosen() {
 						w.OpenProjectInGit(p.targetID, p.dir)
+					}
+				}
+				if projMeta != nil {
+					if tasks := w.orderedProjectTasks(projMeta); len(tasks) > 0 {
+						m.Separator()
+						m.Submenu(i18n.T("gotta.project.tasks"), func(sm *ui.Menu) {
+							for _, tk := range tasks {
+								tk := tk
+								if sm.Item(tk.Name).Chosen() {
+									w.RunProjectTask(projMeta, tk)
+								}
+							}
+						})
 					}
 				}
 				if p.explicit {
@@ -719,6 +740,19 @@ func (w *Workspace) navProjectRow(c *ui.Context, u *ui.Theme, p sidebarProject, 
 				}
 				ui.Text(c, p.name).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
 					TextColor(nameCol).SingleLine().Ellipsis("…").Grow(1).MinWidth(44)
+				if projMeta != nil {
+					if kTag, kBg, kFg := projectKindBadgeStyle(u, projMeta.Kind); kTag != "" {
+						ui.Row(c).Height(15).Padding(0, 4).Radius(4).Background(kBg).
+							Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Children(func() {
+							ui.Text(c, kTag).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(700).
+								TextColor(kFg).SingleLine()
+						})
+					} else {
+						ui.Box(c).Size(0, 0)
+					}
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
 				if mLabel != "" {
 					renderEnvBadge(c, u, mLabel)
 				} else {

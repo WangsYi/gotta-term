@@ -548,6 +548,7 @@ func (w *Workspace) leafView(c *ui.Context, th *theme.Theme, t *Tab, n *PaneNode
 		ep.ApplyTheme(th)
 		ep.ApplyFont(edFontFamily(v), v.EditorFontSize, v.EditorLineHeight)
 		ep.ApplyOptions(v.EditorTabSize, v.EditorSoftWrap, v.EditorLineNumbers)
+		w.syncEditorLSPConfig(ep, v)
 	}
 	u := th.UI()
 	focused := (n == t.Focused || solo) && !w.focusCaptured()
@@ -1652,6 +1653,7 @@ func (w *Workspace) focusedAgentPane() *AgentSessionPane {
 }
 
 func (w *Workspace) shortcuts(c *ui.Context) {
+	claimedCtrlShiftF := false
 	for _, b := range keymap.Defaults {
 		chord := w.shortcutable(b)
 		if chord == "" {
@@ -1661,8 +1663,15 @@ func (w *Workspace) shortcuts(c *ui.Context) {
 		if err != nil {
 			continue
 		}
+		if mods == (ui.Ctrl|ui.Shift) && key == ui.KeyF {
+			claimedCtrlShiftF = true
+		}
 		action := b.Action
 		c.OnShortcut(mods, key, func() { w.Run(action) })
+	}
+	// When not inside a terminal/findable pane, Ctrl+Shift+F opens Project Search.
+	if !claimedCtrlShiftF && w.focusedTerm() == nil && !w.focusedSupportsFind() {
+		c.OnShortcut(ui.Ctrl|ui.Shift, ui.KeyF, func() { w.Run("project:search") })
 	}
 }
 
@@ -1804,8 +1813,22 @@ func (w *Workspace) Run(action string) {
 		if ep := w.focusedEditor(); ep != nil {
 			w.promptEditorGotoLine(ep)
 		}
+	case "project:search":
+		w.OpenProjectSearch()
+	case "project:run-task":
+		w.RunDefaultProjectTask()
+	case "project:refresh":
+		w.RefreshActiveProject()
+	case "lsp:open-config":
+		w.OpenLSPConfig()
 	case "window:close":
 		w.RequestCloseWindow()
+	default:
+		if strings.HasPrefix(action, "editor:") {
+			if ep := w.focusedEditor(); ep != nil {
+				w.runEditorLSPAction(ep, action)
+			}
+		}
 	}
 	if len(action) == 5 && action[0] == 't' && action[4] >= '1' && action[4] <= '8' {
 		vis := w.spaceTabs(w.curSpaceKey())

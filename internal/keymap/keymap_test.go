@@ -74,3 +74,72 @@ func TestRexParityBindingsPresent(t *testing.T) {
 		}
 	}
 }
+
+func TestFunctionKeysAndEditorProjectBindings(t *testing.T) {
+	fkeys := []struct {
+		chord string
+		mods  ui.Modifiers
+		key   ui.Key
+	}{
+		{"F1", 0, ui.KeyF1},
+		{"F2", 0, ui.KeyF2},
+		{"F3", 0, ui.KeyF3},
+		{"F4", 0, ui.KeyF4},
+		{"F5", 0, ui.KeyF5},
+		{"F6", 0, ui.KeyF6},
+		{"F7", 0, ui.KeyF7},
+		{"F8", 0, ui.KeyF8},
+		{"F9", 0, ui.KeyF9},
+		{"F10", 0, ui.KeyF10},
+		{"F11", 0, ui.KeyF11},
+		{"F12", 0, ui.KeyF12},
+		{"Shift+F12", ui.Shift, ui.KeyF12},
+		{"Ctrl+F12", ui.Ctrl, ui.KeyF12},
+		{"Shift+F8", ui.Shift, ui.KeyF8},
+		{"Alt+Enter", ui.Alt, ui.KeyEnter},
+		{"Shift+Alt+F", ui.Shift | ui.Alt, ui.KeyF},
+		{"Ctrl+Alt+O", ui.Ctrl | ui.Alt, ui.KeyO},
+		{"Ctrl+Alt+M", ui.Ctrl | ui.Alt, ui.KeyM},
+		{"Ctrl+Alt+F", ui.Ctrl | ui.Alt, ui.KeyF},
+		{"Ctrl+Shift+B", ui.Ctrl | ui.Shift, ui.KeyB},
+	}
+	for _, tc := range fkeys {
+		mods, key, err := Chord(tc.chord)
+		if err != nil || mods != tc.mods || key != tc.key {
+			t.Fatalf("Chord(%q) = (%v, %v, %v), want (%v, %v, nil)", tc.chord, mods, key, err, tc.mods, tc.key)
+		}
+	}
+
+	wantActions := map[string]string{
+		"editor:goto-definition":  "F12",
+		"editor:find-references":  "Shift+F12",
+		"editor:rename-symbol":    "F2",
+		"editor:code-actions":     "Alt+Enter",
+		"editor:format":           "Shift+Alt+F",
+		"editor:document-symbols": "Ctrl+Alt+O",
+		"editor:next-diagnostic":  "F8",
+		"editor:prev-diagnostic":  "Shift+F8",
+		"editor:toggle-problems":  "Ctrl+Alt+M",
+		"editor:restart-lsp":      "",
+		"project:search":          "Ctrl+Alt+F",
+		"project:run-task":        "Ctrl+Shift+B",
+	}
+	found := map[string]Binding{}
+	for _, b := range Defaults {
+		found[b.Action] = b
+	}
+	for action, wantChord := range wantActions {
+		b, ok := found[action]
+		if !ok {
+			t.Fatalf("missing default binding %q", action)
+		}
+		if b.Win != wantChord {
+			t.Fatalf("binding %q chord = %q, want %q", action, b.Win, wantChord)
+		}
+		if b.Win != "" {
+			if _, _, err := Chord(b.Win); err != nil {
+				t.Fatalf("binding %q chord %q failed to parse: %v", action, b.Win, err)
+			}
+		}
+	}
+}

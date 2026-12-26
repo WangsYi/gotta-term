@@ -1,6 +1,8 @@
 package workspace
 
 import (
+	"strings"
+
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
@@ -170,9 +172,31 @@ func (d *detached) view(c *ui.Context) {
 	if mods, key, err := keymap.Chord(w.EffectiveChord("editor:save")); err == nil {
 		c.OnShortcut(mods, key, func() { _ = d.pane.Save() })
 	}
+	for _, b := range keymap.Defaults {
+		if !strings.HasPrefix(b.Action, "editor:") || b.Action == "editor:save" {
+			continue
+		}
+		chord := w.EffectiveChord(b.Action)
+		if chord == "" {
+			continue
+		}
+		mods, key, err := keymap.Chord(chord)
+		if err != nil {
+			continue
+		}
+		action := b.Action
+		c.OnShortcut(mods, key, func() {
+			if action == "editor:goto-line" {
+				w.promptEditorGotoLine(d.pane)
+				return
+			}
+			w.runEditorLSPAction(d.pane, action)
+		})
+	}
 	d.pane.ApplyTheme(th)
 	d.pane.ApplyFont(edFontFamily(v), v.EditorFontSize, v.EditorLineHeight)
 	d.pane.ApplyOptions(v.EditorTabSize, v.EditorSoftWrap, v.EditorLineNumbers)
+	w.syncEditorLSPConfig(d.pane, v)
 	ui.Column(c).Fill().Background(theme.Canvas(u)).Children(func() {
 		// Detached editor: one unified floating rounded card starting cardInset
 		// from the window edge, with the file tabs and dock-back button integrated

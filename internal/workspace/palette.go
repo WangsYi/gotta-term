@@ -758,7 +758,36 @@ func paletteItems(w *Workspace) []paletteItem {
 				}
 			},
 		},
+		paletteItem{
+			ID: "lsp:open-config", Title: i18n.T("gotta.lsp.open_config"),
+			run: func(w *Workspace) {
+				w.paletteOpen = false
+				w.OpenLSPConfig()
+			},
+		},
+		paletteItem{
+			ID: "project:refresh", Title: i18n.T("gotta.project.refresh"),
+			run: func(w *Workspace) {
+				w.paletteOpen = false
+				w.RefreshActiveProject()
+			},
+		},
 	)
+	if proj := w.ActiveProject(); proj != nil {
+		for _, tk := range w.orderedProjectTasks(proj) {
+			tk := tk
+			pCopy := proj
+			items = append(items, paletteItem{
+				ID:    "project-task:" + proj.ID + ":" + tk.ID,
+				Title: i18n.T("gotta.project.run_subtask", tk.Name),
+				Hint:  tk.CommandLine(),
+				run: func(w *Workspace) {
+					w.paletteOpen = false
+					w.RunProjectTask(pCopy, tk)
+				},
+			})
+		}
+	}
 	_ = v
 	return items
 }

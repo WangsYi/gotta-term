@@ -176,6 +176,12 @@ func (w *Workspace) wireEditorPane(ep *editorpane.Pane) {
 			w.DetachEditor(ep)
 		}
 	}
+	w.wireEditorLSP(ep, func() vfs.FS {
+		if f := ep.Active(); f != nil {
+			return f.FS
+		}
+		return nil
+	})
 }
 
 // OpenPathSplit always opens the file in a NEW editor leaf.

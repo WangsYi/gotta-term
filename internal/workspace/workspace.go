@@ -23,8 +23,10 @@ import (
 	"gotta/internal/editorpane"
 	"gotta/internal/gitcmd"
 	"gotta/internal/i18n"
+	"gotta/internal/lsp"
 	"gotta/internal/mcphub"
 	"gotta/internal/notify"
+	"gotta/internal/project"
 	"gotta/internal/session"
 	"gotta/internal/settings"
 	"gotta/internal/sshconfig"
@@ -268,6 +270,15 @@ type Workspace struct {
 	mcpMu    sync.Mutex
 	mcpStore *mcphub.Store
 	mcpHub   *mcphub.Server
+
+	// Multi-workspace LSP engine & VFS-backed Project Manager (lazy-init).
+	lspMu    sync.Mutex
+	lspMgr   *lsp.Manager
+	lspUnsub func()
+	projMu   sync.Mutex
+	projMgr  *project.Manager
+	// Test seam for project task execution.
+	onRunTask func(*project.Project, project.Task, string, string)
 
 	// Multi-provider voice input controller (system mic + Xiaomi RC003 ATVV).
 	voice *voiceController
@@ -1107,8 +1118,9 @@ func (w *Workspace) ActivateLast() {
 	}
 }
 
-// CloseSources closes pooled SSH clients and Loopback MCP hub when the window closes.
+// CloseSources closes pooled SSH clients, LSP servers, and Loopback MCP hub when the window closes.
 func (w *Workspace) CloseSources() {
+	w.closeLSPManager()
 	if w.voice != nil {
 		w.voice.Close()
 	}

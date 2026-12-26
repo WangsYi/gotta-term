@@ -22,6 +22,7 @@ import (
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
+	"gotta/internal/project"
 	"gotta/internal/session"
 	"gotta/internal/settings"
 	"gotta/internal/shell"
@@ -71,6 +72,7 @@ type explorer struct {
 	frac         float32    // slide-in/out progress, 1 = fully open
 	seen         bool       // frac's anim channel was Jump'd on this mount
 	split        splitState // sidebar width splitter state
+	proj         *explorerProjectState
 }
 
 func (w *Workspace) newExplorer() *explorer {
@@ -1114,6 +1116,16 @@ func (w *Workspace) explorerView(c *ui.Context, u *ui.Theme) ui.Element {
 						return false
 					})
 			})
+			// Project identity strip: ecosystem badge + sub-project/env switcher,
+			// quick task runner, and inline project-wide search toggle.
+			w.explorerProjectStrip(c, u, e)
+			if e.ProjectSearchOpen() {
+				w.explorerProjectSearchView(c, u, e)
+				if xs := e.xfersList(); len(xs) > 0 {
+					w.xferRows(c, u, e, xs)
+				}
+				return
+			}
 			// Compact ghost toolbar: live filename filter + New File / New Folder / Refresh.
 			ui.Row(c).FillWidth().Padding(0, 8, 5, 8).Gap(3).AlignItems(ui.Center).Children(func() {
 				ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(24).Padding(0, 6).Gap(4).Radius(6).
@@ -1491,8 +1503,9 @@ func (e *explorer) rowContent(c *ui.Context, row ui.Element, u *ui.Theme, ent *f
 }
 
 // explorerMenu is Warp's file-tree context menu (file_tree/view.rs):
-// files get Open/Open in New Pane; dirs get New File/Folder and cd to
-// directory; everything gets copy paths, reveal, rename, delete.
+// files get Open/Open in New Pane/Duplicate; dirs get New File/Folder and
+// Open in Terminal; project manifests get quick Build/Test/Run; everything
+// gets copy paths, reveal, rename, delete.
 func (w *Workspace) explorerMenu(m *ui.Menu, ent *filetree.Entry, e *explorer) {
 	if !ent.Dir {
 		if m.Item(i18n.T("file_tree.open_file")).Chosen() {
@@ -1500,6 +1513,15 @@ func (w *Workspace) explorerMenu(m *ui.Menu, ent *filetree.Entry, e *explorer) {
 		}
 		if m.Item(i18n.T("file_tree.open_in_new_pane")).Chosen() {
 			w.OpenPathSplitFS(e.fs(), ent.Path)
+		}
+		if proj, tasks := w.projectTasksForEntry(e, ent); len(tasks) > 0 {
+			m.Separator()
+			for _, tk := range tasks {
+				tk := tk
+				if m.Item(i18n.T("gotta.project.run_subtask", tk.Name)).Chosen() {
+					w.RunProjectTask(proj, tk)
+				}
+			}
 		}
 		if e.remote() {
 			if m.Item(i18n.T("file_tree.download")).Chosen() {
@@ -1527,41 +1549,39 @@ func (w *Workspace) explorerMenu(m *ui.Menu, ent *filetree.Entry, e *explorer) {
 			e.tree.ReloadPath(ent.Path)
 		}
 	}
+	termDir := ent.Path
+	if !ent.Dir {
+		termDir = e.fs().Dir(ent.Path)
+	}
+	if m.Item(i18n.T("gotta.explorer.open_in_terminal")).Chosen() {
+		w.openExplorerPathInTerminal(e, termDir)
+	}
 	m.Separator()
 	if m.Item(i18n.T("terminal.menu.copy_path")).Chosen() {
-		e.svc.WriteClipboard(ent.Path)
+		w.writeClip(ent.Path)
+		w.say(i18n.T("gotta.explorer.copied_path"))
 	}
 	if m.Item(i18n.T("file_tree.copy_relative_path")).Chosen() {
-		e.svc.WriteClipboard(relPathFS(e.fs(), e.root, ent.Path))
+		w.writeClip(relPathFS(e.fs(), e.root, ent.Path))
+		w.say(i18n.T("gotta.explorer.copied_path"))
 	}
 	if e.fs().Local() {
 		if m.Item(i18n.T("file_tree.reveal_explorer")).Chosen() {
 			reveal(ent.Path)
 		}
 	}
-	m.Separator()
-	if m.Item(i18n.T("file_tree.rename")).Chosen() {
-		e.rename, e.renBuf, e.renFocused = ent, ent.Name, false
-		w.changed()
-	}
-	if m.Item(i18n.T("file_tree.delete")).Chosen() {
-		w.askClose(i18n.T("file_tree.delete"), i18n.T("gotta.explorer.delete_confirm", ent.Name), i18n.T("file_tree.delete"), 1, func() {
-			fsys := e.fs()
-			go func() {
-				err := fsys.Remove(ent.Path)
-				w.post(func() {
-					if err != nil {
-						e.errMsg = err.Error()
-					} else {
-						e.errMsg = ""
-					}
-					if e.tree != nil {
-						e.tree.ReloadPath(fsys.Dir(ent.Path))
-					}
-					w.changed()
-				})
-			}()
-		})
+	if ent.Path != e.root {
+		m.Separator()
+		if m.Item(i18n.T("gotta.explorer.duplicate")).Chosen() {
+			e.duplicateEntry(ent, w)
+		}
+		if m.Item(i18n.T("file_tree.rename")).Chosen() {
+			e.rename, e.renBuf, e.renFocused = ent, ent.Name, false
+			w.changed()
+		}
+		if m.Item(i18n.T("file_tree.delete")).Chosen() {
+			e.requestDeleteEntry(ent, w)
+		}
 	}
 }
 
@@ -1580,22 +1600,126 @@ func (e *explorer) finishRename() {
 	e.rename = nil
 	e.renFocused = false
 	if name != "" && name != old.Name {
-		fsys := e.fs()
-		w := e.ws
-		go func() {
-			err := fsys.Rename(old.Path, fsys.Join(fsys.Dir(old.Path), name))
-			w.post(func() {
-				if err != nil {
-					e.errMsg = err.Error()
-				} else {
-					e.errMsg = ""
-				}
-				if e.tree != nil {
-					e.tree.ReloadPath(fsys.Dir(old.Path))
-				}
-				w.changed()
-			})
-		}()
+		e.renameEntry(old.Path, name)
+	}
+}
+
+func (e *explorer) renameEntry(oldPath, newName string) {
+	fsys := e.fs()
+	root := e.root
+	w := e.ws
+	oldRel := relPathFS(fsys, root, oldPath)
+	parentDir := fsys.Dir(oldPath)
+	parentRel := relPathFS(fsys, root, parentDir)
+	newRel := newName
+	if parentRel != "" && parentRel != "." && parentRel != parentDir {
+		newRel = strings.TrimRight(strings.ReplaceAll(parentRel, `\`, "/"), "/") + "/" + newName
+	}
+	go func() {
+		_, err := project.Rename(fsys, root, oldRel, newRel)
+		w.post(func() {
+			if err != nil {
+				e.errMsg = err.Error()
+			} else {
+				e.errMsg = ""
+			}
+			if e.tree != nil {
+				e.tree.ReloadPath(parentDir)
+			}
+			w.changed()
+		})
+	}()
+}
+
+func (e *explorer) duplicateEntry(ent *filetree.Entry, w *Workspace) {
+	if ent == nil {
+		return
+	}
+	fsys := e.fs()
+	root := e.root
+	rel := relPathFS(fsys, root, ent.Path)
+	parentDir := fsys.Dir(ent.Path)
+	go func() {
+		_, err := project.Duplicate(fsys, root, rel)
+		w.post(func() {
+			if err != nil {
+				e.errMsg = err.Error()
+			} else {
+				e.errMsg = ""
+			}
+			if e.tree != nil {
+				e.tree.ReloadPath(parentDir)
+			}
+			w.changed()
+		})
+	}()
+}
+
+func (e *explorer) requestDeleteEntry(ent *filetree.Entry, w *Workspace) {
+	if ent == nil {
+		return
+	}
+	w.ask = &confirmAsk{
+		open:    true,
+		title:   i18n.T("file_tree.delete") + " " + ent.Name,
+		message: i18n.T("gotta.explorer.delete_confirm", ent.Name),
+		confirm: i18n.T("file_tree.delete"),
+		danger:  true,
+		onYes: func() {
+			fsys := e.fs()
+			root := e.root
+			rel := relPathFS(fsys, root, ent.Path)
+			parentDir := fsys.Dir(ent.Path)
+			go func() {
+				err := project.Delete(fsys, root, rel)
+				w.post(func() {
+					if err != nil {
+						e.errMsg = err.Error()
+					} else {
+						e.errMsg = ""
+					}
+					if e.tree != nil {
+						e.tree.ReloadPath(parentDir)
+					}
+					w.changed()
+				})
+			}()
+		},
+	}
+	w.changed()
+}
+
+func (w *Workspace) openExplorerPathInTerminal(e *explorer, dir string) {
+	if e == nil || dir == "" {
+		return
+	}
+	targetID := e.targetID()
+	switch {
+	case strings.HasPrefix(targetID, "ssh:"):
+		host := strings.TrimPrefix(targetID, "ssh:")
+		if p, err := w.makeSSHPaneIn(host, nil, dir); err == nil {
+			if t := w.ActiveTab(); t != nil {
+				w.insertLeafBeside(t, t.Focused, DirV, true, p)
+			} else {
+				w.pushTab(p, "ssh "+host)
+			}
+		}
+	case strings.HasPrefix(targetID, "wsl:"):
+		if p, err := w.newPaneIn(targetID, dir); err == nil {
+			if t := w.ActiveTab(); t != nil {
+				w.insertLeafBeside(t, t.Focused, DirV, true, p)
+			} else {
+				w.pushTab(p, "")
+			}
+		}
+	default:
+		if p, err := w.newPaneIn(w.Shell, dir); err == nil {
+			if t := w.ActiveTab(); t != nil {
+				w.insertLeafBeside(t, t.Focused, DirV, true, p)
+			} else {
+				w.pushTab(p, "")
+			}
+		}
 	}
 }
 
@@ -1611,21 +1735,37 @@ func (e *explorer) postReload(dir string) {
 }
 
 func (e *explorer) newUnder(dir string, folder bool, w *Workspace) {
-	name := "untitled"
+	title := i18n.T("gotta.explorer.new_file")
+	placeholder := i18n.T("gotta.explorer.new_file_prompt")
 	if folder {
-		name = "New Folder"
+		title = i18n.T("gotta.explorer.new_folder")
+		placeholder = i18n.T("gotta.explorer.new_folder_prompt")
 	}
-	fsys := e.fs()
-	go func() {
-		p := fsys.Join(dir, name)
-		for i := 2; fsExists(fsys, p); i++ {
-			p = fsys.Join(dir, fmt.Sprintf("%s %d", name, i))
+	w.promptText(title, placeholder, i18n.T("gotta.explorer.create"), func(raw string) {
+		name := strings.TrimSpace(raw)
+		if name == "" {
+			return
 		}
+		e.createEntry(dir, name, folder)
+	})
+}
+
+func (e *explorer) createEntry(dir, name string, folder bool) {
+	fsys := e.fs()
+	root := e.root
+	w := e.ws
+	baseRel := relPathFS(fsys, root, dir)
+	rel := strings.TrimPrefix(strings.ReplaceAll(name, `\`, "/"), "/")
+	if baseRel != "" && baseRel != "." && baseRel != dir {
+		rel = strings.TrimRight(strings.ReplaceAll(baseRel, `\`, "/"), "/") + "/" + rel
+	}
+	go func() {
+		var created string
 		var err error
 		if folder {
-			err = fsys.MkdirAll(p)
+			created, err = project.CreateDir(fsys, root, rel)
 		} else {
-			err = fsys.Write(p, nil)
+			created, err = project.CreateFile(fsys, root, rel, nil)
 		}
 		w.post(func() {
 			if err != nil {
@@ -1636,8 +1776,12 @@ func (e *explorer) newUnder(dir string, folder bool, w *Workspace) {
 			e.errMsg = ""
 			if e.tree != nil {
 				e.tree.ReloadPath(dir)
-				w.changed()
+				e.selPath = created
 			}
+			if !folder && created != "" && e.openIn != nil {
+				e.openIn(created, 1, 1)
+			}
+			w.changed()
 		})
 	}()
 }

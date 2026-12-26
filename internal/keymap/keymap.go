@@ -103,6 +103,22 @@ var Defaults = []Binding{
 	{Action: "session:reopen", Desc: "Reopen closed session", Win: "Ctrl+Alt+T", I18N: "workspace.new_session.reopen_closed_session", Group: GroupTabs},
 	{Action: "file:open-palette", Desc: "Toggle Files Palette", Win: "Ctrl+Shift+O", I18N: "workspace.binding.toggle_files_palette", Group: GroupGeneral},
 	{Action: "editor:goto-line", Desc: "Go to line", Win: "Ctrl+G", I18N: "gotta.editor.goto_line", Group: GroupEditor},
+	{Action: "editor:goto-definition", Desc: "Go to definition", Win: "F12", I18N: "gotta.editor.goto_definition", Group: GroupEditor},
+	{Action: "editor:goto-type-definition", Desc: "Go to type definition", Win: "", I18N: "gotta.editor.goto_type_definition", Group: GroupEditor},
+	{Action: "editor:goto-implementation", Desc: "Go to implementation", Win: "Ctrl+F12", I18N: "gotta.editor.goto_implementation", Group: GroupEditor},
+	{Action: "editor:find-references", Desc: "Find references", Win: "Shift+F12", I18N: "gotta.editor.find_references", Group: GroupEditor},
+	{Action: "editor:rename-symbol", Desc: "Rename symbol", Win: "F2", I18N: "gotta.editor.rename_symbol", Group: GroupEditor},
+	{Action: "editor:code-actions", Desc: "Code actions / Quick fix", Win: "Alt+Enter", I18N: "gotta.editor.code_actions", Group: GroupEditor},
+	{Action: "editor:format", Desc: "Format document", Win: "Shift+Alt+F", I18N: "gotta.editor.format_document", Group: GroupEditor},
+	{Action: "editor:document-symbols", Desc: "Go to symbol in file", Win: "Ctrl+Alt+O", I18N: "gotta.editor.document_symbols", Group: GroupEditor},
+	{Action: "editor:next-diagnostic", Desc: "Next problem", Win: "F8", I18N: "gotta.editor.next_diagnostic", Group: GroupEditor},
+	{Action: "editor:prev-diagnostic", Desc: "Previous problem", Win: "Shift+F8", I18N: "gotta.editor.prev_diagnostic", Group: GroupEditor},
+	{Action: "editor:toggle-problems", Desc: "Toggle problems panel", Win: "Ctrl+Alt+M", I18N: "gotta.editor.toggle_problems", Group: GroupEditor},
+	{Action: "editor:toggle-outline", Desc: "Toggle symbol outline", Win: "", I18N: "gotta.editor.toggle_outline", Group: GroupEditor},
+	{Action: "editor:toggle-inlay-hints", Desc: "Toggle inlay hints", Win: "", I18N: "gotta.editor.toggle_inlay_hints", Group: GroupEditor},
+	{Action: "editor:restart-lsp", Desc: "Restart language server", Win: "", I18N: "gotta.editor.restart_lsp", Group: GroupEditor},
+	{Action: "project:search", Desc: "Search in project", Win: "Ctrl+Alt+F", I18N: "gotta.project.search", Group: GroupGeneral},
+	{Action: "project:run-task", Desc: "Run project task", Win: "Ctrl+Shift+B", I18N: "gotta.project.run_task", Group: GroupGeneral},
 	{Action: "app:check-updates", Desc: "Check for updates", Win: "", I18N: "gotta.update.check", Group: GroupGeneral},
 }
 
@@ -162,6 +178,9 @@ var keys = map[string]ui.Key{
 	"p": ui.KeyP, "q": ui.KeyQ, "r": ui.KeyR, "s": ui.KeyS, "t": ui.KeyT,
 	"u": ui.KeyU, "v": ui.KeyV, "w": ui.KeyW, "x": ui.KeyX, "y": ui.KeyY,
 	"z": ui.KeyZ,
+	"f1": ui.KeyF1, "f2": ui.KeyF2, "f3": ui.KeyF3, "f4": ui.KeyF4,
+	"f5": ui.KeyF5, "f6": ui.KeyF6, "f7": ui.KeyF7, "f8": ui.KeyF8,
+	"f9": ui.KeyF9, "f10": ui.KeyF10, "f11": ui.KeyF11, "f12": ui.KeyF12,
 }
 
 // Display renders a "Ctrl+Shift+T" chord for a chip, or "" when unbound.

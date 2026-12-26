@@ -103,6 +103,11 @@ type Values struct {
 	EditorTabSize         int     `key:"code.editor.tab_size"`
 	EditorSoftWrap        bool    `key:"code.editor.soft_wrap"`
 	EditorLineNumbers     bool    `key:"code.editor.line_numbers"`
+	// LSP settings (Language Server Protocol integration in the code editor).
+	LSPEnabled            bool    `key:"lsp.enabled"`
+	LSPInlayHints         bool    `key:"lsp.inlay_hints"`
+	LSPFormatOnSave       bool    `key:"lsp.format_on_save"`
+	LSPAutoStart          bool    `key:"lsp.auto_start"`
 	// ExplorerFollowPinned pins the project explorer to its current root
 	// instead of following the focused project; off (default) means auto-follow.
 	ExplorerFollowPinned bool `key:"explorer.follow_pinned"`
@@ -203,6 +208,7 @@ func Default() Values {
 		EditorShowHiddenFiles: true, EditorShowFileSizes: true,
 		EditorFontName: "", EditorFontSize: fonts.DefaultEditorSize, EditorLineHeight: fonts.DefaultEditorLineHeight,
 		EditorTabSize: 4, EditorSoftWrap: false, EditorLineNumbers: true,
+		LSPEnabled: true, LSPInlayHints: true, LSPFormatOnSave: false, LSPAutoStart: true,
 		MuxTmux: true, MuxZellij: true,
 		SidebarActivityMode: false, SidebarActivityGroup: "priority",
 		DaemonEnabled: true, DaemonAutoResume: false, RemoteDaemonAutoDeploy: true,
@@ -516,6 +522,10 @@ func applyParsed(v *Values, m map[string]string) {
 	n("code.editor.tab_size", &v.EditorTabSize)
 	b("code.editor.soft_wrap", &v.EditorSoftWrap)
 	b("code.editor.line_numbers", &v.EditorLineNumbers)
+	b("lsp.enabled", &v.LSPEnabled)
+	b("lsp.inlay_hints", &v.LSPInlayHints)
+	b("lsp.format_on_save", &v.LSPFormatOnSave)
+	b("lsp.auto_start", &v.LSPAutoStart)
 	b("explorer.follow_pinned", &v.ExplorerFollowPinned)
 	b("git.follow_pinned", &v.GitFollowPinned)
 	b("sidebar.group_by_machine", &v.SidebarGroupByMachine)
@@ -685,6 +695,11 @@ func (s *Store) marshal() string {
 	w("", "tab_size", strconv.Itoa(v.EditorTabSize))
 	w("", "soft_wrap", strconv.FormatBool(v.EditorSoftWrap))
 	w("", "line_numbers", strconv.FormatBool(v.EditorLineNumbers))
+	b.WriteString("\n[lsp]\n")
+	w("", "enabled", strconv.FormatBool(v.LSPEnabled))
+	w("", "inlay_hints", strconv.FormatBool(v.LSPInlayHints))
+	w("", "format_on_save", strconv.FormatBool(v.LSPFormatOnSave))
+	w("", "auto_start", strconv.FormatBool(v.LSPAutoStart))
 	b.WriteString("\n[explorer]\n")
 	w("", "follow_pinned", strconv.FormatBool(v.ExplorerFollowPinned))
 	b.WriteString("\n[git]\n")

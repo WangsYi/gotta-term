@@ -1,0 +1,523 @@
+package workspace
+
+import (
+	"context"
+	"flag"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"gotta/internal/editorpane"
+	"gotta/internal/i18n"
+	"gotta/internal/lsp"
+	"gotta/internal/project"
+	"gotta/internal/settings"
+	"gotta/internal/vfs"
+)
+
+// lspCapableEditor is the decoupled interface implemented by *editorpane.Pane
+// for LSP integration, allowing workspace and editorpane changes to compile
+// and test independently while wiring seamlessly once merged.
+type lspCapableEditor interface {
+	SetLSPManager(m *lsp.Manager)
+	SetLSPConfig(enabled, inlayHints, formatOnSave bool)
+	SetOnOpenLocation(fn func(path string, line, col int))
+	SetOnOpenConfig(fn func(path string))
+	SetOnCopyText(fn func(text string))
+	GotoDefinition()
+	GotoTypeDefinition()
+	GotoImplementation()
+	FindReferences()
+	StartRename()
+	OpenCodeActions()
+	FormatDocument()
+	OpenDocumentSymbols()
+	NextDiagnostic()
+	PrevDiagnostic()
+	RestartLSP()
+	ToggleInlayHints()
+	ToggleProblemsPanel()
+	ToggleOutlinePanel()
+}
+
+// demoLSPCapableEditor is the decoupled scene hook interface for injecting
+// deterministic LSP status/diagnostics/symbols/references/inlays in demos.
+type demoLSPCapableEditor interface {
+	ApplyDemoLSPState(status lsp.ServerStatus, diags []lsp.Diagnostic, symbols []lsp.DocumentSymbol, refs []lsp.Location, inlays []lsp.InlayHint)
+}
+
+const defaultLSPTOMLTemplate = `# Gotta Language Server (LSP) Configuration
+#
+# Built-in language servers (C#, Python, Go, Rust) work out of the box once
+# their server binary is installed on PATH or in standard tool directories.
+# Use this file to customize built-in servers or register additional languages.
+#
+# Restart the language server (or re-open a file) after editing this file.
+
+# --- Example: Add TypeScript / JavaScript ---
+# [servers.typescript]
+# name = "TypeScript"
+# language_ids = ["typescript", "typescriptreact", "javascript", "javascriptreact"]
+# extensions = [".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"]
+# root_markers = ["tsconfig.json", "jsconfig.json", "package.json"]
+# command = "typescript-language-server"
+# args = ["--stdio"]
+# install_hint = "npm i -g typescript-language-server typescript"
+#
+# [servers.typescript.settings.typescript.inlayHints]
+# includeInlayParameterNameHints = "all"
+
+# --- Example: Add C / C++ (clangd) ---
+# [servers.clangd]
+# name = "C / C++"
+# language_ids = ["c", "cpp"]
+# extensions = [".c", ".h", ".cc", ".cpp", ".cxx", ".hpp"]
+# root_markers = ["compile_commands.json", "CMakeLists.txt", ".clangd"]
+# command = "clangd"
+# args = ["--background-index"]
+# install_hint = "winget install LLVM.LLVM"
+
+# --- Example: Override or disable a built-in server ---
+# [servers.python]
+# command = "basedpyright-langserver"
+# args = ["--stdio"]
+# disabled = false
+`
+
+// lspManager lazily initializes the workspace's multi-workspace LSP Manager.
+func (w *Workspace) lspManager() *lsp.Manager {
+	w.lspMu.Lock()
+	defer w.lspMu.Unlock()
+	if w.lspMgr == nil {
+		mgr := lsp.NewManager(lsp.ManagerOptions{})
+		w.lspMgr = mgr
+		w.lspUnsub = mgr.Subscribe(func() {
+			w.post(func() { w.changed() })
+		})
+	}
+	return w.lspMgr
+}
+
+// LSPManager returns the workspace's lazily initialized LSP manager.
+func (w *Workspace) LSPManager() *lsp.Manager { return w.lspManager() }
+
+// SetLSPManager replaces the workspace's LSP manager (primarily for tests).
+func (w *Workspace) SetLSPManager(m *lsp.Manager) {
+	w.lspMu.Lock()
+	oldUnsub := w.lspUnsub
+	w.lspUnsub = nil
+	w.lspMgr = m
+	if m != nil {
+		w.lspUnsub = m.Subscribe(func() {
+			w.post(func() { w.changed() })
+		})
+	}
+	w.lspMu.Unlock()
+	if oldUnsub != nil {
+		oldUnsub()
+	}
+}
+
+func (w *Workspace) closeLSPManager() {
+	w.lspMu.Lock()
+	mgr := w.lspMgr
+	unsub := w.lspUnsub
+	w.lspMgr = nil
+	w.lspUnsub = nil
+	w.lspMu.Unlock()
+	if unsub != nil {
+		unsub()
+	}
+	if mgr != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = mgr.StopAll(ctx)
+	}
+}
+
+// projectManager lazily initializes the workspace's VFS-backed Project Manager.
+func (w *Workspace) projectManager() *project.Manager {
+	w.projMu.Lock()
+	defer w.projMu.Unlock()
+	if w.projMgr == nil {
+		// Under `go test` without an explicit GOTTA_CONFIG_DIR override, stay
+		// strictly in-memory so unit tests never mutate the user's projects.json.
+		if flag.Lookup("test.v") != nil && strings.TrimSpace(os.Getenv("GOTTA_CONFIG_DIR")) == "" {
+			w.projMgr = project.NewInMemoryManager(nil)
+		} else if mgr, err := project.NewDefaultManager(); err == nil {
+			w.projMgr = mgr
+		} else {
+			w.projMgr = project.NewInMemoryManager(nil)
+		}
+	}
+	return w.projMgr
+}
+
+// ProjectManager returns the workspace's lazily initialized Project Manager.
+func (w *Workspace) ProjectManager() *project.Manager { return w.projectManager() }
+
+// SetProjectManager replaces the workspace's Project Manager (primarily for tests).
+func (w *Workspace) SetProjectManager(m *project.Manager) {
+	w.projMu.Lock()
+	w.projMgr = m
+	w.projMu.Unlock()
+}
+
+// wireEditorLSP attaches LSP manager, live config, and navigation/config/copy
+// callbacks to any editor target satisfying lspCapableEditor.
+func (w *Workspace) wireEditorLSP(target any, fsysFn func() vfs.FS) {
+	le, ok := target.(lspCapableEditor)
+	if !ok || le == nil {
+		return
+	}
+	le.SetLSPManager(w.lspManager())
+	v := settings.Current().Values()
+	le.SetLSPConfig(v.LSPEnabled, v.LSPInlayHints, v.LSPFormatOnSave)
+	le.SetOnOpenLocation(func(path string, line, col int) {
+		var fs vfs.FS
+		if fsysFn != nil {
+			fs = fsysFn()
+		}
+		_ = w.OpenPathFS(fs, path, line, col)
+	})
+	le.SetOnOpenConfig(func(path string) {
+		w.OpenLSPConfigPath(path)
+	})
+	le.SetOnCopyText(func(text string) {
+		w.writeClip(text)
+		w.say(i18n.T("gotta.copymode.copied"))
+	})
+}
+
+// syncEditorLSPConfig pushes current LSP settings to target each frame.
+func (w *Workspace) syncEditorLSPConfig(target any, v settings.Values) {
+	if le, ok := target.(lspCapableEditor); ok && le != nil {
+		le.SetLSPConfig(v.LSPEnabled, v.LSPInlayHints, v.LSPFormatOnSave)
+	}
+}
+
+// runEditorLSPAction dispatches an `editor:*` LSP action to target.
+// Returns true if the action was recognized as an LSP editor action.
+func (w *Workspace) runEditorLSPAction(target any, action string) bool {
+	le, ok := target.(lspCapableEditor)
+	switch action {
+	case "editor:goto-definition":
+		if ok && le != nil {
+			le.GotoDefinition()
+		}
+		return true
+	case "editor:goto-type-definition":
+		if ok && le != nil {
+			le.GotoTypeDefinition()
+		}
+		return true
+	case "editor:goto-implementation":
+		if ok && le != nil {
+			le.GotoImplementation()
+		}
+		return true
+	case "editor:find-references":
+		if ok && le != nil {
+			le.FindReferences()
+		}
+		return true
+	case "editor:rename-symbol":
+		if ok && le != nil {
+			le.StartRename()
+		}
+		return true
+	case "editor:code-actions":
+		if ok && le != nil {
+			le.OpenCodeActions()
+		}
+		return true
+	case "editor:format":
+		if ok && le != nil {
+			le.FormatDocument()
+		}
+		return true
+	case "editor:document-symbols":
+		if ok && le != nil {
+			le.OpenDocumentSymbols()
+		}
+		return true
+	case "editor:next-diagnostic":
+		if ok && le != nil {
+			le.NextDiagnostic()
+		}
+		return true
+	case "editor:prev-diagnostic":
+		if ok && le != nil {
+			le.PrevDiagnostic()
+		}
+		return true
+	case "editor:toggle-problems":
+		if ok && le != nil {
+			le.ToggleProblemsPanel()
+		}
+		return true
+	case "editor:toggle-outline":
+		if ok && le != nil {
+			le.ToggleOutlinePanel()
+		}
+		return true
+	case "editor:toggle-inlay-hints":
+		settings.Current().Set(func(v *settings.Values) {
+			v.LSPInlayHints = !v.LSPInlayHints
+		})
+		if ok && le != nil {
+			le.ToggleInlayHints()
+		}
+		return true
+	case "editor:restart-lsp":
+		if ok && le != nil {
+			le.RestartLSP()
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// OpenLSPConfig opens Gotta's user lsp.toml in the editor, creating a commented
+// starter template if the file does not exist yet.
+func (w *Workspace) OpenLSPConfig() {
+	p, err := lsp.ConfigPath()
+	if err != nil {
+		w.say(err.Error())
+		return
+	}
+	w.OpenLSPConfigPath(p)
+}
+
+// OpenLSPConfigPath ensures path exists (creating a commented template when
+// absent) and opens it in Gotta's code editor.
+func (w *Workspace) OpenLSPConfigPath(path string) {
+	path = strings.TrimSpace(path)
+	if path == "" {
+		p, err := lsp.ConfigPath()
+		if err != nil {
+			w.say(err.Error())
+			return
+		}
+		path = p
+	}
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		if mkErr := os.MkdirAll(filepath.Dir(path), 0o755); mkErr != nil {
+			w.say(mkErr.Error())
+			return
+		}
+		if wrErr := os.WriteFile(path, []byte(defaultLSPTOMLTemplate), 0o644); wrErr != nil {
+			w.say(wrErr.Error())
+			return
+		}
+	}
+	w.settingsOpen = false
+	_ = w.OpenPath(path, 1, 1)
+}
+
+// ReloadLSPUserConfig reloads lsp.toml overrides into the active LSP registry.
+func (w *Workspace) ReloadLSPUserConfig() {
+	mgr := w.lspManager()
+	if cfg, err := lsp.LoadUserConfig(); err == nil && cfg != nil {
+		cfg.ApplyToRegistry(mgr.Registry())
+	}
+}
+
+// RestartLSPServer restarts all active instances of serverID (or starts/restarts
+// it for the current workspace root) off the UI thread.
+func (w *Workspace) RestartLSPServer(serverID string) {
+	mgr := w.lspManager()
+	spec, ok := mgr.Registry().Get(serverID)
+	name := serverID
+	if ok && spec.Name != "" {
+		name = spec.Name
+	}
+	var roots []string
+	seen := map[string]bool{}
+	for _, st := range mgr.Statuses() {
+		if st.ServerID == serverID && st.RootPath != "" && !seen[st.RootPath] {
+			seen[st.RootPath] = true
+			roots = append(roots, st.RootPath)
+		}
+	}
+	if len(roots) == 0 {
+		if root := w.focusedCWD(); root != "" {
+			roots = append(roots, root)
+		}
+	}
+	w.say(i18n.T("gotta.lsp.restarting", name))
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		var firstErr error
+		for _, r := range roots {
+			if err := mgr.RestartServer(ctx, r, serverID); err != nil && firstErr == nil {
+				firstErr = err
+			}
+		}
+		w.post(func() {
+			if firstErr != nil {
+				w.say(i18n.T("gotta.lsp.restart_failed", name, firstErr.Error()))
+			} else {
+				w.say(i18n.T("gotta.lsp.restarted", name))
+			}
+			w.changed()
+		})
+	}()
+}
+
+// OpenEditorLSPDemo opens a deterministic sample Go file in the code editor and
+// injects rich LSP status, diagnostics, symbols, references, and inlay hints
+// (when the editor pane supports ApplyDemoLSPState).
+func (w *Workspace) OpenEditorLSPDemo() error {
+	dir := filepath.Join(os.TempDir(), "gotta-lsp-demo")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	_ = os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module demo\n\ngo 1.24\n"), 0o644)
+	samplePath := filepath.Join(dir, "order_service.go")
+	sampleCode := `package demo
+
+import "fmt"
+
+type Order struct {
+	ID    string
+	Total float64
+}
+
+func FormatOrder(order Order, currency string) string {
+	unusedNote := "draft"
+	return fmt.Sprintf("%s: %s %.2f", order.ID, currency, order.Total)
+}
+
+func Process(id string) string {
+	ord := Order{ID: id, Total: 42.50}
+	return FormatOrder(ord, "USD")
+}
+`
+	if err := os.WriteFile(samplePath, []byte(sampleCode), 0o644); err != nil {
+		return err
+	}
+	if err := w.OpenPath(samplePath, 11, 2); err != nil {
+		return err
+	}
+	uri := lsp.PathToURI(samplePath)
+	status := lsp.ServerStatus{
+		RootPath:   dir,
+		ServerID:   "go",
+		ServerName: "gopls",
+		State:      lsp.StateReady,
+		Message:    "Ready",
+	}
+	diags := []lsp.Diagnostic{
+		{
+			Range: lsp.Range{
+				Start: lsp.Position{Line: 10, Character: 1},
+				End:   lsp.Position{Line: 10, Character: 11},
+			},
+			Severity: lsp.SeverityError,
+			Code:     "UnusedVar",
+			Source:   "compiler",
+			Message:  "unusedNote declared and not used",
+		},
+		{
+			Range: lsp.Range{
+				Start: lsp.Position{Line: 14, Character: 5},
+				End:   lsp.Position{Line: 14, Character: 12},
+			},
+			Severity: lsp.SeverityWarning,
+			Code:     "ST1000",
+			Source:   "staticcheck",
+			Message:  "exported function Process should have doc comment",
+		},
+	}
+	symbols := []lsp.DocumentSymbol{
+		{
+			Name:   "Order",
+			Detail: "struct",
+			Kind:   lsp.SymbolStruct,
+			Range:  lsp.Range{Start: lsp.Position{Line: 4, Character: 0}, End: lsp.Position{Line: 7, Character: 1}},
+			SelectionRange: lsp.Range{
+				Start: lsp.Position{Line: 4, Character: 5},
+				End:   lsp.Position{Line: 4, Character: 10},
+			},
+		},
+		{
+			Name:   "FormatOrder",
+			Detail: "(order Order, currency string) string",
+			Kind:   lsp.SymbolFunction,
+			Range:  lsp.Range{Start: lsp.Position{Line: 9, Character: 0}, End: lsp.Position{Line: 12, Character: 1}},
+			SelectionRange: lsp.Range{
+				Start: lsp.Position{Line: 9, Character: 5},
+				End:   lsp.Position{Line: 9, Character: 16},
+			},
+		},
+		{
+			Name:   "Process",
+			Detail: "(id string) string",
+			Kind:   lsp.SymbolFunction,
+			Range:  lsp.Range{Start: lsp.Position{Line: 14, Character: 0}, End: lsp.Position{Line: 17, Character: 1}},
+			SelectionRange: lsp.Range{
+				Start: lsp.Position{Line: 14, Character: 5},
+				End:   lsp.Position{Line: 14, Character: 12},
+			},
+		},
+	}
+	refs := []lsp.Location{
+		{
+			URI: uri,
+			Range: lsp.Range{
+				Start: lsp.Position{Line: 9, Character: 5},
+				End:   lsp.Position{Line: 9, Character: 16},
+			},
+		},
+		{
+			URI: uri,
+			Range: lsp.Range{
+				Start: lsp.Position{Line: 16, Character: 8},
+				End:   lsp.Position{Line: 16, Character: 19},
+			},
+		},
+	}
+	inlays := []lsp.InlayHint{
+		{
+			Position: lsp.Position{Line: 16, Character: 20},
+			Label:    "order:",
+			Kind:     2,
+		},
+		{
+			Position: lsp.Position{Line: 16, Character: 25},
+			Label:    "currency:",
+			Kind:     2,
+		},
+	}
+	if ep := w.findEditorPane(); ep != nil {
+		if de, ok := any(ep).(demoLSPCapableEditor); ok {
+			de.ApplyDemoLSPState(status, diags, symbols, refs, inlays)
+		}
+		if le, ok := any(ep).(lspCapableEditor); ok {
+			le.ToggleProblemsPanel()
+		}
+	}
+	w.changed()
+	return nil
+}
+
+func (w *Workspace) findEditorPane() *editorpane.Pane {
+	if ep := w.focusedEditor(); ep != nil {
+		return ep
+	}
+	if t := w.ActiveTab(); t != nil {
+		if _, ep := t.editorLeaf(); ep != nil {
+			return ep
+		}
+	}
+	for _, d := range w.detached {
+		if !d.docked && !d.exited && d.pane != nil {
+			return d.pane
+		}
+	}
+	return nil
+}

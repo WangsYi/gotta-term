@@ -332,3 +332,45 @@ func TestRexParitySettingsDefaultsAndRoundTrip(t *testing.T) {
 		t.Fatalf("invalid sidebar_activity_group = %q, want priority", got)
 	}
 }
+
+func TestLSPSettingsDefaultsAndRoundTrip(t *testing.T) {
+	d := Default()
+	if !d.LSPEnabled || !d.LSPInlayHints || d.LSPFormatOnSave || !d.LSPAutoStart {
+		t.Fatalf("unexpected LSP defaults: enabled=%v inlay=%v formatOnSave=%v autoStart=%v",
+			d.LSPEnabled, d.LSPInlayHints, d.LSPFormatOnSave, d.LSPAutoStart)
+	}
+
+	dir := t.TempDir()
+	s := &Store{subs: map[int]func(Values){}}
+	if err := s.Init(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer close(s.stop)
+
+	s.Set(func(v *Values) {
+		v.LSPEnabled = false
+		v.LSPInlayHints = false
+		v.LSPFormatOnSave = true
+		v.LSPAutoStart = false
+	})
+
+	raw, err := os.ReadFile(filepath.Join(dir, "settings.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(raw), "[lsp]") {
+		t.Fatalf("expected [lsp] section in settings.toml:\n%s", raw)
+	}
+
+	s2 := &Store{subs: map[int]func(Values){}}
+	if err := s2.Init(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer close(s2.stop)
+
+	got := s2.Values()
+	if got.LSPEnabled || got.LSPInlayHints || !got.LSPFormatOnSave || got.LSPAutoStart {
+		t.Fatalf("LSP settings roundtrip mismatch: enabled=%v inlay=%v formatOnSave=%v autoStart=%v",
+			got.LSPEnabled, got.LSPInlayHints, got.LSPFormatOnSave, got.LSPAutoStart)
+	}
+}

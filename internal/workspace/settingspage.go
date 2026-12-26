@@ -14,6 +14,7 @@ import (
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
 	"gotta/internal/keymap"
+	"gotta/internal/lsp"
 	"gotta/internal/notify"
 	"gotta/internal/settings"
 	"gotta/internal/theme"
@@ -67,6 +68,10 @@ var settingToggles = []settingToggle{
 	{"Pin Git panel repository", "editor git pin repo follow", func(v *settings.Values) bool { return v.GitFollowPinned }, func(v *settings.Values, b bool) { v.GitFollowPinned = b }},
 	{"Editor soft wrap", "editor code soft wrap", func(v *settings.Values) bool { return v.EditorSoftWrap }, func(v *settings.Values, b bool) { v.EditorSoftWrap = b }},
 	{"Editor line numbers", "editor code line numbers gutter", func(v *settings.Values) bool { return v.EditorLineNumbers }, func(v *settings.Values, b bool) { v.EditorLineNumbers = b }},
+	{"Language Server (LSP)", "editor lsp language server intelligence completion diagnostics 语言服务", func(v *settings.Values) bool { return v.LSPEnabled }, func(v *settings.Values, b bool) { v.LSPEnabled = b }},
+	{"LSP inlay hints", "editor lsp inlay hints types parameters 内联提示", func(v *settings.Values) bool { return v.LSPInlayHints }, func(v *settings.Values, b bool) { v.LSPInlayHints = b }},
+	{"LSP format on save", "editor lsp format on save 保存时格式化", func(v *settings.Values) bool { return v.LSPFormatOnSave }, func(v *settings.Values, b bool) { v.LSPFormatOnSave = b }},
+	{"LSP auto-start servers", "editor lsp auto start language server 自动启动语言服务", func(v *settings.Values) bool { return v.LSPAutoStart }, func(v *settings.Values, b bool) { v.LSPAutoStart = b }},
 	{"Enable desktop notifications", "notifications desktop alert 桌面通知", func(v *settings.Values) bool { return v.Notifications.Enabled }, func(v *settings.Values, b bool) { v.Notifications.Enabled = b }},
 	{"Notify on approval requests", "notifications approval permission 审批通知", func(v *settings.Values) bool { return v.Notifications.OnApproval }, func(v *settings.Values, b bool) { v.Notifications.OnApproval = b }},
 	{"Notify when an agent finishes", "notifications turn done finished 完成通知", func(v *settings.Values) bool { return v.Notifications.OnTurnDone }, func(v *settings.Values, b bool) { v.Notifications.OnTurnDone = b }},
@@ -123,6 +128,11 @@ type SettingsPane struct {
 	mcpPane        *MCPHubPane
 	agentsPane     *AgentsPane
 	machinesProbed bool
+
+	// Async Language Server binary detection cache for Settings → Editor.
+	lspProbeStarted bool
+	lspProbing      bool
+	lspDetected     map[string]lsp.DetectedServer
 }
 
 func (s *SettingsPane) ensureMCPPane() *MCPHubPane {
@@ -1702,6 +1712,225 @@ func (s *SettingsPane) editorWidgets(v settings.Values) []widget {
 					func(vv *settings.Values, b bool) { vv.EditorLineNumbers = b })
 			},
 		},
+		{
+			terms:  "editor lsp language server csharp python go rust inlay hints format on save lsp.toml gopls pyright rust-analyzer csharp-ls 语言服务器 补全 诊断",
+			header: i18n.T("gotta.settings.cat_lsp"),
+			render: func(c *ui.Context) {
+				t := c.Theme()
+				lspDis := !v.LSPEnabled
+				s.switchRow(c, t, i18n.T("gotta.lsp.enable"), i18n.T("gotta.lsp.enable_desc"), v.LSPEnabled, false,
+					func(vv *settings.Values, b bool) { vv.LSPEnabled = b })
+				rowDivider(c, t)
+				s.switchRow(c, t, i18n.T("gotta.lsp.inlay_hints"), i18n.T("gotta.lsp.inlay_hints_desc"), v.LSPInlayHints, lspDis,
+					func(vv *settings.Values, b bool) { vv.LSPInlayHints = b })
+				rowDivider(c, t)
+				s.switchRow(c, t, i18n.T("gotta.lsp.format_on_save"), i18n.T("gotta.lsp.format_on_save_desc"), v.LSPFormatOnSave, lspDis,
+					func(vv *settings.Values, b bool) { vv.LSPFormatOnSave = b })
+				rowDivider(c, t)
+				s.switchRow(c, t, i18n.T("gotta.lsp.auto_start"), i18n.T("gotta.lsp.auto_start_desc"), v.LSPAutoStart, lspDis,
+					func(vv *settings.Values, b bool) { vv.LSPAutoStart = b })
+				rowDivider(c, t)
+				s.renderLSPServersTable(c, t)
+			},
+		},
+	}
+}
+
+func (s *SettingsPane) probeLSPServers(force bool) {
+	if s.W == nil {
+		return
+	}
+	if !force && (s.lspProbeStarted || s.lspProbing) {
+		return
+	}
+	s.lspProbeStarted = true
+	s.lspProbing = true
+	w := s.W
+	mgr := w.lspManager()
+	root := w.focusedCWD()
+	go func() {
+		if force {
+			w.ReloadLSPUserConfig()
+		}
+		found := mgr.AvailableServers(root)
+		byID := make(map[string]lsp.DetectedServer, len(found))
+		for _, d := range found {
+			byID[d.Spec.ID] = d
+		}
+		w.post(func() {
+			s.lspDetected = byID
+			s.lspProbing = false
+			w.changed()
+		})
+	}()
+}
+
+func (s *SettingsPane) renderLSPServersTable(c *ui.Context, t *ui.Theme) {
+	if s.W == nil {
+		return
+	}
+	s.probeLSPServers(false)
+	mgr := s.W.lspManager()
+	specs := mgr.Registry().All()
+
+	// Build live status lookup by ServerID (preferring active/running/error).
+	liveByID := map[string]lsp.ServerStatus{}
+	for _, st := range mgr.Statuses() {
+		prev, exists := liveByID[st.ServerID]
+		if !exists || st.State == lsp.StateReady || st.State == lsp.StateIndexing ||
+			(prev.State == lsp.StateStopped && st.State != lsp.StateStopped) {
+			liveByID[st.ServerID] = st
+		}
+	}
+
+	// Header toolbar: Detected language servers + Refresh icon + Open lsp.toml button
+	ui.Row(c).FillWidth().MinHeight(40).Padding(8, 0, 6, 0).Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, i18n.T("gotta.lsp.servers_title")).FontSize(fonts.Scale(fonts.SizeCaption)).
+			FontWeight(600).TextColor(t.Text).Grow(1).SingleLine()
+
+		refBtn := ui.Row(c).Size(26, 26).Radius(theme.CurrentStyle().ControlRadius).
+			Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+			Tooltip(i18n.T("gotta.lsp.refresh_servers")).Label(i18n.T("gotta.lsp.refresh_servers"))
+		refBg := ui.Transparent
+		refFg := t.TextMuted
+		if refBtn.Hovered() {
+			refBg = theme.PillHover(t)
+			refFg = t.Text
+		}
+		animHoverBg(refBtn, "bg", refBg).OnClick(func() {
+			s.probeLSPServers(true)
+		}).Children(func() {
+			ui.Icon(c, icons.Refresh).Size(13, 13).TextColor(refFg)
+		})
+
+		if ui.Button(c, i18n.T("gotta.lsp.open_config")).Tooltip(i18n.T("gotta.lsp.open_config_tip")).Clicked() {
+			s.W.OpenLSPConfig()
+		}
+	})
+
+	visibleCount := 0
+	for _, spec := range specs {
+		if spec.Disabled {
+			continue
+		}
+		visibleCount++
+		spec := spec
+		det, hasDet := s.lspDetected[spec.ID]
+		live, hasLive := liveByID[spec.ID]
+
+		installHint := spec.InstallHint
+		if hasDet && det.InstallHint != "" {
+			installHint = det.InstallHint
+		}
+
+		// Determine status dot color, badge text, and subtitle.
+		dotCol := t.TextMuted.Alpha(0.5)
+		tagText := i18n.T("gotta.lsp.status_missing")
+		tagFg := t.TextMuted
+		tagBg := t.Text.Alpha(0.07)
+		subtitle := installHint
+
+		if hasDet && det.Found {
+			dotCol = theme.BadgeTealText(t)
+			tagText = i18n.T("gotta.lsp.status_installed")
+			tagFg = theme.BadgeTealText(t)
+			tagBg = theme.BadgeTeal(t)
+			subtitle = det.Command
+		}
+		if hasLive {
+			switch live.State {
+			case lsp.StateReady:
+				dotCol = theme.StatusDone(t)
+				tagText = i18n.T("gotta.lsp.status_running")
+				tagFg = theme.StatusDone(t)
+				tagBg = theme.StatusDone(t).Alpha(0.15)
+			case lsp.StateIndexing:
+				dotCol = theme.StatusWorking(t)
+				tagText = i18n.T("gotta.lsp.status_indexing")
+				tagFg = theme.StatusWorking(t)
+				tagBg = theme.StatusWorking(t).Alpha(0.15)
+			case lsp.StateStarting:
+				dotCol = theme.StatusWorking(t)
+				tagText = i18n.T("gotta.lsp.status_starting")
+				tagFg = theme.StatusWorking(t)
+				tagBg = theme.StatusWorking(t).Alpha(0.15)
+			case lsp.StateError:
+				dotCol = theme.StatusError(t)
+				tagText = i18n.T("gotta.lsp.status_error")
+				tagFg = theme.StatusError(t)
+				tagBg = theme.StatusError(t).Alpha(0.15)
+				if live.Error != "" {
+					subtitle = live.Error
+				}
+			}
+		}
+
+		rowDivider(c, t)
+		ui.Row(c).FillWidth().MinHeight(42).Padding(6, 4).Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Box(c).Size(7, 7).Radius(4).Background(dotCol).Shrink(0)
+			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
+				name := spec.Name
+				if name == "" {
+					name = spec.ID
+				}
+				ui.Text(c, name).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).
+					TextColor(t.Text).SingleLine().Ellipsis("…")
+				if subtitle != "" {
+					ui.Text(c, subtitle).FontSize(fonts.Scale(fonts.SizeBadge)).
+						TextColor(t.TextMuted).SingleLine().Ellipsis("…").Tooltip(subtitle)
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
+			})
+
+			ui.Row(c).Padding(2, 7).Radius(5).Background(tagBg).Shrink(0).Children(func() {
+				ui.Text(c, tagText).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+					TextColor(tagFg).SingleLine()
+			})
+
+			if installHint != "" {
+				cpBtn := ui.Row(c).Size(24, 24).Radius(theme.CurrentStyle().ControlRadius).
+					Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+					Tooltip(i18n.T("gotta.lsp.copy_install") + ": " + installHint).
+					Label(i18n.T("gotta.lsp.copy_install"))
+				cpBg := ui.Transparent
+				cpFg := t.TextMuted
+				if cpBtn.Hovered() {
+					cpBg = theme.PillHover(t)
+					cpFg = t.Text
+				}
+				hintCopy := installHint
+				animHoverBg(cpBtn, "bg", cpBg).OnClick(func() {
+					s.W.writeClip(hintCopy)
+					s.W.say(i18n.T("gotta.lsp.install_copied"))
+				}).Children(func() {
+					ui.Icon(c, icons.Copy).Size(12, 12).TextColor(cpFg)
+				})
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
+
+			rstBtn := ui.Row(c).Size(24, 24).Radius(theme.CurrentStyle().ControlRadius).
+				Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+				Tooltip(i18n.T("gotta.lsp.restart_server")).Label(i18n.T("gotta.lsp.restart_server"))
+			rstBg := ui.Transparent
+			rstFg := t.TextMuted
+			if rstBtn.Hovered() {
+				rstBg = theme.PillHover(t)
+				rstFg = t.Accent
+			}
+			srvID := spec.ID
+			animHoverBg(rstBtn, "bg", rstBg).OnClick(func() {
+				s.W.RestartLSPServer(srvID)
+			}).Children(func() {
+				ui.Icon(c, icons.Refresh).Size(12, 12).TextColor(rstFg)
+			})
+		})
+	}
+	if visibleCount == 0 {
+		ui.Row(c).FillWidth().Padding(8, 4).Children(func() {
+			ui.Text(c, i18n.T("gotta.lsp.no_servers")).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(t.TextMuted)
+		})
 	}
 }
 
