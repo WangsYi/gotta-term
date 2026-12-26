@@ -1,0 +1,896 @@
+package lsp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+)
+
+// ErrNoServerForFile is returned when no enabled language server in the
+// Registry matches the requested file path.
+var ErrNoServerForFile = errors.New("lsp: no language server registered for file")
+
+// ErrManagerStopped is returned when operations are attempted after StopAll.
+var ErrManagerStopped = errors.New("lsp: manager stopped")
+
+// ServerMissingError indicates a matching language server was configured but
+// its binary was not found on PATH or standard tool locations.
+type ServerMissingError struct {
+	ServerID    string
+	ServerName  string
+	InstallHint string
+}
+
+func (e *ServerMissingError) Error() string {
+	if e.InstallHint != "" {
+		return fmt.Sprintf("lsp: %s language server not found (install: %s)", e.ServerName, e.InstallHint)
+	}
+	return fmt.Sprintf("lsp: %s language server not found", e.ServerName)
+}
+
+// ServerStatus reports the live status of one (RootPath, ServerID) pool entry.
+type ServerStatus struct {
+	RootPath    string
+	ServerID    string
+	ServerName  string
+	State       ServerState
+	Message     string
+	Percent     *int
+	Error       string
+	InstallHint string
+	Restarts    int
+}
+
+// ManagerOptions configures a multi-workspace LSP Manager.
+type ManagerOptions struct {
+	Registry         *Registry
+	TransportFactory TransportFactory
+	// DetectFunc optionally overrides server binary detection (useful for tests
+	// or remote transports).
+	DetectFunc func(spec ServerSpec, rootPath string) DetectedServer
+
+	MaxRestarts     int
+	BaseBackoff     time.Duration
+	MaxBackoff      time.Duration
+	StabilityWindow time.Duration
+	InitTimeout     time.Duration
+
+	OnDiagnostics func(rootPath, serverID, uri string, version *int, diags []Diagnostic)
+	OnLog         func(rootPath, serverID string, level MessageType, msg string)
+	OnShowMessage func(rootPath, serverID string, level MessageType, msg string)
+	OnApplyEdit   func(ctx context.Context, rootPath, serverID string, params ApplyWorkspaceEditParams) ApplyWorkspaceEditResult
+}
+
+type clientKey struct {
+	rootNorm string
+	serverID string
+}
+
+type trackedDoc struct {
+	filePath   string
+	uri        string
+	languageID string
+	version    int
+	text       string
+}
+
+type managedEntry struct {
+	key        clientKey
+	rootPath   string
+	spec       ServerSpec
+	client     *Client
+	status     ServerStatus
+	starting   chan struct{} // non-nil while Start is in flight
+	startErr   error
+	restarts   int
+	startedAt  time.Time
+	stopping   bool
+	stopTimer  chan struct{} // closed to cancel any pending restart backoff timer
+	generation uint64
+}
+
+// Manager coordinates a lazy pool of LSP Clients keyed by (rootPath, serverID),
+// handling document tracking, crash auto-restart with exponential backoff, and
+// UI subscriber notifications.
+type Manager struct {
+	opts ManagerOptions
+	reg  *Registry
+
+	mu        sync.RWMutex
+	entries   map[clientKey]*managedEntry
+	docs      map[string]*trackedDoc // key: NormalizePath(filePath)
+	docKey    map[string]clientKey   // key: NormalizePath(filePath) -> owner clientKey
+	subs      map[uint64]func()
+	nextSubID uint64
+	stopped   bool
+	stopCh    chan struct{}
+	restartWg sync.WaitGroup
+}
+
+// NewManager creates a new multi-workspace LSP Manager.
+func NewManager(opts ManagerOptions) *Manager {
+	if opts.Registry == nil {
+		reg, _ := DefaultRegistryWithUserConfig()
+		opts.Registry = reg
+	}
+	if opts.TransportFactory == nil {
+		opts.TransportFactory = LocalTransportFactory{}
+	}
+	if opts.DetectFunc == nil {
+		opts.DetectFunc = DetectServerForRoot
+	}
+	if opts.MaxRestarts <= 0 {
+		opts.MaxRestarts = 5
+	}
+	if opts.BaseBackoff <= 0 {
+		opts.BaseBackoff = 1 * time.Second
+	}
+	if opts.MaxBackoff <= 0 {
+		opts.MaxBackoff = 30 * time.Second
+	}
+	if opts.StabilityWindow <= 0 {
+		opts.StabilityWindow = 60 * time.Second
+	}
+	if opts.InitTimeout <= 0 {
+		opts.InitTimeout = 30 * time.Second
+	}
+	return &Manager{
+		opts:    opts,
+		reg:     opts.Registry,
+		entries: make(map[clientKey]*managedEntry),
+		docs:    make(map[string]*trackedDoc),
+		docKey:  make(map[string]clientKey),
+		subs:    make(map[uint64]func()),
+		stopCh:  make(chan struct{}),
+	}
+}
+
+// Registry returns the Manager's ServerSpec Registry.
+func (m *Manager) Registry() *Registry { return m.reg }
+
+// Subscribe registers a callback invoked whenever server health, progress,
+// restarts, or diagnostics change. Call the returned function to unsubscribe.
+func (m *Manager) Subscribe(fn func()) (unsubscribe func()) {
+	if fn == nil {
+		return func() {}
+	}
+	m.mu.Lock()
+	m.nextSubID++
+	id := m.nextSubID
+	m.subs[id] = fn
+	m.mu.Unlock()
+	return func() {
+		m.mu.Lock()
+		delete(m.subs, id)
+		m.mu.Unlock()
+	}
+}
+
+func (m *Manager) notifySubscribers() {
+	m.mu.RLock()
+	fns := make([]func(), 0, len(m.subs))
+	for _, fn := range m.subs {
+		fns = append(fns, fn)
+	}
+	m.mu.RUnlock()
+	for _, fn := range fns {
+		fn()
+	}
+}
+
+// AvailableServers probes all non-disabled registered servers and returns
+// detection status and install hints. Optional rootPath enables project-local
+// virtualenv / node_modules probing.
+func (m *Manager) AvailableServers(rootPath ...string) []DetectedServer {
+	root := ""
+	if len(rootPath) > 0 {
+		root = rootPath[0]
+	}
+	specs := m.reg.All()
+	out := make([]DetectedServer, 0, len(specs))
+	for _, spec := range specs {
+		if spec.Disabled {
+			continue
+		}
+		out = append(out, m.opts.DetectFunc(spec, root))
+	}
+	return out
+}
+
+// OpenDocument tracks an open editor document, lazily starts the matching
+// language server for its workspace root, and sends textDocument/didOpen.
+func (m *Manager) OpenDocument(ctx context.Context, filePath, text string, version int) (*Client, error) {
+	spec, ok := m.reg.MatchFile(filePath)
+	if !ok {
+		return nil, ErrNoServerForFile
+	}
+	root := m.reg.FindRoot(spec, filePath)
+	key := clientKey{rootNorm: NormalizePath(root), serverID: spec.ID}
+	docNorm := NormalizePath(filePath)
+	uri := PathToURI(filePath)
+	langID := spec.ResolveLanguageID(filePath)
+
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return nil, ErrManagerStopped
+	}
+	m.docs[docNorm] = &trackedDoc{
+		filePath:   filePath,
+		uri:        uri,
+		languageID: langID,
+		version:    version,
+		text:       text,
+	}
+	m.docKey[docNorm] = key
+	m.mu.Unlock()
+
+	client, err := m.ensureClient(ctx, root, spec)
+	if err != nil {
+		return nil, err
+	}
+	if err := client.DidOpen(uri, langID, version, text); err != nil {
+		return client, err
+	}
+	return client, nil
+}
+
+// ChangeDocument updates the tracked document snapshot and sends
+// textDocument/didChange to the active client (if running).
+func (m *Manager) ChangeDocument(filePath, newText string, version int) error {
+	docNorm := NormalizePath(filePath)
+	m.mu.Lock()
+	doc, ok := m.docs[docNorm]
+	if ok {
+		doc.text = newText
+		doc.version = version
+	}
+	key, hasKey := m.docKey[docNorm]
+	var client *Client
+	if hasKey {
+		if e, exists := m.entries[key]; exists {
+			client = e.client
+		}
+	}
+	m.mu.Unlock()
+
+	if client == nil {
+		return nil
+	}
+	uri := PathToURI(filePath)
+	if ok {
+		uri = doc.uri
+	}
+	return client.DidChange(uri, version, newText)
+}
+
+// SaveDocument sends textDocument/didSave to the active client (if running).
+func (m *Manager) SaveDocument(filePath string, text *string) error {
+	docNorm := NormalizePath(filePath)
+	m.mu.Lock()
+	doc, ok := m.docs[docNorm]
+	if ok && text != nil {
+		doc.text = *text
+	}
+	key, hasKey := m.docKey[docNorm]
+	var client *Client
+	if hasKey {
+		if e, exists := m.entries[key]; exists {
+			client = e.client
+		}
+	}
+	m.mu.Unlock()
+
+	if client == nil {
+		return nil
+	}
+	uri := PathToURI(filePath)
+	if ok {
+		uri = doc.uri
+	}
+	return client.DidSave(uri, text)
+}
+
+// CloseDocument untracks the document and sends textDocument/didClose to the
+// active client (if running).
+func (m *Manager) CloseDocument(filePath string) error {
+	docNorm := NormalizePath(filePath)
+	m.mu.Lock()
+	doc := m.docs[docNorm]
+	key, hasKey := m.docKey[docNorm]
+	delete(m.docs, docNorm)
+	delete(m.docKey, docNorm)
+	var client *Client
+	if hasKey {
+		if e, exists := m.entries[key]; exists {
+			client = e.client
+		}
+	}
+	m.mu.Unlock()
+
+	if client == nil {
+		return nil
+	}
+	uri := PathToURI(filePath)
+	if doc != nil {
+		uri = doc.uri
+	}
+	return client.DidClose(uri)
+}
+
+// ClientForFile returns the currently active Client for filePath without
+// starting a new server.
+func (m *Manager) ClientForFile(filePath string) (*Client, bool) {
+	docNorm := NormalizePath(filePath)
+	m.mu.RLock()
+	if key, ok := m.docKey[docNorm]; ok {
+		if e, exists := m.entries[key]; exists && e.client != nil {
+			c := e.client
+			m.mu.RUnlock()
+			return c, true
+		}
+	}
+	m.mu.RUnlock()
+
+	spec, ok := m.reg.MatchFile(filePath)
+	if !ok {
+		return nil, false
+	}
+	root := m.reg.FindRoot(spec, filePath)
+	return m.Client(root, spec.ID)
+}
+
+// EnsureClientForFile resolves the language server for filePath and lazily
+// starts it if not already running.
+func (m *Manager) EnsureClientForFile(ctx context.Context, filePath string) (*Client, error) {
+	spec, ok := m.reg.MatchFile(filePath)
+	if !ok {
+		return nil, ErrNoServerForFile
+	}
+	root := m.reg.FindRoot(spec, filePath)
+	return m.ensureClient(ctx, root, spec)
+}
+
+// Client returns the active Client for (rootPath, serverID) if present.
+func (m *Manager) Client(rootPath, serverID string) (*Client, bool) {
+	key := clientKey{rootNorm: NormalizePath(rootPath), serverID: serverID}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	e, ok := m.entries[key]
+	if !ok || e.client == nil {
+		return nil, false
+	}
+	return e.client, true
+}
+
+func (m *Manager) ensureClient(ctx context.Context, rootPath string, spec ServerSpec) (*Client, error) {
+	key := clientKey{rootNorm: NormalizePath(rootPath), serverID: spec.ID}
+
+	for {
+		m.mu.Lock()
+		if m.stopped {
+			m.mu.Unlock()
+			return nil, ErrManagerStopped
+		}
+		entry, exists := m.entries[key]
+		if exists {
+			// If another goroutine is currently starting this server, wait for it.
+			if entry.starting != nil {
+				waitCh := entry.starting
+				m.mu.Unlock()
+				select {
+				case <-waitCh:
+					continue
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				}
+			}
+			// If client is already running and healthy, reuse it.
+			if entry.client != nil {
+				st := entry.client.State()
+				if st == StateReady || st == StateIndexing || st == StateStarting {
+					c := entry.client
+					m.mu.Unlock()
+					return c, nil
+				}
+			}
+		}
+
+		// Create or reset entry and claim the startup token.
+		if !exists {
+			entry = &managedEntry{
+				key:      key,
+				rootPath: rootPath,
+				spec:     spec.Clone(),
+			}
+			m.entries[key] = entry
+		} else {
+			entry.spec = spec.Clone()
+			entry.stopping = false
+			if entry.stopTimer != nil {
+				close(entry.stopTimer)
+				entry.stopTimer = nil
+			}
+		}
+		entry.generation++
+		gen := entry.generation
+		startCh := make(chan struct{})
+		entry.starting = startCh
+		entry.startErr = nil
+		entry.status = ServerStatus{
+			RootPath:    rootPath,
+			ServerID:    spec.ID,
+			ServerName:  spec.Name,
+			State:       StateStarting,
+			InstallHint: spec.InstallHint,
+			Restarts:    entry.restarts,
+		}
+		m.mu.Unlock()
+		m.notifySubscribers()
+
+		client, err := m.startEntryClient(ctx, entry, gen)
+
+		m.mu.Lock()
+		entry.starting = nil
+		entry.startErr = err
+		close(startCh)
+		m.mu.Unlock()
+		m.notifySubscribers()
+
+		return client, err
+	}
+}
+
+func (m *Manager) startEntryClient(ctx context.Context, entry *managedEntry, gen uint64) (*Client, error) {
+	detected := m.opts.DetectFunc(entry.spec, entry.rootPath)
+	if !detected.Found {
+		m.mu.Lock()
+		if entry.generation == gen {
+			entry.client = nil
+			entry.status = ServerStatus{
+				RootPath:    entry.rootPath,
+				ServerID:    entry.spec.ID,
+				ServerName:  entry.spec.Name,
+				State:       StateMissing,
+				Error:       "server binary not found",
+				InstallHint: entry.spec.InstallHint,
+				Restarts:    entry.restarts,
+			}
+		}
+		m.mu.Unlock()
+		return nil, &ServerMissingError{
+			ServerID:    entry.spec.ID,
+			ServerName:  entry.spec.Name,
+			InstallHint: entry.spec.InstallHint,
+		}
+	}
+
+	adj := LaunchAdjustment{
+		Command: CommandCandidate{
+			Command: detected.Command,
+			Args:    append([]string(nil), detected.Args...),
+		},
+		Env:         cloneStringMap(entry.spec.Env),
+		InitOptions: cloneMapAny(entry.spec.InitOptions),
+		Settings:    cloneMapAny(entry.spec.Settings),
+	}
+	if entry.spec.PrepareLaunch != nil {
+		adj = entry.spec.PrepareLaunch(entry.rootPath, adj.Command, adj)
+	}
+
+	rootPath := entry.rootPath
+	serverID := entry.spec.ID
+
+	client := NewClient(ClientOptions{
+		ServerID:         serverID,
+		ServerName:       entry.spec.Name,
+		RootPath:         rootPath,
+		InstallHint:      entry.spec.InstallHint,
+		TransportFactory: m.opts.TransportFactory,
+		Launch: LaunchConfig{
+			Command: adj.Command.Command,
+			Args:    adj.Command.Args,
+			Dir:     rootPath,
+			Env:     adj.Env,
+		},
+		InitOptions: adj.InitOptions,
+		Settings:    adj.Settings,
+		PostInit:    adj.PostInit,
+		OnDiagnostics: func(uri string, version *int, diags []Diagnostic) {
+			if m.opts.OnDiagnostics != nil {
+				m.opts.OnDiagnostics(rootPath, serverID, uri, version, diags)
+			}
+			m.notifySubscribers()
+		},
+		OnStatus: func(cs ClientStatus) {
+			m.mu.Lock()
+			if entry.generation == gen {
+				entry.status = ServerStatus{
+					RootPath:    cs.RootPath,
+					ServerID:    cs.ServerID,
+					ServerName:  cs.ServerName,
+					State:       cs.State,
+					Message:     cs.Message,
+					Percent:     cs.Percent,
+					Error:       cs.Error,
+					InstallHint: cs.InstallHint,
+					Restarts:    entry.restarts,
+				}
+			}
+			m.mu.Unlock()
+			m.notifySubscribers()
+		},
+		OnLog: func(level MessageType, msg string) {
+			if m.opts.OnLog != nil {
+				m.opts.OnLog(rootPath, serverID, level, msg)
+			}
+		},
+		OnShowMessage: func(level MessageType, msg string) {
+			if m.opts.OnShowMessage != nil {
+				m.opts.OnShowMessage(rootPath, serverID, level, msg)
+			}
+		},
+		OnApplyEdit: func(cbCtx context.Context, params ApplyWorkspaceEditParams) ApplyWorkspaceEditResult {
+			if m.opts.OnApplyEdit != nil {
+				return m.opts.OnApplyEdit(cbCtx, rootPath, serverID, params)
+			}
+			return ApplyWorkspaceEditResult{
+				Applied:       false,
+				FailureReason: "manager has no OnApplyEdit handler",
+			}
+		},
+		OnExit: func(exitErr error) {
+			m.handleUnexpectedExit(entry, gen, exitErr)
+		},
+	})
+
+	startCtx := ctx
+	var cancel context.CancelFunc
+	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
+		startCtx, cancel = context.WithTimeout(ctx, m.opts.InitTimeout)
+		defer cancel()
+	}
+
+	if err := client.Start(startCtx); err != nil {
+		m.mu.Lock()
+		if entry.generation == gen {
+			entry.client = nil
+			entry.status.State = StateError
+			entry.status.Error = err.Error()
+		}
+		m.mu.Unlock()
+		return nil, err
+	}
+
+	m.mu.Lock()
+	if entry.generation != gen || m.stopped || entry.stopping {
+		m.mu.Unlock()
+		_ = client.Shutdown(context.Background())
+		return nil, ErrManagerStopped
+	}
+	entry.client = client
+	entry.startedAt = time.Now()
+	cs := client.Status()
+	entry.status = ServerStatus{
+		RootPath:    cs.RootPath,
+		ServerID:    cs.ServerID,
+		ServerName:  cs.ServerName,
+		State:       cs.State,
+		Message:     cs.Message,
+		Percent:     cs.Percent,
+		Error:       cs.Error,
+		InstallHint: cs.InstallHint,
+		Restarts:    entry.restarts,
+	}
+	m.mu.Unlock()
+	return client, nil
+}
+
+func (m *Manager) handleUnexpectedExit(entry *managedEntry, gen uint64, exitErr error) {
+	m.mu.Lock()
+	if m.stopped || entry.stopping || entry.generation != gen {
+		m.mu.Unlock()
+		return
+	}
+	if !entry.startedAt.IsZero() && time.Since(entry.startedAt) >= m.opts.StabilityWindow {
+		entry.restarts = 0
+	}
+	if entry.restarts >= m.opts.MaxRestarts {
+		entry.client = nil
+		entry.status.State = StateError
+		entry.status.Error = fmt.Sprintf("server crashed (%v); max restarts (%d) exceeded", exitErr, m.opts.MaxRestarts)
+		entry.status.Restarts = entry.restarts
+		m.mu.Unlock()
+		m.notifySubscribers()
+		return
+	}
+
+	entry.restarts++
+	attempt := entry.restarts
+	delay := m.opts.BaseBackoff
+	for i := 1; i < attempt; i++ {
+		delay *= 2
+		if delay >= m.opts.MaxBackoff {
+			delay = m.opts.MaxBackoff
+			break
+		}
+	}
+	if delay > m.opts.MaxBackoff {
+		delay = m.opts.MaxBackoff
+	}
+
+	if entry.stopTimer != nil {
+		close(entry.stopTimer)
+	}
+	timerCancel := make(chan struct{})
+	entry.stopTimer = timerCancel
+	entry.client = nil
+	entry.status.State = StateError
+	entry.status.Error = exitErr.Error()
+	entry.status.Message = fmt.Sprintf("restarting (%d/%d) in %s", attempt, m.opts.MaxRestarts, delay)
+	entry.status.Restarts = attempt
+	m.restartWg.Add(1)
+	m.mu.Unlock()
+
+	m.notifySubscribers()
+
+	go func() {
+		defer m.restartWg.Done()
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-timerCancel:
+			return
+		case <-m.stopCh:
+			return
+		}
+
+		m.mu.Lock()
+		if m.stopped || entry.stopping || entry.generation != gen {
+			m.mu.Unlock()
+			return
+		}
+		// Refresh spec from registry in case config changed.
+		if fresh, ok := m.reg.Get(entry.spec.ID); ok && !fresh.Disabled {
+			entry.spec = fresh
+		}
+		entry.generation++
+		newGen := entry.generation
+		startCh := make(chan struct{})
+		entry.starting = startCh
+		entry.status.State = StateStarting
+		entry.status.Message = fmt.Sprintf("restarting (%d/%d)", attempt, m.opts.MaxRestarts)
+		m.mu.Unlock()
+		m.notifySubscribers()
+
+		restartCtx, cancel := context.WithTimeout(context.Background(), m.opts.InitTimeout)
+		client, err := m.startEntryClient(restartCtx, entry, newGen)
+		cancel()
+
+		m.mu.Lock()
+		entry.starting = nil
+		entry.startErr = err
+		close(startCh)
+		m.mu.Unlock()
+		m.notifySubscribers()
+
+		if err == nil && client != nil {
+			m.reopenTrackedDocs(entry.key, client)
+		} else if err != nil {
+			// Chain backoff if restart itself failed immediately.
+			m.handleUnexpectedExit(entry, newGen, err)
+		}
+	}()
+}
+
+func (m *Manager) reopenTrackedDocs(key clientKey, client *Client) {
+	m.mu.RLock()
+	var docs []*trackedDoc
+	for docNorm, owner := range m.docKey {
+		if owner == key {
+			if d, ok := m.docs[docNorm]; ok {
+				cp := *d
+				docs = append(docs, &cp)
+			}
+		}
+	}
+	m.mu.RUnlock()
+
+	for _, d := range docs {
+		_ = client.DidOpen(d.uri, d.languageID, d.version, d.text)
+	}
+}
+
+// RestartServer shuts down the server for (rootPath, serverID), resets its
+// crash backoff counter, starts a fresh instance, and re-opens all tracked
+// documents belonging to that workspace.
+func (m *Manager) RestartServer(ctx context.Context, rootPath, serverID string) error {
+	spec, ok := m.reg.Get(serverID)
+	if !ok {
+		return fmt.Errorf("lsp: unknown server id %q", serverID)
+	}
+	if err := m.StopServer(ctx, rootPath, serverID); err != nil {
+		return err
+	}
+
+	key := clientKey{rootNorm: NormalizePath(rootPath), serverID: serverID}
+	m.mu.Lock()
+	if e, exists := m.entries[key]; exists {
+		e.restarts = 0
+		e.stopping = false
+	}
+	m.mu.Unlock()
+
+	client, err := m.ensureClient(ctx, rootPath, spec)
+	if err != nil {
+		return err
+	}
+	m.reopenTrackedDocs(key, client)
+	return nil
+}
+
+// StopServer cleanly shuts down the language server for (rootPath, serverID).
+func (m *Manager) StopServer(ctx context.Context, rootPath, serverID string) error {
+	key := clientKey{rootNorm: NormalizePath(rootPath), serverID: serverID}
+	m.mu.Lock()
+	entry, ok := m.entries[key]
+	if !ok {
+		m.mu.Unlock()
+		return nil
+	}
+	entry.stopping = true
+	entry.generation++
+	if entry.stopTimer != nil {
+		close(entry.stopTimer)
+		entry.stopTimer = nil
+	}
+	client := entry.client
+	waitStart := entry.starting
+	entry.client = nil
+	entry.status.State = StateStopped
+	entry.status.Message = ""
+	entry.status.Percent = nil
+	entry.status.Error = ""
+	m.mu.Unlock()
+
+	if waitStart != nil {
+		select {
+		case <-waitStart:
+		case <-ctx.Done():
+		}
+	}
+	var err error
+	if client != nil {
+		err = client.Shutdown(ctx)
+	}
+	m.notifySubscribers()
+	return err
+}
+
+// StopAll shuts down all managed language servers and cancels any pending
+// restart backoff timers.
+func (m *Manager) StopAll(ctx context.Context) error {
+	m.mu.Lock()
+	if !m.stopped {
+		m.stopped = true
+		close(m.stopCh)
+	}
+	clients := make([]*Client, 0, len(m.entries))
+	waitStarts := make([]chan struct{}, 0)
+	for _, entry := range m.entries {
+		entry.stopping = true
+		entry.generation++
+		if entry.stopTimer != nil {
+			close(entry.stopTimer)
+			entry.stopTimer = nil
+		}
+		if entry.starting != nil {
+			waitStarts = append(waitStarts, entry.starting)
+		}
+		if entry.client != nil {
+			clients = append(clients, entry.client)
+			entry.client = nil
+		}
+		entry.status.State = StateStopped
+		entry.status.Message = ""
+		entry.status.Percent = nil
+	}
+	m.mu.Unlock()
+
+	for _, ch := range waitStarts {
+		select {
+		case <-ch:
+		case <-ctx.Done():
+		}
+	}
+
+	var wg sync.WaitGroup
+	var firstErr error
+	var errMu sync.Mutex
+	for _, c := range clients {
+		wg.Add(1)
+		go func(cl *Client) {
+			defer wg.Done()
+			if err := cl.Shutdown(ctx); err != nil {
+				errMu.Lock()
+				if firstErr == nil {
+					firstErr = err
+				}
+				errMu.Unlock()
+			}
+		}(c)
+	}
+	wg.Wait()
+	m.restartWg.Wait()
+	m.notifySubscribers()
+	return firstErr
+}
+
+// Statuses returns a deterministic snapshot of all managed server instances.
+func (m *Manager) Statuses() []ServerStatus {
+	m.mu.RLock()
+	out := make([]ServerStatus, 0, len(m.entries))
+	for _, e := range m.entries {
+		st := e.status
+		if st.Percent != nil {
+			v := *st.Percent
+			st.Percent = &v
+		}
+		out = append(out, st)
+	}
+	m.mu.RUnlock()
+
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].ServerID != out[j].ServerID {
+			return out[i].ServerID < out[j].ServerID
+		}
+		return out[i].RootPath < out[j].RootPath
+	})
+	return out
+}
+
+// DiagnosticsForFile returns cached diagnostics for filePath from its active
+// language server (if any).
+func (m *Manager) DiagnosticsForFile(filePath string) []Diagnostic {
+	client, ok := m.ClientForFile(filePath)
+	if !ok {
+		return nil
+	}
+	return client.Diagnostics(filePath)
+}
+
+// AllDiagnostics aggregates cached diagnostics across all active language
+// servers, keyed by document URI.
+func (m *Manager) AllDiagnostics() map[string][]Diagnostic {
+	m.mu.RLock()
+	clients := make([]*Client, 0, len(m.entries))
+	for _, e := range m.entries {
+		if e.client != nil {
+			clients = append(clients, e.client)
+		}
+	}
+	m.mu.RUnlock()
+
+	merged := make(map[string][]Diagnostic)
+	for _, c := range clients {
+		for uri, diags := range c.AllDiagnostics() {
+			merged[uri] = append(merged[uri], diags...)
+		}
+	}
+	return merged
+}
+
+func cloneStringMap(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		out[k] = v
+	}
+	return out
+}
