@@ -154,16 +154,19 @@ type Pane struct {
 	inlayTimers    map[*File]*time.Timer
 
 	// LSP integration state.
-	lspMgr            *lsp.Manager
-	lspUnsub          func()
-	lspEnabled        bool
-	lspAutoStart      bool
-	lspInlayHints     bool
-	lspFormatOnSave   bool
-	lspChangeDebounce time.Duration
-	onOpenLocation    func(path string, line, col int)
-	onOpenConfig      func(path string)
-	onCopyText        func(text string)
+	lspMgr             *lsp.Manager
+	lspUnsub           func()
+	lspEnabled         bool
+	lspAutoStart       bool
+	lspInlayHints      bool
+	lspFormatOnSave    bool
+	lspChangeDebounce  time.Duration
+	onOpenLocation     func(path string, line, col int)
+	onOpenConfig       func(path string)
+	onCopyText         func(text string)
+	lspInstallCap      map[string]lspInstallCapability
+	lspInstallProbing  map[string]bool
+	lspInstallProgress map[string]lsp.InstallProgress
 
 	// Demo / probe state injected via ApplyDemoLSPState.
 	demoActive bool

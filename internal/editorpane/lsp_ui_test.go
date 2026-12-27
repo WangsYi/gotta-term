@@ -1,11 +1,21 @@
 package editorpane
 
 import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
@@ -350,5 +360,287 @@ func TestLSPUI_CodeActionsPopoverOutlineClickAndZHLocalization(t *testing.T) {
 		if !tt.HasText(want) {
 			t.Fatalf("ZH dock missing %q; texts=%v", want, tt.Texts())
 		}
+	}
+}
+
+func makeTestArchiveZip(t *testing.T, binaryName string, payload []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	hdr := &zip.FileHeader{
+		Name:   binaryName,
+		Method: zip.Deflate,
+	}
+	hdr.SetMode(0o755)
+	w, err := zw.CreateHeader(hdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestLSPUI_OneClickInstallFlowProgressCancelAndAutoRestart(t *testing.T) {
+	prevLang := i18n.Current()
+	i18n.Set(i18n.LangEN)
+	t.Cleanup(func() { i18n.Set(prevLang) })
+
+	binName := "mock-install-lsp"
+	if runtime.GOOS == "windows" {
+		binName += ".exe"
+	}
+	zipData := makeTestArchiveZip(t, binName, bytes.Repeat([]byte("FAKEBIN"), 2048))
+	half := len(zipData) / 2
+
+	gateHalf := make(chan struct{})
+	releaseDownload := make(chan struct{})
+	var halfOnce sync.Once
+
+	blockCancelStarted := make(chan struct{})
+	var blockOnce sync.Once
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/mock-lsp.zip":
+			w.Header().Set("Content-Type", "application/zip")
+			w.Header().Set("Content-Length", strconv.Itoa(len(zipData)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(zipData[:half])
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			halfOnce.Do(func() { close(gateHalf) })
+			select {
+			case <-releaseDownload:
+				_, _ = w.Write(zipData[half:])
+			case <-r.Context().Done():
+			}
+		case "/slow-lsp.zip":
+			w.Header().Set("Content-Type", "application/zip")
+			w.Header().Set("Content-Length", strconv.Itoa(len(zipData)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(zipData[:16])
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			blockOnce.Do(func() { close(blockCancelStarted) })
+			<-r.Context().Done()
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	managedDir := t.TempDir()
+	reg := lsp.NewRegistry()
+	reg.Register(lsp.ServerSpec{
+		ID:          "mocklang",
+		Name:        "MockLang",
+		LanguageIDs: []string{"mocklang"},
+		Extensions:  []string{".mlang"},
+		RootMarkers: []string{"mock.root"},
+		Commands:    []lsp.CommandCandidate{{Command: "mock-install-lsp"}},
+		InstallHint: "install mock-install-lsp",
+		Installers: []lsp.InstallStrategy{
+			{
+				ID:    "mock-archive",
+				Label: "Download MockLang",
+				Kind:  lsp.InstallKindArchive,
+				ResolveArchive: func(_ context.Context, _, _ string) (lsp.ArchiveDownload, error) {
+					return lsp.ArchiveDownload{
+						URL:           srv.URL + "/mock-lsp.zip",
+						Format:        "zip",
+						BinaryRelPath: binName,
+						BinaryName:    binName,
+					}, nil
+				},
+			},
+		},
+	})
+	reg.Register(lsp.ServerSpec{
+		ID:          "slowlang",
+		Name:        "SlowLang",
+		LanguageIDs: []string{"slowlang"},
+		Extensions:  []string{".slang"},
+		RootMarkers: []string{"mock.root"},
+		Commands:    []lsp.CommandCandidate{{Command: "slow-install-lsp"}},
+		InstallHint: "install slow-install-lsp",
+		Installers: []lsp.InstallStrategy{
+			{
+				ID:    "slow-archive",
+				Label: "Download SlowLang",
+				Kind:  lsp.InstallKindArchive,
+				ResolveArchive: func(_ context.Context, _, _ string) (lsp.ArchiveDownload, error) {
+					return lsp.ArchiveDownload{
+						URL:           srv.URL + "/slow-lsp.zip",
+						Format:        "zip",
+						BinaryRelPath: binName,
+						BinaryName:    binName,
+					}, nil
+				},
+			},
+		},
+	})
+
+	var (
+		mu      sync.Mutex
+		allSrvs []*paneMockLSP
+		starts  atomic.Int32
+	)
+	mgr := lsp.NewManager(lsp.ManagerOptions{
+		Registry:      reg,
+		ManagedBinDir: managedDir,
+		HTTPClient:    srv.Client(),
+		TransportFactory: lsp.TransportFactoryFunc(func(ctx context.Context, cfg lsp.LaunchConfig) (lsp.Transport, error) {
+			starts.Add(1)
+			cEnd, sEnd := lsp.NewPipePair()
+			mockSrv := newPaneMockLSP(sEnd)
+			mockSrv.symbols = []lsp.DocumentSymbol{
+				{
+					Name:           "InstalledFn",
+					Detail:         "fn()",
+					Kind:           lsp.SymbolFunction,
+					Range:          lsp.Range{Start: lsp.Position{Line: 0, Character: 0}, End: lsp.Position{Line: 0, Character: 20}},
+					SelectionRange: lsp.Range{Start: lsp.Position{Line: 0, Character: 3}, End: lsp.Position{Line: 0, Character: 14}},
+				},
+			}
+			mu.Lock()
+			allSrvs = append(allSrvs, mockSrv)
+			mu.Unlock()
+			return lsp.NewStreamTransport(cEnd, nil), nil
+		}),
+	})
+	t.Cleanup(func() {
+		_ = mgr.StopAll(context.Background())
+		mu.Lock()
+		for _, s := range allSrvs {
+			s.Close()
+		}
+		mu.Unlock()
+	})
+
+	projDir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(projDir, "mock.root"), []byte(""), 0o644)
+	mockFile := filepath.Join(projDir, "hello.mlang")
+	_ = os.WriteFile(mockFile, []byte("fn InstalledFn() {}\n"), 0o644)
+
+	ep := New(theme.Dark)
+	ep.SetLSPManager(mgr)
+	defer ep.Close()
+
+	if err := ep.OpenFile(mockFile, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	tt := ui.NewTester(func(c *ui.Context) { ep.View(c) }, 1000, 600)
+
+	// 1. Wait for initial StateMissing and async capability probe.
+	waitUntil(t, 4*time.Second, func() bool {
+		tt.Frame()
+		st, ok := ep.activeServerStatus()
+		capInfo, capKnown := ep.lspInstallCap["mocklang"]
+		return ok && st.State == lsp.StateMissing && capKnown && capInfo.canInstall
+	}, "StateMissing and CanInstall probe ready")
+
+	// 2. Click footer LSP pill -> popover shows One-Click Install & Start right at top!
+	if err := tt.Click("MockLang"); err != nil {
+		t.Fatalf("click footer LSP pill: %v", err)
+	}
+	tt.Frame()
+	wantInstallItem := i18n.T("gotta.lsp.install_and_start_via", "MockLang", "Download MockLang")
+	if !tt.HasText(wantInstallItem) {
+		t.Fatalf("LSP popover missing %q; texts=%v", wantInstallItem, tt.Texts())
+	}
+
+	// 3. Click One-Click Install & Start -> streams progress into footer pill!
+	if err := tt.Click(wantInstallItem); err != nil {
+		t.Fatalf("click One-Click Install item: %v", err)
+	}
+	select {
+	case <-gateHalf:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for mock download to reach midpoint")
+	}
+
+	waitUntil(t, 4*time.Second, func() bool {
+		tt.Frame()
+		for _, txt := range tt.Texts() {
+			if strings.HasPrefix(txt, "MockLang ") && strings.HasSuffix(txt, "%") {
+				return true
+			}
+		}
+		return false
+	}, "footer pill shows live download percentage while installing")
+
+	// Opening pill while installing shows Cancel installation action.
+	var pillText string
+	for _, txt := range tt.Texts() {
+		if strings.HasPrefix(txt, "MockLang ") && strings.HasSuffix(txt, "%") {
+			pillText = txt
+			break
+		}
+	}
+	if err := tt.Click(pillText); err != nil {
+		t.Fatalf("click installing pill %q: %v", pillText, err)
+	}
+	tt.Frame()
+	if !tt.HasText(i18n.T("gotta.lsp.install_cancel")) {
+		t.Fatalf("installing popover missing Cancel installation; texts=%v", tt.Texts())
+	}
+	// Close popover by clicking outside before releasing download.
+	tt.ClickAt(500, 200)
+	tt.Frame()
+
+	// 4. Release download -> verifies binary, auto-starts mock LSP server, attaches doc & loads symbols!
+	close(releaseDownload)
+	waitUntil(t, 5*time.Second, func() bool {
+		tt.Frame()
+		st, ok := ep.activeServerStatus()
+		return ok && st.State == lsp.StateReady && starts.Load() >= 1 && len(ep.Active().symbols) == 1
+	}, "server installed, verified, auto-restarted to Ready, and loaded symbols")
+
+	// 5. Cancel installation path on a second file with blocked server download.
+	slowFile := filepath.Join(projDir, "wait.slang")
+	_ = os.WriteFile(slowFile, []byte("fn slow() {}\n"), 0o644)
+	if err := ep.OpenFile(slowFile, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 4*time.Second, func() bool {
+		tt.Frame()
+		st, ok := ep.activeServerStatus()
+		return ok && st.State == lsp.StateMissing
+	}, "slowlang reached StateMissing")
+
+	ep.InstallLSP()
+	select {
+	case <-blockCancelStarted:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for slow download to start")
+	}
+	waitUntil(t, 4*time.Second, func() bool {
+		tt.Frame()
+		return mgr.InstallStatus("slowlang").State == lsp.InstallRunning
+	}, "slowlang install running")
+
+	ep.CancelInstallLSP()
+	waitUntil(t, 4*time.Second, func() bool {
+		tt.Frame()
+		return mgr.InstallStatus("slowlang").State == lsp.InstallError
+	}, "slowlang install cancelled cleanly")
+
+	// 6. Demo guard: ApplyDemoLSPState prevents InstallLSP/CancelInstallLSP from overwriting demo state.
+	ep.ApplyDemoLSPState(
+		lsp.ServerStatus{RootPath: projDir, ServerID: "slowlang", ServerName: "DemoServer", State: lsp.StateReady},
+		nil, nil, nil, nil,
+	)
+	ep.InstallLSP()
+	ep.CancelInstallLSP()
+	tt.Frame()
+	if st, ok := ep.activeServerStatus(); !ok || st.ServerName != "DemoServer" || st.State != lsp.StateReady {
+		t.Fatalf("demo state was overwritten: ok=%v st=%+v", ok, st)
 	}
 }

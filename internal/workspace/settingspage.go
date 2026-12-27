@@ -130,9 +130,12 @@ type SettingsPane struct {
 	machinesProbed bool
 
 	// Async Language Server binary detection cache for Settings → Editor.
-	lspProbeStarted bool
-	lspProbing      bool
-	lspDetected     map[string]lsp.DetectedServer
+	lspProbedMgr        *lsp.Manager
+	lspProbeStarted     bool
+	lspProbing          bool
+	lspProbeGen         uint64
+	lspDetected         map[string]lsp.DetectedServer
+	lspLastInstallState map[string]lsp.InstallState
 }
 
 func (s *SettingsPane) ensureMCPPane() *MCPHubPane {
@@ -1745,8 +1748,11 @@ func (s *SettingsPane) probeLSPServers(force bool) {
 	}
 	s.lspProbeStarted = true
 	s.lspProbing = true
+	s.lspProbeGen++
+	gen := s.lspProbeGen
 	w := s.W
 	mgr := w.lspManager()
+	s.lspProbedMgr = mgr
 	root := w.focusedCWD()
 	go func() {
 		if force {
@@ -1758,6 +1764,9 @@ func (s *SettingsPane) probeLSPServers(force bool) {
 			byID[d.Spec.ID] = d
 		}
 		w.post(func() {
+			if s.lspProbeGen != gen || s.lspProbedMgr != mgr {
+				return
+			}
 			s.lspDetected = byID
 			s.lspProbing = false
 			w.changed()
@@ -1765,12 +1774,51 @@ func (s *SettingsPane) probeLSPServers(force bool) {
 	}()
 }
 
+func compactInstallSubline(prog lsp.InstallProgress) string {
+	step := strings.TrimSpace(prog.Step)
+	line := strings.TrimSpace(prog.LogLine)
+	switch {
+	case step != "" && line != "" && line != step:
+		return step + " · " + line
+	case line != "":
+		return line
+	case step != "":
+		return step
+	default:
+		return strings.TrimSpace(prog.StrategyLabel)
+	}
+}
+
+func formatInstallLogTooltip(prog lsp.InstallProgress) string {
+	var parts []string
+	if s := strings.TrimSpace(prog.Step); s != "" {
+		parts = append(parts, s)
+	}
+	if s := strings.TrimSpace(prog.Err); s != "" {
+		parts = append(parts, s)
+	}
+	if len(prog.Logs) > 0 {
+		start := max(0, len(prog.Logs)-8)
+		parts = append(parts, strings.Join(prog.Logs[start:], "\n"))
+	} else if s := strings.TrimSpace(prog.LogLine); s != "" && s != strings.TrimSpace(prog.Err) {
+		parts = append(parts, s)
+	}
+	return strings.Join(parts, "\n")
+}
+
 func (s *SettingsPane) renderLSPServersTable(c *ui.Context, t *ui.Theme) {
 	if s.W == nil {
 		return
 	}
-	s.probeLSPServers(false)
 	mgr := s.W.lspManager()
+	if s.lspProbedMgr != mgr {
+		s.lspProbedMgr = mgr
+		s.lspProbeStarted = false
+		s.lspProbing = false
+		s.lspDetected = nil
+		s.lspLastInstallState = nil
+	}
+	s.probeLSPServers(false)
 	specs := mgr.Registry().All()
 
 	// Build live status lookup by ServerID (preferring active/running/error).
@@ -1783,11 +1831,62 @@ func (s *SettingsPane) renderLSPServersTable(c *ui.Context, t *ui.Theme) {
 		}
 	}
 
-	// Header toolbar: Detected language servers + Refresh icon + Open lsp.toml button
+	// Collect missing installable server IDs for the Install Missing header action.
+	var missingInstallable []string
+	anyInstalling := s.W.lspBatchInstalling()
+	for _, spec := range specs {
+		if spec.Disabled {
+			continue
+		}
+		det, hasDet := s.lspDetected[spec.ID]
+		prog := mgr.InstallStatus(spec.ID)
+		if prog.State == lsp.InstallIdle && hasDet && det.InstallProgress != nil {
+			prog = *det.InstallProgress
+		}
+		if prog.State == lsp.InstallRunning {
+			anyInstalling = true
+			continue
+		}
+		if hasDet && !det.Found && det.CanInstall && prog.State != lsp.InstallDone {
+			missingInstallable = append(missingInstallable, spec.ID)
+		}
+	}
+
+	// Header toolbar: Detected language servers + Install Missing icon + Refresh icon + Open lsp.toml button.
 	ui.Row(c).FillWidth().MinHeight(40).Padding(8, 0, 6, 0).Gap(8).AlignItems(ui.Center).Children(func() {
 		ui.Text(c, i18n.T("gotta.lsp.servers_title")).FontSize(fonts.Scale(fonts.SizeCaption)).
 			FontWeight(600).TextColor(t.Text).Grow(1).SingleLine()
 
+		// Slot 1: Install Missing icon-first button (or stable placeholder when all installed).
+		switch {
+		case anyInstalling:
+			ui.Row(c).Size(26, 26).Radius(theme.CurrentStyle().ControlRadius).
+				Justify(ui.Center).AlignItems(ui.Center).Shrink(0).
+				Background(theme.StatusWorking(t).Alpha(0.12)).
+				Tooltip(i18n.T("gotta.lsp.installing")).Label(i18n.T("gotta.lsp.installing")).
+				Children(func() {
+					ui.Spinner(c).Size(12, 12).TextColor(theme.StatusWorking(t))
+				})
+		case len(missingInstallable) > 0:
+			instAllTip := i18n.T("gotta.lsp.install_missing_count", len(missingInstallable))
+			instAllBtn := ui.Row(c).Size(26, 26).Radius(theme.CurrentStyle().ControlRadius).
+				Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+				Tooltip(instAllTip).Label(i18n.T("gotta.lsp.install_missing"))
+			bg := t.Accent.Alpha(0.10)
+			if instAllBtn.Hovered() {
+				bg = t.Accent.Alpha(0.20)
+			}
+			idsCopy := append([]string(nil), missingInstallable...)
+			animPressScale(animHoverBg(instAllBtn, "bg", bg), "press", true).OnClick(func() {
+				s.W.InstallMissingLSPServers(idsCopy)
+			}).Children(func() {
+				ui.Icon(c, icons.JumpDown).Size(13, 13).TextColor(t.Accent)
+			})
+		default:
+			ui.Box(c).Size(0, 0)
+		}
+
+		// Slot 2: Refresh icon button.
 		refBtn := ui.Row(c).Size(26, 26).Radius(theme.CurrentStyle().ControlRadius).
 			Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
 			Tooltip(i18n.T("gotta.lsp.refresh_servers")).Label(i18n.T("gotta.lsp.refresh_servers"))
@@ -1797,12 +1896,13 @@ func (s *SettingsPane) renderLSPServersTable(c *ui.Context, t *ui.Theme) {
 			refBg = theme.PillHover(t)
 			refFg = t.Text
 		}
-		animHoverBg(refBtn, "bg", refBg).OnClick(func() {
+		animPressScale(animHoverBg(refBtn, "bg", refBg), "press", true).OnClick(func() {
 			s.probeLSPServers(true)
 		}).Children(func() {
 			ui.Icon(c, icons.Refresh).Size(13, 13).TextColor(refFg)
 		})
 
+		// Slot 3: Edit lsp.toml button.
 		if ui.Button(c, i18n.T("gotta.lsp.open_config")).Tooltip(i18n.T("gotta.lsp.open_config_tip")).Clicked() {
 			s.W.OpenLSPConfig()
 		}
@@ -1818,26 +1918,86 @@ func (s *SettingsPane) renderLSPServersTable(c *ui.Context, t *ui.Theme) {
 		det, hasDet := s.lspDetected[spec.ID]
 		live, hasLive := liveByID[spec.ID]
 
+		prog := mgr.InstallStatus(spec.ID)
+		if prog.State == lsp.InstallIdle && hasDet && det.InstallProgress != nil {
+			prog = *det.InstallProgress
+		}
+		if s.lspLastInstallState == nil {
+			s.lspLastInstallState = make(map[string]lsp.InstallState)
+		}
+		if prevState := s.lspLastInstallState[spec.ID]; prevState != prog.State {
+			s.lspLastInstallState[spec.ID] = prog.State
+			if prevState == lsp.InstallRunning && prog.State == lsp.InstallDone {
+				s.probeLSPServers(true)
+			}
+		}
+
 		installHint := spec.InstallHint
 		if hasDet && det.InstallHint != "" {
 			installHint = det.InstallHint
 		}
+		canInstall := hasDet && det.CanInstall
+		installMethod := ""
+		if hasDet {
+			installMethod = det.InstallMethod
+		}
 
-		// Determine status dot color, badge text, and subtitle.
+		isInstalling := prog.State == lsp.InstallRunning
+		isInstalled := !isInstalling && ((hasDet && det.Found) || prog.State == lsp.InstallDone)
+		isInstallErr := !isInstalling && !isInstalled && prog.State == lsp.InstallError
+
+		// Determine status indicator color, badge text, and subline.
 		dotCol := t.TextMuted.Alpha(0.5)
 		tagText := i18n.T("gotta.lsp.status_missing")
 		tagFg := t.TextMuted
 		tagBg := t.Text.Alpha(0.07)
 		subtitle := installHint
+		subTip := installHint
+		subCol := t.TextMuted
 
-		if hasDet && det.Found {
+		switch {
+		case isInstalling:
+			dotCol = theme.StatusWorking(t)
+			if prog.Percent >= 0 {
+				tagText = i18n.T("gotta.lsp.installing_pct", prog.Percent)
+			} else {
+				tagText = i18n.T("gotta.lsp.installing")
+			}
+			tagFg = theme.StatusWorking(t)
+			tagBg = theme.StatusWorking(t).Alpha(0.15)
+			subtitle = compactInstallSubline(prog)
+			subTip = formatInstallLogTooltip(prog)
+			if subTip == "" {
+				subTip = subtitle
+			}
+		case isInstallErr:
+			dotCol = theme.StatusError(t)
+			tagText = i18n.T("gotta.lsp.status_install_error")
+			tagFg = theme.StatusError(t)
+			tagBg = theme.StatusError(t).Alpha(0.15)
+			subtitle = strings.TrimSpace(prog.Err)
+			if subtitle == "" {
+				subtitle = compactInstallSubline(prog)
+			}
+			subTip = formatInstallLogTooltip(prog)
+			if subTip == "" {
+				subTip = subtitle
+			}
+			subCol = theme.StatusError(t)
+		case isInstalled:
 			dotCol = theme.BadgeTeal(t)
 			tagText = i18n.T("gotta.lsp.status_installed")
 			tagFg = theme.BadgeTealText(t)
 			tagBg = theme.BadgeTeal(t)
-			subtitle = det.Command
+			if hasDet && det.Command != "" {
+				subtitle = det.Command
+			} else if prog.ResolvedPath != "" {
+				subtitle = prog.ResolvedPath
+			}
+			subTip = subtitle
 		}
-		if hasLive {
+
+		if hasLive && !isInstalling {
 			switch live.State {
 			case lsp.StateReady:
 				dotCol = theme.StatusDone(t)
@@ -1861,13 +2021,23 @@ func (s *SettingsPane) renderLSPServersTable(c *ui.Context, t *ui.Theme) {
 				tagBg = theme.StatusError(t).Alpha(0.15)
 				if live.Error != "" {
 					subtitle = live.Error
+					subTip = live.Error
+					subCol = theme.StatusError(t)
 				}
 			}
 		}
 
+		srvID := spec.ID
 		rowDivider(c, t)
 		ui.Row(c).FillWidth().MinHeight(42).Padding(6, 4).Gap(8).AlignItems(ui.Center).Children(func() {
-			ui.Box(c).Size(7, 7).Radius(4).Background(dotCol).Shrink(0)
+			// Slot 0: spinner while installing, status dot otherwise.
+			if isInstalling {
+				ui.Spinner(c).Size(11, 11).TextColor(dotCol).Shrink(0)
+			} else {
+				ui.Box(c).Size(7, 7).Radius(4).Background(dotCol).Shrink(0)
+			}
+
+			// Slot 1: server name + status/path/progress/error subline.
 			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).Gap(1).Children(func() {
 				name := spec.Name
 				if name == "" {
@@ -1877,17 +2047,74 @@ func (s *SettingsPane) renderLSPServersTable(c *ui.Context, t *ui.Theme) {
 					TextColor(t.Text).SingleLine().Ellipsis("…")
 				if subtitle != "" {
 					ui.Text(c, subtitle).FontSize(fonts.Scale(fonts.SizeBadge)).
-						TextColor(t.TextMuted).SingleLine().Ellipsis("…").Tooltip(subtitle)
+						TextColor(subCol).SingleLine().Ellipsis("…").Tooltip(subTip)
 				} else {
 					ui.Box(c).Size(0, 0)
 				}
 			})
 
+			// Slot 2: status badge pill.
 			ui.Row(c).Padding(2, 7).Radius(5).Background(tagBg).Shrink(0).Children(func() {
 				ui.Text(c, tagText).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
 					TextColor(tagFg).SingleLine()
 			})
 
+			// Slot 3: Cancel (while installing) / Retry Install (on error) / Install (when missing & CanInstall) / placeholder.
+			switch {
+			case isInstalling:
+				cancelBtn := ui.Row(c).Size(24, 24).Radius(theme.CurrentStyle().ControlRadius).
+					Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+					Tooltip(i18n.T("gotta.lsp.install_cancel")).Label(i18n.T("gotta.lsp.install_cancel"))
+				cBg := ui.Transparent
+				cFg := t.TextMuted
+				if cancelBtn.Hovered() {
+					cBg = theme.StatusError(t).Alpha(0.14)
+					cFg = theme.StatusError(t)
+				}
+				animPressScale(animHoverBg(cancelBtn, "bg", cBg), "press", true).OnClick(func() {
+					s.W.CancelInstallLSPServer(srvID)
+				}).Children(func() {
+					ui.Icon(c, icons.Close).Size(11, 11).TextColor(cFg)
+				})
+			case !isInstalled && canInstall:
+				var tip string
+				if isInstallErr {
+					if installMethod != "" {
+						tip = i18n.T("gotta.lsp.install_retry", installMethod)
+					} else {
+						tip = i18n.T("gotta.lsp.install_retry_short")
+					}
+				} else if installMethod != "" {
+					tip = i18n.T("gotta.lsp.install_with", installMethod)
+				} else {
+					tip = i18n.T("gotta.lsp.install")
+				}
+				instBtn := ui.Row(c).Size(24, 24).Radius(theme.CurrentStyle().ControlRadius).
+					Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+					Tooltip(tip).Label(tip)
+				iBg := t.Accent.Alpha(0.10)
+				iFg := t.Accent
+				if isInstallErr {
+					iBg = theme.StatusError(t).Alpha(0.10)
+					iFg = theme.StatusError(t)
+				}
+				if instBtn.Hovered() {
+					if isInstallErr {
+						iBg = theme.StatusError(t).Alpha(0.20)
+					} else {
+						iBg = t.Accent.Alpha(0.20)
+					}
+				}
+				animPressScale(animHoverBg(instBtn, "bg", iBg), "press", true).OnClick(func() {
+					s.W.InstallLSPServer(srvID)
+				}).Children(func() {
+					ui.Icon(c, icons.JumpDown).Size(12, 12).TextColor(iFg)
+				})
+			default:
+				ui.Box(c).Size(0, 0)
+			}
+
+			// Slot 4: Copy install command icon button (or placeholder).
 			if installHint != "" {
 				cpBtn := ui.Row(c).Size(24, 24).Radius(theme.CurrentStyle().ControlRadius).
 					Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
@@ -1900,7 +2127,7 @@ func (s *SettingsPane) renderLSPServersTable(c *ui.Context, t *ui.Theme) {
 					cpFg = t.Text
 				}
 				hintCopy := installHint
-				animHoverBg(cpBtn, "bg", cpBg).OnClick(func() {
+				animPressScale(animHoverBg(cpBtn, "bg", cpBg), "press", true).OnClick(func() {
 					s.W.writeClip(hintCopy)
 					s.W.say(i18n.T("gotta.lsp.install_copied"))
 				}).Children(func() {
@@ -1910,6 +2137,7 @@ func (s *SettingsPane) renderLSPServersTable(c *ui.Context, t *ui.Theme) {
 				ui.Box(c).Size(0, 0)
 			}
 
+			// Slot 5: Restart server icon button.
 			rstBtn := ui.Row(c).Size(24, 24).Radius(theme.CurrentStyle().ControlRadius).
 				Justify(ui.Center).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
 				Tooltip(i18n.T("gotta.lsp.restart_server")).Label(i18n.T("gotta.lsp.restart_server"))
@@ -1919,8 +2147,7 @@ func (s *SettingsPane) renderLSPServersTable(c *ui.Context, t *ui.Theme) {
 				rstBg = theme.PillHover(t)
 				rstFg = t.Accent
 			}
-			srvID := spec.ID
-			animHoverBg(rstBtn, "bg", rstBg).OnClick(func() {
+			animPressScale(animHoverBg(rstBtn, "bg", rstBg), "press", true).OnClick(func() {
 				s.W.RestartLSPServer(srvID)
 			}).Children(func() {
 				ui.Icon(c, icons.Refresh).Size(12, 12).TextColor(rstFg)

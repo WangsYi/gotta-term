@@ -272,9 +272,11 @@ type Workspace struct {
 	mcpHub   *mcphub.Server
 
 	// Multi-workspace LSP engine & VFS-backed Project Manager (lazy-init).
-	lspMu    sync.Mutex
-	lspMgr   *lsp.Manager
-	lspUnsub func()
+	lspMu           sync.Mutex
+	lspMgr          *lsp.Manager
+	lspUnsub        func()
+	lspBatchRunning bool
+	lspBatchCancel  context.CancelFunc
 	projMu   sync.Mutex
 	projMgr  *project.Manager
 	// Test seam for project task execution.

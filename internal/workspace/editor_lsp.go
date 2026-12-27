@@ -2,10 +2,12 @@ package workspace
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"gotta/internal/editorpane"
@@ -36,6 +38,7 @@ type lspCapableEditor interface {
 	NextDiagnostic()
 	PrevDiagnostic()
 	RestartLSP()
+	InstallLSP()
 	ToggleInlayHints()
 	ToggleProblemsPanel()
 	ToggleOutlinePanel()
@@ -59,6 +62,7 @@ const defaultLSPTOMLTemplate = `# Gotta Language Server (LSP) Configuration
 # Built-in language servers (C#, Python, Go, Rust) work out of the box once
 # their server binary is installed on PATH or in standard tool directories.
 # Use this file to customize built-in servers or register additional languages.
+# Setting install_cmd enables one-click installation from Settings & Editor.
 #
 # Restart the language server (or re-open a file) after editing this file.
 
@@ -71,6 +75,7 @@ const defaultLSPTOMLTemplate = `# Gotta Language Server (LSP) Configuration
 # command = "typescript-language-server"
 # args = ["--stdio"]
 # install_hint = "npm i -g typescript-language-server typescript"
+# install_cmd = "npm i -g typescript-language-server typescript"
 #
 # [servers.typescript.settings.typescript.inlayHints]
 # includeInlayParameterNameHints = "all"
@@ -84,6 +89,7 @@ const defaultLSPTOMLTemplate = `# Gotta Language Server (LSP) Configuration
 # command = "clangd"
 # args = ["--background-index"]
 # install_hint = "winget install LLVM.LLVM"
+# install_cmd = "winget install LLVM.LLVM"
 
 # --- Example: Override or disable a built-in server ---
 # [servers.python]
@@ -92,6 +98,21 @@ const defaultLSPTOMLTemplate = `# Gotta Language Server (LSP) Configuration
 # disabled = false
 `
 
+func (w *Workspace) subscribeLSPManagerLocked(mgr *lsp.Manager) func() {
+	if mgr == nil {
+		return nil
+	}
+	var notifyPending atomic.Bool
+	return mgr.Subscribe(func() {
+		if notifyPending.CompareAndSwap(false, true) {
+			w.post(func() {
+				notifyPending.Store(false)
+				w.changed()
+			})
+		}
+	})
+}
+
 // lspManager lazily initializes the workspace's multi-workspace LSP Manager.
 func (w *Workspace) lspManager() *lsp.Manager {
 	w.lspMu.Lock()
@@ -99,9 +120,7 @@ func (w *Workspace) lspManager() *lsp.Manager {
 	if w.lspMgr == nil {
 		mgr := lsp.NewManager(lsp.ManagerOptions{})
 		w.lspMgr = mgr
-		w.lspUnsub = mgr.Subscribe(func() {
-			w.post(func() { w.changed() })
-		})
+		w.lspUnsub = w.subscribeLSPManagerLocked(mgr)
 	}
 	return w.lspMgr
 }
@@ -113,14 +132,16 @@ func (w *Workspace) LSPManager() *lsp.Manager { return w.lspManager() }
 func (w *Workspace) SetLSPManager(m *lsp.Manager) {
 	w.lspMu.Lock()
 	oldUnsub := w.lspUnsub
+	batchCancel := w.lspBatchCancel
 	w.lspUnsub = nil
+	w.lspBatchCancel = nil
+	w.lspBatchRunning = false
 	w.lspMgr = m
-	if m != nil {
-		w.lspUnsub = m.Subscribe(func() {
-			w.post(func() { w.changed() })
-		})
-	}
+	w.lspUnsub = w.subscribeLSPManagerLocked(m)
 	w.lspMu.Unlock()
+	if batchCancel != nil {
+		batchCancel()
+	}
 	if oldUnsub != nil {
 		oldUnsub()
 	}
@@ -130,9 +151,15 @@ func (w *Workspace) closeLSPManager() {
 	w.lspMu.Lock()
 	mgr := w.lspMgr
 	unsub := w.lspUnsub
+	batchCancel := w.lspBatchCancel
 	w.lspMgr = nil
 	w.lspUnsub = nil
+	w.lspBatchCancel = nil
+	w.lspBatchRunning = false
 	w.lspMu.Unlock()
+	if batchCancel != nil {
+		batchCancel()
+	}
 	if unsub != nil {
 		unsub()
 	}
@@ -288,6 +315,11 @@ func (w *Workspace) runEditorLSPAction(target any, action string) bool {
 			le.RestartLSP()
 		}
 		return true
+	case "editor:install-lsp":
+		if ok && le != nil {
+			le.InstallLSP()
+		}
+		return true
 	default:
 		return false
 	}
@@ -379,6 +411,210 @@ func (w *Workspace) RestartLSPServer(serverID string) {
 			w.changed()
 		})
 	}()
+}
+
+func (w *Workspace) lspBatchInstalling() bool {
+	if w == nil {
+		return false
+	}
+	w.lspMu.Lock()
+	defer w.lspMu.Unlock()
+	return w.lspBatchRunning
+}
+
+// InstallLSPServer runs one-click installation for serverID off the UI thread,
+// streaming throttled progress updates via w.post and asynchronously re-probing
+// Settings' server table upon completion.
+func (w *Workspace) InstallLSPServer(serverID string) {
+	if w == nil || strings.TrimSpace(serverID) == "" {
+		return
+	}
+	mgr := w.lspManager()
+	if mgr.InstallStatus(serverID).State == lsp.InstallRunning {
+		return
+	}
+	spec, ok := mgr.Registry().Get(serverID)
+	name := serverID
+	if ok && spec.Name != "" {
+		name = spec.Name
+	}
+	w.say(i18n.T("gotta.lsp.install_started", name))
+	w.changed()
+
+	go func() {
+		var lastPost time.Time
+		var lastPct = -2
+		var lastStep string
+		var postPending atomic.Bool
+		onProgress := func(prog lsp.InstallProgress) {
+			now := time.Now()
+			if prog.State == lsp.InstallRunning && prog.Percent == lastPct && prog.Step == lastStep && now.Sub(lastPost) < 60*time.Millisecond {
+				return
+			}
+			lastPost = now
+			lastPct = prog.Percent
+			lastStep = prog.Step
+			if postPending.CompareAndSwap(false, true) {
+				w.post(func() {
+					postPending.Store(false)
+					w.changed()
+				})
+			}
+		}
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		prog, err := mgr.InstallServer(ctx, serverID, onProgress)
+		w.post(func() {
+			if err != nil {
+				if errors.Is(err, context.Canceled) {
+					w.say(i18n.T("gotta.lsp.install_cancelled"))
+				} else if !errors.Is(err, lsp.ErrInstallInProgress) {
+					w.say(i18n.T("gotta.lsp.install_failed_msg", name, err.Error()))
+				}
+			} else {
+				w.say(i18n.T("gotta.lsp.install_done", name))
+				w.applyInstalledServerToSettings(mgr, spec, prog)
+			}
+			if w.settingsPane != nil {
+				w.settingsPane.probeLSPServers(true)
+			}
+			w.changed()
+		})
+	}()
+}
+
+// CancelInstallLSPServer cancels any in-flight installation for serverID.
+func (w *Workspace) CancelInstallLSPServer(serverID string) {
+	if w == nil || strings.TrimSpace(serverID) == "" {
+		return
+	}
+	w.lspManager().CancelInstall(serverID)
+	w.changed()
+}
+
+// InstallMissingLSPServers sequentially installs the requested missing
+// installable servers off the UI thread, updating progress cleanly via w.post.
+func (w *Workspace) InstallMissingLSPServers(serverIDs []string) {
+	if w == nil || len(serverIDs) == 0 {
+		return
+	}
+	mgr := w.lspManager()
+	var ids []string
+	seen := make(map[string]bool, len(serverIDs))
+	for _, id := range serverIDs {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		if mgr.InstallStatus(id).State == lsp.InstallRunning {
+			continue
+		}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return
+	}
+
+	w.lspMu.Lock()
+	if w.lspBatchRunning {
+		w.lspMu.Unlock()
+		return
+	}
+	batchCtx, cancel := context.WithCancel(context.Background())
+	w.lspBatchRunning = true
+	w.lspBatchCancel = cancel
+	w.lspMu.Unlock()
+
+	w.say(i18n.T("gotta.lsp.install_all_started", len(ids)))
+	w.changed()
+
+	go func() {
+		defer func() {
+			cancel()
+			w.lspMu.Lock()
+			w.lspBatchRunning = false
+			w.lspBatchCancel = nil
+			w.lspMu.Unlock()
+			w.post(func() {
+				if w.settingsPane != nil {
+					w.settingsPane.probeLSPServers(true)
+				}
+				w.changed()
+			})
+		}()
+
+		installed := 0
+		for _, id := range ids {
+			if batchCtx.Err() != nil {
+				break
+			}
+			if mgr.InstallStatus(id).State == lsp.InstallRunning {
+				continue
+			}
+			var lastPost time.Time
+			var lastPct = -2
+			var lastStep string
+			var postPending atomic.Bool
+			onProgress := func(prog lsp.InstallProgress) {
+				now := time.Now()
+				if prog.State == lsp.InstallRunning && prog.Percent == lastPct && prog.Step == lastStep && now.Sub(lastPost) < 60*time.Millisecond {
+					return
+				}
+				lastPost = now
+				lastPct = prog.Percent
+				lastStep = prog.Step
+				if postPending.CompareAndSwap(false, true) {
+					w.post(func() {
+						postPending.Store(false)
+						w.changed()
+					})
+				}
+			}
+			itemCtx, itemCancel := context.WithTimeout(batchCtx, 10*time.Minute)
+			prog, err := mgr.InstallServer(itemCtx, id, onProgress)
+			itemCancel()
+			if err == nil {
+				installed++
+				spec, _ := mgr.Registry().Get(id)
+				progCopy := prog.Clone()
+				w.post(func() {
+					w.applyInstalledServerToSettings(mgr, spec, progCopy)
+					w.changed()
+				})
+			}
+		}
+
+		w.post(func() {
+			if installed == len(ids) {
+				w.say(i18n.T("gotta.lsp.install_all_done"))
+			} else {
+				w.say(i18n.T("gotta.lsp.install_all_partial", installed, len(ids)))
+			}
+			w.changed()
+		})
+	}()
+}
+
+func (w *Workspace) applyInstalledServerToSettings(mgr *lsp.Manager, spec lsp.ServerSpec, prog lsp.InstallProgress) {
+	if w.settingsPane == nil || (w.settingsPane.lspProbedMgr != nil && w.settingsPane.lspProbedMgr != mgr) {
+		return
+	}
+	if w.settingsPane.lspDetected == nil {
+		w.settingsPane.lspDetected = make(map[string]lsp.DetectedServer)
+	}
+	det := w.settingsPane.lspDetected[prog.ServerID]
+	if spec.ID != "" {
+		det.Spec = spec
+	}
+	det.Found = true
+	if prog.ResolvedPath != "" {
+		det.Command = prog.ResolvedPath
+	}
+	cp := prog.Clone()
+	det.InstallProgress = &cp
+	w.settingsPane.lspDetected[prog.ServerID] = det
 }
 
 // OpenEditorLSPDemo opens a deterministic sample Go file in the code editor and

@@ -1821,6 +1821,12 @@ func (w *Workspace) Run(action string) {
 		w.RefreshActiveProject()
 	case "lsp:open-config":
 		w.OpenLSPConfig()
+	case "editor:install-lsp":
+		if ep := w.focusedEditor(); ep != nil {
+			w.runEditorLSPAction(ep, action)
+		} else if ep := w.findEditorPane(); ep != nil {
+			w.runEditorLSPAction(ep, action)
+		}
 	case "window:close":
 		w.RequestCloseWindow()
 	default:

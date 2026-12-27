@@ -675,19 +675,70 @@ func (p *Pane) footerDiagCounters(c *ui.Context, u *ui.Theme, f *File) {
 	})
 }
 
+func truncateSingleLine(s string, maxRunes int) string {
+	s = strings.TrimSpace(strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", " "), "\n", " "))
+	if maxRunes <= 0 {
+		return s
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
+		return s
+	}
+	return string(runes[:maxRunes-1]) + "…"
+}
+
 func (p *Pane) footerLSPStatusPill(c *ui.Context, u *ui.Theme, f *File) {
 	st, ok := p.activeServerStatus()
 	if !ok {
 		ui.Box(c).Size(0, 0)
 		return
 	}
-	dotCol, pillTint, stateText := lspStateVisual(u, st)
+	prog := p.serverInstallProgress(st.ServerID)
+	installing := !p.demoActive && prog.State == lsp.InstallRunning
+	installErr := !p.demoActive && prog.State == lsp.InstallError &&
+		st.State != lsp.StateReady && st.State != lsp.StateStarting && st.State != lsp.StateIndexing
+
+	var canInstall bool
+	var installMethod string
+	if !p.demoActive && p.lspMgr != nil && (st.State == lsp.StateMissing || installErr) {
+		if capInfo, capKnown := p.serverInstallCapability(st.ServerID); capKnown {
+			canInstall = capInfo.canInstall
+			installMethod = capInfo.method
+		}
+	}
+
 	label := lspPillLabel(st)
+	dotCol, pillTint, stateText := lspStateVisual(u, st)
+	if installing {
+		dotCol = theme.StatusWorking(u)
+		pillTint = theme.StatusWorking(u).Alpha(0.14)
+		if prog.Percent >= 0 {
+			stateText = i18n.T("gotta.lsp.installing_pct", prog.Percent)
+		} else {
+			stateText = i18n.T("gotta.lsp.installing")
+		}
+	} else if installErr {
+		dotCol = theme.StatusError(u)
+		pillTint = theme.StatusError(u).Alpha(0.14)
+		stateText = i18n.T("gotta.lsp.install_failed")
+	}
 
 	tip := fmt.Sprintf("LSP: %s (%s)", label, stateText)
-	if st.Message != "" {
+	switch {
+	case installing:
+		if prog.Step != "" {
+			tip += " — " + prog.Step
+		}
+		if prog.LogLine != "" && prog.LogLine != prog.Step {
+			tip += "\n" + truncateSingleLine(prog.LogLine, 96)
+		}
+	case installErr && prog.Err != "":
+		tip += " — " + prog.Err
+	case st.State == lsp.StateMissing && canInstall && installMethod != "":
+		tip += " — " + i18n.T("gotta.lsp.install_with", installMethod)
+	case st.Message != "":
 		tip += " — " + st.Message
-	} else if st.Error != "" {
+	case st.Error != "":
 		tip += " — " + st.Error
 	}
 
@@ -700,6 +751,36 @@ func (p *Pane) footerLSPStatusPill(c *ui.Context, u *ui.Theme, f *File) {
 	}
 
 	pill.PopoverMenuButton(func(m *ui.Menu) {
+		if installing {
+			m.Item(fmt.Sprintf("%s · %s", label, stateText)).Disabled(true)
+			if prog.Step != "" {
+				m.Item(truncateSingleLine(prog.Step, 68)).Disabled(true)
+			}
+			if prog.LogLine != "" && prog.LogLine != prog.Step {
+				m.Item(truncateSingleLine(prog.LogLine, 68)).Disabled(true)
+			}
+			m.Separator()
+			if m.Item(i18n.T("gotta.lsp.install_cancel")).Chosen() {
+				p.CancelInstallLSP()
+			}
+			m.Separator()
+			if m.Item(tr("Open lsp.toml", "打开 lsp.toml")).Chosen() {
+				p.openLSPConfig()
+			}
+			return
+		}
+
+		if (st.State == lsp.StateMissing || installErr) && canInstall {
+			installLbl := i18n.T("gotta.lsp.install_and_start", label)
+			if installMethod != "" {
+				installLbl = i18n.T("gotta.lsp.install_and_start_via", label, installMethod)
+			}
+			if m.Item(installLbl).Chosen() {
+				p.InstallLSP()
+			}
+			m.Separator()
+		}
+
 		hdr := fmt.Sprintf("%s · %s", label, stateText)
 		if st.Message != "" {
 			hdr += " — " + st.Message
@@ -708,7 +789,9 @@ func (p *Pane) footerLSPStatusPill(c *ui.Context, u *ui.Theme, f *File) {
 		if st.RootPath != "" {
 			m.Item(tr("Root: ", "根目录: ") + st.RootPath).Disabled(true)
 		}
-		if st.Error != "" {
+		if installErr && prog.Err != "" {
+			m.Item(truncateSingleLine(prog.Err, 72)).Disabled(true)
+		} else if st.Error != "" {
 			m.Item(st.Error).Disabled(true)
 		}
 		m.Separator()
@@ -736,15 +819,39 @@ func (p *Pane) footerLSPStatusPill(c *ui.Context, u *ui.Theme, f *File) {
 		At:   ui.AnchorTopStart,
 		Self: ui.AnchorBottomStart,
 	}).Children(func() {
-		ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
-		ui.Text(c, label).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine()
-		if st.State == lsp.StateIndexing && st.Percent != nil {
-			ui.Text(c, fmt.Sprintf("%d%%", *st.Percent)).TextColor(dotCol).FontSize(fonts.Scale(fonts.SizeBadge - 1)).SingleLine()
-		} else if st.State == lsp.StateStarting || st.State == lsp.StateIndexing {
-			ui.Text(c, "…").TextColor(dotCol).FontSize(fonts.Scale(fonts.SizeBadge - 1)).SingleLine()
-		} else if st.State == lsp.StateMissing {
-			ui.Text(c, "!").TextColor(dotCol).FontSize(fonts.Scale(fonts.SizeBadge - 1)).Bold().SingleLine()
+		// Slot 0: spinner while installing, status dot otherwise.
+		if installing {
+			ui.Spinner(c).Size(10, 10).TextColor(dotCol).Shrink(0)
 		} else {
+			ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
+		}
+
+		// Slot 1: server label or compact install progress text.
+		pillText := label
+		if installing {
+			if prog.Percent >= 0 {
+				pillText = fmt.Sprintf("%s %d%%", label, prog.Percent)
+			} else {
+				pillText = i18n.T("gotta.lsp.installing_name", label)
+			}
+		}
+		ui.Text(c, pillText).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine()
+
+		// Slot 2: trailing indicator (stable positional placeholder when idle/ready).
+		switch {
+		case installing:
+			ui.Box(c).Size(0, 0)
+		case installErr:
+			ui.Text(c, "!").TextColor(dotCol).FontSize(fonts.Scale(fonts.SizeBadge - 1)).Bold().SingleLine()
+		case st.State == lsp.StateIndexing && st.Percent != nil:
+			ui.Text(c, fmt.Sprintf("%d%%", *st.Percent)).TextColor(dotCol).FontSize(fonts.Scale(fonts.SizeBadge - 1)).SingleLine()
+		case st.State == lsp.StateStarting || st.State == lsp.StateIndexing:
+			ui.Text(c, "…").TextColor(dotCol).FontSize(fonts.Scale(fonts.SizeBadge - 1)).SingleLine()
+		case st.State == lsp.StateMissing && canInstall:
+			ui.Icon(c, icons.JumpDown).Size(10, 10).TextColor(dotCol).Shrink(0)
+		case st.State == lsp.StateMissing:
+			ui.Text(c, "!").TextColor(dotCol).FontSize(fonts.Scale(fonts.SizeBadge - 1)).Bold().SingleLine()
+		default:
 			ui.Box(c).Size(0, 0)
 		}
 	})

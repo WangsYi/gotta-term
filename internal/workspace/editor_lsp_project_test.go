@@ -1,11 +1,18 @@
 package workspace
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -74,6 +81,7 @@ func (f *fakeLSPEditor) OpenDocumentSymbols() { f.record("OpenDocumentSymbols") 
 func (f *fakeLSPEditor) NextDiagnostic()      { f.record("NextDiagnostic") }
 func (f *fakeLSPEditor) PrevDiagnostic()      { f.record("PrevDiagnostic") }
 func (f *fakeLSPEditor) RestartLSP()          { f.record("RestartLSP") }
+func (f *fakeLSPEditor) InstallLSP()          { f.record("InstallLSP") }
 func (f *fakeLSPEditor) ToggleInlayHints()    { f.record("ToggleInlayHints") }
 func (f *fakeLSPEditor) ToggleProblemsPanel() { f.record("ToggleProblemsPanel") }
 func (f *fakeLSPEditor) ToggleOutlinePanel()  { f.record("ToggleOutlinePanel") }
@@ -158,8 +166,8 @@ func TestEditorLSPWireAndDispatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("OnOpenConfig did not create lsp.toml: %v", err)
 	}
-	if !strings.Contains(string(raw), "[servers.typescript]") {
-		t.Fatalf("lsp.toml missing starter template comments: %s", raw)
+	if !strings.Contains(string(raw), "[servers.typescript]") || !strings.Contains(string(raw), "install_cmd =") {
+		t.Fatalf("lsp.toml missing starter template comments or install_cmd example: %s", raw)
 	}
 	if ep.ActivePath() != cfgPath {
 		t.Fatalf("OnOpenConfig did not open %q (active=%q)", cfgPath, ep.ActivePath())
@@ -190,6 +198,7 @@ func TestEditorLSPWireAndDispatch(t *testing.T) {
 		{"editor:toggle-outline", "ToggleOutlinePanel"},
 		{"editor:toggle-inlay-hints", "ToggleInlayHints"},
 		{"editor:restart-lsp", "RestartLSP"},
+		{"editor:install-lsp", "InstallLSP"},
 	}
 	prevInlay := settings.Current().Values().LSPInlayHints
 	for _, tc := range actions {
@@ -698,6 +707,7 @@ func TestEditorLSPAndProjectCommandPalette(t *testing.T) {
 		"editor:prev-diagnostic",
 		"editor:toggle-problems",
 		"editor:restart-lsp",
+		"editor:install-lsp",
 		"lsp:open-config",
 		"project:search",
 		"project:run-task",
@@ -745,4 +755,300 @@ func TestProjectExplorerDemoAndEditorLSPDemo(t *testing.T) {
 
 	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
 	tt.Frame()
+}
+
+func makeLSPTestZip(t *testing.T, binaryName string, payload []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	hdr := &zip.FileHeader{
+		Name:   binaryName,
+		Method: zip.Deflate,
+	}
+	hdr.SetMode(0o755)
+	w, err := zw.CreateHeader(hdr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
+func TestEditorLSPSettingsOneClickInstallProgressCancelAndRetry(t *testing.T) {
+	prevLang := i18n.Current()
+	i18n.Set(i18n.LangEN)
+	t.Cleanup(func() { i18n.Set(prevLang) })
+
+	cfgDir := t.TempDir()
+	t.Setenv("GOTTA_CONFIG_DIR", cfgDir)
+	testStore(t)
+
+	binSuffix := ""
+	if runtime.GOOS == "windows" {
+		binSuffix = ".exe"
+	}
+	alphaBin := "alpha-ls" + binSuffix
+	betaBin := "beta-ls" + binSuffix
+	gammaBin := "gamma-ls" + binSuffix
+
+	alphaZip := makeLSPTestZip(t, alphaBin, bytes.Repeat([]byte("ALPHA"), 2048))
+	betaZip := makeLSPTestZip(t, betaBin, bytes.Repeat([]byte("BETA"), 1024))
+	gammaZip := makeLSPTestZip(t, gammaBin, bytes.Repeat([]byte("GAMMA"), 1024))
+
+	alphaHalf := len(alphaZip) / 2
+	alphaMidReached := make(chan struct{})
+	alphaRelease := make(chan struct{})
+	var alphaOnce sync.Once
+	var betaFail atomic.Bool
+	betaFail.Store(true)
+
+	gammaStarted := make(chan struct{})
+	var gammaOnce sync.Once
+	var gammaBlock atomic.Bool
+	gammaBlock.Store(true)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/alpha.zip":
+			w.Header().Set("Content-Length", strconv.Itoa(len(alphaZip)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(alphaZip[:alphaHalf])
+			if fl, ok := w.(http.Flusher); ok {
+				fl.Flush()
+			}
+			alphaOnce.Do(func() { close(alphaMidReached) })
+			select {
+			case <-alphaRelease:
+				_, _ = w.Write(alphaZip[alphaHalf:])
+			case <-r.Context().Done():
+			}
+		case "/beta.zip":
+			if betaFail.Load() {
+				http.Error(w, "simulated mirror outage", http.StatusInternalServerError)
+				return
+			}
+			w.Header().Set("Content-Length", strconv.Itoa(len(betaZip)))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(betaZip)
+		case "/gamma.zip":
+			w.Header().Set("Content-Length", strconv.Itoa(len(gammaZip)))
+			w.WriteHeader(http.StatusOK)
+			if gammaBlock.Load() {
+				_, _ = w.Write(gammaZip[:16])
+				if fl, ok := w.(http.Flusher); ok {
+					fl.Flush()
+				}
+				gammaOnce.Do(func() { close(gammaStarted) })
+				<-r.Context().Done()
+				return
+			}
+			_, _ = w.Write(gammaZip)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	managedDir := t.TempDir()
+	// Pre-install delta inside ManagedBinDir so it starts as Installed.
+	deltaDir := filepath.Join(managedDir, "delta")
+	if err := os.MkdirAll(deltaDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	deltaBin := filepath.Join(deltaDir, "delta-ls"+binSuffix)
+	if err := os.WriteFile(deltaBin, []byte("DELTA"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	reg := lsp.NewRegistry()
+	reg.Register(lsp.ServerSpec{
+		ID:          "alpha",
+		Name:        "AlphaLang",
+		LanguageIDs: []string{"alpha"},
+		Extensions:  []string{".alpha"},
+		Commands:    []lsp.CommandCandidate{{Command: "alpha-ls"}},
+		InstallHint: "install alpha-ls",
+		Installers: []lsp.InstallStrategy{{
+			ID:    "alpha-dl",
+			Label: "Download Alpha",
+			Kind:  lsp.InstallKindArchive,
+			ResolveArchive: func(_ context.Context, _, _ string) (lsp.ArchiveDownload, error) {
+				return lsp.ArchiveDownload{URL: srv.URL + "/alpha.zip", Format: "zip", BinaryRelPath: alphaBin, BinaryName: alphaBin}, nil
+			},
+		}},
+	})
+	reg.Register(lsp.ServerSpec{
+		ID:          "beta",
+		Name:        "BetaLang",
+		LanguageIDs: []string{"beta"},
+		Extensions:  []string{".beta"},
+		Commands:    []lsp.CommandCandidate{{Command: "beta-ls"}},
+		InstallHint: "install beta-ls",
+		Installers: []lsp.InstallStrategy{{
+			ID:    "beta-dl",
+			Label: "Download Beta",
+			Kind:  lsp.InstallKindArchive,
+			ResolveArchive: func(_ context.Context, _, _ string) (lsp.ArchiveDownload, error) {
+				return lsp.ArchiveDownload{URL: srv.URL + "/beta.zip", Format: "zip", BinaryRelPath: betaBin, BinaryName: betaBin}, nil
+			},
+		}},
+	})
+	reg.Register(lsp.ServerSpec{
+		ID:          "gamma",
+		Name:        "GammaLang",
+		LanguageIDs: []string{"gamma"},
+		Extensions:  []string{".gamma"},
+		Commands:    []lsp.CommandCandidate{{Command: "gamma-ls"}},
+		InstallHint: "install gamma-ls",
+		Installers: []lsp.InstallStrategy{{
+			ID:    "gamma-dl",
+			Label: "Download Gamma",
+			Kind:  lsp.InstallKindArchive,
+			ResolveArchive: func(_ context.Context, _, _ string) (lsp.ArchiveDownload, error) {
+				return lsp.ArchiveDownload{URL: srv.URL + "/gamma.zip", Format: "zip", BinaryRelPath: gammaBin, BinaryName: gammaBin}, nil
+			},
+		}},
+	})
+	reg.Register(lsp.ServerSpec{
+		ID:          "delta",
+		Name:        "DeltaLang",
+		LanguageIDs: []string{"delta"},
+		Extensions:  []string{".delta"},
+		Commands:    []lsp.CommandCandidate{{Command: "delta-ls"}},
+		InstallHint: "install delta-ls",
+	})
+
+	mgr := lsp.NewManager(lsp.ManagerOptions{
+		Registry:      reg,
+		ManagedBinDir: managedDir,
+		HTTPClient:    srv.Client(),
+	})
+
+	w := newWS(t)
+	w.SetLSPManager(mgr)
+	w.OpenSettingsPage("Editor")
+	sp := w.ActiveSettingsPane()
+	if sp == nil {
+		t.Fatal("expected active SettingsPane")
+	}
+
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 1800)
+	pumpUntil(t, tt, 4*time.Second, func() bool {
+		return len(sp.lspDetected) == 4 && !sp.lspProbing
+	})
+	tt.Scroll(750, 600, 0, 1600)
+	tt.Advance(50 * time.Millisecond)
+
+	// 1. Alpha, Beta, Gamma are Missing + CanInstall; Delta is Installed with resolved path!
+	if !sp.lspDetected["alpha"].CanInstall || sp.lspDetected["alpha"].Found {
+		t.Fatalf("unexpected alpha detection: %+v", sp.lspDetected["alpha"])
+	}
+	if !sp.lspDetected["delta"].Found {
+		t.Fatalf("expected delta pre-installed in ManagedBinDir: %+v", sp.lspDetected["delta"])
+	}
+	if !tt.HasText(deltaBin) {
+		t.Fatalf("expected delta resolved binary path %q in Settings table; texts=%v", deltaBin, tt.Texts())
+	}
+
+	// 2. Click Alpha's Install icon button -> shows live InstallRunning progress + Cancel button -> completes to Installed!
+	alphaInstallLabel := i18n.T("gotta.lsp.install_with", "Download Alpha")
+	if err := tt.Click(alphaInstallLabel); err != nil {
+		t.Fatalf("click alpha install button %q: %v", alphaInstallLabel, err)
+	}
+	select {
+	case <-alphaMidReached:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for alpha download midpoint")
+	}
+	pumpUntil(t, tt, 4*time.Second, func() bool {
+		return mgr.InstallStatus("alpha").State == lsp.InstallRunning && mgr.InstallStatus("alpha").Percent >= 0
+	})
+	tt.Frame()
+	if !tt.HasText(i18n.T("gotta.lsp.installing_pct", mgr.InstallStatus("alpha").Percent)) {
+		t.Fatalf("Settings row missing live installing percent; texts=%v", tt.Texts())
+	}
+
+	close(alphaRelease)
+	pumpUntil(t, tt, 5*time.Second, func() bool {
+		return sp.lspDetected["alpha"].Found && !sp.lspProbing
+	})
+	tt.Frame()
+	wantAlphaPath := filepath.Join(managedDir, "alpha", alphaBin)
+	if !strings.EqualFold(filepath.Clean(sp.lspDetected["alpha"].Command), filepath.Clean(wantAlphaPath)) {
+		t.Fatalf("alpha Command = %q, want %q", sp.lspDetected["alpha"].Command, wantAlphaPath)
+	}
+	if !tt.HasText(sp.lspDetected["alpha"].Command) {
+		t.Fatalf("Settings row missing installed alpha path %q; texts=%v", sp.lspDetected["alpha"].Command, tt.Texts())
+	}
+
+	// 3. Click Gamma's Install button -> click Cancel (×) button while running -> cancels cleanly!
+	gammaInstallLabel := i18n.T("gotta.lsp.install_with", "Download Gamma")
+	if err := tt.Click(gammaInstallLabel); err != nil {
+		t.Fatalf("click gamma install button: %v", err)
+	}
+	select {
+	case <-gammaStarted:
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for gamma download start")
+	}
+	pumpUntil(t, tt, 4*time.Second, func() bool {
+		return mgr.InstallStatus("gamma").State == lsp.InstallRunning
+	})
+	tt.Frame()
+	if err := tt.Click(i18n.T("gotta.lsp.install_cancel")); err != nil {
+		t.Fatalf("click gamma cancel button: %v", err)
+	}
+	pumpUntil(t, tt, 4*time.Second, func() bool {
+		return mgr.InstallStatus("gamma").State == lsp.InstallError
+	})
+	tt.Frame()
+	if !tt.HasText(i18n.T("gotta.lsp.status_install_error")) {
+		t.Fatalf("cancelled gamma row missing Install error badge; texts=%v", tt.Texts())
+	}
+
+	// 4. Click Beta's Install button while HTTP 500 -> shows InstallError + Retry button -> flip to 200 & Retry!
+	betaInstallLabel := i18n.T("gotta.lsp.install_with", "Download Beta")
+	if err := tt.Click(betaInstallLabel); err != nil {
+		t.Fatalf("click beta install button: %v", err)
+	}
+	pumpUntil(t, tt, 4*time.Second, func() bool {
+		return mgr.InstallStatus("beta").State == lsp.InstallError
+	})
+	tt.Frame()
+	if !tt.HasText(i18n.T("gotta.lsp.status_install_error")) {
+		t.Fatalf("failed beta row missing Install error badge; texts=%v", tt.Texts())
+	}
+
+	// Flip beta to succeed and click its Retry Install icon button!
+	betaFail.Store(false)
+	betaRetryLabel := i18n.T("gotta.lsp.install_retry", "Download Beta")
+	if err := tt.Click(betaRetryLabel); err != nil {
+		t.Fatalf("click beta retry install button %q: %v", betaRetryLabel, err)
+	}
+	pumpUntil(t, tt, 5*time.Second, func() bool {
+		return sp.lspDetected["beta"].Found && !sp.lspProbing
+	})
+	tt.Frame()
+
+	// Unblock gamma and click header Install Missing button to install remaining missing server!
+	gammaBlock.Store(false)
+	if err := tt.Click(i18n.T("gotta.lsp.install_missing")); err != nil {
+		t.Fatalf("click Install Missing header button: %v", err)
+	}
+	pumpUntil(t, tt, 6*time.Second, func() bool {
+		return sp.lspDetected["gamma"].Found && !w.lspBatchInstalling() && !sp.lspProbing
+	})
+	tt.Frame()
+
+	// All 4 servers are now Installed — verify ZH localization renders cleanly too!
+	i18n.Set(i18n.LangZH)
+	tt.Frame()
+	if !tt.HasText(i18n.T("gotta.lsp.status_installed")) {
+		t.Fatalf("ZH Settings table missing 已安装 badge; texts=%v", tt.Texts())
+	}
 }

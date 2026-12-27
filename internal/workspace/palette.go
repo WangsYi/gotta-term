@@ -759,6 +759,13 @@ func paletteItems(w *Workspace) []paletteItem {
 			},
 		},
 		paletteItem{
+			ID: "editor:install-lsp", Title: i18n.T("gotta.editor.install_lsp"),
+			run: func(w *Workspace) {
+				w.paletteOpen = false
+				w.Run("editor:install-lsp")
+			},
+		},
+		paletteItem{
 			ID: "lsp:open-config", Title: i18n.T("gotta.lsp.open_config"),
 			run: func(w *Workspace) {
 				w.paletteOpen = false

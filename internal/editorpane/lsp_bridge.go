@@ -9,6 +9,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -16,8 +17,14 @@ import (
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 
+	"gotta/internal/i18n"
 	"gotta/internal/lsp"
 )
+
+type lspInstallCapability struct {
+	canInstall bool
+	method     string
+}
 
 type dockTabKind int
 
@@ -167,9 +174,21 @@ func (p *Pane) SetLSPManager(m *lsp.Manager) {
 		}
 	}
 	p.lspMgr = m
+	p.lspInstallCap = nil
+	p.lspInstallProbing = nil
+	p.lspInstallProgress = nil
 	if m != nil {
+		if statuses := m.AllInstallStatuses(); len(statuses) > 0 {
+			p.lspInstallProgress = statuses
+		}
+		var notifyPending atomic.Bool
 		p.lspUnsub = m.Subscribe(func() {
-			p.post(p.onLSPManagerEvent)
+			if notifyPending.CompareAndSwap(false, true) {
+				p.post(func() {
+					notifyPending.Store(false)
+					p.onLSPManagerEvent()
+				})
+			}
 		})
 	}
 	for _, f := range p.files {
@@ -915,6 +934,209 @@ func (p *Pane) RestartLSP() {
 	}()
 }
 
+// InstallLSP installs the language server for the active file off the UI
+// thread, streaming InstallProgress updates back to the UI and auto-attaching
+// open documents once verified.
+func (p *Pane) InstallLSP() {
+	if p.demoActive || p.lspMgr == nil || !p.lspEnabled {
+		return
+	}
+	f := p.Active()
+	if f == nil || !f.fs().Local() || f.Kind != fileText || f.DiffTitle != "" {
+		return
+	}
+	spec, ok := p.lspMgr.Registry().MatchFile(f.Path)
+	if !ok {
+		return
+	}
+	if p.lspMgr.InstallStatus(spec.ID).State == lsp.InstallRunning {
+		return
+	}
+	mgr := p.lspMgr
+	ctx := p.baseCtx()
+	serverID := spec.ID
+	displayName := spec.Name
+	if displayName == "" {
+		displayName = serverID
+	}
+
+	if p.lspInstallProgress == nil {
+		p.lspInstallProgress = make(map[string]lsp.InstallProgress)
+	}
+	p.lspInstallProgress[serverID] = lsp.InstallProgress{
+		ServerID: serverID,
+		State:    lsp.InstallRunning,
+		Step:     i18n.T("gotta.lsp.installing"),
+		Percent:  -1,
+	}
+	p.invalidate()
+
+	go func() {
+		var lastPost time.Time
+		var lastPct = -2
+		var lastStep string
+		onProgress := func(prog lsp.InstallProgress) {
+			now := time.Now()
+			if prog.State == lsp.InstallRunning && prog.Percent == lastPct && prog.Step == lastStep && now.Sub(lastPost) < 50*time.Millisecond {
+				return
+			}
+			lastPost = now
+			lastPct = prog.Percent
+			lastStep = prog.Step
+			snap := prog.Clone()
+			p.post(func() {
+				if p.demoActive || p.lspMgr != mgr {
+					return
+				}
+				if p.lspInstallProgress == nil {
+					p.lspInstallProgress = make(map[string]lsp.InstallProgress)
+				}
+				p.lspInstallProgress[serverID] = snap
+			})
+		}
+
+		installCtx, cancel := context.WithTimeout(ctx, 10*time.Minute)
+		defer cancel()
+		finalProg, err := mgr.InstallServer(installCtx, serverID, onProgress)
+		p.post(func() {
+			if p.demoActive || p.lspMgr != mgr {
+				return
+			}
+			if p.lspInstallProgress == nil {
+				p.lspInstallProgress = make(map[string]lsp.InstallProgress)
+			}
+			p.lspInstallProgress[serverID] = finalProg.Clone()
+			if err != nil {
+				if !errors.Is(err, context.Canceled) && !errors.Is(err, lsp.ErrInstallInProgress) {
+					p.errMsg = i18n.T("gotta.lsp.install_failed_msg", displayName, err.Error())
+				}
+				p.invalidate()
+				return
+			}
+
+			p.errMsg = ""
+			if p.lspInstallCap != nil {
+				delete(p.lspInstallCap, serverID)
+			}
+			needManualStart := false
+			if cur := p.Active(); cur != nil && cur.fs().Local() && cur.Kind == fileText && cur.DiffTitle == "" {
+				if curSpec, ok := mgr.Registry().MatchFile(cur.Path); ok && curSpec.ID == serverID {
+					if _, running := mgr.ClientForFile(cur.Path); !running {
+						needManualStart = true
+					}
+				}
+			}
+			for _, of := range p.files {
+				if !of.lspOpened && p.lspActiveForFile(of) {
+					p.lspOpenFile(of)
+				}
+			}
+			p.onLSPManagerEvent()
+			if needManualStart {
+				p.RestartLSP()
+				return
+			}
+			if cur := p.Active(); cur != nil && p.lspActiveForFile(cur) {
+				p.refreshDocumentSymbols(cur)
+				if p.lspInlayHints {
+					p.refreshInlayHints(cur)
+				}
+				p.refreshPullDiagnostics(cur)
+			}
+			p.invalidate()
+		})
+	}()
+}
+
+// CancelInstallLSP cancels any in-flight language server installation for the
+// active file.
+func (p *Pane) CancelInstallLSP() {
+	if p.demoActive || p.lspMgr == nil {
+		return
+	}
+	f := p.Active()
+	if f == nil || !f.fs().Local() || f.Kind != fileText || f.DiffTitle != "" {
+		return
+	}
+	spec, ok := p.lspMgr.Registry().MatchFile(f.Path)
+	if !ok {
+		return
+	}
+	p.lspMgr.CancelInstall(spec.ID)
+	p.invalidate()
+}
+
+func (p *Pane) serverInstallProgress(serverID string) lsp.InstallProgress {
+	if p.demoActive || p.lspMgr == nil || serverID == "" {
+		return lsp.InstallProgress{ServerID: serverID, State: lsp.InstallIdle, Percent: -1}
+	}
+	live := p.lspMgr.InstallStatus(serverID)
+	if live.State != lsp.InstallIdle {
+		return live
+	}
+	if cached, ok := p.lspInstallProgress[serverID]; ok {
+		return cached
+	}
+	return live
+}
+
+func (p *Pane) serverInstallCapability(serverID string) (lspInstallCapability, bool) {
+	if p.demoActive || p.lspMgr == nil || serverID == "" {
+		return lspInstallCapability{}, false
+	}
+	if capInfo, ok := p.lspInstallCap[serverID]; ok {
+		return capInfo, true
+	}
+	p.ensureLSPInstallCapProbe(serverID)
+	return lspInstallCapability{}, false
+}
+
+func (p *Pane) ensureLSPInstallCapProbe(serverID string) {
+	if p.demoActive || p.lspMgr == nil || serverID == "" {
+		return
+	}
+	if _, ok := p.lspInstallCap[serverID]; ok {
+		return
+	}
+	if p.lspInstallProbing[serverID] {
+		return
+	}
+	if p.lspInstallProbing == nil {
+		p.lspInstallProbing = make(map[string]bool)
+	}
+	p.lspInstallProbing[serverID] = true
+	mgr := p.lspMgr
+	ctx := p.baseCtx()
+
+	go func() {
+		var capInfo lspInstallCapability
+		if spec, ok := mgr.Registry().Get(serverID); ok && !spec.Disabled && len(spec.Installers) > 0 {
+			probeCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			if strat, found := lsp.SelectInstallStrategy(probeCtx, spec); found {
+				capInfo.canInstall = true
+				if strat.Label != "" {
+					capInfo.method = strat.Label
+				} else {
+					capInfo.method = strat.ID
+				}
+			}
+			cancel()
+		}
+		p.post(func() {
+			if p.demoActive || p.lspMgr != mgr {
+				return
+			}
+			if p.lspInstallProbing != nil {
+				delete(p.lspInstallProbing, serverID)
+			}
+			if p.lspInstallCap == nil {
+				p.lspInstallCap = make(map[string]lspInstallCapability)
+			}
+			p.lspInstallCap[serverID] = capInfo
+		})
+	}()
+}
+
 // ToggleInlayHints toggles inline type/parameter inlay hints.
 func (p *Pane) ToggleInlayHints() {
 	p.SetLSPConfig(p.lspEnabled, !p.lspInlayHints, p.lspFormatOnSave)
@@ -1096,6 +1318,10 @@ func (p *Pane) lspOpenFile(f *File) {
 			}
 			p.syncEditorHooks(f)
 			if err != nil || client == nil {
+				var missingErr *lsp.ServerMissingError
+				if errors.As(err, &missingErr) && missingErr.ServerID != "" {
+					p.ensureLSPInstallCapProbe(missingErr.ServerID)
+				}
 				return
 			}
 			p.syncDiagnosticsForFile(f)
@@ -1270,10 +1496,39 @@ func (p *Pane) onLSPManagerEvent() {
 	if p.demoActive || p.lspMgr == nil || !p.lspEnabled {
 		return
 	}
+	// Sync live install statuses so installs initiated from Settings reflect
+	// immediately in the editor footer pill and auto-refresh on completion.
+	var completedIDs []string
+	if all := p.lspMgr.AllInstallStatuses(); len(all) > 0 {
+		if p.lspInstallProgress == nil {
+			p.lspInstallProgress = make(map[string]lsp.InstallProgress, len(all))
+		}
+		for id, prog := range all {
+			prev := p.lspInstallProgress[id]
+			p.lspInstallProgress[id] = prog
+			if prev.State != lsp.InstallDone && prog.State == lsp.InstallDone {
+				completedIDs = append(completedIDs, id)
+			}
+		}
+	}
 	for _, f := range p.files {
 		if f.Kind == fileText && f.Buf != nil && f.St != nil && f.fs().Local() {
 			p.syncDiagnosticsForFile(f)
 			p.syncEditorHooks(f)
+		}
+	}
+	if len(completedIDs) > 0 {
+		if cur := p.Active(); cur != nil && p.lspActiveForFile(cur) {
+			if spec, ok := p.lspMgr.Registry().MatchFile(cur.Path); ok && slices.Contains(completedIDs, spec.ID) {
+				if p.lspInstallCap != nil {
+					delete(p.lspInstallCap, spec.ID)
+				}
+				p.refreshDocumentSymbols(cur)
+				if p.lspInlayHints {
+					p.refreshInlayHints(cur)
+				}
+				p.refreshPullDiagnostics(cur)
+			}
 		}
 	}
 	p.invalidate()
