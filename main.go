@@ -329,6 +329,7 @@ func main() {
 	mygo.App.WhenReady(func() {
 		setupTray()
 		ws.StartDaemon()
+		ws.StartVoiceRemote()
 		newWindow(ws)
 		appReady.Store(true)
 		runScenes(ws)

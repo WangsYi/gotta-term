@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
 	"gotta/internal/settings"
+	"gotta/internal/termview"
 	"gotta/internal/theme"
 	"gotta/internal/voice"
 )
@@ -34,8 +36,12 @@ type voiceController struct {
 	mic            *voice.SystemMic
 	remote         *voice.RC003Listener
 	remoteOpening  bool
+	remoteProbing  bool
 	rc003          voice.RemoteStatus
 	rc003Probed    bool
+	watchStarted   bool
+	watchStop      chan struct{}
+	watchStopOnce  sync.Once
 	dlBusy         atomic.Bool
 	dlStage        string
 	dlPct          int
@@ -187,13 +193,18 @@ func (vc *voiceController) transcribeClipAsync(clip voice.AudioClip, target *Age
 	}
 	go func() {
 		if len(clip.PCM) == 0 {
-			vc.w.post(func() { vc.state = "idle" })
+			vc.w.post(func() {
+				vc.state = "idle"
+				vc.w.say(i18n.T("gotta.voice.empty_result"))
+			})
 			return
 		}
+		clip.PCM = voice.NormalizeQuietPCM(clip.PCM)
 		if cfg.Provider == voice.ProviderSystem {
 			vc.w.post(func() {
 				vc.state = "error"
 				vc.errMsg = i18n.T("gotta.voice.remote_needs_asr")
+				vc.w.say(vc.errMsg)
 			})
 			return
 		}
@@ -202,6 +213,7 @@ func (vc *voiceController) transcribeClipAsync(clip voice.AudioClip, target *Age
 			vc.w.post(func() {
 				vc.state = "error"
 				vc.errMsg = err.Error()
+				vc.w.say(vc.errMsg)
 			})
 			return
 		}
@@ -212,18 +224,42 @@ func (vc *voiceController) transcribeClipAsync(clip voice.AudioClip, target *Age
 			vc.w.post(func() {
 				vc.state = "error"
 				vc.errMsg = err.Error()
+				vc.w.say(vc.errMsg)
 			})
 			return
 		}
-		final := raw
-		if cfg.PolishEnabled && strings.TrimSpace(raw) != "" {
-			if cleaned, perr := voice.Polish(context.Background(), cfg, raw, hints); perr == nil && cleaned != "" {
-				final = cleaned
+		final := strings.TrimSpace(raw)
+		if cfg.PolishEnabled && final != "" {
+			if cleaned, perr := voice.Polish(context.Background(), cfg, final, hints); perr == nil && strings.TrimSpace(cleaned) != "" {
+				final = strings.TrimSpace(cleaned)
 			}
 		}
 		vc.w.post(func() {
-			if strings.TrimSpace(final) == "" {
+			if final == "" {
 				vc.state = "idle"
+				vc.w.say(i18n.T("gotta.voice.empty_result"))
+				return
+			}
+			// If no agent pane was targeted (e.g. active tab is a plain terminal),
+			// deliver directly into the focused terminal pane or status bar.
+			if vc.targetPane == nil {
+				vc.state = "idle"
+				vc.preview = ""
+				vc.partial = ""
+				if t := vc.w.ActiveTab(); t != nil && t.Focused != nil {
+					if tp, ok := t.Focused.Leaf.(*termview.Pane); ok && tp.Sess != nil {
+						if it := tp.Sess.InitTerm(); it != nil {
+							payload := final
+							if cfg.ReleaseAction == voice.ActionSend {
+								payload += "\r"
+							}
+							it.Paste(payload)
+							vc.w.say("🎙 " + final)
+							return
+						}
+					}
+				}
+				vc.w.say("🎙 " + final)
 				return
 			}
 			vc.preview = final
@@ -232,6 +268,7 @@ func (vc *voiceController) transcribeClipAsync(clip voice.AudioClip, target *Age
 				vc.ApplyPreview(true)
 			} else {
 				vc.state = "preview"
+				vc.targetPane.wantFocus = true
 			}
 		})
 	}()
@@ -239,6 +276,13 @@ func (vc *voiceController) transcribeClipAsync(clip voice.AudioClip, target *Age
 
 func (vc *voiceController) StopAndTranscribe() {
 	if vc.state != "recording" {
+		return
+	}
+	if vc.source == voice.SourceRemote {
+		if vc.remote != nil {
+			rem := vc.remote
+			go rem.StopRecording()
+		}
 		return
 	}
 	vc.state = "transcribing"
@@ -258,8 +302,13 @@ func (vc *voiceController) StopAndTranscribe() {
 }
 
 func (vc *voiceController) Cancel() {
-	if vc.state == "recording" && vc.mic != nil {
-		go func() { _, _ = vc.mic.Stop() }()
+	if vc.state == "recording" {
+		if vc.source == voice.SourceRemote && vc.remote != nil {
+			rem := vc.remote
+			go rem.CancelRecording()
+		} else if vc.mic != nil {
+			go func() { _, _ = vc.mic.Stop() }()
+		}
 	}
 	vc.state = "idle"
 	vc.partial = ""
@@ -309,10 +358,73 @@ func (vc *voiceController) HandleRemoteConfirm() bool {
 	return false
 }
 
+// voiceTargetAgentPane returns the focused AgentSessionPane, or if focus is on
+// a sibling split (e.g. editor/terminal) in the active tab, the first agent pane
+// in that tab.
+func (w *Workspace) voiceTargetAgentPane() *AgentSessionPane {
+	if ap := w.focusedAgentPane(); ap != nil {
+		return ap
+	}
+	t := w.ActiveTab()
+	if t == nil {
+		return nil
+	}
+	for _, n := range t.Leaves() {
+		if ap, ok := n.Leaf.(*AgentSessionPane); ok {
+			return ap
+		}
+	}
+	return nil
+}
+
+// StartVoiceRemote probes and connects a paired Xiaomi RC003 BLE voice remote
+// automatically on application startup (and periodically retries if the remote
+// wakes from sleep later). Safe to call multiple times.
+func (w *Workspace) StartVoiceRemote() {
+	if w == nil {
+		return
+	}
+	vc := w.ensureVoice()
+	if !vc.watchStarted {
+		vc.watchStarted = true
+		vc.watchStop = make(chan struct{})
+		stopCh := vc.watchStop
+		go func() {
+			ticker := time.NewTicker(6 * time.Second)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopCh:
+					return
+				case <-ticker.C:
+					w.post(func() {
+						v := settings.Current().Values()
+						src := voice.NormalizeSource(v.VoiceSource)
+						want := v.VoiceEnabled && (src == voice.SourceRemote || src == voice.SourceBoth)
+						if want && vc.remote == nil && !vc.remoteOpening && !vc.remoteProbing {
+							vc.ProbeRemote()
+						}
+					})
+				}
+			}
+		}()
+	}
+	v := settings.Current().Values()
+	src := voice.NormalizeSource(v.VoiceSource)
+	if v.VoiceEnabled && (src == voice.SourceRemote || src == voice.SourceBoth) {
+		vc.ProbeRemote()
+	}
+}
+
 func (vc *voiceController) ProbeRemote() {
+	if vc.remoteProbing {
+		return
+	}
+	vc.remoteProbing = true
 	go func() {
 		st := voice.ProbeRC003()
 		vc.w.post(func() {
+			vc.remoteProbing = false
 			vc.rc003 = st
 			vc.rc003Probed = true
 			vc.syncRemoteListener()
@@ -349,7 +461,7 @@ func (vc *voiceController) syncRemoteListener() {
 		l, err := voice.OpenRC003ATVV(devPath, voice.ATVVCallbacks{
 			OnVoiceStart: func() {
 				vc.w.post(func() {
-					vc.targetPane = vc.w.focusedAgentPane()
+					vc.targetPane = vc.w.voiceTargetAgentPane()
 					vc.source = voice.SourceRemote
 					vc.errMsg = ""
 					vc.partial = ""
@@ -357,6 +469,9 @@ func (vc *voiceController) syncRemoteListener() {
 					vc.levels = vc.levels[:0]
 					vc.startedAt = time.Now()
 					vc.state = "recording"
+					if vc.targetPane == nil {
+						vc.w.say("🎙 RC003 " + i18n.T("gotta.voice.recording"))
+					}
 				})
 			},
 			OnPCM: func(_ []int16, rms float32) {
@@ -376,6 +491,9 @@ func (vc *voiceController) syncRemoteListener() {
 						return
 					}
 					vc.state = "transcribing"
+					if vc.targetPane == nil {
+						vc.w.say("🎙 RC003 " + i18n.T("gotta.voice.transcribing"))
+					}
 					vc.transcribeClipAsync(clip, vc.targetPane)
 				})
 			},
@@ -383,6 +501,7 @@ func (vc *voiceController) syncRemoteListener() {
 				vc.w.post(func() {
 					vc.state = "error"
 					vc.errMsg = err.Error()
+					vc.w.say("RC003: " + err.Error())
 				})
 			},
 		})
@@ -407,6 +526,9 @@ func (vc *voiceController) syncRemoteListener() {
 func (vc *voiceController) Close() {
 	if vc == nil {
 		return
+	}
+	if vc.watchStop != nil {
+		vc.watchStopOnce.Do(func() { close(vc.watchStop) })
 	}
 	if vc.remote != nil {
 		old := vc.remote
@@ -598,7 +720,18 @@ func (s *SettingsPane) voiceWidgets(v settings.Values) []widget {
 			render: func(c *ui.Context) {
 				t := c.Theme()
 				s.switchRow(c, t, i18n.T("gotta.voice.enable"), i18n.T("gotta.voice.enable_desc"), v.VoiceEnabled, false,
-					func(vv *settings.Values, b bool) { vv.VoiceEnabled = b })
+					func(vv *settings.Values, b bool) {
+						vv.VoiceEnabled = b
+						if vc != nil {
+							vc.w.post(func() {
+								if b && vc.rc003.ATVVPath == "" {
+									vc.ProbeRemote()
+								} else {
+									vc.syncRemoteListener()
+								}
+							})
+						}
+					})
 				rowDivider(c, t)
 				settingRow(c, t, i18n.T("gotta.voice.source"), "", func() {
 					ids := []string{voice.SourceMic, voice.SourceRemote, voice.SourceBoth}
@@ -613,7 +746,11 @@ func (s *SettingsPane) voiceWidgets(v settings.Values) []widget {
 						picked := ids[i]
 						settings.Current().Set(func(vv *settings.Values) { vv.VoiceSource = picked })
 						if vc != nil {
-							vc.syncRemoteListener()
+							if (picked == voice.SourceRemote || picked == voice.SourceBoth) && vc.rc003.ATVVPath == "" {
+								vc.ProbeRemote()
+							} else {
+								vc.syncRemoteListener()
+							}
 						}
 					})
 				})

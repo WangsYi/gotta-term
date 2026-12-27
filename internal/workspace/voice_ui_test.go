@@ -72,6 +72,15 @@ func TestVoiceSettingsPageAllProvidersAndHUD(t *testing.T) {
 	if !vc.HandleRemoteConfirm() || vc.state != "idle" {
 		t.Fatalf("expected RC003 confirm key to submit active preview")
 	}
+	// Pressing Enter / RC003 OK via submitOrRunCommand confirms active preview too.
+	pane.Prompt = ""
+	vc.targetPane = pane
+	vc.preview = "遥控器确认键发送"
+	vc.state = "preview"
+	pane.submitOrRunCommand()
+	if vc.state != "idle" {
+		t.Fatalf("expected submitOrRunCommand to confirm active voice preview, state=%s", vc.state)
+	}
 
 	// Verify voice i18n formatting uses {0} placeholders (no raw %s / %.0f leaks).
 	dlMsg := i18n.T("gotta.voice.local_downloading", "SenseVoiceSmall INT8 42%")

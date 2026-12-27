@@ -6,6 +6,8 @@ package workspace
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -280,7 +282,8 @@ type Workspace struct {
 	projMu   sync.Mutex
 	projMgr  *project.Manager
 	// Test seam for project task execution.
-	onRunTask func(*project.Project, project.Task, string, string)
+	onRunTask   func(*project.Project, project.Task, string, string)
+	testSSHFSFn func(ctx context.Context, host string) (vfs.FS, error)
 
 	// Multi-provider voice input controller (system mic + Xiaomi RC003 ATVV).
 	voice *voiceController
@@ -527,6 +530,9 @@ func sshBackendPending(b vfs.SSHBackend) bool {
 	if b == nil {
 		return false
 	}
+	if c, ok := b.(*sshconn.Client); ok {
+		return c.Connecting()
+	}
 	select {
 	case <-b.Ready():
 		return false
@@ -537,28 +543,67 @@ func sshBackendPending(b vfs.SSHBackend) bool {
 
 // sshFSFor returns an SSHFS backed by an active or connecting shared SSH
 // connection (preferring existing, then the workspace pool), or nil if none
-// is live for (host, args).
+// is live for (host, args). Undialed clients are ignored so callers never
+// receive a backend guaranteed to fail with "ssh: not connected".
 func (w *Workspace) sshFSFor(host string, args []string, existing *vfs.SSHFS) *vfs.SSHFS {
 	if existing != nil && existing.Backend != nil {
 		if existing.Backend.Alive() || sshBackendPending(existing.Backend) {
 			return existing
 		}
 	}
-	if c := w.pool().Get(host, args); c != nil {
+	if c := w.pool().Get(host, args); c != nil && (c.Alive() || c.Connecting()) {
 		return vfs.NewSSHWithBackend(host, args, c)
 	}
 	if len(args) == 0 {
-		if c := w.pool().GetByHost(host); c != nil {
+		if c := w.pool().GetByHost(host); c != nil && (c.Alive() || c.Connecting()) {
 			return vfs.NewSSHWithBackend(c.Host, c.Args, c)
 		}
 	}
 	return nil
 }
 
+// ensureConnectedSSHFS returns a live, ready filesystem for an SSH host,
+// reusing an existing pooled connection, waiting for an in-flight dial,
+// dialing a new shared connection if needed, or falling back to OpenSSH CLI
+// when native Go SSH cannot handle host-specific config rules. Must be called
+// off the UI thread.
+func (w *Workspace) ensureConnectedSSHFS(ctx context.Context, host string) (vfs.FS, error) {
+	if w.testSSHFSFn != nil {
+		return w.testSSHFSFn(ctx, host)
+	}
+	host = strings.TrimSpace(host)
+	if host == "" {
+		return nil, fmt.Errorf("ssh: empty host")
+	}
+	if c := w.pool().GetByHost(host); c != nil {
+		if c.Alive() {
+			return vfs.NewSSHWithBackend(c.Host, c.Args, c), nil
+		}
+		if err := c.Dial(ctx, nil); err == nil && c.Alive() {
+			return vfs.NewSSHWithBackend(c.Host, c.Args, c), nil
+		}
+	}
+	c, reused := w.pool().Acquire(host, sshPath(), nil)
+	err := c.Dial(ctx, nil)
+	if err == nil && c.Alive() {
+		return vfs.NewSSHWithBackend(c.Host, c.Args, c), nil
+	}
+	if !reused {
+		_ = c.Close()
+	}
+	if errors.Is(err, sshconn.ErrAuthRequired) {
+		return nil, err
+	}
+	// Fall back to OpenSSH CLI (BatchMode=yes) for configs relying on native
+	// OpenSSH features (e.g., custom ProxyCommand / agent integrations).
+	return vfs.NewSSH(host, sshPath()), nil
+}
+
 // pruneSSHClients closes any pooled SSH client no longer referenced by an open
-// terminal pane, editor file, or pinned explorer tree.
+// terminal pane, remote agent pane, daemon host, editor file, or pinned explorer tree.
 func (w *Workspace) pruneSSHClients() {
 	used := map[*sshconn.Client]bool{}
+	usedHosts := map[string]bool{}
 	markFS := func(fsys vfs.FS) {
 		if sh, ok := fsys.(*vfs.SSHFS); ok && sh != nil {
 			if c, ok := sh.Backend.(*sshconn.Client); ok && c != nil {
@@ -583,10 +628,22 @@ func (w *Workspace) pruneSSHClients() {
 			if tp, ok := n.Leaf.(*termview.Pane); ok && tp.Sess != nil && !tp.Sess.Exited() {
 				markFS(tp.Sess.SSHFS)
 			}
+			if ap, ok := n.Leaf.(*AgentSessionPane); ok && strings.HasPrefix(ap.TargetID, "ssh:") {
+				usedHosts[strings.TrimPrefix(ap.TargetID, "ssh:")] = true
+			}
 			if ep, ok := n.Leaf.(*editorpane.Pane); ok {
 				markEd(ep)
 			}
 		}
+	}
+	if w.daemon != nil {
+		w.daemon.mu.Lock()
+		for h, cli := range w.daemon.remotes {
+			if h != "" && h != "local" && cli != nil {
+				usedHosts[h] = true
+			}
+		}
+		w.daemon.mu.Unlock()
 	}
 	for _, d := range w.detached {
 		if !d.docked && !d.exited {
@@ -599,7 +656,7 @@ func (w *Workspace) pruneSSHClients() {
 			used[c] = true
 		}
 	}
-	w.pool().Prune(func(c *sshconn.Client) bool { return used[c] })
+	w.pool().Prune(func(c *sshconn.Client) bool { return used[c] || usedHosts[c.Host] })
 }
 
 // makeSSHPane builds an SSH pane backed by a shared, multiplexed native Go SSH

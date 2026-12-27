@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -301,7 +302,13 @@ func TestPasswordSSHSharesSingleConnection(t *testing.T) {
 	defer stream.Close()
 
 	// Collect terminal output asynchronously.
+	var outMu sync.Mutex
 	var outBuf bytes.Buffer
+	outStr := func() string {
+		outMu.Lock()
+		defer outMu.Unlock()
+		return outBuf.String()
+	}
 	outCh := make(chan string, 64)
 	go func() {
 		buf := make([]byte, 512)
@@ -309,7 +316,9 @@ func TestPasswordSSHSharesSingleConnection(t *testing.T) {
 			n, err := stream.Read(buf)
 			if n > 0 {
 				s := string(buf[:n])
+				outMu.Lock()
 				outBuf.WriteString(s)
+				outMu.Unlock()
 				outCh <- s
 			}
 			if err != nil {
@@ -324,17 +333,17 @@ func TestPasswordSSHSharesSingleConnection(t *testing.T) {
 		deadline := time.After(5 * time.Second)
 		var acc string
 		for {
-			if strings.Contains(acc, substr) || strings.Contains(outBuf.String(), substr) {
+			if strings.Contains(acc, substr) || strings.Contains(outStr(), substr) {
 				return
 			}
 			select {
 			case chunk, ok := <-outCh:
 				if !ok {
-					t.Fatalf("stream closed before %q; output=%q", substr, outBuf.String())
+					t.Fatalf("stream closed before %q; output=%q", substr, outStr())
 				}
 				acc += chunk
 			case <-deadline:
-				t.Fatalf("timeout waiting for %q; output=%q", substr, outBuf.String())
+				t.Fatalf("timeout waiting for %q; output=%q", substr, outStr())
 			}
 		}
 	}

@@ -141,14 +141,27 @@ func (c *Client) Alive() bool {
 	return c.sc != nil && !c.closed
 }
 
-// Connecting reports whether Dial has not finished yet.
+// Connecting reports whether Dial has started and has not finished yet.
 func (c *Client) Connecting() bool {
+	c.mu.Lock()
+	started := c.dialStarted && !c.closed
+	c.mu.Unlock()
+	if !started {
+		return false
+	}
 	select {
 	case <-c.ready:
 		return false
 	default:
 		return true
 	}
+}
+
+// DialStarted reports whether Dial has been invoked on this Client.
+func (c *Client) DialStarted() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.dialStarted
 }
 
 // Dial connects and authenticates the shared SSH transport. Safe to call once
@@ -645,12 +658,33 @@ func (c *Client) getClient() (*ssh.Client, error) {
 	c.mu.Lock()
 	sc := c.sc
 	err := c.err
+	dialing := c.dialStarted && !c.closed
 	c.mu.Unlock()
 	if sc != nil {
 		return sc, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if dialing {
+		timer := time.NewTimer(15 * time.Second)
+		defer timer.Stop()
+		select {
+		case <-c.ready:
+		case <-c.done:
+		case <-timer.C:
+			return nil, errors.New("ssh: timed out waiting for connection")
+		}
+		c.mu.Lock()
+		sc = c.sc
+		err = c.err
+		c.mu.Unlock()
+		if sc != nil {
+			return sc, nil
+		}
+		if err != nil {
+			return nil, err
+		}
 	}
 	return nil, errors.New("ssh: not connected")
 }

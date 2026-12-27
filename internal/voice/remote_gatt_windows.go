@@ -85,12 +85,15 @@ type bthLEGattDescriptor struct {
 	_                    uint16
 }
 
+// BTH_LE_GATT_DESCRIPTOR_VALUE (80 bytes on Windows x64/x86):
+// DescriptorType(4) + DescriptorUuid(20) + 48-byte union (largest member is
+// CharacteristicFormat containing two 20-byte BTH_LE_UUIDs) + DataSize(4) + Data(4).
 type bthLEGattDescriptorValue struct {
 	descriptorType int32
 	descriptorUUID bthLEGattUUID
 	isNotify       byte
 	isIndicate     byte
-	_              [2]byte
+	_              [46]byte
 	dataSize       uint32
 	data           [4]byte
 }
@@ -205,6 +208,22 @@ type RC003Listener struct {
 
 // Path returns the Windows BTHLEDEVICE interface path this listener is bound to.
 func (l *RC003Listener) Path() string { return l.path }
+
+// StopRecording requests MIC_CLOSE and emits the captured PCM clip if recording.
+func (l *RC003Listener) StopRecording() {
+	if l == nil || l.sess == nil {
+		return
+	}
+	l.sess.Stop()
+}
+
+// CancelRecording requests MIC_CLOSE and discards any in-flight recording.
+func (l *RC003Listener) CancelRecording() {
+	if l == nil || l.sess == nil {
+		return
+	}
+	l.sess.Cancel()
+}
 
 // OpenRC003ATVV connects to the ATVV GATT device interface path, subscribes to
 // Control (AB5E0004) and Audio (AB5E0003) notifications, and sends GET_CAPS.

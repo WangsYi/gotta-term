@@ -992,6 +992,7 @@ var messages = map[string][2]string{
 	"gotta.voice.insert":                   {"Insert", "插入"},
 	"gotta.voice.send":                     {"Send", "发送"},
 	"gotta.voice.cancel":                   {"Cancel", "取消"},
+	"gotta.voice.empty_result":             {"No speech detected", "未识别到有效语音"},
 	"gotta.voice.mic_tip":                  {"Voice input (click to start / stop)", "语音输入（点击开始/停止）"},
 	"gotta.composer.ctx_usage":             {"Context", "上下文"},
 	"gotta.composer.ctx_compact_now":       {"Compact context (/compact)", "压缩上下文 (/compact)"},

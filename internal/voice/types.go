@@ -201,6 +201,46 @@ func CalcRMS(pcm []int16) float32 {
 	return float32(rms)
 }
 
+// NormalizeQuietPCM gently boosts quiet speech clips (such as a handheld BLE
+// voice remote held at arm's length) up toward ~60% full scale, capped at 5x
+// gain, while leaving pure silence and already-strong signals untouched.
+func NormalizeQuietPCM(pcm []int16) []int16 {
+	if len(pcm) == 0 {
+		return pcm
+	}
+	var peak int
+	for _, s := range pcm {
+		v := int(s)
+		if v < 0 {
+			v = -v
+		}
+		if v > peak {
+			peak = v
+		}
+	}
+	if peak < 150 || peak >= 16000 {
+		return pcm
+	}
+	gain := 20000.0 / float64(peak)
+	if gain > 5.0 {
+		gain = 5.0
+	}
+	if gain <= 1.15 {
+		return pcm
+	}
+	out := make([]int16, len(pcm))
+	for i, s := range pcm {
+		v := int(math.Round(float64(s) * gain))
+		if v > 32767 {
+			v = 32767
+		} else if v < -32768 {
+			v = -32768
+		}
+		out[i] = int16(v)
+	}
+	return out
+}
+
 // EncodeWAV encodes mono signed 16-bit PCM samples as a standard RIFF WAVE file.
 func EncodeWAV(pcm []int16, sampleRate int) []byte {
 	if sampleRate <= 0 {

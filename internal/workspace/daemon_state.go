@@ -935,7 +935,7 @@ func (w *Workspace) RestartRemoteDaemon(host string) {
 			w.DisconnectRemoteDaemon(host)
 		})
 		if oldPID > 0 {
-			if sc, _ := w.pool().Acquire(host, "", nil); sc != nil && sc.Alive() {
+			if sc := w.pool().GetByHost(host); sc != nil && sc.Alive() {
 				// Wait for the exact recorded PID to exit; only SIGTERM that PID if it lingers.
 				script := fmt.Sprintf(`pid=%d
 i=0

@@ -6301,6 +6301,11 @@ func slashCommandNeedsArgs(name string, snap agentproto.Snapshot) bool {
 }
 
 func (p *AgentSessionPane) submitOrRunCommand() {
+	if p.W != nil && p.W.voice != nil && p.W.voice.state == "preview" && strings.TrimSpace(p.W.voice.preview) != "" {
+		if p.W.voice.HandleRemoteConfirm() {
+			return
+		}
+	}
 	trimmed := strings.TrimSpace(p.Prompt)
 	if strings.HasPrefix(trimmed, "/") {
 		fields := strings.Fields(strings.TrimPrefix(trimmed, "/"))
@@ -9432,13 +9437,18 @@ func (p *AgentSessionPane) resolveChatFileRef(raw string) (absPath string, line,
 	res := resolvedFileRef{}
 	switch {
 	case strings.HasPrefix(p.TargetID, "ssh:"):
-		// Never run synchronous SSH stats on the UI thread; accept well-formed workspace-relative files.
-		if cwd != "" {
-			if strings.HasPrefix(rel, "/") {
-				res.abs = vfs.Posix.Clean(rel)
-			} else {
-				res.abs = vfs.Posix.Join(cwd, strings.ReplaceAll(rel, `\`, `/`))
-			}
+		// Never run synchronous SSH stats on the UI thread; accept well-formed workspace-relative,
+		// absolute, or home-relative (~/) paths and resolve them off-thread on click.
+		cleaned := strings.ReplaceAll(rel, `\`, `/`)
+		switch {
+		case cleaned == "~" || strings.HasPrefix(cleaned, "~/"):
+			res.abs = cleaned
+			res.ok = true
+		case strings.HasPrefix(cleaned, "/"):
+			res.abs = vfs.Posix.Clean(cleaned)
+			res.ok = true
+		case cwd != "":
+			res.abs = vfs.Posix.Join(cwd, cleaned)
 			res.ok = true
 		}
 	case strings.HasPrefix(p.TargetID, "wsl:"):
@@ -9488,29 +9498,98 @@ func (p *AgentSessionPane) openChatFile(absPath string, line, col int) {
 	if p.W == nil || strings.TrimSpace(absPath) == "" {
 		return
 	}
-	var fsys vfs.FS
+	w := p.W
+	targetID := p.TargetID
 	switch {
-	case strings.HasPrefix(p.TargetID, "wsl:") || strings.HasPrefix(absPath, "//"):
-		fsys = vfs.Posix
-	case strings.HasPrefix(p.TargetID, "ssh:"):
-		host := strings.TrimPrefix(p.TargetID, "ssh:")
-		if exp := p.W.Explorer(); exp != nil {
-			if sh, ok := exp.fsys.(*vfs.SSHFS); ok && sh.Host == host {
-				fsys = sh
+	case strings.HasPrefix(targetID, "wsl:") || strings.HasPrefix(absPath, "//"):
+		if fi, err := vfs.Posix.Stat(absPath); err == nil && fi.Dir {
+			w.OpenProjectInExplorer(targetID, absPath)
+			return
+		}
+		if err := w.OpenPathFS(vfs.Posix, absPath, line, col); err != nil {
+			w.say(err.Error())
+		}
+	case strings.HasPrefix(targetID, "ssh:"):
+		host := strings.TrimPrefix(targetID, "ssh:")
+		if host == "" {
+			return
+		}
+		// Prefer an already-connected explorer SSHFS on the UI thread when alive;
+		// otherwise dial/verify off-thread so we never hit "ssh: not connected" or
+		// open a broken error editor tab for directories or non-existent paths.
+		var liveFS vfs.FS
+		if w.testSSHFSFn == nil {
+			if exp := w.Explorer(); exp != nil {
+				if sh, ok := exp.fsys.(*vfs.SSHFS); ok && sh.Host == host && sh.Backend != nil && sh.Backend.Alive() {
+					liveFS = sh
+				}
 			}
 		}
-		if fsys == nil && host != "" {
-			if sh := p.W.sshFSFor(host, nil, nil); sh != nil {
-				fsys = sh
-			} else {
-				fsys = vfs.NewSSH(host, "")
+		knownHome := w.knownHomeForTarget(targetID)
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+			defer cancel()
+			fsys := liveFS
+			if fsys == nil {
+				var err error
+				fsys, err = w.ensureConnectedSSHFS(ctx, host)
+				if err != nil {
+					w.post(func() { w.say(err.Error()) })
+					return
+				}
 			}
-		}
+			target := absPath
+			if target == "~" || strings.HasPrefix(target, "~/") {
+				home := ""
+				if sh, ok := fsys.(*vfs.SSHFS); ok {
+					if h, herr := sh.Home(); herr == nil && strings.TrimSpace(h) != "" {
+						home = strings.TrimSpace(h)
+					}
+				}
+				if home == "" {
+					home = knownHome
+				}
+				if home != "" {
+					if target == "~" {
+						target = home
+					} else {
+						target = vfs.Posix.Clean(vfs.Posix.Join(home, strings.TrimPrefix(target, "~/")))
+					}
+				}
+			}
+			fi, statErr := fsys.Stat(target)
+			if statErr != nil {
+				// If a pooled backend died right before Stat, retry once with a fresh connection.
+				if sh, ok := fsys.(*vfs.SSHFS); ok && sh.Backend != nil && !sh.Backend.Alive() {
+					if retryFS, rerr := w.ensureConnectedSSHFS(ctx, host); rerr == nil && retryFS != nil {
+						fsys = retryFS
+						fi, statErr = fsys.Stat(target)
+					}
+				}
+			}
+			if statErr != nil {
+				msg := statErr.Error()
+				w.post(func() { w.say(msg) })
+				return
+			}
+			if fi.Dir {
+				w.post(func() { w.OpenProjectInExplorer(targetID, target) })
+				return
+			}
+			w.post(func() {
+				if err := w.OpenPathFS(fsys, target, line, col); err != nil {
+					w.say(err.Error())
+				}
+			})
+		}()
 	default:
-		fsys = vfs.Local
-	}
-	if err := p.W.OpenPathFS(fsys, absPath, line, col); err != nil {
-		p.W.say(err.Error())
+		if fi, err := os.Stat(absPath); err == nil && fi.IsDir() {
+			w.OpenProjectInExplorer("local", absPath)
+			return
+		}
+		if err := w.OpenPathFS(vfs.Local, absPath, line, col); err != nil {
+			w.say(err.Error())
+		}
 	}
 }
 

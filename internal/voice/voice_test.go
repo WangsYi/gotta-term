@@ -81,35 +81,110 @@ func TestATVVStateMachineAndConfirmKey(t *testing.T) {
 	if err := sess.SendGetCaps(); err != nil {
 		t.Fatalf("SendGetCaps: %v", err)
 	}
-	// Remote responds with caps supporting 16kHz ADPCM.
-	sess.HandleControl([]byte{ATVVEvtCapsResponse, 0x01, 0x00, 0x00, 0x02})
+	// ATVV v0.4 caps response (2-byte BE codecs = 0x0002, 134-byte framed stream).
+	sess.HandleControl([]byte{ATVVEvtCapsResponse, 0x00, 0x04, 0x00, 0x02, 0x00, 0x86, 0x00, 0x86})
 	// Voice button pressed -> expects MIC_OPEN written with 16kHz codec flag.
 	sess.HandleControl([]byte{ATVVEvtStartSearch})
-	if len(gw.writes) != 2 || gw.writes[1][0] != ATVVCmdMicOpen || gw.writes[1][2] != 0x02 {
-		t.Fatalf("expected MIC_OPEN(16k), got %x", gw.writes)
+	if len(gw.writes) != 2 || gw.writes[1][0] != ATVVCmdMicOpen || len(gw.writes[1]) != 3 || gw.writes[1][2] != 0x02 {
+		t.Fatalf("expected v0.4 MIC_OPEN(16k), got %x", gw.writes)
 	}
-	// Audio start -> sync -> ADPCM frame -> audio stop.
+	// Audio start -> fragmented 134-byte framed ADPCM -> remote AUDIO_STOP.
 	sess.HandleControl([]byte{ATVVEvtAudioStart})
 	if !sess.IsRecording() || started != 1 {
 		t.Fatalf("expected recording active")
 	}
-	sess.HandleControl([]byte{ATVVEvtAudioSync, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00})
-	pcm := make([]int16, 160)
+	pcm := make([]int16, 256)
 	for i := range pcm {
 		pcm[i] = int16(8000 * math.Sin(2*math.Pi*300*float64(i)/16000))
 	}
-	sess.HandleAudio(EncodeIMAADPCM(pcm, true))
-	sess.HandleControl([]byte{ATVVEvtAudioStop})
+	adpcm := EncodeIMAADPCM(pcm, true) // 128 bytes
+	frame134 := append([]byte{0x00, 0x01, 0x00, 0x00, 0x00, 0x00}, adpcm...)
+	// Feed across multiple BLE MTU chunks (20B each).
+	for off := 0; off < len(frame134); off += 20 {
+		end := min(off+20, len(frame134))
+		sess.HandleAudio(frame134[off:end])
+	}
+	sess.HandleControl([]byte{ATVVEvtAudioStop, 0x02})
 
-	if sess.IsRecording() || stopped != 1 || len(gotClip.PCM) != 160 || gotClip.SampleRate != 16000 {
+	if sess.IsRecording() || stopped != 1 || len(gotClip.PCM) != 256 || gotClip.SampleRate != 16000 {
 		t.Fatalf("unexpected stop state: rec=%v stopped=%d len=%d sr=%d", sess.IsRecording(), stopped, len(gotClip.PCM), gotClip.SampleRate)
 	}
+	// Remote-initiated AUDIO_STOP must NOT echo MIC_CLOSE back.
+	if len(gw.writes) != 2 {
+		t.Fatalf("expected no MIC_CLOSE echo on remote AUDIO_STOP, got writes=%x", gw.writes)
+	}
+	// Host-initiated Stop() MUST send MIC_CLOSE.
+	sess.HandleControl([]byte{ATVVEvtAudioStart})
+	sess.Stop()
 	if last := gw.writes[len(gw.writes)-1]; last[0] != ATVVCmdMicClose {
-		t.Fatalf("expected MIC_CLOSE written on stop, got %x", last)
+		t.Fatalf("expected MIC_CLOSE written on host Stop(), got %x", last)
 	}
 	sess.TriggerConfirm()
 	if confirmed != 1 {
 		t.Fatalf("expected confirm callback fired")
+	}
+}
+
+func TestATVVRealXiaomiRC003V1Flow(t *testing.T) {
+	gw := &fakeGATT{}
+	var started, stopped int
+	var gotClip AudioClip
+	sess := NewATVVSession(gw, ATVVCallbacks{
+		OnVoiceStart: func() { started++ },
+		OnVoiceStop:  func(c AudioClip) { stopped++; gotClip = c },
+	})
+
+	// Exact wire CAPS_RESP from Xiaomi Remote 2 Pro (RC003 REV&00A4):
+	// 0b 01 00 02 01 00 78 00 00 -> v1.0, codec=0x02 (16kHz), model=0x01, frame=120B.
+	// Previously misread bytes [3:5] as 0x0201 -> downgraded to 8kHz!
+	sess.HandleControl([]byte{0x0b, 0x01, 0x00, 0x02, 0x01, 0x00, 0x78, 0x00, 0x00})
+	// Exact wire AUDIO_START on Hold-To-Talk button press: 04 03 02 16.
+	sess.HandleControl([]byte{0x04, 0x03, 0x02, 0x16})
+	if !sess.IsRecording() || started != 1 {
+		t.Fatalf("expected recording started on HTT AUDIO_START")
+	}
+	// Feed two 120-byte headerless packets, including one starting with 00 00 00
+	// (must NOT strip 3 bytes!).
+	pkt1 := make([]byte, 120)
+	pkt2 := make([]byte, 120)
+	pkt2[0], pkt2[1], pkt2[2] = 0x00, 0x00, 0x00
+	sess.HandleAudio(pkt1)
+	sess.HandleAudio(pkt2)
+	// Exact wire AUDIO_STOP on button release: 00 02.
+	sess.HandleControl([]byte{0x00, 0x02})
+
+	if sess.IsRecording() || stopped != 1 {
+		t.Fatalf("expected recording stopped")
+	}
+	if gotClip.SampleRate != 16000 {
+		t.Fatalf("SampleRate = %d, want 16000 (RC003 v1.0 16kHz ADPCM)", gotClip.SampleRate)
+	}
+	if len(gotClip.PCM) != 480 {
+		t.Fatalf("decoded PCM len = %d, want 480 (240 bytes * 2 samples/byte)", len(gotClip.PCM))
+	}
+	if len(gw.writes) != 0 {
+		t.Fatalf("expected zero TX writes on HTT AUDIO_STOP, got %x", gw.writes)
+	}
+}
+
+func TestNormalizeQuietPCM(t *testing.T) {
+	// Pure silence stays untouched.
+	silent := []int16{0, 10, -20, 5}
+	gotSilent := NormalizeQuietPCM(silent)
+	if gotSilent[1] != 10 {
+		t.Fatalf("silence should not be amplified: got %v", gotSilent)
+	}
+	// Quiet RC003 speech (peak ~4000) gets gently boosted to ~20000 without clipping.
+	quiet := []int16{0, 2000, -4000, 1000}
+	gotQuiet := NormalizeQuietPCM(quiet)
+	if gotQuiet[2] != -20000 {
+		t.Fatalf("quiet peak = %d, want -20000", gotQuiet[2])
+	}
+	// Already loud speech stays untouched.
+	loud := []int16{0, 24000, -18000}
+	gotLoud := NormalizeQuietPCM(loud)
+	if gotLoud[1] != 24000 {
+		t.Fatalf("loud audio should stay untouched: got %v", gotLoud)
 	}
 }
 
