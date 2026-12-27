@@ -26,6 +26,7 @@ type fakeLSPEditor struct {
 	enabled      bool
 	inlayHints   bool
 	formatOnSave bool
+	autoStart    bool
 	onOpenLoc    func(path string, line, col int)
 	onOpenCfg    func(path string)
 	onCopyText   func(text string)
@@ -43,6 +44,12 @@ func (f *fakeLSPEditor) SetLSPManager(m *lsp.Manager) {
 func (f *fakeLSPEditor) SetLSPConfig(enabled, inlayHints, formatOnSave bool) {
 	f.mu.Lock()
 	f.enabled, f.inlayHints, f.formatOnSave = enabled, inlayHints, formatOnSave
+	f.mu.Unlock()
+}
+
+func (f *fakeLSPEditor) SetLSPAutoStart(autoStart bool) {
+	f.mu.Lock()
+	f.autoStart = autoStart
 	f.mu.Unlock()
 }
 
@@ -79,6 +86,7 @@ func (f *fakeLSPEditor) ApplyDemoLSPState(status lsp.ServerStatus, diags []lsp.D
 }
 
 var _ lspCapableEditor = (*fakeLSPEditor)(nil)
+var _ lspAutoStartEditor = (*fakeLSPEditor)(nil)
 var _ demoLSPCapableEditor = (*fakeLSPEditor)(nil)
 
 func pumpUntil(t *testing.T, tt *ui.Tester, timeout time.Duration, cond func() bool) {
@@ -108,21 +116,22 @@ func TestEditorLSPWireAndDispatch(t *testing.T) {
 	if fe.mgr == nil {
 		t.Fatal("expected wireEditorLSP to inject non-nil *lsp.Manager")
 	}
-	if !fe.enabled || !fe.inlayHints || fe.formatOnSave {
-		t.Fatalf("unexpected initial LSP config: enabled=%v inlay=%v formatOnSave=%v",
-			fe.enabled, fe.inlayHints, fe.formatOnSave)
+	if !fe.enabled || !fe.inlayHints || fe.formatOnSave || !fe.autoStart {
+		t.Fatalf("unexpected initial LSP config: enabled=%v inlay=%v formatOnSave=%v autoStart=%v",
+			fe.enabled, fe.inlayHints, fe.formatOnSave, fe.autoStart)
 	}
 
-	// Per-frame settings sync
+	// Per-frame settings sync (including optional SetLSPAutoStart propagation)
 	settings.Current().Set(func(v *settings.Values) {
 		v.LSPEnabled = false
 		v.LSPInlayHints = false
 		v.LSPFormatOnSave = true
+		v.LSPAutoStart = false
 	})
 	w.syncEditorLSPConfig(fe, settings.Current().Values())
-	if fe.enabled || fe.inlayHints || !fe.formatOnSave {
-		t.Fatalf("syncEditorLSPConfig did not propagate settings: enabled=%v inlay=%v formatOnSave=%v",
-			fe.enabled, fe.inlayHints, fe.formatOnSave)
+	if fe.enabled || fe.inlayHints || !fe.formatOnSave || fe.autoStart {
+		t.Fatalf("syncEditorLSPConfig did not propagate settings: enabled=%v inlay=%v formatOnSave=%v autoStart=%v",
+			fe.enabled, fe.inlayHints, fe.formatOnSave, fe.autoStart)
 	}
 
 	// OnOpenLocation opens file at target path in editorpane

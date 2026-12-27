@@ -255,7 +255,7 @@ func (w *Workspace) explorerProjectStrip(c *ui.Context, u *ui.Theme, e *explorer
 	ps := e.projState()
 	proj := ps.current
 
-	ui.Row(c).FillWidth().Height(28).Padding(0, 8, 2, 8).Gap(4).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).FillWidth().Height(24).Padding(0, 8, 1, 8).Gap(4).AlignItems(ui.Center).Children(func() {
 		// Left: Project Identity Badge + Sub-project / Solution / Env switcher popover
 		selectorLabel := ""
 		kindTag := ""
@@ -269,7 +269,7 @@ func (w *Workspace) explorerProjectStrip(c *ui.Context, u *ui.Theme, e *explorer
 			selectorLabel = e.fs().Base(e.root)
 		}
 
-		selBtn := ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(22).Padding(0, 5, 0, 3).Gap(5).
+		selBtn := ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(20).Padding(0, 5, 0, 3).Gap(5).
 			Radius(5).AlignItems(ui.Center).Cursor(ui.CursorPointer).
 			Tooltip(i18n.T("gotta.project.selector_tip"))
 		selBg := ui.Transparent
@@ -280,7 +280,7 @@ func (w *Workspace) explorerProjectStrip(c *ui.Context, u *ui.Theme, e *explorer
 			w.explorerProjectMenu(m, e, proj)
 		}).Children(func() {
 			if kindTag != "" {
-				ui.Row(c).Height(16).Padding(0, 5).Radius(4).Background(badgeBg).
+				ui.Row(c).Height(15).Padding(0, 5).Radius(4).Background(badgeBg).
 					Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Children(func() {
 					ui.Text(c, kindTag).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(700).
 						TextColor(badgeFg).SingleLine()
@@ -294,7 +294,7 @@ func (w *Workspace) explorerProjectStrip(c *ui.Context, u *ui.Theme, e *explorer
 		})
 
 		// Right-1: Quick Task Runner icon button (Play + popover)
-		taskBtn := ui.Row(c).Size(22, 22).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
+		taskBtn := ui.Row(c).Size(20, 20).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
 			Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.project.tasks_tip")).
 			Label(i18n.T("gotta.project.tasks"))
 		taskBg := ui.Transparent
@@ -306,11 +306,11 @@ func (w *Workspace) explorerProjectStrip(c *ui.Context, u *ui.Theme, e *explorer
 		animHoverBg(taskBtn, "bg", taskBg).PopoverMenuButton(func(m *ui.Menu) {
 			w.explorerTaskMenu(m, proj)
 		}).Children(func() {
-			ui.Icon(c, iconPlay).Size(12, 12).TextColor(taskFg)
+			ui.Icon(c, iconPlay).Size(11, 11).TextColor(taskFg)
 		})
 
 		// Right-2: Inline Project-Wide Search toggle icon button
-		srchBtn := ui.Row(c).Size(22, 22).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
+		srchBtn := ui.Row(c).Size(20, 20).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
 			Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.project.search_tip")).
 			Label(i18n.T("gotta.project.search"))
 		srchBg := ui.Transparent
@@ -329,7 +329,7 @@ func (w *Workspace) explorerProjectStrip(c *ui.Context, u *ui.Theme, e *explorer
 			}
 			w.changed()
 		}).Children(func() {
-			ui.Icon(c, icons.Search).Size(12, 12).TextColor(srchFg)
+			ui.Icon(c, icons.Search).Size(11, 11).TextColor(srchFg)
 		})
 	})
 }

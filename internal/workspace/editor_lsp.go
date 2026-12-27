@@ -47,6 +47,13 @@ type demoLSPCapableEditor interface {
 	ApplyDemoLSPState(status lsp.ServerStatus, diags []lsp.Diagnostic, symbols []lsp.DocumentSymbol, refs []lsp.Location, inlays []lsp.InlayHint)
 }
 
+// lspAutoStartEditor is an optional decoupled setter implemented by
+// *editorpane.Pane so Settings -> Editor -> Auto-start language servers
+// controls lazy server spawning on document open.
+type lspAutoStartEditor interface {
+	SetLSPAutoStart(autoStart bool)
+}
+
 const defaultLSPTOMLTemplate = `# Gotta Language Server (LSP) Configuration
 #
 # Built-in language servers (C#, Python, Go, Rust) work out of the box once
@@ -174,6 +181,9 @@ func (w *Workspace) wireEditorLSP(target any, fsysFn func() vfs.FS) {
 	le.SetLSPManager(w.lspManager())
 	v := settings.Current().Values()
 	le.SetLSPConfig(v.LSPEnabled, v.LSPInlayHints, v.LSPFormatOnSave)
+	if as, ok := target.(lspAutoStartEditor); ok && as != nil {
+		as.SetLSPAutoStart(v.LSPAutoStart)
+	}
 	le.SetOnOpenLocation(func(path string, line, col int) {
 		var fs vfs.FS
 		if fsysFn != nil {
@@ -194,6 +204,9 @@ func (w *Workspace) wireEditorLSP(target any, fsysFn func() vfs.FS) {
 func (w *Workspace) syncEditorLSPConfig(target any, v settings.Values) {
 	if le, ok := target.(lspCapableEditor); ok && le != nil {
 		le.SetLSPConfig(v.LSPEnabled, v.LSPInlayHints, v.LSPFormatOnSave)
+	}
+	if as, ok := target.(lspAutoStartEditor); ok && as != nil {
+		as.SetLSPAutoStart(v.LSPAutoStart)
 	}
 }
 

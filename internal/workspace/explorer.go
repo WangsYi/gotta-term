@@ -1054,7 +1054,7 @@ func (w *Workspace) explorerView(c *ui.Context, u *ui.Theme) ui.Element {
 	box := ui.Box(c).Fill().Clip()
 	return box.Background(box.AnimateColor("bg", theme.SidebarBg(u), easeTheme)).Children(func() {
 		ui.Column(c).Fill().Children(func() {
-			ui.Row(c).Height(34).Padding(0, 8, 2, 10).Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Height(28).Padding(0, 8, 1, 10).Gap(6).AlignItems(ui.Center).Children(func() {
 				// Workspace/host pill header inspired by the reference UI:
 				// signature mint-teal rounded badge + root/host name + chevron.
 				badgeCol := theme.PillActive(u)
@@ -1068,7 +1068,7 @@ func (w *Workspace) explorerView(c *ui.Context, u *ui.Theme) ui.Element {
 					badgeCol = u.Accent.Alpha(0.22)
 					badgeIcon = icons.Terminal
 				}
-				pick := ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(26).
+				pick := ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(24).
 					AlignItems(ui.Center).Gap(7).Padding(0, 6, 0, 2).Radius(6)
 				if pick.Hovered() && !e.auto {
 					pick = pick.Background(theme.PillHover(u))
@@ -1127,8 +1127,8 @@ func (w *Workspace) explorerView(c *ui.Context, u *ui.Theme) ui.Element {
 				return
 			}
 			// Compact ghost toolbar: live filename filter + New File / New Folder / Refresh.
-			ui.Row(c).FillWidth().Padding(0, 8, 5, 8).Gap(3).AlignItems(ui.Center).Children(func() {
-				ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(24).Padding(0, 6).Gap(4).Radius(6).
+			ui.Row(c).FillWidth().Padding(0, 8, 2, 8).Gap(3).AlignItems(ui.Center).Children(func() {
+				ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(22).Padding(0, 6).Gap(4).Radius(6).
 					AlignItems(ui.Center).Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).Children(func() {
 					ui.Icon(c, icons.Search).Size(11, 11).TextColor(u.TextMuted).Shrink(0)
 					ui.TextInput(c, &e.search).Grow(1).Shrink(1).MinWidth(0).
@@ -1364,7 +1364,7 @@ func (w *Workspace) explorerRows(c *ui.Context, u *ui.Theme, e *explorer) {
 	// manual mount, so it also leaves auto-follow mode.
 	if e.root != "" {
 		if parent := e.fs().Dir(e.root); parent != "" && parent != e.root {
-			row := ui.Row(c).Gap(6).Margin(0.5, 6).Padding(2.5, 8).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+			row := ui.Row(c).Gap(6).Margin(0, 6).Padding(2, 8).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 			if row.Hovered() {
 				row = row.Background(theme.PillHover(u))
 			}
@@ -1389,7 +1389,7 @@ func (w *Workspace) explorerRows(c *ui.Context, u *ui.Theme, e *explorer) {
 		}
 		shown++
 		depth := e.tree.DepthOf(ent)
-		row := ui.Row(c).Gap(6).Margin(0.5, 6).Padding(2.5, 8).PaddingStart(8 + float32(depth)*14).
+		row := ui.Row(c).Gap(6).Margin(0, 6).Padding(2, 8).PaddingStart(8 + float32(depth)*14).
 			Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 		sel := ent.Path == e.selPath
 		bg := ui.Transparent

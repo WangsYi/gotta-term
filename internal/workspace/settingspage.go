@@ -1831,7 +1831,7 @@ func (s *SettingsPane) renderLSPServersTable(c *ui.Context, t *ui.Theme) {
 		subtitle := installHint
 
 		if hasDet && det.Found {
-			dotCol = theme.BadgeTealText(t)
+			dotCol = theme.BadgeTeal(t)
 			tagText = i18n.T("gotta.lsp.status_installed")
 			tagFg = theme.BadgeTealText(t)
 			tagBg = theme.BadgeTeal(t)
