@@ -157,6 +157,7 @@ type Pane struct {
 	lspMgr            *lsp.Manager
 	lspUnsub          func()
 	lspEnabled        bool
+	lspAutoStart      bool
 	lspInlayHints     bool
 	lspFormatOnSave   bool
 	lspChangeDebounce time.Duration
@@ -250,6 +251,7 @@ func New(th *theme.Theme) *Pane {
 		debounceTimers:    make(map[*File]*time.Timer),
 		inlayTimers:       make(map[*File]*time.Timer),
 		lspEnabled:        true,
+		lspAutoStart:      true,
 		lspInlayHints:     true,
 		lspChangeDebounce: 150 * time.Millisecond,
 	}

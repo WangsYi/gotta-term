@@ -235,6 +235,25 @@ func (p *Pane) SetLSPConfig(enabled, inlayHints, formatOnSave bool) {
 	p.invalidate()
 }
 
+// SetLSPAutoStart controls whether opening a supported file automatically
+// spawns its language server (default true). When false, open files attach
+// only if a matching server is already running; users can explicitly start
+// the server via RestartLSP(). Idempotent when autoStart is unchanged.
+func (p *Pane) SetLSPAutoStart(autoStart bool) {
+	if p.lspAutoStart == autoStart {
+		return
+	}
+	p.lspAutoStart = autoStart
+	if autoStart && p.lspEnabled && p.lspMgr != nil && !p.demoActive {
+		for _, f := range p.files {
+			if !f.lspOpened && p.lspActiveForFile(f) {
+				p.lspOpenFile(f)
+			}
+		}
+	}
+	p.invalidate()
+}
+
 // SetOnOpenLocation registers the callback invoked when jumping to a file
 // location (1-based line and col). When nil, locations open in this pane.
 func (p *Pane) SetOnOpenLocation(fn func(path string, line, col int)) {
@@ -292,7 +311,7 @@ func (p *Pane) FindReferences() {
 		p.invalidate()
 		return
 	}
-	if !p.lspActiveForFile(f) {
+	if p.demoActive || !p.lspActiveForFile(f) {
 		return
 	}
 	snap := f.Buf.Snapshot()
@@ -352,7 +371,7 @@ func (p *Pane) StartRename() {
 		p.openRenameBar(f, pos, word)
 		return
 	}
-	if !p.lspActiveForFile(f) {
+	if p.demoActive || !p.lspActiveForFile(f) {
 		return
 	}
 	path := f.Path
@@ -509,7 +528,7 @@ func (p *Pane) OpenCodeActions() {
 	if f == nil || f.St == nil || f.Buf == nil {
 		return
 	}
-	if !p.lspActiveForFile(f) {
+	if p.demoActive || !p.lspActiveForFile(f) {
 		return
 	}
 	p.cancelRename()
@@ -672,7 +691,7 @@ func (p *Pane) FormatDocument() {
 				}()
 				return
 			}
-		} else if !formattable(f.Name()) {
+		} else if p.lspAutoStart && !formattable(f.Name()) {
 			go func() {
 				cl, err := mgr.EnsureClientForFile(ctx, path)
 				if err != nil || cl == nil || !cl.Capabilities().DocumentFormattingProvider.Enabled {
@@ -879,6 +898,11 @@ func (p *Pane) RestartLSP() {
 			return
 		}
 		p.post(func() {
+			for _, of := range p.files {
+				if !of.lspOpened && p.lspActiveForFile(of) {
+					p.lspOpenFile(of)
+				}
+			}
 			p.onLSPManagerEvent()
 			if cur := p.Active(); cur != nil && p.lspActiveForFile(cur) {
 				p.refreshDocumentSymbols(cur)
@@ -945,6 +969,7 @@ func (p *Pane) ApplyDemoLSPState(status lsp.ServerStatus, diags []lsp.Diagnostic
 	}
 
 	p.demoActive = true
+	p.stopAllTimers()
 	stCopy := status
 	if status.Percent != nil {
 		v := *status.Percent
@@ -1043,8 +1068,13 @@ func (p *Pane) syncEditorHooks(f *File) {
 }
 
 func (p *Pane) lspOpenFile(f *File) {
-	if !p.lspActiveForFile(f) || f.lspOpened {
+	if p.demoActive || !p.lspActiveForFile(f) || f.lspOpened {
 		return
+	}
+	if !p.lspAutoStart {
+		if _, running := p.lspMgr.ClientForFile(f.Path); !running {
+			return
+		}
 	}
 	f.lspOpened = true
 	f.lastLSPVer = f.Buf.Version()
@@ -1061,7 +1091,7 @@ func (p *Pane) lspOpenFile(f *File) {
 	go func() {
 		client, err := mgr.OpenDocument(ctx, path, text, docVer)
 		p.post(func() {
-			if !p.hasFile(f) {
+			if !p.hasFile(f) || p.demoActive {
 				return
 			}
 			p.syncEditorHooks(f)
@@ -1159,7 +1189,7 @@ func (p *Pane) lspCheckChanges(f *File) {
 		}
 	}
 
-	if !p.lspActiveForFile(f) {
+	if p.demoActive || !p.lspActiveForFile(f) {
 		return
 	}
 	if !f.lspOpened {
@@ -1192,7 +1222,7 @@ func (p *Pane) scheduleDebouncedChange(f *File) {
 	}
 	p.debounceTimers[f] = time.AfterFunc(delay, func() {
 		p.post(func() {
-			if !p.hasFile(f) || f.Buf == nil || !p.lspActiveForFile(f) {
+			if p.demoActive || !p.hasFile(f) || f.Buf == nil || !p.lspActiveForFile(f) {
 				return
 			}
 			snap := f.Buf.Snapshot()
@@ -1204,7 +1234,7 @@ func (p *Pane) scheduleDebouncedChange(f *File) {
 			go func() {
 				_ = mgr.ChangeDocument(path, text, docVer)
 				p.post(func() {
-					if !p.hasFile(f) || !p.lspActiveForFile(f) {
+					if p.demoActive || !p.hasFile(f) || !p.lspActiveForFile(f) {
 						return
 					}
 					p.refreshDocumentSymbols(f)
@@ -1227,7 +1257,7 @@ func (p *Pane) scheduleDebouncedInlays(f *File) {
 	}
 	p.inlayTimers[f] = time.AfterFunc(delay, func() {
 		p.post(func() {
-			if !p.hasFile(f) || !p.lspActiveForFile(f) || !p.lspInlayHints {
+			if p.demoActive || !p.hasFile(f) || !p.lspActiveForFile(f) || !p.lspInlayHints {
 				return
 			}
 			p.refreshInlayHints(f)
@@ -1237,7 +1267,7 @@ func (p *Pane) scheduleDebouncedInlays(f *File) {
 }
 
 func (p *Pane) onLSPManagerEvent() {
-	if p.lspMgr == nil || !p.lspEnabled {
+	if p.demoActive || p.lspMgr == nil || !p.lspEnabled {
 		return
 	}
 	for _, f := range p.files {
@@ -1250,7 +1280,7 @@ func (p *Pane) onLSPManagerEvent() {
 }
 
 func (p *Pane) syncDiagnosticsForFile(f *File) {
-	if f == nil || f.Buf == nil || f.St == nil || p.lspMgr == nil {
+	if p.demoActive || f == nil || f.Buf == nil || f.St == nil || p.lspMgr == nil {
 		return
 	}
 	diags := p.lspMgr.DiagnosticsForFile(f.Path)
@@ -1260,7 +1290,7 @@ func (p *Pane) syncDiagnosticsForFile(f *File) {
 }
 
 func (p *Pane) refreshPullDiagnostics(f *File) {
-	if !p.lspActiveForFile(f) || f.Buf == nil {
+	if p.demoActive || !p.lspActiveForFile(f) || f.Buf == nil {
 		return
 	}
 	client, ok := p.lspMgr.ClientForFile(f.Path)
@@ -1281,7 +1311,7 @@ func (p *Pane) refreshPullDiagnostics(f *File) {
 			return
 		}
 		p.post(func() {
-			if !p.hasFile(f) || f.diagSeq != seq {
+			if p.demoActive || !p.hasFile(f) || f.diagSeq != seq {
 				return
 			}
 			if rep.ResultID != "" {
@@ -1297,7 +1327,7 @@ func (p *Pane) refreshPullDiagnostics(f *File) {
 }
 
 func (p *Pane) refreshDocumentSymbols(f *File) {
-	if !p.lspActiveForFile(f) || f.Buf == nil {
+	if p.demoActive || !p.lspActiveForFile(f) || f.Buf == nil {
 		return
 	}
 	client, ok := p.lspMgr.ClientForFile(f.Path)
@@ -1317,7 +1347,7 @@ func (p *Pane) refreshDocumentSymbols(f *File) {
 			return
 		}
 		p.post(func() {
-			if !p.hasFile(f) || f.symbolSeq != seq {
+			if p.demoActive || !p.hasFile(f) || f.symbolSeq != seq {
 				return
 			}
 			f.symbols = cloneDocumentSymbols(syms)
@@ -1326,7 +1356,7 @@ func (p *Pane) refreshDocumentSymbols(f *File) {
 }
 
 func (p *Pane) refreshInlayHints(f *File) {
-	if !p.lspActiveForFile(f) || !p.lspInlayHints || f.Buf == nil || f.St == nil {
+	if p.demoActive || !p.lspActiveForFile(f) || !p.lspInlayHints || f.Buf == nil || f.St == nil {
 		return
 	}
 	client, ok := p.lspMgr.ClientForFile(f.Path)
@@ -1363,7 +1393,7 @@ func (p *Pane) refreshInlayHints(f *File) {
 			return
 		}
 		p.post(func() {
-			if !p.hasFile(f) || f.Buf == nil || f.St == nil || f.inlaySeq != seq || !p.lspInlayHints {
+			if p.demoActive || !p.hasFile(f) || f.Buf == nil || f.St == nil || f.inlaySeq != seq || !p.lspInlayHints {
 				return
 			}
 			f.inlayHints = slices.Clone(hints)
@@ -1566,11 +1596,15 @@ func (p *Pane) handleCompletionRequest(f *File, req editor.CompletionRequest) {
 	uri := lsp.PathToURI(path)
 	start := max(0, req.Offset-len(req.Prefix))
 	mgr := p.lspMgr
+	autoStart := p.lspAutoStart
 	ctx := p.baseCtx()
 
 	go func() {
 		client, ok := mgr.ClientForFile(path)
 		if !ok {
+			if !autoStart {
+				return
+			}
 			var err error
 			client, err = mgr.EnsureClientForFile(ctx, path)
 			if err != nil || client == nil {
@@ -2182,8 +2216,7 @@ func (p *Pane) allProblems() []problemItem {
 				origPath[k] = f.Path
 			}
 		}
-	}
-	if p.lspMgr != nil && p.lspEnabled {
+	} else if p.lspMgr != nil && p.lspEnabled {
 		for uri, diags := range p.lspMgr.AllDiagnostics() {
 			path := lsp.URIToPath(uri)
 			k := lsp.NormalizePath(path)

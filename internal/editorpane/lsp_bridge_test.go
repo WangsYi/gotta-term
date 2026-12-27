@@ -854,3 +854,212 @@ func TestLSPBridge_LanguageDetectionAndNilLSPBackwardCompat(t *testing.T) {
 		t.Fatalf("offline FormatDocument fallback failed: %q", got)
 	}
 }
+
+// Regression test for Defect #1 (#100): ApplyDemoLSPState must NOT be clobbered
+// when a real *lsp.Manager is wired and OpenFile's async OpenDocument fires
+// Subscribe -> onLSPManagerEvent (whether server is missing or live with empty
+// diagnostics/symbols).
+func TestLSPBridge_DemoStateNotClobberedByWiredLSPManager(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		missing bool
+	}{
+		{name: "missing_server", missing: true},
+		{name: "live_server_empty_diags", missing: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			_ = os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/demo\n"), 0o644)
+			goFile := filepath.Join(dir, "order_service.go")
+			src := "package demo\n\nfunc FormatOrder() {\n\tunusedNote := \"draft\"\n\t_ = unusedNote\n}\n"
+			_ = os.WriteFile(goFile, []byte(src), 0o644)
+
+			var mgr *lsp.Manager
+			var getSrv func() *paneMockLSP
+			if tc.missing {
+				mgr = lsp.NewManager(lsp.ManagerOptions{
+					Registry: lsp.DefaultRegistry(),
+					DetectFunc: func(spec lsp.ServerSpec, rootPath string) lsp.DetectedServer {
+						return lsp.DetectedServer{Spec: spec, Found: false, InstallHint: spec.InstallHint}
+					},
+				})
+				t.Cleanup(func() { _ = mgr.StopAll(context.Background()) })
+			} else {
+				mgr, getSrv, _ = newTestLSPManager(t, func(srv *paneMockLSP) {
+					srv.supportsPullDiags = true
+					srv.pullDiags = nil
+					srv.symbols = nil
+					srv.inlayHints = nil
+				})
+			}
+
+			ep := New(theme.Dark)
+			ep.SetLSPManager(mgr)
+			defer ep.Close()
+
+			// OpenFile fires async lspOpenFile -> mgr.OpenDocument immediately.
+			if err := ep.OpenFile(goFile, 4, 2); err != nil {
+				t.Fatal(err)
+			}
+			// Immediately inject deterministic demo LSP state (exact OpenEditorLSPDemo order).
+			ep.ApplyDemoLSPState(
+				lsp.ServerStatus{
+					RootPath:   dir,
+					ServerID:   "go",
+					ServerName: "gopls",
+					State:      lsp.StateReady,
+				},
+				[]lsp.Diagnostic{
+					{
+						Range:    lsp.Range{Start: lsp.Position{Line: 3, Character: 1}, End: lsp.Position{Line: 3, Character: 11}},
+						Severity: lsp.SeverityError,
+						Source:   "gopls",
+						Message:  "unusedNote declared and not used",
+					},
+					{
+						Range:    lsp.Range{Start: lsp.Position{Line: 2, Character: 5}, End: lsp.Position{Line: 2, Character: 16}},
+						Severity: lsp.SeverityWarning,
+						Source:   "gopls",
+						Message:  "exported function FormatOrder should have comment",
+					},
+				},
+				[]lsp.DocumentSymbol{
+					{
+						Name:           "FormatOrder",
+						Kind:           lsp.SymbolFunction,
+						Range:          lsp.Range{Start: lsp.Position{Line: 2, Character: 0}, End: lsp.Position{Line: 5, Character: 1}},
+						SelectionRange: lsp.Range{Start: lsp.Position{Line: 2, Character: 5}, End: lsp.Position{Line: 2, Character: 16}},
+					},
+				},
+				[]lsp.Location{
+					{URI: lsp.PathToURI(goFile), Range: lsp.Range{Start: lsp.Position{Line: 2, Character: 5}, End: lsp.Position{Line: 2, Character: 16}}},
+				},
+				[]lsp.InlayHint{
+					{Position: lsp.Position{Line: 3, Character: 11}, Label: ": string", Kind: lsp.InlayHintType},
+				},
+			)
+			ep.ToggleProblemsPanel()
+
+			tt := ui.NewTester(func(c *ui.Context) { ep.View(c) }, 1000, 620)
+			if !tc.missing {
+				// Wait for mock server startup and push an explicit empty publishDiagnostics!
+				waitUntil(t, 3*time.Second, func() bool {
+					tt.Frame()
+					return getSrv() != nil
+				}, "mock server started")
+				getSrv().publishDiagnostics(lsp.PathToURI(goFile), nil)
+			}
+			// Drain several frames over 150ms so any late Subscribe/OpenDocument callbacks land.
+			for range 10 {
+				time.Sleep(15 * time.Millisecond)
+				tt.Frame()
+			}
+
+			f := ep.Active()
+			if len(f.St.Diagnostics()) != 2 {
+				t.Fatalf("editor diagnostics clobbered: got %d, want 2", len(f.St.Diagnostics()))
+			}
+			errCnt, warnCnt := ep.diagnosticCounts()
+			if errCnt != 1 || warnCnt != 1 {
+				t.Fatalf("diagnosticCounts = (%d, %d), want (1, 1)", errCnt, warnCnt)
+			}
+			if len(f.symbols) != 1 || len(f.inlayHints) != 1 {
+				t.Fatalf("demo symbols/inlays clobbered: symbols=%d inlays=%d", len(f.symbols), len(f.inlayHints))
+			}
+			for _, want := range []string{"gopls", "✕ 1", "⚠ 1", "unusedNote declared and not used", "exported function FormatOrder should have comment"} {
+				if !tt.HasText(want) {
+					t.Fatalf("rendered UI missing %q; texts=%v", want, tt.Texts())
+				}
+			}
+		})
+	}
+}
+
+// Regression test for Defect #4 (#100/#101): SetLSPAutoStart(false) prevents
+// opening a file (or typing/completing) from auto-spawning a language server
+// until the user explicitly invokes RestartLSP() or enables autoStart.
+func TestLSPBridge_AutoStartFalseSkipsSpawnUntilRestart(t *testing.T) {
+	dir := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module example.com/autostart\n"), 0o644)
+	fileA := filepath.Join(dir, "a.go")
+	fileB := filepath.Join(dir, "b.go")
+	_ = os.WriteFile(fileA, []byte("package main\n\nfunc alpha() {}\n"), 0o644)
+	_ = os.WriteFile(fileB, []byte("package main\n\nfunc beta() {}\n"), 0o644)
+
+	mgr, getSrv, starts := newTestLSPManager(t, func(srv *paneMockLSP) {
+		srv.symbols = []lsp.DocumentSymbol{
+			{
+				Name:           "alpha",
+				Kind:           lsp.SymbolFunction,
+				Range:          lsp.Range{Start: lsp.Position{Line: 2, Character: 0}, End: lsp.Position{Line: 2, Character: 15}},
+				SelectionRange: lsp.Range{Start: lsp.Position{Line: 2, Character: 5}, End: lsp.Position{Line: 2, Character: 10}},
+			},
+		}
+	})
+
+	ep := New(theme.Dark)
+	ep.lspChangeDebounce = 20 * time.Millisecond
+	ep.SetLSPAutoStart(false)
+	ep.SetLSPManager(mgr)
+	defer ep.Close()
+
+	if err := ep.OpenFile(fileA, 3, 6); err != nil {
+		t.Fatal(err)
+	}
+	tt := ui.NewTester(func(c *ui.Context) { ep.View(c) }, 900, 500)
+	// Trigger views, edits, and completion while autoStart=false -> must NOT spawn.
+	ep.Active().Buf.Set("package main\n\nfunc alpha() { _ = 1 }\n")
+	ep.Active().St.Run(editor.ShowCompletions)
+	for range 6 {
+		time.Sleep(15 * time.Millisecond)
+		tt.Frame()
+	}
+	if got := starts.Load(); got != 0 {
+		t.Fatalf("expected 0 server starts when autoStart=false, got %d", got)
+	}
+	if ep.Active().lspOpened {
+		t.Fatal("file should not be marked lspOpened while no server is running")
+	}
+
+	// Explicit RestartLSP() starts the server and opens tracked active file!
+	ep.RestartLSP()
+	waitUntil(t, 3*time.Second, func() bool {
+		tt.Frame()
+		return starts.Load() == 1 && getSrv() != nil && len(ep.Active().symbols) == 1
+	}, "RestartLSP explicitly started server and loaded symbols")
+
+	// Opening a second file in the same workspace while autoStart=false attaches
+	// to the already-running server without spawning a second server.
+	if err := ep.OpenFile(fileB, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	waitUntil(t, 3*time.Second, func() bool {
+		tt.Frame()
+		srv := getSrv()
+		srv.mu.Lock()
+		defer srv.mu.Unlock()
+		_, hasB := srv.docs[lsp.NormalizeURI(lsp.PathToURI(fileB))]
+		return hasB
+	}, "second file attached to already-running server")
+	if got := starts.Load(); got != 1 {
+		t.Fatalf("expected still 1 server start, got %d", got)
+	}
+
+	// Verify toggling SetLSPAutoStart(true) spawns a server for a previously unattached file.
+	dir2 := t.TempDir()
+	_ = os.WriteFile(filepath.Join(dir2, "go.mod"), []byte("module example.com/autostart2\n"), 0o644)
+	fileC := filepath.Join(dir2, "c.go")
+	_ = os.WriteFile(fileC, []byte("package c\n"), 0o644)
+	if err := ep.OpenFile(fileC, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if got := starts.Load(); got != 1 {
+		t.Fatalf("file in second workspace auto-spawned with autoStart=false: starts=%d", got)
+	}
+	ep.SetLSPAutoStart(true)
+	waitUntil(t, 3*time.Second, func() bool {
+		tt.Frame()
+		return starts.Load() == 2
+	}, "SetLSPAutoStart(true) started server for unattached file")
+}

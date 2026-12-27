@@ -712,7 +712,11 @@ func (p *Pane) footerLSPStatusPill(c *ui.Context, u *ui.Theme, f *File) {
 			m.Item(st.Error).Disabled(true)
 		}
 		m.Separator()
-		if m.Item(tr("Restart LSP", "重启语言服务")).Disabled(p.lspMgr == nil).Chosen() {
+		restartLbl := tr("Restart LSP", "重启语言服务")
+		if st.State == lsp.StateStopped {
+			restartLbl = tr("Start LSP", "启动语言服务")
+		}
+		if m.Item(restartLbl).Disabled(p.lspMgr == nil).Chosen() {
 			p.RestartLSP()
 		}
 		if m.Item(tr("Inlay Hints", "内联提示")).Checked(p.lspInlayHints).Chosen() {
