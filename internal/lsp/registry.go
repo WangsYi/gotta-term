@@ -43,9 +43,12 @@ type ServerSpec struct {
 	InitOptions map[string]any
 	Settings    map[string]any
 	InstallHint string
+	Installers  []InstallStrategy
 	Disabled    bool
 
-	// Optional hooks for language-specific workspace intelligence.
+	// Optional hooks for language-specific workspace intelligence and binary
+	// verification (e.g. rejecting rustup proxy shims when a component is missing).
+	Verify            func(resolvedCmd string) bool
 	FindRoot          func(filePath string) string
 	LanguageIDForFile func(filePath string) string
 	PrepareLaunch     func(rootPath string, resolved CommandCandidate, base LaunchAdjustment) LaunchAdjustment
@@ -74,6 +77,12 @@ func (s ServerSpec) Clone() ServerSpec {
 	}
 	cp.InitOptions = cloneMapAny(s.InitOptions)
 	cp.Settings = cloneMapAny(s.Settings)
+	if len(s.Installers) > 0 {
+		cp.Installers = make([]InstallStrategy, len(s.Installers))
+		for i, st := range s.Installers {
+			cp.Installers[i] = st.Clone()
+		}
+	}
 	return cp
 }
 

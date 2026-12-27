@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 )
@@ -51,6 +53,12 @@ type ManagerOptions struct {
 	// DetectFunc optionally overrides server binary detection (useful for tests
 	// or remote transports).
 	DetectFunc func(spec ServerSpec, rootPath string) DetectedServer
+	// ManagedBinDir optionally overrides ManagedBinDir() (<configDir>/lsp-bin)
+	// for archive installs and binary detection (useful for deterministic tests).
+	ManagedBinDir string
+	// HTTPClient optionally overrides the HTTP client used by archive installers
+	// (useful for offline tests or custom proxies).
+	HTTPClient *http.Client
 
 	MaxRestarts     int
 	BaseBackoff     time.Duration
@@ -92,9 +100,14 @@ type managedEntry struct {
 	generation uint64
 }
 
+type activeInstall struct {
+	cancel context.CancelFunc
+	done   chan struct{}
+}
+
 // Manager coordinates a lazy pool of LSP Clients keyed by (rootPath, serverID),
-// handling document tracking, crash auto-restart with exponential backoff, and
-// UI subscriber notifications.
+// handling document tracking, crash auto-restart with exponential backoff,
+// one-click server installation, and UI subscriber notifications.
 type Manager struct {
 	opts ManagerOptions
 	reg  *Registry
@@ -108,6 +121,10 @@ type Manager struct {
 	stopped   bool
 	stopCh    chan struct{}
 	restartWg sync.WaitGroup
+
+	installMu      sync.Mutex
+	installs       map[string]InstallProgress
+	activeInstalls map[string]*activeInstall
 }
 
 // NewManager creates a new multi-workspace LSP Manager.
@@ -120,7 +137,13 @@ func NewManager(opts ManagerOptions) *Manager {
 		opts.TransportFactory = LocalTransportFactory{}
 	}
 	if opts.DetectFunc == nil {
-		opts.DetectFunc = DetectServerForRoot
+		if managedDir := strings.TrimSpace(opts.ManagedBinDir); managedDir != "" {
+			opts.DetectFunc = func(spec ServerSpec, rootPath string) DetectedServer {
+				return detectServerForRootWithExtra(spec, rootPath, managedBinSubdirs(managedDir)...)
+			}
+		} else {
+			opts.DetectFunc = DetectServerForRoot
+		}
 	}
 	if opts.MaxRestarts <= 0 {
 		opts.MaxRestarts = 5
@@ -138,13 +161,15 @@ func NewManager(opts ManagerOptions) *Manager {
 		opts.InitTimeout = 30 * time.Second
 	}
 	return &Manager{
-		opts:    opts,
-		reg:     opts.Registry,
-		entries: make(map[clientKey]*managedEntry),
-		docs:    make(map[string]*trackedDoc),
-		docKey:  make(map[string]clientKey),
-		subs:    make(map[uint64]func()),
-		stopCh:  make(chan struct{}),
+		opts:           opts,
+		reg:            opts.Registry,
+		entries:        make(map[clientKey]*managedEntry),
+		docs:           make(map[string]*trackedDoc),
+		docKey:         make(map[string]clientKey),
+		subs:           make(map[uint64]func()),
+		stopCh:         make(chan struct{}),
+		installs:       make(map[string]InstallProgress),
+		activeInstalls: make(map[string]*activeInstall),
 	}
 }
 
@@ -182,8 +207,9 @@ func (m *Manager) notifySubscribers() {
 }
 
 // AvailableServers probes all non-disabled registered servers and returns
-// detection status and install hints. Optional rootPath enables project-local
-// virtualenv / node_modules probing.
+// detection status, install hints, viable one-click install method, and live
+// install progress. Optional rootPath enables project-local virtualenv /
+// node_modules probing.
 func (m *Manager) AvailableServers(rootPath ...string) []DetectedServer {
 	root := ""
 	if len(rootPath) > 0 {
@@ -191,13 +217,370 @@ func (m *Manager) AvailableServers(rootPath ...string) []DetectedServer {
 	}
 	specs := m.reg.All()
 	out := make([]DetectedServer, 0, len(specs))
+
 	for _, spec := range specs {
 		if spec.Disabled {
 			continue
 		}
-		out = append(out, m.opts.DetectFunc(spec, root))
+		det := m.opts.DetectFunc(spec, root)
+		if !det.CanInstall && det.InstallMethod == "" && len(spec.Installers) > 0 {
+			probeCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+			if strat, ok := SelectInstallStrategy(probeCtx, spec); ok {
+				det.CanInstall = true
+				if strat.Label != "" {
+					det.InstallMethod = strat.Label
+				} else {
+					det.InstallMethod = strat.ID
+				}
+			}
+			cancel()
+		}
+		if prog := m.InstallStatus(spec.ID); prog.State != InstallIdle {
+			cp := prog.Clone()
+			det.InstallProgress = &cp
+		}
+		out = append(out, det)
 	}
 	return out
+}
+
+// InstallServer runs the highest-priority viable InstallStrategy for serverID,
+// streaming live InstallProgress updates to onProgress and Manager subscribers.
+// Only one installation per serverID may run at a time; concurrent calls return
+// (currentProgress, ErrInstallInProgress). Upon completion, InstallServer
+// verifies the binary via DetectFunc and automatically restarts/starts any open
+// workspaces matching serverID so open editor documents attach immediately.
+func (m *Manager) InstallServer(ctx context.Context, serverID string, onProgress func(InstallProgress)) (InstallProgress, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.mu.RLock()
+	stopped := m.stopped
+	m.mu.RUnlock()
+	if stopped {
+		return InstallProgress{ServerID: serverID, State: InstallIdle, Percent: -1}, ErrManagerStopped
+	}
+
+	spec, ok := m.reg.Get(serverID)
+	if !ok {
+		return InstallProgress{ServerID: serverID, State: InstallError, Percent: -1, Err: fmt.Sprintf("unknown server id %q", serverID)}, fmt.Errorf("lsp: unknown server id %q", serverID)
+	}
+	if spec.Disabled {
+		err := fmt.Errorf("lsp: server %q is disabled", serverID)
+		return InstallProgress{ServerID: serverID, State: InstallError, Percent: -1, Err: err.Error()}, err
+	}
+
+	m.installMu.Lock()
+	if _, running := m.activeInstalls[serverID]; running {
+		cur := m.installStatusLocked(serverID)
+		m.installMu.Unlock()
+		return cur, ErrInstallInProgress
+	}
+	installCtx, cancel := context.WithCancel(ctx)
+	active := &activeInstall{
+		cancel: cancel,
+		done:   make(chan struct{}),
+	}
+	m.activeInstalls[serverID] = active
+	initial := InstallProgress{
+		ServerID:  serverID,
+		State:     InstallRunning,
+		Step:      "Selecting installation method",
+		Percent:   -1,
+		UpdatedAt: time.Now(),
+	}
+	m.installs[serverID] = initial
+	m.installMu.Unlock()
+
+	emit := func(mutate func(*InstallProgress)) InstallProgress {
+		m.installMu.Lock()
+		cur := m.installs[serverID]
+		if mutate != nil {
+			mutate(&cur)
+		}
+		cur.UpdatedAt = time.Now()
+		m.installs[serverID] = cur
+		snap := cur.Clone()
+		m.installMu.Unlock()
+
+		if onProgress != nil {
+			onProgress(snap)
+		}
+		m.notifySubscribers()
+		return snap
+	}
+
+	defer func() {
+		cancel()
+		m.installMu.Lock()
+		delete(m.activeInstalls, serverID)
+		close(active.done)
+		m.installMu.Unlock()
+	}()
+
+	if onProgress != nil {
+		onProgress(initial.Clone())
+	}
+	m.notifySubscribers()
+
+	strat, ok := SelectInstallStrategy(installCtx, spec)
+	if !ok {
+		err := ErrNoInstallStrategy
+		if installCtx.Err() != nil {
+			err = installCtx.Err()
+		}
+		snap := emit(func(p *InstallProgress) {
+			p.State = InstallError
+			p.Step = "No installation method available"
+			p.Err = err.Error()
+			p.appendLog(err.Error())
+		})
+		return snap, err
+	}
+
+	label := strat.Label
+	if label == "" {
+		label = strat.ID
+	}
+	emit(func(p *InstallProgress) {
+		p.StrategyID = strat.ID
+		p.StrategyLabel = label
+		p.Step = "Installing via " + label
+		p.appendLog("Selected installer: " + label)
+	})
+
+	var runErr error
+	switch strat.Kind {
+	case InstallKindCommand:
+		runErr = runCommandInstall(installCtx, *strat, func(line string) {
+			emit(func(p *InstallProgress) {
+				p.appendLog(line)
+			})
+		})
+	case InstallKindArchive:
+		managedRoot, err := m.managedBinDir()
+		if err != nil {
+			runErr = err
+		} else {
+			runErr = runArchiveInstall(installCtx, serverID, *strat, managedRoot, m.opts.HTTPClient, func(step string, percent int, logLine string) {
+				emit(func(p *InstallProgress) {
+					if step != "" {
+						p.Step = step
+					}
+					p.Percent = percent
+					if logLine != "" {
+						p.appendLog(logLine)
+					}
+				})
+			})
+		}
+	default:
+		runErr = fmt.Errorf("lsp: unsupported install strategy kind %q", strat.Kind)
+	}
+
+	if runErr != nil {
+		step := "Installation failed"
+		if errors.Is(runErr, context.Canceled) || errors.Is(installCtx.Err(), context.Canceled) {
+			step = "Installation cancelled"
+		}
+		snap := emit(func(p *InstallProgress) {
+			p.State = InstallError
+			p.Step = step
+			p.Err = runErr.Error()
+			p.appendLog(runErr.Error())
+		})
+		return snap, runErr
+	}
+
+	if err := installCtx.Err(); err != nil {
+		snap := emit(func(p *InstallProgress) {
+			p.State = InstallError
+			p.Step = "Installation cancelled"
+			p.Err = err.Error()
+			p.appendLog(err.Error())
+		})
+		return snap, err
+	}
+
+	emit(func(p *InstallProgress) {
+		p.Step = "Verifying installation"
+		p.Percent = 100
+		p.appendLog("Verifying installed binary...")
+	})
+
+	detected := m.detectInstalledServer(spec)
+	if !detected.Found {
+		err := fmt.Errorf("lsp: %s installed via %s, but server binary was not detected", spec.Name, label)
+		snap := emit(func(p *InstallProgress) {
+			p.State = InstallError
+			p.Step = "Verification failed"
+			p.Err = err.Error()
+			p.appendLog(err.Error())
+		})
+		return snap, err
+	}
+
+	emit(func(p *InstallProgress) {
+		p.ResolvedPath = detected.Command
+		p.Step = "Activating workspaces"
+		p.appendLog("Verified binary: " + detected.Command)
+	})
+
+	// Automatically clear any cached missing state and restart/start open
+	// workspaces for serverID so open editor documents attach right away.
+	restartErr := m.RestartServersByID(installCtx, serverID)
+	if installCtx.Err() != nil {
+		err := installCtx.Err()
+		snap := emit(func(p *InstallProgress) {
+			p.State = InstallError
+			p.Step = "Installation cancelled"
+			p.Err = err.Error()
+			p.appendLog(err.Error())
+		})
+		return snap, err
+	}
+
+	snap := emit(func(p *InstallProgress) {
+		p.State = InstallDone
+		p.Step = "Installed"
+		p.Percent = 100
+		p.ResolvedPath = detected.Command
+		p.Err = ""
+		if restartErr != nil {
+			p.appendLog("Installed binary; workspace activation note: " + restartErr.Error())
+		} else {
+			p.appendLog("Installation complete")
+		}
+	})
+	return snap, nil
+}
+
+// CancelInstall cancels any in-flight installation for serverID.
+func (m *Manager) CancelInstall(serverID string) {
+	m.installMu.Lock()
+	active := m.activeInstalls[serverID]
+	m.installMu.Unlock()
+	if active != nil {
+		active.cancel()
+	}
+}
+
+// InstallStatus returns a snapshot of the latest InstallProgress for serverID.
+// When no installation has run for serverID, State is InstallIdle.
+func (m *Manager) InstallStatus(serverID string) InstallProgress {
+	m.installMu.Lock()
+	defer m.installMu.Unlock()
+	return m.installStatusLocked(serverID)
+}
+
+func (m *Manager) installStatusLocked(serverID string) InstallProgress {
+	if prog, ok := m.installs[serverID]; ok {
+		return prog.Clone()
+	}
+	return InstallProgress{
+		ServerID: serverID,
+		State:    InstallIdle,
+		Percent:  -1,
+	}
+}
+
+// AllInstallStatuses returns a copy of the latest InstallProgress for every
+// server that has been installed or attempted during this Manager's lifetime.
+func (m *Manager) AllInstallStatuses() map[string]InstallProgress {
+	m.installMu.Lock()
+	defer m.installMu.Unlock()
+	out := make(map[string]InstallProgress, len(m.installs))
+	for id, prog := range m.installs {
+		out[id] = prog.Clone()
+	}
+	return out
+}
+
+// RestartServersByID clears any missing/errored state and restarts or starts
+// all workspaces tracked by this Manager for serverID, re-opening all tracked
+// editor documents.
+func (m *Manager) RestartServersByID(ctx context.Context, serverID string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.mu.RLock()
+	if m.stopped {
+		m.mu.RUnlock()
+		return ErrManagerStopped
+	}
+	spec, ok := m.reg.Get(serverID)
+	if !ok {
+		m.mu.RUnlock()
+		return fmt.Errorf("lsp: unknown server id %q", serverID)
+	}
+
+	rootsByNorm := make(map[string]string)
+	for key, entry := range m.entries {
+		if key.serverID == serverID {
+			rootsByNorm[key.rootNorm] = entry.rootPath
+		}
+	}
+	for docNorm, owner := range m.docKey {
+		if owner.serverID != serverID {
+			continue
+		}
+		if _, exists := rootsByNorm[owner.rootNorm]; exists {
+			continue
+		}
+		if doc, hasDoc := m.docs[docNorm]; hasDoc && doc != nil {
+			root := m.reg.FindRoot(spec, doc.filePath)
+			rootsByNorm[NormalizePath(root)] = root
+		}
+	}
+	m.mu.RUnlock()
+
+	if len(rootsByNorm) == 0 {
+		return nil
+	}
+	roots := make([]string, 0, len(rootsByNorm))
+	for _, root := range rootsByNorm {
+		roots = append(roots, root)
+	}
+	sort.Strings(roots)
+
+	var errs []error
+	for _, root := range roots {
+		if err := m.RestartServer(ctx, root, serverID); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (m *Manager) managedBinDir() (string, error) {
+	if d := strings.TrimSpace(m.opts.ManagedBinDir); d != "" {
+		return d, nil
+	}
+	return ManagedBinDir()
+}
+
+func (m *Manager) detectInstalledServer(spec ServerSpec) DetectedServer {
+	det := m.opts.DetectFunc(spec, "")
+	if det.Found {
+		return det
+	}
+	// Also probe any tracked workspace roots for project-local installs (e.g. .venv).
+	m.mu.RLock()
+	roots := make([]string, 0)
+	seen := make(map[string]bool)
+	for key, entry := range m.entries {
+		if key.serverID == spec.ID && !seen[key.rootNorm] {
+			seen[key.rootNorm] = true
+			roots = append(roots, entry.rootPath)
+		}
+	}
+	m.mu.RUnlock()
+	for _, root := range roots {
+		if cand := m.opts.DetectFunc(spec, root); cand.Found {
+			return cand
+		}
+	}
+	return det
 }
 
 // OpenDocument tracks an open editor document, lazily starts the matching
@@ -800,6 +1183,25 @@ func (m *Manager) StopAll(ctx context.Context) error {
 		entry.status.Percent = nil
 	}
 	m.mu.Unlock()
+
+	// Cancel any in-flight installations and wait briefly for cleanup.
+	m.installMu.Lock()
+	activeCancels := make([]context.CancelFunc, 0, len(m.activeInstalls))
+	activeDones := make([]chan struct{}, 0, len(m.activeInstalls))
+	for _, ai := range m.activeInstalls {
+		activeCancels = append(activeCancels, ai.cancel)
+		activeDones = append(activeDones, ai.done)
+	}
+	m.installMu.Unlock()
+	for _, cancel := range activeCancels {
+		cancel()
+	}
+	for _, done := range activeDones {
+		select {
+		case <-done:
+		case <-ctx.Done():
+		}
+	}
 
 	for _, ch := range waitStarts {
 		select {

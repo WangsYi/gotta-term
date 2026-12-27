@@ -31,6 +31,7 @@ type UserServerConfig struct {
 	Extensions  []string
 	RootMarkers []string
 	InstallHint string
+	InstallCmd  string
 	Env         map[string]string
 	InitOptions map[string]any
 	Settings    map[string]any
@@ -169,6 +170,12 @@ func decodeUserServerConfig(id string, tbl map[string]any) (UserServerConfig, er
 				return sc, fmt.Errorf("lsp.toml: servers.%s.install_hint must be a string", id)
 			}
 			sc.InstallHint = s
+		case "install_cmd":
+			s, ok := v.(string)
+			if !ok {
+				return sc, fmt.Errorf("lsp.toml: servers.%s.install_cmd must be a string", id)
+			}
+			sc.InstallCmd = s
 		case "env":
 			m, ok := v.(map[string]any)
 			if !ok {
@@ -231,6 +238,14 @@ func (c *UserConfig) ApplyToRegistry(reg *Registry) {
 					Args:    append([]string(nil), uc.Args...),
 				}}
 			}
+			if cmdLine := strings.TrimSpace(uc.InstallCmd); cmdLine != "" {
+				if strat, ok := customCommandInstallStrategy(id, cmdLine); ok {
+					spec.Installers = []InstallStrategy{strat}
+				}
+				if spec.InstallHint == "" {
+					spec.InstallHint = cmdLine
+				}
+			}
 			reg.Register(spec)
 			continue
 		}
@@ -262,6 +277,14 @@ func (c *UserConfig) ApplyToRegistry(reg *Registry) {
 		}
 		if uc.InstallHint != "" {
 			existing.InstallHint = uc.InstallHint
+		}
+		if cmdLine := strings.TrimSpace(uc.InstallCmd); cmdLine != "" {
+			if strat, ok := customCommandInstallStrategy(id, cmdLine); ok {
+				existing.Installers = append([]InstallStrategy{strat}, existing.Installers...)
+			}
+			if uc.InstallHint == "" {
+				existing.InstallHint = cmdLine
+			}
 		}
 		if len(uc.Env) > 0 {
 			if existing.Env == nil {

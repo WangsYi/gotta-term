@@ -4,4 +4,5 @@ package lsp
 
 import "os/exec"
 
-func hideWindow(cmd *exec.Cmd) {}
+func hideWindow(cmd *exec.Cmd)      {}
+func applyHideWindow(cmd *exec.Cmd) {}

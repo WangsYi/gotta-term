@@ -28,6 +28,7 @@ func CSharpServerSpec() ServerSpec {
 			"AutomaticWorkspaceInit": true,
 		},
 		InstallHint: "dotnet tool install --global csharp-ls",
+		Installers:  csharpInstallStrategies(),
 		FindRoot: func(filePath string) string {
 			return FindRootByMarkerTiers(filePath, [][]string{
 				{"*.sln", "*.slnx"},
@@ -203,6 +204,7 @@ func PythonServerSpec() ServerSpec {
 			},
 		},
 		InstallHint: "pip install basedpyright (or: npm i -g pyright)",
+		Installers:  pythonInstallStrategies(),
 		FindRoot: func(filePath string) string {
 			return FindRootByMarkerTiers(filePath, [][]string{
 				{"pyproject.toml", "pyrightconfig.json", "setup.py", "setup.cfg", "requirements.txt"},
@@ -317,6 +319,7 @@ func GoServerSpec() ServerSpec {
 			"gopls": cloneMapAny(goplsSettings),
 		},
 		InstallHint: "go install golang.org/x/tools/gopls@latest",
+		Installers:  goInstallStrategies(),
 		LanguageIDForFile: func(filePath string) string {
 			switch strings.ToLower(filepath.Base(filePath)) {
 			case "go.mod":
@@ -364,6 +367,8 @@ func RustServerSpec() ServerSpec {
 			"rust-analyzer": cloneMapAny(raSettings),
 		},
 		InstallHint: "rustup component add rust-analyzer",
+		Installers:  rustInstallStrategies(),
+		Verify:      verifyRustAnalyzer,
 		FindRoot:    FindRustWorkspaceRoot,
 	}
 }
