@@ -9,18 +9,15 @@
 - **`release-manifest.json`** — 版本与更新渠道清单。
 
 ### 本次更新
-- **独立可扩展 LSP 3.17 引擎（首批完整支持 C#、Python、Go、Rust）**：
-  - 全新零 UI 依赖的 `internal/lsp/` 包：完整 JSON-RPC 2.0 传输、精确 UTF-16↔UTF-8 偏移换算、增量/全量文档同步、补全与代码片段、悬停提示、推/拉诊断、跳转定义/类型定义/实现、查找引用、跨文件重命名 `WorkspaceEdit`、Code Actions、格式化、Inlay Hints、文档/工作区符号、Signature Help、索引进度与崩溃自动重启。
-  - 声明式语言注册表内置 **C#/.NET**（`csharp-ls` / Roslyn LS + `.sln`/`.slnx`/`.csproj` 自动识别 / `OmniSharp`）、**Python**（`basedpyright` / `pyright` / `pylsp` + `.venv`/conda 自动探测）、**Go**（`gopls` + `go.work`/`go.mod`）、**Rust**（`rust-analyzer` + Cargo `[workspace]` 根识别与 `rustup` shim 真实组件校验），并支持通过 `%APPDATA%\gotta\lsp.toml` 零代码扩展任意新语言。
-- **LSP 一键安装与自动配置**：
-  - 新增声明式多策略安装引擎与托管二进制目录 `%APPDATA%\gotta\lsp-bin\`（纯 Go 归档下载/解压，支持 `go install`、`uv tool` / `pip` / `npm`、`rustup` / GitHub Release、`dotnet tool` / 零 SDK 独立 `OmniSharp` 及自定义 `lsp.toml` 的 `install_cmd`）。
-  - 设置 → 编辑器 → **语言服务器 (LSP)** 与编辑器底部 **LSP 状态胶囊** 均支持一键安装单个或全部缺失服务器、实时进度/日志、取消/重试，并在装完后自动接管当前已打开的文档，无需重启软件。
-- **文档编辑器 IDE 级体验升级**：
-  - 接入补全/片段/自动导入、悬停文档、波浪线诊断 + 滚动条标记、Inlay Hints、Signature Help 参数提示，新增顶部**面包屑导航**、可折叠底部 **问题 / 引用 / 大纲** 面板、内联跨文件重命名栏、Code Actions 与符号跳转浮层，以及底部可点击 LSP 状态胶囊与错误/警告计数器。
-  - 补齐 `F1`–`F12` 功能键解析，内置 `F12` 跳转定义、`Shift+F12` 查找引用、`F2` 重命名、`Alt+Enter` Code Actions、`Shift+Alt+F` 格式化、`F8`/`Shift+F8` 诊断跳转与 `Ctrl+Shift+B` 运行任务等快捷键。
-- **独立可扩展项目管理（C#/.NET、Python、Go、Rust）**：
-  - 全新基于 `vfs.FS` 的 `internal/project/` 包，插件化分析器支持解析 C# `.sln`/`.slnx`/`.csproj`（子项目、目标框架、NuGet/项目引用与 `dotnet` 任务）、Python（`pyproject.toml`/虚拟环境/`pytest`/`ruff`）、Go（`go.work`/`go.mod`/`cmd/*`）、Rust（`Cargo.toml` workspace 成员与 `[[bin]]`），持久化项目注册表（`projects.json`）。
-  - 右侧文件抽屉新增紧凑**项目条**（生态徽章、子项目/方案/虚拟环境切换下拉、一键运行构建/测试任务按钮、遵循 `.gitignore` 的内联**项目级全局搜索** `Aa`/`.*`/`ab`），并升级文件树右键完整安全 CRUD 与项目清单快捷运行。
+- **修复小米蓝牙语音遥控器（RC003）无法识别与乱识别**：
+  - 修复 Windows BLE GATT 订阅描述符结构体（`BTH_LE_GATT_DESCRIPTOR_VALUE`）缺失 union 填充导致 CCCD 订阅异常的问题（补齐为标准 80 字节、`DataSize` 偏移 72）。
+  - 修复 ATVV v1.0 `CAPS_RESP` 字节错读把 16kHz 音频误降为 8kHz、以及未读取 `AUDIO_START` 真实 codec 导致识别结果变成乱码的问题；同时修复收到远端 `AUDIO_STOP` 后回发 `MIC_CLOSE` 引发的回环。
+  - 按协议帧长精确区分 ATVV v1.0 无头 120B 音频流与 v0.4 134B 分帧，移除误裁前导零字节逻辑，并加入温和的弱音自动增益（`NormalizeQuietPCM`）提升手持遥控器识别准确率。
+  - 应用启动时自动探测并连接已配对的 RC003（含 6 秒休眠唤醒自动重连），支持焦点在编辑器分屏时自动投递到同标签页 Agent 输入框、纯终端标签页下直接粘贴到当前终端、无有效语音时给出明确提示，并打通预览态下按遥控器 OK/确认键直接发送。
+- **修复远程 SSH 会话点击文件/目录链接报 `ssh: not connected`**：
+  - 修复远端 daemon 重启检查误调用 `pool().Acquire` 向连接池写入未建连僵尸客户端的问题，改为只读 `GetByHost`；`sshconn.Client.Connecting()` 仅在已发起 `Dial` 时返回真，`getClient()` 在握手进行中自动等待建连完成。
+  - 修复 `pruneSSHClients()` 未计入远程 `AgentSessionPane` 与远端 daemon 主机导致共享 SSH 连接被提前清理的问题。
+  - 远程聊天点击路径链接改为在后台确保 SSHFS 已连接并正确展开 `~/` 后先 `Stat`（断开时自动重连重试一次）：目录自动在右侧文件树打开定位，不存在路径仅在底部温和提示而不再生成空白报错标签页，文件则正常加载进编辑器。
 
 ---
 
@@ -34,18 +31,15 @@
 - **`release-manifest.json`** — Version and channel manifest.
 
 ### What's New
-- **Standalone, extensible LSP 3.17 engine (C#, Python, Go, Rust)**:
-  - New UI-free `internal/lsp/` engine with JSON-RPC 2.0 transport, exact UTF-16↔UTF-8 byte offset mapping, incremental/full document sync, completions & snippets, hover, push + pull diagnostics, go-to definition/type/implementation, references, cross-file rename (`WorkspaceEdit`), code actions, formatting, inlay hints, document/workspace symbols, signature help, progress reporting, and crash auto-restart.
-  - Built-in declarative providers for **C#/.NET** (`csharp-ls` / Roslyn LS with `.sln`/`.slnx`/`.csproj` notifications / `OmniSharp`), **Python** (`basedpyright` / `pyright` / `pylsp` + automatic `.venv`/conda detection), **Go** (`gopls` + `go.work`/`go.mod`), and **Rust** (`rust-analyzer` + Cargo `[workspace]` root detection & `rustup` shim verification), plus zero-code custom language extensibility via `%APPDATA%\gotta\lsp.toml`.
-- **One-click LSP installation & auto-configuration**:
-  - Declarative multi-strategy installer with managed `%APPDATA%\gotta\lsp-bin\` directory (pure-Go archive extraction, `go install`, `uv tool` / `pip` / `npm`, `rustup` / GitHub Releases, `dotnet tool` / zero-SDK standalone `OmniSharp`, and custom `install_cmd` in `lsp.toml`).
-  - One-click install (single server or all missing) with live progress/logs, cancel/retry, and automatic post-install server attachment directly from **Settings → Editor → Language Servers** and the **Editor Footer LSP Status Pill**.
-- **IDE-grade Document Editor upgrades**:
-  - Wired native editor completions/snippets/auto-imports, hover tooltips, diagnostic squiggles & scrollbar ticks, inlay hints, signature help, top **Breadcrumb bar**, collapsible bottom **Problems / References / Outline** dock, inline cross-file Rename bar, Code Actions & Document Symbols popovers, and clickable footer LSP Status Pill + diagnostic counters.
-  - Added `F1`–`F12` keymap parsing and default editor/project chords (`F12`, `Shift+F12`, `F2`, `Alt+Enter`, `Shift+Alt+F`, `F8`/`Shift+F8`, `Ctrl+Shift+B`).
-- **Standalone, extensible Project Management (C#/.NET, Python, Go, Rust)**:
-  - New `vfs.FS`-backed `internal/project/` engine with pluggable analyzers for C# (`.sln`/`.slnx`/`.csproj` sub-projects, TFMs, references & `dotnet` tasks), Python (`pyproject.toml`, venvs, `pytest`/`ruff`), Go (`go.work`/`go.mod`/`cmd/*`), and Rust (`Cargo.toml` workspace members & `[[bin]]`), backed by persistent `projects.json`.
-  - Added a compact **Project Strip** in the Files drawer with ecosystem badge, solution/sub-project/env switcher, one-click Build/Test/Run task launcher, `.gitignore`-aware inline **Project-Wide Search** (`Aa`/`.*`/`ab`), and safe file/folder CRUD context menu actions.
+- **Fixed Xiaomi Bluetooth Voice Remote 2 Pro (RC003) voice capture & recognition**:
+  - Fixed Windows `BTH_LE_GATT_DESCRIPTOR_VALUE` layout (padded to the exact 80-byte SDK struct with `DataSize` at offset 72) so GATT CCCD notifications subscribe reliably.
+  - Fixed ATVV v1.0 `CAPS_RESP` codec byte parsing (preventing 16 kHz audio from being misclassified as 8 kHz), adopted the authoritative codec byte from `AUDIO_START`, and stopped echoing `MIC_CLOSE` on remote-initiated `AUDIO_STOP`.
+  - Properly differentiated headerless ATVV v1.0 120-byte ADPCM streams from framed ATVV v0.4 134-byte streams, removed the bogus `00 00 00` prefix stripping, and added gentle quiet-speech gain normalization (`NormalizeQuietPCM`).
+  - Added automatic RC003 discovery & connection on app startup (with 6s wake/reconnect retry), sibling Agent pane / terminal fallback delivery, explicit empty-speech feedback, and Enter/OK confirm-key submission while previewing.
+- **Fixed `ssh: not connected` when clicking file/directory links in remote SSH sessions**:
+  - Stopped `daemon_state` cleanup from planting undialed zombie `*sshconn.Client` entries via `Acquire`, hardened `Client.Connecting()` and made `getClient()` wait for in-flight handshakes.
+  - Preserved pooled SSH clients referenced by active remote `AgentSessionPane` tabs and connected remote daemons in `pruneSSHClients()`.
+  - Updated remote chat link handling to ensure a live SSHFS off-thread, expand `~/` paths, retry once on stale links, open directories in the Files drawer, surface missing paths via a clean status notice, and open files cleanly in the editor.
 
 ### SHA-256 校验和 / Checksums
 ```
