@@ -31,6 +31,7 @@ type dockTabKind int
 const (
 	dockProblems dockTabKind = iota
 	dockReferences
+	dockHierarchy
 	dockOutline
 )
 
@@ -135,6 +136,10 @@ func (p *Pane) cancelFileTimers(f *File) {
 		t.Stop()
 		delete(p.inlayTimers, f)
 	}
+	if t, ok := p.highlightTimers[f]; ok {
+		t.Stop()
+		delete(p.highlightTimers, f)
+	}
 }
 
 func (p *Pane) stopAllTimers() {
@@ -147,6 +152,10 @@ func (p *Pane) stopAllTimers() {
 	for f, t := range p.inlayTimers {
 		t.Stop()
 		delete(p.inlayTimers, f)
+	}
+	for f, t := range p.highlightTimers {
+		t.Stop()
+		delete(p.highlightTimers, f)
 	}
 }
 
@@ -369,6 +378,9 @@ func (p *Pane) FindReferences() {
 			p.dockOpen = true
 			p.dockTab = dockReferences
 			p.applyReferenceHighlights(f, locs)
+			if len(items) > 0 {
+				p.selectReferenceRow(0)
+			}
 		})
 	}()
 }
@@ -1219,6 +1231,9 @@ func (p *Pane) ApplyDemoLSPState(status lsp.ServerStatus, diags []lsp.Diagnostic
 		p.applyReferenceHighlights(f, refs)
 	}
 	p.refs = buildRefItems(refs, p.snapshotOpenBuffers())
+	if len(p.refs) > 0 {
+		p.selectReferenceRow(0)
+	}
 	p.invalidate()
 }
 
@@ -1415,14 +1430,30 @@ func (p *Pane) lspCheckChanges(f *File) {
 		}
 	}
 
+	// Track caret offset for semantic same-symbol highlighting (works both with
+	// LSP textDocument/documentHighlight and whole-word local fallback).
+	if !p.demoActive {
+		if curOff := f.St.Cursor(); curOff != f.lastCaretOff {
+			f.lastCaretOff = curOff
+			p.scheduleDocumentHighlight(f)
+		}
+	}
+
+	curVer := f.Buf.Version()
+	if curVer != f.lastLSPVer && f.fallbackSyms {
+		p.applyFallbackSymbolsIfEmpty(f)
+	}
+
 	if p.demoActive || !p.lspActiveForFile(f) {
+		if curVer != f.lastLSPVer {
+			f.lastLSPVer = curVer
+		}
 		return
 	}
 	if !f.lspOpened {
 		p.lspOpenFile(f)
 	}
 
-	curVer := f.Buf.Version()
 	if curVer != f.lastLSPVer {
 		f.lastLSPVer = curVer
 		// If a completion with additionalTextEdits was just accepted, apply them.
@@ -1606,6 +1637,10 @@ func (p *Pane) refreshDocumentSymbols(f *File) {
 				return
 			}
 			f.symbols = cloneDocumentSymbols(syms)
+			f.fallbackSyms = false
+			if len(f.symbols) == 0 {
+				p.applyFallbackSymbolsIfEmpty(f)
+			}
 		})
 	}()
 }
@@ -1686,7 +1721,31 @@ func (p *Pane) handleEditorInput(f *File, ev ui.InputEvent) bool {
 				return true
 			}
 		}
+		if p.peekOpen {
+			switch ev.Key {
+			case ui.KeyEscape:
+				p.closePeek()
+				return true
+			case ui.KeyUp:
+				if len(p.peekItems) > 1 {
+					p.selectPeekItem((p.peekSel - 1 + len(p.peekItems)) % len(p.peekItems))
+				}
+				return true
+			case ui.KeyDown:
+				if len(p.peekItems) > 1 {
+					p.selectPeekItem((p.peekSel + 1) % len(p.peekItems))
+				}
+				return true
+			case ui.KeyEnter:
+				p.openPeekCurrent(false)
+				return true
+			}
+		}
 		if ev.Key == ui.KeyEscape {
+			if p.bcDirOpen {
+				p.closeBreadcrumbDir()
+				return true
+			}
 			if p.renameOpen {
 				p.cancelRename()
 				return true
@@ -2096,7 +2155,8 @@ func (p *Pane) handleHoverRequest(f *File, req editor.HoverRequest) {
 		if err != nil || h == nil {
 			return
 		}
-		rendered := formatHoverMarkdown(h.Contents.Value)
+		rawMD := h.Contents.Value
+		rendered := formatHoverMarkdown(rawMD)
 		if rendered == "" {
 			return
 		}
@@ -2104,11 +2164,12 @@ func (p *Pane) handleHoverRequest(f *File, req editor.HoverRequest) {
 		if h.Range != nil {
 			start, end = lsp.LSPRangeToUTF8Offsets(text, *h.Range)
 		}
+		reqOff := req.Offset
 		p.post(func() {
 			if !p.hasFile(f) || f.St == nil || f.hoverSeq != seq {
 				return
 			}
-			f.St.ShowHover(start, end, rendered, nil)
+			f.St.ShowHover(start, end, rendered, p.buildRichHoverActions(f, rendered, reqOff))
 		})
 	}()
 }
@@ -2206,6 +2267,7 @@ func (p *Pane) jumpToFilePos(path string, line, col int) {
 	}
 	// If already active file in this pane, jump directly unless an external
 	// handler should also observe it.
+	p.recordNav()
 	if f := p.Active(); f != nil && f.St != nil && f.fs().Local() && lsp.NormalizePath(f.Path) == lsp.NormalizePath(path) {
 		f.St.GoTo(editor.Pos{Line: line - 1, Col: col - 1})
 		if p.onOpenLocation != nil {
@@ -2600,7 +2662,8 @@ func (p *Pane) applyReferenceHighlights(f *File, locs []lsp.Location) {
 			bgs = append(bgs, editor.TextBackground{Start: s, End: e, Color: hl})
 		}
 	}
-	f.St.TextBackgrounds = bgs
+	f.refHighlights = bgs
+	p.syncTextBackgrounds(f)
 }
 
 func (p *Pane) copyText(text string) {

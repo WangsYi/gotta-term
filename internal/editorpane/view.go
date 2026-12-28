@@ -111,12 +111,17 @@ func (p *Pane) View(c *ui.Context) ui.Element {
 				markdown.View(c, f.Buf.String(), &p.md).FillWidth().Padding(14, 20)
 			})
 		default:
-			editor.View(c, f.St).Grow(1)
+			ui.Row(c).Grow(1).FillWidth().AlignItems(ui.Stretch).Children(func() {
+				editor.View(c, f.St).Grow(1).MinWidth(140).FillHeight()
+				p.sideOutlineRail(c, u, f)
+			})
 		}
 		p.bottomDock(c, u, f)
 		p.footer(c, u, f)
 		p.codeActionsOverlay(c, u)
 		p.docSymbolsOverlay(c, u, f)
+		p.codePeekOverlay(c, u)
+		p.breadcrumbDirOverlay(c, u)
 	})
 }
 
@@ -142,7 +147,13 @@ func (p *Pane) tabStrip(c *ui.Context, u *ui.Theme) {
 				active := i == p.active
 				t := ui.Row(c).Height(26).MaxWidth(240).Shrink(0).Gap(6).Padding(0, 6, 0, 10).Radius(6).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Tooltip(fileTip(f)).
-					OnClick(func() { p.active = i; p.invalidate() })
+					OnClick(func() {
+						if p.active != i {
+							p.recordNav()
+							p.active = i
+							p.invalidate()
+						}
+					})
 				t.PopoverMenu(func(m *ui.Menu) { p.fileTabMenu(m, i) })
 				if active {
 					t = t.Background(theme.PillActive(u))
@@ -206,6 +217,16 @@ func (p *Pane) fileTabMenu(m *ui.Menu, i int) {
 	if m.Item(i18n.T("gotta.editor.copy_name")).Chosen() {
 		p.svc.WriteClipboard(f.Name())
 	}
+	if p.onOpenLocationSide != nil && f.Path != "" && f.Kind == fileText {
+		if m.Item(tr("Open to the Side", "右侧分屏打开")).Chosen() {
+			line, col := 1, 1
+			if f.St != nil {
+				pos := f.St.CursorPos()
+				line, col = pos.Line+1, pos.Col+1
+			}
+			p.onOpenLocationSide(f.FS, f.Path, line, col)
+		}
+	}
 	m.Separator()
 	if m.Item(i18n.T("gotta.editor.close_file")).Chosen() {
 		p.CloseTab(i)
@@ -266,7 +287,7 @@ func (p *Pane) footer(c *ui.Context, u *ui.Theme, f *File) {
 		}
 	}
 	ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
-	ui.Row(c).Gap(10).Padding(4, 12).Background(theme.SidebarBg(u)).AlignItems(ui.Center).Children(func() {
+	ui.Row(c).FillWidth().Height(26).Gap(8).Padding(0, 10).Background(theme.SidebarBg(u)).AlignItems(ui.Center).Children(func() {
 		p.footerLSPStatusPill(c, u, f)
 		p.footerDiagCounters(c, u, f)
 		ui.Text(c, fmt.Sprintf("%s  ·  %s", f.fs().Dir(f.Path), i18n.T("gotta.editor.files_count", len(p.files)))).
@@ -274,16 +295,16 @@ func (p *Pane) footer(c *ui.Context, u *ui.Theme, f *File) {
 		switch f.Kind {
 		case fileDiff:
 			add, del := f.Diff.Stats()
-			ui.Text(c, fmt.Sprintf("+%d -%d", add, del)).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
+			ui.Text(c, fmt.Sprintf("+%d -%d", add, del)).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine().Shrink(0)
 		case fileMerge:
 			done, total := f.Merge.progress()
-			ui.Text(c, fmt.Sprintf(i18n.T("gotta.git.resolved_n"), done, total)).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
+			ui.Text(c, fmt.Sprintf(i18n.T("gotta.git.resolved_n"), done, total)).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine().Shrink(0)
 		case fileLog:
 			p.logFooter(c, u, f)
 		case fileImage:
-			ui.Text(c, fmt.Sprintf("%d×%d  ·  %s", f.ImgW, f.ImgH, humanSize(f.Size))).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
+			ui.Text(c, fmt.Sprintf("%d×%d  ·  %s", f.ImgW, f.ImgH, humanSize(f.Size))).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine().Shrink(0)
 		case fileBinary:
-			ui.Text(c, fmt.Sprintf("%s  ·  %s", i18n.T("gotta.editor.binary"), humanSize(f.Size))).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
+			ui.Text(c, fmt.Sprintf("%s  ·  %s", i18n.T("gotta.editor.binary"), humanSize(f.Size))).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine().Shrink(0)
 			return
 		default:
 			if f.Buf == nil { // a remote file still probing
@@ -294,15 +315,15 @@ func (p *Pane) footer(c *ui.Context, u *ui.Theme, f *File) {
 				if f.Preview {
 					label = i18n.T("gotta.editor.source")
 				}
-				ui.Text(c, label).TextColor(u.Accent).FontSize(fonts.Scale(fonts.SizeCaption)).Cursor(ui.CursorPointer).
+				ui.Text(c, label).TextColor(u.Accent).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine().Shrink(0).Cursor(ui.CursorPointer).
 					OnClick(func() { f.Preview = !f.Preview; p.invalidate() })
 			} else {
 				ui.Box(c).Size(0, 0)
 			}
-			ui.Text(c, i18n.T("gotta.editor.ln_col", pos.Line+1, pos.Col+1)).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
-			ui.Text(c, lang).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
-			ui.Text(c, f.Buf.LineEnding()).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
-			ui.Text(c, "UTF-8").TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
+			ui.Text(c, i18n.T("gotta.editor.ln_col", pos.Line+1, pos.Col+1)).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine().Shrink(0)
+			ui.Text(c, lang).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine().Shrink(0)
+			ui.Text(c, f.Buf.LineEnding()).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine().Shrink(0)
+			ui.Text(c, "UTF-8").TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine().Shrink(0)
 		}
 	})
 }

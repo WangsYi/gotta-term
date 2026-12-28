@@ -1061,6 +1061,64 @@ func (c *Client) FoldingRanges(ctx context.Context, uri string) ([]FoldingRange,
 	return ranges, err
 }
 
+// DocumentHighlights requests semantic same-symbol occurrence ranges at pos.
+func (c *Client) DocumentHighlights(ctx context.Context, uri string, pos Position) ([]DocumentHighlight, error) {
+	var highlights []DocumentHighlight
+	err := c.CallRaw(ctx, "textDocument/documentHighlight", TextDocumentPositionParams{
+		TextDocument: TextDocumentIdentifier{URI: uri},
+		Position:     pos,
+	}, &highlights)
+	return highlights, err
+}
+
+// PrepareCallHierarchy resolves call hierarchy root item(s) at pos.
+func (c *Client) PrepareCallHierarchy(ctx context.Context, uri string, pos Position) ([]CallHierarchyItem, error) {
+	var items []CallHierarchyItem
+	err := c.CallRaw(ctx, "textDocument/prepareCallHierarchy", TextDocumentPositionParams{
+		TextDocument: TextDocumentIdentifier{URI: uri},
+		Position:     pos,
+	}, &items)
+	return items, err
+}
+
+// IncomingCalls fetches callers invoking item.
+func (c *Client) IncomingCalls(ctx context.Context, item CallHierarchyItem) ([]CallHierarchyIncomingCall, error) {
+	var calls []CallHierarchyIncomingCall
+	err := c.CallRaw(ctx, "callHierarchy/incomingCalls", CallHierarchyIncomingCallsParams{Item: item}, &calls)
+	return calls, err
+}
+
+// OutgoingCalls fetches callees invoked by item.
+func (c *Client) OutgoingCalls(ctx context.Context, item CallHierarchyItem) ([]CallHierarchyOutgoingCall, error) {
+	var calls []CallHierarchyOutgoingCall
+	err := c.CallRaw(ctx, "callHierarchy/outgoingCalls", CallHierarchyOutgoingCallsParams{Item: item}, &calls)
+	return calls, err
+}
+
+// PrepareTypeHierarchy resolves type hierarchy root item(s) at pos.
+func (c *Client) PrepareTypeHierarchy(ctx context.Context, uri string, pos Position) ([]TypeHierarchyItem, error) {
+	var items []TypeHierarchyItem
+	err := c.CallRaw(ctx, "textDocument/prepareTypeHierarchy", TextDocumentPositionParams{
+		TextDocument: TextDocumentIdentifier{URI: uri},
+		Position:     pos,
+	}, &items)
+	return items, err
+}
+
+// Supertypes fetches parent classes/interfaces of item.
+func (c *Client) Supertypes(ctx context.Context, item TypeHierarchyItem) ([]TypeHierarchyItem, error) {
+	var items []TypeHierarchyItem
+	err := c.CallRaw(ctx, "typeHierarchy/supertypes", TypeHierarchySupertypesParams{Item: item}, &items)
+	return items, err
+}
+
+// Subtypes fetches derived classes/implementations of item.
+func (c *Client) Subtypes(ctx context.Context, item TypeHierarchyItem) ([]TypeHierarchyItem, error) {
+	var items []TypeHierarchyItem
+	err := c.CallRaw(ctx, "typeHierarchy/subtypes", TypeHierarchySubtypesParams{Item: item}, &items)
+	return items, err
+}
+
 // PullDiagnostics performs an LSP 3.17 textDocument/diagnostic pull request
 // (critical for servers such as Roslyn C# LS). When a full report is returned,
 // cached diagnostics are updated and OnDiagnostics is invoked.
@@ -1184,8 +1242,14 @@ func (c *Client) registerCapabilities(regs []Registration) {
 			c.caps.DefinitionProvider = CapabilityFlag{Enabled: true, Raw: r.RegisterOptions}
 		case "textDocument/references":
 			c.caps.ReferencesProvider = CapabilityFlag{Enabled: true, Raw: r.RegisterOptions}
+		case "textDocument/documentHighlight":
+			c.caps.DocumentHighlightProvider = CapabilityFlag{Enabled: true, Raw: r.RegisterOptions}
 		case "textDocument/documentSymbol":
 			c.caps.DocumentSymbolProvider = CapabilityFlag{Enabled: true, Raw: r.RegisterOptions}
+		case "textDocument/prepareCallHierarchy":
+			c.caps.CallHierarchyProvider = CapabilityFlag{Enabled: true, Raw: r.RegisterOptions}
+		case "textDocument/prepareTypeHierarchy":
+			c.caps.TypeHierarchyProvider = CapabilityFlag{Enabled: true, Raw: r.RegisterOptions}
 		case "textDocument/completion":
 			var opts CompletionOptions
 			if len(r.RegisterOptions) > 0 {

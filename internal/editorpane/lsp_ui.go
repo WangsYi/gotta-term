@@ -34,6 +34,9 @@ func formatMenuLabel() string {
 // Note: MyGo's editor already adds "Go to Definition" (F12) at the top of
 // the menu whenever State.OnDefinition != nil.
 func (p *Pane) buildLSPContextMenu(m *ui.Menu, f *File) {
+	if m.Item(tr("Peek Definition", "速览定义")).Shortcut(ui.Alt, ui.KeyF12).Chosen() {
+		p.PeekDefinition()
+	}
 	if m.Item(tr("Go to Type Definition", "转到类型定义")).Chosen() {
 		p.GotoTypeDefinition()
 	}
@@ -42,6 +45,16 @@ func (p *Pane) buildLSPContextMenu(m *ui.Menu, f *File) {
 	}
 	if m.Item(tr("Find References", "查找引用")).Shortcut(ui.Shift, ui.KeyF12).Chosen() {
 		p.FindReferences()
+	}
+	if m.Item(tr("Peek References", "速览引用")).Chosen() {
+		p.PeekReferences()
+	}
+	m.Separator()
+	if m.Item(tr("Show Call Hierarchy", "查看调用层级")).Shortcut(ui.Shift|ui.Alt, ui.KeyH).Chosen() {
+		p.ShowCallHierarchy()
+	}
+	if m.Item(tr("Show Type Hierarchy", "查看类型层级")).Chosen() {
+		p.ShowTypeHierarchy()
 	}
 	m.Separator()
 	if m.Item(tr("Rename Symbol", "重命名符号")).Shortcut(0, ui.KeyF2).Disabled(f.ReadOnly).Chosen() {
@@ -57,14 +70,27 @@ func (p *Pane) buildLSPContextMenu(m *ui.Menu, f *File) {
 	if m.Item(tr("Document Symbols", "文档符号")).Chosen() {
 		p.OpenDocumentSymbols()
 	}
+	if m.Item(tr("Toggle Side Outline", "切换侧边大纲")).Chosen() {
+		p.ToggleSideOutline()
+	}
 	if m.Item(tr("Toggle Problems", "切换问题面板")).Chosen() {
 		p.ToggleProblemsPanel()
+	}
+	if p.onOpenLocationSide != nil && f.Path != "" {
+		if m.Item(tr("Open to the Side", "右侧分屏打开")).Chosen() {
+			p.OpenActiveToSide()
+		}
 	}
 }
 
 // ---------------------------------------------------------------------------
 // Breadcrumb Bar (24px below file tabs)
 // ---------------------------------------------------------------------------
+
+type bcSegment struct {
+	label string
+	dir   string // non-empty when clicking should open sibling directory picker
+}
 
 func (p *Pane) breadcrumbBar(c *ui.Context, u *ui.Theme, f *File) {
 	if f == nil || f.Kind != fileText || f.Buf == nil || f.St == nil || f.Loading || f.OpenErr != "" || f.DiffTitle != "" {
@@ -80,10 +106,20 @@ func (p *Pane) breadcrumbBar(c *ui.Context, u *ui.Theme, f *File) {
 	}
 
 	ui.Column(c).Key("editor-breadcrumb").FillWidth().Children(func() {
-		ui.Row(c).FillWidth().Height(24).Padding(0, 10).Gap(4).Background(theme.ChromeBg(u)).AlignItems(ui.Center).Children(func() {
-			// Path segments + enclosing LSP symbol chain inside horizontal row.
-			ui.Row(c).Grow(1).MinWidth(0).Gap(3).AlignItems(ui.Center).Clip().Children(func() {
+		ui.Row(c).FillWidth().Height(24).Padding(0, 8).Gap(4).Background(theme.ChromeBg(u)).AlignItems(ui.Center).Children(func() {
+			// Back / Forward jump history icon controls.
+			p.navIconBtn(c, u, icons.ChevStart, p.navBackTip(), p.CanNavigateBack(), func() {
+				p.NavigateBack()
+			})
+			p.navIconBtn(c, u, icons.ChevEnd, p.navForwardTip(), p.CanNavigateForward(), func() {
+				p.NavigateForward()
+			})
+			ui.Box(c).Width(1).Height(12).Background(theme.ChromeDivider(u)).Shrink(0)
+
+			// Clickable path segments + enclosing LSP/structural symbol chain.
+			ui.Row(c).Grow(1).MinWidth(0).Gap(2).AlignItems(ui.Center).Clip().Children(func() {
 				for i, seg := range segs {
+					seg := seg
 					if i > 0 {
 						ui.Text(c, "›").TextColor(u.TextMuted.Alpha(0.65)).FontSize(fonts.Scale(fonts.SizeBadge)).Shrink(0)
 					}
@@ -91,13 +127,27 @@ func (p *Pane) breadcrumbBar(c *ui.Context, u *ui.Theme, f *File) {
 					if i == len(segs)-1 && len(symChain) == 0 {
 						col = u.Text
 					}
-					ui.Text(c, seg).TextColor(col).FontSize(fonts.Scale(fonts.SizeBadge)).SingleLine().Shrink(1).Ellipsis("…")
+					if seg.dir != "" {
+						btn := ui.Row(c).Padding(1, 4).Radius(4).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(1).
+							Tooltip(tr("Browse sibling files", "浏览同级目录文件")).
+							OnClick(func() { p.openBreadcrumbDir(f.fs(), seg.dir) })
+						if p.bcDirOpen && p.bcDirPath == seg.dir {
+							btn = btn.Background(theme.PillActive(u))
+						} else if btn.Hovered() {
+							btn = btn.Background(theme.PillHover(u))
+						}
+						btn.Children(func() {
+							ui.Text(c, seg.label).TextColor(col).FontSize(fonts.Scale(fonts.SizeBadge)).SingleLine().Shrink(1).Ellipsis("…")
+						})
+					} else {
+						ui.Text(c, seg.label).TextColor(col).FontSize(fonts.Scale(fonts.SizeBadge)).SingleLine().Shrink(1).Ellipsis("…")
+					}
 				}
 				for i, sym := range symChain {
 					sym := sym
 					ui.Text(c, "›").TextColor(u.TextMuted.Alpha(0.65)).FontSize(fonts.Scale(fonts.SizeBadge)).Shrink(0)
 					btn := ui.Row(c).Gap(3).Padding(1, 5).Radius(4).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
-						Tooltip(tr("Open Document Symbols", "打开文档符号")).
+						Tooltip(tr("Open Document Symbols (Ctrl+Alt+O)", "打开文档符号 (Ctrl+Alt+O)")).
 						OnClick(func() { p.OpenDocumentSymbols() })
 					if btn.Hovered() {
 						btn = btn.Background(theme.PillHover(u))
@@ -114,20 +164,38 @@ func (p *Pane) breadcrumbBar(c *ui.Context, u *ui.Theme, f *File) {
 				}
 			})
 
-			// Icon-first quick actions on right of breadcrumb bar.
+			// Icon-first code browsing toolbar (fixed slot count for stable IDs).
 			if p.fileHasLSPUI(f) {
-				p.iconBtn(c, u, icons.Sparkles, tr("Code Actions", "代码操作"), false, func() {
+				p.iconBtn(c, u, icons.Locate, tr("Peek Definition (Alt+F12)", "速览定义 (Alt+F12)"), p.peekOpen, func() {
+					p.PeekDefinition()
+				})
+				p.iconBtn(c, u, icons.Sparkles, tr("Code Actions (Alt+Enter)", "代码操作 (Alt+Enter)"), p.codeActionsOpen, func() {
 					p.OpenCodeActions()
-				})
-				p.iconBtn(c, u, icons.Search, tr("Document Symbols", "文档符号"), p.symJumpOpen, func() {
-					p.OpenDocumentSymbols()
-				})
-				p.iconBtn(c, u, icons.ListTree, tr("Toggle Outline", "切换大纲"), p.dockOpen && p.dockTab == dockOutline, func() {
-					p.ToggleOutlinePanel()
 				})
 			} else {
 				ui.Box(c).Size(0, 0)
 				ui.Box(c).Size(0, 0)
+			}
+			p.iconBtn(c, u, icons.Search, tr("Document Symbols (Ctrl+Alt+O)", "文档符号 (Ctrl+Alt+O)"), p.symJumpOpen, func() {
+				p.OpenDocumentSymbols()
+			})
+			if p.onOpenWorkspaceSymbols != nil {
+				p.iconBtn(c, u, icons.Globe, tr("Workspace Symbols (Ctrl+T)", "工作区符号搜索 (Ctrl+T)"), false, func() {
+					p.onOpenWorkspaceSymbols()
+				})
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
+			// Folding & view options popover menu button.
+			p.codeViewMenuBtn(c, u)
+			p.iconBtn(c, u, icons.ListTree, tr("Toggle Side Outline", "切换侧边大纲"), p.sideOutlineOpen, func() {
+				p.ToggleSideOutline()
+			})
+			if p.onOpenLocationSide != nil {
+				p.iconBtn(c, u, icons.PanelRight, tr("Open to the Side", "右侧分屏对比"), false, func() {
+					p.OpenActiveToSide()
+				})
+			} else {
 				ui.Box(c).Size(0, 0)
 			}
 		})
@@ -135,28 +203,117 @@ func (p *Pane) breadcrumbBar(c *ui.Context, u *ui.Theme, f *File) {
 	})
 }
 
-func (p *Pane) breadcrumbPathSegments(f *File) []string {
+func (p *Pane) navIconBtn(c *ui.Context, u *ui.Theme, svg *ui.SVG, tip string, enabled bool, fn func()) {
+	btn := ui.Box(c).Size(18, 18).Radius(4).Center().Shrink(0).Tooltip(tip).Label(tip)
+	if enabled {
+		btn = btn.Cursor(ui.CursorPointer).OnClick(fn)
+		if btn.Hovered() {
+			btn = btn.Background(theme.PillHover(u))
+		}
+	}
+	col := u.TextMuted.Alpha(0.32)
+	if enabled {
+		col = u.TextMuted
+		if btn.Hovered() {
+			col = u.Text
+		}
+	}
+	btn.Children(func() {
+		if svg != nil {
+			ui.Icon(c, svg).Size(11, 11).TextColor(col)
+		}
+	})
+}
+
+func (p *Pane) codeViewMenuBtn(c *ui.Context, u *ui.Theme) {
+	tip := tr("Code view & folding options", "代码折叠与查看选项")
+	btn := ui.Box(c).Size(20, 18).Radius(4).Center().Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip).Label(tip)
+	if btn.Hovered() {
+		btn = btn.Background(theme.PillHover(u))
+	}
+	btn.PopoverMenuButton(func(m *ui.Menu) {
+		if m.Item(tr("Fold Imports", "折叠导入块")).Chosen() {
+			p.FoldImports()
+		}
+		if m.Item(tr("Fold All", "折叠全部代码块")).Chosen() {
+			p.FoldAll()
+		}
+		if m.Item(tr("Unfold All", "展开全部代码块")).Chosen() {
+			p.UnfoldAll()
+		}
+		m.Separator()
+		if m.Item(tr("Word Wrap", "自动换行")).Checked(p.softWrap).Chosen() {
+			p.ToggleWordWrap()
+		}
+		if m.Item(tr("Inlay Hints", "内联提示")).Checked(p.lspInlayHints).Chosen() {
+			p.ToggleInlayHints()
+		}
+		m.Separator()
+		if m.Item(tr("Side Outline", "侧边大纲栏")).Checked(p.sideOutlineOpen).Chosen() {
+			p.ToggleSideOutline()
+		}
+		if m.Item(tr("Problems / Refs / Hierarchy Dock", "底部代码面板")).Checked(p.dockOpen).Chosen() {
+			p.dockOpen = !p.dockOpen
+			p.invalidate()
+		}
+	}, ui.PopoverMenuButtonOptions{
+		At:   ui.AnchorBottomEnd,
+		Self: ui.AnchorTopEnd,
+	}).Children(func() {
+		col := u.TextMuted
+		if btn.Hovered() {
+			col = u.Text
+		}
+		ui.Icon(c, icons.ChevDown).Size(11, 11).TextColor(col)
+	})
+}
+
+func (p *Pane) breadcrumbPathSegments(f *File) []bcSegment {
 	if f == nil || f.Path == "" {
 		return nil
 	}
+	fsys := f.fs()
+	rootPrefix := ""
 	rel := f.Path
-	if st, ok := p.activeServerStatus(); ok && st.RootPath != "" && f.fs().Local() {
+	if st, ok := p.activeServerStatus(); ok && st.RootPath != "" && fsys.Local() {
 		if r, err := filepath.Rel(st.RootPath, f.Path); err == nil && !strings.HasPrefix(r, "..") {
 			rel = r
+			rootPrefix = st.RootPath
 		}
 	}
 	norm := strings.ReplaceAll(rel, "\\", "/")
 	parts := strings.Split(norm, "/")
-	var clean []string
-	for _, seg := range parts {
-		if seg != "" && seg != "." {
-			clean = append(clean, seg)
+	var segs []bcSegment
+	curDir := rootPrefix
+	if curDir == "" && strings.HasPrefix(norm, "/") {
+		curDir = "/"
+	}
+	for i, raw := range parts {
+		if raw == "" || raw == "." {
+			continue
 		}
+		isFile := i == len(parts)-1
+		if isFile {
+			// Clicking the filename opens its containing directory so you can
+			// jump directly to sibling files in the same package/folder.
+			segs = append(segs, bcSegment{label: raw, dir: fsys.Dir(f.Path)})
+			continue
+		}
+		if curDir == "" {
+			if strings.HasSuffix(raw, ":") {
+				curDir = raw + "\\"
+			} else {
+				curDir = raw
+			}
+		} else {
+			curDir = fsys.Join(curDir, raw)
+		}
+		segs = append(segs, bcSegment{label: raw, dir: curDir})
 	}
-	if len(clean) > 3 {
-		clean = append([]string{"…"}, clean[len(clean)-3:]...)
+	if len(segs) > 4 {
+		segs = append([]bcSegment{{label: "…"}}, segs[len(segs)-3:]...)
 	}
-	return clean
+	return segs
 }
 
 func (p *Pane) iconBtn(c *ui.Context, u *ui.Theme, svg *ui.SVG, tip string, active bool, fn func()) {
@@ -540,6 +697,7 @@ func (p *Pane) docSymbolsOverlay(c *ui.Context, u *ui.Theme, f *File) {
 	}
 
 	jumpToSym := func(fs flatSymbol) {
+		p.recordNav()
 		pos := fs.Sym.SelectionRange.Start
 		if pos == (lsp.Position{}) && fs.Sym.Range.Start != (lsp.Position{}) {
 			pos = fs.Sym.Range.Start

@@ -1514,6 +1514,9 @@ func (w *Workspace) explorerMenu(m *ui.Menu, ent *filetree.Entry, e *explorer) {
 		if m.Item(i18n.T("file_tree.open_in_new_pane")).Chosen() {
 			w.OpenPathSplitFS(e.fs(), ent.Path)
 		}
+		if m.Item(i18n.T("gotta.editor.split_right")).Chosen() {
+			_ = w.OpenPathToSideFS(e.fs(), ent.Path, 0, 0)
+		}
 		if proj, tasks := w.projectTasksForEntry(e, ent); len(tasks) > 0 {
 			m.Separator()
 			for _, tk := range tasks {

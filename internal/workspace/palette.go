@@ -1,19 +1,24 @@
 package workspace
 
 import (
+	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/plugins/glass"
 	"github.com/egoist/mygo/ui"
 
+	"gotta/internal/editorpane"
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
 	"gotta/internal/keymap"
+	"gotta/internal/lsp"
 	"gotta/internal/settings"
 	"gotta/internal/shell"
 	"gotta/internal/sshconfig"
@@ -26,6 +31,7 @@ const (
 	palTabWorkspaces
 	palTabActions
 	palTabFiles
+	palTabSymbols
 )
 
 // paletteItem is one command-palette / unified-search row.
@@ -59,11 +65,35 @@ func Palette(c *ui.Context, w *Workspace, th *theme.Theme) {
 		default:
 		}
 	}
+	if st.symCh != nil {
+		select {
+		case res := <-st.symCh:
+			if res.seq == st.symSeq {
+				st.symResults = res.syms
+				st.symLoading = false
+			}
+		default:
+		}
+	}
 	query := st.query
-	switch st.mode {
-	case "theme":
+	// Typing "#" in the default command palette transparently switches to
+	// Workspace Symbol search (VS Code / Zed convention).
+	hashQuery := ""
+	isHashMode := st.mode != "theme" && strings.HasPrefix(strings.TrimSpace(query), "#")
+	if isHashMode {
+		hashQuery = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(query), "#"))
+	}
+	switch {
+	case st.mode == "theme":
 		st.items = themeSearchItems(query)
-	case "files":
+	case st.mode == "symbols" || st.tab == palTabSymbols || isHashMode:
+		sq := query
+		if isHashMode {
+			sq = hashQuery
+		}
+		w.ensureWorkspaceSymbolSearch(sq)
+		st.items = workspaceSymbolSearchItems(w, sq, st.symResults)
+	case st.mode == "files":
 		st.tab = palTabFiles
 		st.items = fileSearchItems(w, query, st.fileIdx)
 	default:
@@ -111,6 +141,8 @@ func Palette(c *ui.Context, w *Workspace, th *theme.Theme) {
 						ph := i18n.T("gotta.sidebar.search") + "…"
 						if st.mode == "goto" {
 							ph = i18n.T("gotta.goto.placeholder")
+						} else if st.mode == "symbols" || st.tab == palTabSymbols {
+							ph = i18n.T("gotta.palette.symbols_placeholder")
 						}
 						inp := ui.TextInput(c, &st.query).Grow(1).FontSize(fonts.Scale(fonts.SizeSubtitle)).
 							Radius(7).Background(theme.InputBg(t)).Border(1, theme.CardBorder(t)).
@@ -137,6 +169,7 @@ func Palette(c *ui.Context, w *Workspace, th *theme.Theme) {
 								{palTabWorkspaces, "gotta.palette.tab_workspaces"},
 								{palTabActions, "gotta.palette.tab_actions"},
 								{palTabFiles, "gotta.palette.tab_files"},
+								{palTabSymbols, "gotta.palette.tab_symbols"},
 							}
 							for _, tb := range tabs {
 								tb := tb
@@ -155,11 +188,17 @@ func Palette(c *ui.Context, w *Workspace, th *theme.Theme) {
 								chip.OnClick(func() {
 									st.tab = tb.id
 									st.idx = 0
-									if tb.id == palTabFiles {
+									switch tb.id {
+									case palTabFiles:
 										st.mode = "files"
 										w.startPaletteFileWalk()
-									} else if st.mode == "files" {
-										st.mode = ""
+									case palTabSymbols:
+										st.mode = "symbols"
+										w.ensureWorkspaceSymbolSearch(st.query)
+									default:
+										if st.mode == "files" || st.mode == "symbols" {
+											st.mode = ""
+										}
 									}
 									w.changed()
 								}).Children(func() {
@@ -174,10 +213,16 @@ func Palette(c *ui.Context, w *Workspace, th *theme.Theme) {
 						ui.Box(c).Padding(18, 16).Children(func() {
 							ui.Text(c, i18n.T("gotta.palette.files_loading")).TextColor(t.TextMuted).FontSize(fonts.Scale(fonts.SizeItem))
 						})
+					} else if (st.mode == "symbols" || st.tab == palTabSymbols || isHashMode) && st.symLoading && len(items) == 0 {
+						ui.Box(c).Padding(18, 16).Children(func() {
+							ui.Text(c, i18n.T("gotta.palette.symbols_loading")).TextColor(t.TextMuted).FontSize(fonts.Scale(fonts.SizeItem))
+						})
 					} else if len(items) == 0 {
 						emptyMsg := i18n.T("gotta.find.no_results")
 						if st.mode == "goto" {
 							emptyMsg = i18n.T("gotta.goto.empty")
+						} else if st.mode == "symbols" || st.tab == palTabSymbols || isHashMode {
+							emptyMsg = i18n.T("gotta.palette.symbols_empty")
 						}
 						ui.Box(c).Padding(18, 16).Children(func() {
 							ui.Text(c, emptyMsg).TextColor(t.TextMuted).FontSize(fonts.Scale(fonts.SizeItem))
@@ -211,6 +256,13 @@ func Palette(c *ui.Context, w *Workspace, th *theme.Theme) {
 										ui.Row(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).
 											Padding(0, 10).Gap(10).AlignItems(ui.Center).PassThrough().Children(func() {
 											switch {
+											case it.Kind == "symbol":
+												glyph := it.Status
+												if glyph == "" {
+													glyph = "•"
+												}
+												ui.Text(c, glyph).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeCaption)).Bold().
+													TextColor(t.Accent).Width(15).Shrink(0)
 											case it.Kind == "file" || strings.HasPrefix(it.ID, "file:"):
 												if svg, colored := icons.ForFile(it.Title, false, false); svg != nil {
 													if colored {
@@ -288,11 +340,13 @@ func (w *Workspace) paletteKeys(c *ui.Context) {
 			st.items = nil
 			return
 		}
-		if st.mode == "files" {
+		if st.mode == "files" || st.mode == "symbols" {
 			st.mode, st.items, st.fileIdx = "", nil, nil
 			st.tab = palTabAll
 			st.fileCh = nil
 			st.fileLoading = false
+			st.symCh = nil
+			st.symLoading = false
 			return
 		}
 		w.ClosePalette()
@@ -314,46 +368,69 @@ func (w *Workspace) paletteKeys(c *ui.Context) {
 	c.OnShortcut(0, ui.KeyEnter, w.paletteEnter)
 	c.OnShortcut(0, ui.KeyTab, func() {
 		if st.mode != "theme" {
-			st.tab = (st.tab + 1) % 5
+			st.tab = (st.tab + 1) % 6
 			st.idx = 0
-			if st.tab == palTabFiles {
+			switch st.tab {
+			case palTabFiles:
 				st.mode = "files"
 				w.startPaletteFileWalk()
-			} else if st.mode == "files" {
-				st.mode = ""
+			case palTabSymbols:
+				st.mode = "symbols"
+				w.ensureWorkspaceSymbolSearch(st.query)
+			default:
+				if st.mode == "files" || st.mode == "symbols" {
+					st.mode = ""
+				}
 			}
 		}
 	})
 	c.OnShortcut(ui.Shift, ui.KeyTab, func() {
 		if st.mode != "theme" {
-			st.tab = (st.tab + 4) % 5
+			st.tab = (st.tab + 5) % 6
 			st.idx = 0
-			if st.tab == palTabFiles {
+			switch st.tab {
+			case palTabFiles:
 				st.mode = "files"
 				w.startPaletteFileWalk()
-			} else if st.mode == "files" {
-				st.mode = ""
+			case palTabSymbols:
+				st.mode = "symbols"
+				w.ensureWorkspaceSymbolSearch(st.query)
+			default:
+				if st.mode == "files" || st.mode == "symbols" {
+					st.mode = ""
+				}
 			}
 		}
 	})
 }
 
+type palSymResult struct {
+	seq  uint64
+	syms []lsp.SymbolInformation
+}
+
 // paletteState is the palette's transient state on the workspace.
 type paletteState struct {
-	init, open  bool
-	entered     bool // entrance anim's Jump ran
-	wantFocus   bool
-	mode        string // "", "theme" or "files"
-	tab         int    // palTabAll..palTabFiles
-	query       string
-	idx         int
-	scroll      ui.ScrollState
-	items       []paletteItem
-	prevTheme   string
-	fileIdx     []string      // walked file paths for the files mode
-	fileCh      chan []string // the walk publishes here
-	fileLoading bool
-	fileDone    bool
+	init, open   bool
+	entered      bool // entrance anim's Jump ran
+	wantFocus    bool
+	mode         string // "", "theme", "files", "symbols", or "goto"
+	tab          int    // palTabAll..palTabSymbols
+	query        string
+	idx          int
+	scroll       ui.ScrollState
+	items        []paletteItem
+	prevTheme    string
+	fileIdx      []string      // walked file paths for the files mode
+	fileCh       chan []string // the walk publishes here
+	fileLoading  bool
+	fileDone     bool
+	symResults   []lsp.SymbolInformation
+	symCh        chan palSymResult
+	symSeq       uint64
+	symLastQuery string
+	symQueried   bool
+	symLoading   bool
 }
 
 func keepPaletteRowInView(st *ui.ScrollState, idx int) {
@@ -415,6 +492,158 @@ func (w *Workspace) OpenGoToPalette() {
 	if w.invalidate != nil {
 		w.invalidate()
 	}
+}
+
+// OpenWorkspaceSymbolsPalette opens the Unified Palette directly in Workspace
+// Symbol search mode (Ctrl+T), querying active LSP servers + open buffers.
+func (w *Workspace) OpenWorkspaceSymbolsPalette() {
+	w.pal = paletteState{wantFocus: true, mode: "symbols", tab: palTabSymbols}
+	w.paletteOpen = true
+	w.ensureWorkspaceSymbolSearch("")
+	if w.invalidate != nil {
+		w.invalidate()
+	}
+}
+
+func (w *Workspace) ensureWorkspaceSymbolSearch(query string) {
+	st := &w.pal
+	q := strings.TrimSpace(query)
+	if st.symQueried && st.symLastQuery == q {
+		return
+	}
+	st.symQueried = true
+	st.symLastQuery = q
+	st.symSeq++
+	seq := st.symSeq
+	ch := make(chan palSymResult, 1)
+	st.symCh = ch
+	st.symLoading = true
+	mgr := w.lspManager()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		syms := mgr.WorkspaceSymbols(ctx, q)
+		ch <- palSymResult{seq: seq, syms: syms}
+		w.post(func() { w.changed() })
+	}()
+}
+
+func paletteSymbolGlyph(k lsp.SymbolKind) string {
+	switch k {
+	case lsp.SymbolFunction, lsp.SymbolConstructor:
+		return "ƒ"
+	case lsp.SymbolMethod:
+		return "m"
+	case lsp.SymbolClass, lsp.SymbolStruct:
+		return "T"
+	case lsp.SymbolInterface:
+		return "I"
+	case lsp.SymbolEnum:
+		return "E"
+	case lsp.SymbolField, lsp.SymbolProperty:
+		return "p"
+	case lsp.SymbolVariable:
+		return "v"
+	case lsp.SymbolConstant, lsp.SymbolEnumMember:
+		return "c"
+	case lsp.SymbolModule, lsp.SymbolNamespace, lsp.SymbolPackage:
+		return "N"
+	default:
+		return "•"
+	}
+}
+
+func workspaceSymbolSearchItems(w *Workspace, query string, lspSyms []lsp.SymbolInformation) []paletteItem {
+	// Merge LSP workspace/symbol results with instant symbols from open editor buffers.
+	all := make([]lsp.SymbolInformation, 0, len(lspSyms)+32)
+	seen := make(map[string]bool, len(lspSyms)+32)
+	add := func(s lsp.SymbolInformation) {
+		p := lsp.URIToPath(s.Location.URI)
+		if p == "" {
+			return
+		}
+		key := fmt.Sprintf("%s|%s|%d", s.Name, lsp.NormalizePath(p), s.Location.Range.Start.Line)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		all = append(all, s)
+	}
+	for _, s := range lspSyms {
+		add(s)
+	}
+	for _, tb := range w.Tabs {
+		if tb == nil {
+			continue
+		}
+		for _, n := range tb.Leaves() {
+			if ep, ok := n.Leaf.(*editorpane.Pane); ok {
+				for _, s := range ep.OpenSymbolsSnapshot() {
+					add(s)
+				}
+			}
+		}
+	}
+	for _, d := range w.detached {
+		if d != nil && !d.docked && !d.exited && d.pane != nil {
+			for _, s := range d.pane.OpenSymbolsSnapshot() {
+				add(s)
+			}
+		}
+	}
+
+	q := strings.TrimSpace(query)
+	type scored struct {
+		sym lsp.SymbolInformation
+		sc  int
+	}
+	var hits []scored
+	for _, s := range all {
+		hay := s.Name
+		if s.ContainerName != "" {
+			hay += " " + s.ContainerName
+		}
+		sc := 0
+		if q != "" {
+			sc = fuzzyScore(q, hay)
+			if sc < 0 {
+				continue
+			}
+		}
+		hits = append(hits, scored{sym: s, sc: sc})
+	}
+	if q != "" {
+		sort.SliceStable(hits, func(i, j int) bool { return hits[i].sc > hits[j].sc })
+	}
+	if len(hits) > 80 {
+		hits = hits[:80]
+	}
+	sec := i18n.T("gotta.palette.symbols_section")
+	out := make([]paletteItem, 0, len(hits))
+	for i, h := range hits {
+		s := h.sym
+		path := lsp.URIToPath(s.Location.URI)
+		line := s.Location.Range.Start.Line + 1
+		col := s.Location.Range.Start.Character + 1
+		title := s.Name
+		if s.ContainerName != "" {
+			title = s.ContainerName + "." + s.Name
+		}
+		hint := fmt.Sprintf("%s:%d", filepath.Base(path), line)
+		out = append(out, paletteItem{
+			ID:      fmt.Sprintf("sym:%d:%s:%d", i, path, line),
+			Title:   title,
+			Hint:    hint,
+			Section: sec,
+			Kind:    "symbol",
+			Status:  paletteSymbolGlyph(s.Kind),
+			run: func(w *Workspace) {
+				w.paletteOpen = false
+				_ = w.OpenPath(path, line, col)
+			},
+		})
+	}
+	return out
 }
 
 // OpenFilesPalette opens the Palette directly in Files search mode.

@@ -1265,6 +1265,59 @@ func (m *Manager) DiagnosticsForFile(filePath string) []Diagnostic {
 	return client.Diagnostics(filePath)
 }
 
+// ActiveClients returns a snapshot of all currently live language server clients.
+func (m *Manager) ActiveClients() []*Client {
+	m.mu.RLock()
+	clients := make([]*Client, 0, len(m.entries))
+	for _, e := range m.entries {
+		if e.client != nil && (e.status.State == StateReady || e.status.State == StateIndexing) {
+			clients = append(clients, e.client)
+		}
+	}
+	m.mu.RUnlock()
+	return clients
+}
+
+// WorkspaceSymbols queries all active language servers for workspace symbols
+// matching query and returns deduplicated results.
+func (m *Manager) WorkspaceSymbols(ctx context.Context, query string) []SymbolInformation {
+	clients := m.ActiveClients()
+	if len(clients) == 0 {
+		return nil
+	}
+	type result struct {
+		syms []SymbolInformation
+	}
+	ch := make(chan result, len(clients))
+	for _, c := range clients {
+		c := c
+		go func() {
+			qCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			defer cancel()
+			syms, err := c.WorkspaceSymbols(qCtx, query)
+			if err != nil {
+				ch <- result{}
+				return
+			}
+			ch <- result{syms: syms}
+		}()
+	}
+	var merged []SymbolInformation
+	seen := make(map[string]bool)
+	for range clients {
+		r := <-ch
+		for _, s := range r.syms {
+			key := fmt.Sprintf("%s|%s|%d:%d", s.Name, NormalizeURI(s.Location.URI), s.Location.Range.Start.Line, s.Location.Range.Start.Character)
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			merged = append(merged, s)
+		}
+	}
+	return merged
+}
+
 // AllDiagnostics aggregates cached diagnostics across all active language
 // servers, keyed by document URI.
 func (m *Manager) AllDiagnostics() map[string][]Diagnostic {

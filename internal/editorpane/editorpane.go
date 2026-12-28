@@ -94,6 +94,14 @@ type File struct {
 	compPendingStart int
 	compPendingOff   int
 	compPendingVer   uint64
+
+	// Code browsing state (UI thread only).
+	docHighlights []editor.TextBackground
+	refHighlights []editor.TextBackground
+	lastCaretOff  int
+	highlightSeq  uint64
+	gitDiffLoaded bool
+	fallbackSyms  bool
 }
 
 func (f *File) fs() vfs.FS {
@@ -148,37 +156,86 @@ type Pane struct {
 	paneCtx    context.Context
 	paneCancel context.CancelFunc
 
-	// Debounce timers for document change sync and inlay refresh.
-	timerMu        sync.Mutex
-	debounceTimers map[*File]*time.Timer
-	inlayTimers    map[*File]*time.Timer
+	// Debounce timers for document change sync, inlay refresh, and highlights.
+	timerMu         sync.Mutex
+	debounceTimers  map[*File]*time.Timer
+	inlayTimers     map[*File]*time.Timer
+	highlightTimers map[*File]*time.Timer
+
+	// Navigation history stack (Alt+Left / Alt+Right).
+	navBack     []navSpot
+	navForward  []navSpot
+	navSuppress bool
 
 	// LSP integration state.
-	lspMgr             *lsp.Manager
-	lspUnsub           func()
-	lspEnabled         bool
-	lspAutoStart       bool
-	lspInlayHints      bool
-	lspFormatOnSave    bool
-	lspChangeDebounce  time.Duration
-	onOpenLocation     func(path string, line, col int)
-	onOpenConfig       func(path string)
-	onCopyText         func(text string)
-	lspInstallCap      map[string]lspInstallCapability
-	lspInstallProbing  map[string]bool
-	lspInstallProgress map[string]lsp.InstallProgress
+	lspMgr                 *lsp.Manager
+	lspUnsub               func()
+	lspEnabled             bool
+	lspAutoStart           bool
+	lspInlayHints          bool
+	lspFormatOnSave        bool
+	lspChangeDebounce      time.Duration
+	onOpenLocation         func(path string, line, col int)
+	onOpenLocationSide     func(fsys vfs.FS, path string, line, col int)
+	onOpenWorkspaceSymbols func()
+	onOpenConfig           func(path string)
+	onCopyText             func(text string)
+	lspInstallCap          map[string]lspInstallCapability
+	lspInstallProbing      map[string]bool
+	lspInstallProgress     map[string]lsp.InstallProgress
 
 	// Demo / probe state injected via ApplyDemoLSPState.
 	demoActive bool
 	demoStatus *lsp.ServerStatus
 	demoDiags  map[string][]lsp.Diagnostic
 
-	// Bottom dock state (Problems / References / Outline).
+	// Bottom dock state (Problems / References / Hierarchy / Outline).
 	dockOpen          bool
 	dockTab           dockTabKind
+	dockH             float32
 	dockProblemFilter int // 0 = all, 1 = errors only
+	dockProblemQuery  string
+	dockOutlineQuery  string
 	refs              []refItem
 	refsSymbol        string
+	refsSelected      int
+	refsPreviewSt     *editor.State
+	refsPreviewPath   string
+	refsPreviewLine   int
+	refsPreviewSeq    uint64
+
+	// Call / Type Hierarchy state.
+	hierMode    hierModeKind
+	hierSymbol  string
+	hierLoading bool
+	hierErr     string
+	hierNodes   []*hierNode
+	hierSeq     uint64
+
+	// Collapsible right-side Symbol Outline rail.
+	sideOutlineOpen      bool
+	sideOutlineQuery     string
+	sideOutlineCollapsed map[string]bool
+
+	// Inline Code Peek overlay (Alt+F12).
+	peekOpen    bool
+	peekTitle   string
+	peekItems   []refItem
+	peekSel     int
+	peekLoading bool
+	peekErr     string
+	peekSt      *editor.State
+	peekPath    string
+	peekLine    int
+	peekSeq     uint64
+
+	// Breadcrumb sibling directory picker popover.
+	bcDirOpen    bool
+	bcDirPath    string
+	bcDirFS      vfs.FS
+	bcDirEntries []vfs.Entry
+	bcDirLoading bool
+	bcDirSeq     uint64
 
 	// Signature help floating strip.
 	sigHelp     *lsp.SignatureHelp
@@ -251,9 +308,12 @@ func New(th *theme.Theme) *Pane {
 		openRes:           make(chan openResult, 16),
 		paneCtx:           ctx,
 		paneCancel:        cancel,
-		debounceTimers:    make(map[*File]*time.Timer),
-		inlayTimers:       make(map[*File]*time.Timer),
-		lspEnabled:        true,
+		debounceTimers:       make(map[*File]*time.Timer),
+		inlayTimers:          make(map[*File]*time.Timer),
+		highlightTimers:      make(map[*File]*time.Timer),
+		dockH:                184,
+		sideOutlineCollapsed: make(map[string]bool),
+		lspEnabled:           true,
 		lspAutoStart:      true,
 		lspInlayHints:     true,
 		lspChangeDebounce: 150 * time.Millisecond,
@@ -373,6 +433,9 @@ func (p *Pane) OpenFileFS(fsys vfs.FS, path string, line, col int) error {
 	}
 	for i, f := range p.files {
 		if f.Path == abs && f.fs() == fsys && f.Kind == fileText && f.DiffTitle == "" {
+			if p.active != i || line > 0 {
+				p.recordNav()
+			}
 			p.active = i
 			if line > 0 && f.St != nil {
 				f.St.GoTo(editor.Pos{Line: line - 1, Col: max(col-1, 0)})
@@ -381,6 +444,7 @@ func (p *Pane) OpenFileFS(fsys vfs.FS, path string, line, col int) error {
 			return nil
 		}
 	}
+	p.recordNav()
 	if !fsys.Local() {
 		// Remote probes are ssh round trips: open a loading tab at once
 		// and fill it when the worker's reads land (drained in View).
@@ -539,11 +603,14 @@ func (p *Pane) finishOpen(f *File, pr openProbe) {
 	}
 	f.Buf, f.St, f.ReadOnly = buf, st, readOnly
 	f.lastLSPVer = buf.Version()
+	f.lastCaretOff = -1
 	f.lspDocVersion = 1
 	f.Preview = isMarkdown(fsys.Base(abs))
 	p.syncEditorHooks(f)
 	// A new buffer's caret sits at its end; open at the top by default.
 	st.GoTo(editor.Pos{Line: max(pr.line-1, 0), Col: max(pr.col-1, 0)})
+	p.applyFallbackSymbolsIfEmpty(f)
+	p.loadGitDiffBase(f)
 	p.lspOpenFile(f)
 	p.invalidate()
 }
@@ -596,6 +663,8 @@ func (p *Pane) Save() error {
 		f.ModTime, f.Size = fi.ModTime, fi.Size
 	}
 	f.Conflict = false
+	p.applyFallbackSymbolsIfEmpty(f)
+	p.loadGitDiffBase(f)
 	p.lspSaveFile(f)
 	p.invalidate()
 	return nil
@@ -860,6 +929,8 @@ func (p *Pane) reload(f *File) {
 	maxLine := max(f.Buf.LineCount()-1, 0)
 	f.St.GoTo(editor.Pos{Line: min(pos.Line, maxLine), Col: pos.Col})
 	f.lastLSPVer = f.Buf.Version()
+	p.applyFallbackSymbolsIfEmpty(f)
+	p.loadGitDiffBase(f)
 	p.lspNotifyImmediateChange(f)
 }
 

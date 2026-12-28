@@ -1404,6 +1404,77 @@ func (r RenameOptions) MarshalJSON() ([]byte, error) {
 	return []byte("true"), nil
 }
 
+// DocumentHighlightKind classifies a textDocument/documentHighlight hit.
+type DocumentHighlightKind int
+
+const (
+	HighlightText  DocumentHighlightKind = 1
+	HighlightRead  DocumentHighlightKind = 2
+	HighlightWrite DocumentHighlightKind = 3
+)
+
+// DocumentHighlight marks one occurrence of the symbol at the cursor.
+type DocumentHighlight struct {
+	Range Range                 `json:"range"`
+	Kind  DocumentHighlightKind `json:"kind,omitempty"`
+}
+
+// CallHierarchyItem describes a callable symbol in callHierarchy/*.
+type CallHierarchyItem struct {
+	Name           string          `json:"name"`
+	Kind           SymbolKind      `json:"kind"`
+	Tags           []int           `json:"tags,omitempty"`
+	Detail         string          `json:"detail,omitempty"`
+	URI            DocumentURI     `json:"uri"`
+	Range          Range           `json:"range"`
+	SelectionRange Range           `json:"selectionRange"`
+	Data           json.RawMessage `json:"data,omitempty"`
+}
+
+// CallHierarchyIncomingCallsParams requests callers of Item.
+type CallHierarchyIncomingCallsParams struct {
+	Item CallHierarchyItem `json:"item"`
+}
+
+// CallHierarchyIncomingCall represents a caller and its call-site ranges.
+type CallHierarchyIncomingCall struct {
+	From       CallHierarchyItem `json:"from"`
+	FromRanges []Range           `json:"fromRanges"`
+}
+
+// CallHierarchyOutgoingCallsParams requests callees invoked by Item.
+type CallHierarchyOutgoingCallsParams struct {
+	Item CallHierarchyItem `json:"item"`
+}
+
+// CallHierarchyOutgoingCall represents a callee and the ranges invoking it.
+type CallHierarchyOutgoingCall struct {
+	To         CallHierarchyItem `json:"to"`
+	FromRanges []Range           `json:"fromRanges"`
+}
+
+// TypeHierarchyItem describes a class/interface/struct in typeHierarchy/*.
+type TypeHierarchyItem struct {
+	Name           string          `json:"name"`
+	Kind           SymbolKind      `json:"kind"`
+	Tags           []int           `json:"tags,omitempty"`
+	Detail         string          `json:"detail,omitempty"`
+	URI            DocumentURI     `json:"uri"`
+	Range          Range           `json:"range"`
+	SelectionRange Range           `json:"selectionRange"`
+	Data           json.RawMessage `json:"data,omitempty"`
+}
+
+// TypeHierarchySupertypesParams requests supertypes of Item.
+type TypeHierarchySupertypesParams struct {
+	Item TypeHierarchyItem `json:"item"`
+}
+
+// TypeHierarchySubtypesParams requests subtypes of Item.
+type TypeHierarchySubtypesParams struct {
+	Item TypeHierarchyItem `json:"item"`
+}
+
 // DiagnosticOptions describes LSP 3.17 pull diagnostic capabilities.
 type DiagnosticOptions struct {
 	Identifier            string `json:"identifier,omitempty"`
@@ -1427,6 +1498,7 @@ type ServerCapabilities struct {
 	TypeDefinitionProvider          CapabilityFlag           `json:"typeDefinitionProvider,omitempty"`
 	ImplementationProvider          CapabilityFlag           `json:"implementationProvider,omitempty"`
 	ReferencesProvider              CapabilityFlag           `json:"referencesProvider,omitempty"`
+	DocumentHighlightProvider       CapabilityFlag           `json:"documentHighlightProvider,omitempty"`
 	DocumentSymbolProvider          CapabilityFlag           `json:"documentSymbolProvider,omitempty"`
 	WorkspaceSymbolProvider         CapabilityFlag           `json:"workspaceSymbolProvider,omitempty"`
 	CodeActionProvider              CapabilityFlag           `json:"codeActionProvider,omitempty"`
@@ -1434,6 +1506,8 @@ type ServerCapabilities struct {
 	DocumentRangeFormattingProvider CapabilityFlag           `json:"documentRangeFormattingProvider,omitempty"`
 	RenameProvider                  RenameOptions            `json:"renameProvider,omitempty"`
 	FoldingRangeProvider            CapabilityFlag           `json:"foldingRangeProvider,omitempty"`
+	CallHierarchyProvider           CapabilityFlag           `json:"callHierarchyProvider,omitempty"`
+	TypeHierarchyProvider           CapabilityFlag           `json:"typeHierarchyProvider,omitempty"`
 	InlayHintProvider               CapabilityFlag           `json:"inlayHintProvider,omitempty"`
 	DiagnosticProvider              *DiagnosticOptions       `json:"diagnosticProvider,omitempty"`
 	ExecuteCommandProvider          *ExecuteCommandOptions   `json:"executeCommandProvider,omitempty"`
@@ -1587,9 +1661,18 @@ func DefaultClientCapabilities() map[string]any {
 			"references": map[string]any{
 				"dynamicRegistration": false,
 			},
+			"documentHighlight": map[string]any{
+				"dynamicRegistration": false,
+			},
 			"documentSymbol": map[string]any{
 				"dynamicRegistration":               false,
 				"hierarchicalDocumentSymbolSupport": true,
+			},
+			"callHierarchy": map[string]any{
+				"dynamicRegistration": false,
+			},
+			"typeHierarchy": map[string]any{
+				"dynamicRegistration": false,
 			},
 			"codeAction": map[string]any{
 				"dynamicRegistration": false,

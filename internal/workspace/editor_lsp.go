@@ -57,6 +57,25 @@ type lspAutoStartEditor interface {
 	SetLSPAutoStart(autoStart bool)
 }
 
+// codeBrowseCapableEditor is the optional decoupled interface implemented by
+// *editorpane.Pane for advanced LSP code viewing (navigation history, peek,
+// call/type hierarchy, side outline, folding, side-by-side split).
+type codeBrowseCapableEditor interface {
+	SetOnOpenLocationSide(fn func(fsys vfs.FS, path string, line, col int))
+	SetOnOpenWorkspaceSymbols(fn func())
+	NavigateBack()
+	NavigateForward()
+	PeekDefinition()
+	ShowCallHierarchy()
+	ShowTypeHierarchy()
+	ToggleSideOutline()
+	OpenActiveToSide()
+	FoldAll()
+	UnfoldAll()
+	FoldImports()
+	ToggleWordWrap()
+}
+
 const defaultLSPTOMLTemplate = `# Gotta Language Server (LSP) Configuration
 #
 # Built-in language servers (C#, Python, Go, Rust) work out of the box once
@@ -225,6 +244,17 @@ func (w *Workspace) wireEditorLSP(target any, fsysFn func() vfs.FS) {
 		w.writeClip(text)
 		w.say(i18n.T("gotta.copymode.copied"))
 	})
+	if cb, ok := target.(codeBrowseCapableEditor); ok && cb != nil {
+		cb.SetOnOpenLocationSide(func(fsys vfs.FS, path string, line, col int) {
+			if fsys == nil && fsysFn != nil {
+				fsys = fsysFn()
+			}
+			_ = w.OpenPathToSideFS(fsys, path, line, col)
+		})
+		cb.SetOnOpenWorkspaceSymbols(func() {
+			w.OpenWorkspaceSymbolsPalette()
+		})
+	}
 }
 
 // syncEditorLSPConfig pushes current LSP settings to target each frame.
@@ -318,6 +348,64 @@ func (w *Workspace) runEditorLSPAction(target any, action string) bool {
 	case "editor:install-lsp":
 		if ok && le != nil {
 			le.InstallLSP()
+		}
+		return true
+	case "editor:workspace-symbols":
+		w.OpenWorkspaceSymbolsPalette()
+		return true
+	case "editor:navigate-back":
+		if cb, ok := target.(codeBrowseCapableEditor); ok && cb != nil {
+			cb.NavigateBack()
+		}
+		return true
+	case "editor:navigate-forward":
+		if cb, ok := target.(codeBrowseCapableEditor); ok && cb != nil {
+			cb.NavigateForward()
+		}
+		return true
+	case "editor:peek-definition":
+		if cb, ok := target.(codeBrowseCapableEditor); ok && cb != nil {
+			cb.PeekDefinition()
+		}
+		return true
+	case "editor:call-hierarchy":
+		if cb, ok := target.(codeBrowseCapableEditor); ok && cb != nil {
+			cb.ShowCallHierarchy()
+		}
+		return true
+	case "editor:type-hierarchy":
+		if cb, ok := target.(codeBrowseCapableEditor); ok && cb != nil {
+			cb.ShowTypeHierarchy()
+		}
+		return true
+	case "editor:toggle-side-outline":
+		if cb, ok := target.(codeBrowseCapableEditor); ok && cb != nil {
+			cb.ToggleSideOutline()
+		}
+		return true
+	case "editor:split-right":
+		if cb, ok := target.(codeBrowseCapableEditor); ok && cb != nil {
+			cb.OpenActiveToSide()
+		}
+		return true
+	case "editor:fold-all":
+		if cb, ok := target.(codeBrowseCapableEditor); ok && cb != nil {
+			cb.FoldAll()
+		}
+		return true
+	case "editor:unfold-all":
+		if cb, ok := target.(codeBrowseCapableEditor); ok && cb != nil {
+			cb.UnfoldAll()
+		}
+		return true
+	case "editor:fold-imports":
+		if cb, ok := target.(codeBrowseCapableEditor); ok && cb != nil {
+			cb.FoldImports()
+		}
+		return true
+	case "editor:toggle-word-wrap":
+		if cb, ok := target.(codeBrowseCapableEditor); ok && cb != nil {
+			cb.ToggleWordWrap()
 		}
 		return true
 	default:

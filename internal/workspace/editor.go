@@ -192,6 +192,41 @@ func (w *Workspace) OpenPathSplitFS(fsys vfs.FS, path string) {
 	_ = w.OpenPathFS(fsys, path, 0, 0)
 }
 
+// OpenPathToSideFS opens path:line:col in a true side-by-side split editor pane
+// beside the focused pane (reusing an existing second editor pane in the active
+// tab when already split, so dual-pane code comparison stays clean).
+func (w *Workspace) OpenPathToSideFS(fsys vfs.FS, path string, line, col int) error {
+	t := w.ActiveTab()
+	if t == nil {
+		return w.OpenPathFS(fsys, path, line, col)
+	}
+	var curEp *editorpane.Pane
+	if t.Focused != nil {
+		curEp, _ = t.Focused.Leaf.(*editorpane.Pane)
+	}
+	// Look for another existing editor leaf in the active tab to reuse as the side pane.
+	for _, n := range t.Leaves() {
+		if ep, ok := n.Leaf.(*editorpane.Pane); ok && ep != curEp {
+			err := ep.OpenFileFS(fsys, path, line, col)
+			if err != nil {
+				ep.SetError(err.Error())
+			}
+			t.Focused = n
+			w.changed()
+			return err
+		}
+	}
+	// Otherwise split a fresh editor pane horizontally to the right.
+	ep := w.newEditorPane()
+	t.SplitContent(w, DirH, ep, true)
+	err := ep.OpenFileFS(fsys, path, line, col)
+	if err != nil {
+		ep.SetError(err.Error())
+	}
+	w.changed()
+	return err
+}
+
 // linkLoc is a printed path plus the :line:col suffix ghostty hands to
 // OpenLink ("main.go:12:4"); Windows drive letters keep their colon.
 var linkLoc = regexp.MustCompile(`^(.+?)(?::(\d+))?(?::(\d+))?$`)

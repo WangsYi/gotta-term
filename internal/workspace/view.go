@@ -1821,6 +1821,8 @@ func (w *Workspace) Run(action string) {
 		w.RefreshActiveProject()
 	case "lsp:open-config":
 		w.OpenLSPConfig()
+	case "editor:workspace-symbols":
+		w.OpenWorkspaceSymbolsPalette()
 	case "editor:install-lsp":
 		if ep := w.focusedEditor(); ep != nil {
 			w.runEditorLSPAction(ep, action)
