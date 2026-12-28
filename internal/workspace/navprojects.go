@@ -117,6 +117,11 @@ func agentBrandColor(u *ui.Theme, agentID string) ui.Color {
 			return ui.Hex("#818CF8")
 		}
 		return ui.Hex("#4F46E5")
+	case "minimax":
+		if dark {
+			return ui.Hex("#F43F5E")
+		}
+		return ui.Hex("#E11D48")
 	case "cursor":
 		if dark {
 			return ui.Hex("#E2E8F0")

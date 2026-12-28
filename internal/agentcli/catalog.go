@@ -648,6 +648,27 @@ func Catalog() []Preset {
 				NpmPkg: "@sourcegraph/cody",
 			},
 		},
+		{
+			ID:              "minimax",
+			Name:            "MiniMax Code",
+			Aliases:         []string{"minimax-code", "mcode"},
+			Binaries:        []string{"mcode", "minimax-code"},
+			PromptFlag:      "",
+			SkillRelPath:    ".minimax/skills/gotta/SKILL.md",
+			SupportsOSC7501: true,
+			Flags: CLIFlags{
+				ResumeFlag:   []string{"--session"},
+				ContinueArgs: []string{"--continue"},
+				ModelFlag:    "--model",
+			},
+			StructuredMode: "acp",
+			StructuredArgs: []string{"acp"},
+			Install: InstallSpec{
+				NpmPkg:           "@minimax-ai/code",
+				GitHubRepo:       "MiniMax-AI/minimax-code",
+				NativeUpdateArgs: []string{"update"},
+			},
+		},
 	}
 
 	customMu.RLock()

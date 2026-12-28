@@ -3,6 +3,7 @@ package agentcli
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
@@ -35,7 +36,7 @@ func stripANSI(s string) string {
 // command to enumerate available models on a machine.
 func SupportsModelProbe(agentID string) bool {
 	switch strings.ToLower(strings.TrimSpace(agentID)) {
-	case "pi", "opencode":
+	case "pi", "opencode", "minimax":
 		return true
 	default:
 		return false
@@ -48,9 +49,22 @@ func modelProbeArgs(agentID string) (args []string, ok bool) {
 		return []string{"--list-models"}, true
 	case "opencode":
 		return []string{"models"}, true
+	case "minimax":
+		return []string{"provider", "list", "--json"}, true
 	default:
 		return nil, false
 	}
+}
+
+func modelProbeBinaries(agentID string) []string {
+	if p, ok := FindPreset(agentID); ok && len(p.Binaries) > 0 {
+		return p.Binaries
+	}
+	id := strings.ToLower(strings.TrimSpace(agentID))
+	if id == "" {
+		return nil
+	}
+	return []string{id}
 }
 
 func parseModelsOutput(agentID, raw string) []ProbedModel {
@@ -59,6 +73,8 @@ func parseModelsOutput(agentID, raw string) []ProbedModel {
 		return ParsePiListModels(raw)
 	case "opencode":
 		return ParseOpenCodeModels(raw)
+	case "minimax":
+		return ParseMiniMaxModels(raw)
 	default:
 		return nil
 	}
@@ -206,6 +222,109 @@ func ParseOpenCodeModels(raw string) []ProbedModel {
 	return out
 }
 
+// ParseMiniMaxModels parses the JSON stdout of `mcode provider list --json`
+// (tolerating trailing log lines such as `[HH:MM:SS.mmm] INFO: ...`) into flat
+// `provider/model` entries.
+func ParseMiniMaxModels(raw string) []ProbedModel {
+	clean := strings.TrimSpace(stripANSI(strings.ReplaceAll(raw, "\r\n", "\n")))
+	if clean == "" {
+		return nil
+	}
+	type modelObj struct {
+		ModelID      string `json:"modelId"`
+		ID           string `json:"id"`
+		DisplayName  string `json:"displayName"`
+		Name         string `json:"name"`
+		ContextLimit int    `json:"contextLimit"`
+	}
+	type providerItem struct {
+		ProviderID   string            `json:"providerId"`
+		ID           string            `json:"id"`
+		Name         string            `json:"name"`
+		Models       []json.RawMessage `json:"models"`
+		ContextLimit int               `json:"contextLimit"`
+	}
+	var items []providerItem
+	decodeStart := func(s string, idx int) string {
+		if idx < 0 || idx >= len(s) {
+			return ""
+		}
+		return s[idx:]
+	}
+	// Try object wrapper first (`{"minimaxModelSource":..., "providers":[...]}`),
+	// using json.Decoder so trailing log lines after the closing brace are ignored.
+	if objIdx := strings.IndexByte(clean, '{'); objIdx >= 0 {
+		var wrap struct {
+			Providers []providerItem `json:"providers"`
+		}
+		if err := json.NewDecoder(strings.NewReader(decodeStart(clean, objIdx))).Decode(&wrap); err == nil && len(wrap.Providers) > 0 {
+			items = wrap.Providers
+		}
+	}
+	if len(items) == 0 {
+		if arrIdx := strings.IndexByte(clean, '['); arrIdx >= 0 {
+			if err := json.NewDecoder(strings.NewReader(decodeStart(clean, arrIdx))).Decode(&items); err != nil {
+				return nil
+			}
+		} else {
+			return nil
+		}
+	}
+	var out []ProbedModel
+	seen := make(map[string]bool)
+	for _, it := range items {
+		prov := strings.TrimSpace(firstNonEmpty(it.ProviderID, it.ID))
+		prov = strings.TrimPrefix(prov, "custom_provider:")
+		if prov == "" {
+			prov = "minimax"
+		}
+		for _, rawM := range it.Models {
+			var mStr string
+			var mName string
+			cw := it.ContextLimit
+			if err := json.Unmarshal(rawM, &mStr); err != nil {
+				var mo modelObj
+				if err2 := json.Unmarshal(rawM, &mo); err2 != nil {
+					continue
+				}
+				mStr = firstNonEmpty(mo.ModelID, mo.ID)
+				mName = firstNonEmpty(mo.DisplayName, mo.Name)
+				if mo.ContextLimit > 0 {
+					cw = mo.ContextLimit
+				}
+			}
+			mStr = strings.TrimSpace(mStr)
+			if mStr == "" {
+				continue
+			}
+			id := mStr
+			name := mName
+			if !strings.Contains(mStr, "/") {
+				id = prov + "/" + mStr
+				if name == "" {
+					name = mStr
+				}
+			} else if _, after, ok := strings.Cut(mStr, "/"); ok && after != "" && name == "" {
+				name = after
+			}
+			if name == "" {
+				name = mStr
+			}
+			if seen[id] {
+				continue
+			}
+			seen[id] = true
+			out = append(out, ProbedModel{
+				ID:            id,
+				Name:          name,
+				Provider:      prov,
+				ContextWindow: cw,
+			})
+		}
+	}
+	return out
+}
+
 func posixSingleQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
@@ -215,14 +334,22 @@ func posixModelProbeScript(agentID, binPath string) (string, error) {
 	if !ok {
 		return "", fmt.Errorf("model probing not supported for %s", agentID)
 	}
-	id := strings.ToLower(strings.TrimSpace(agentID))
+	bins := modelProbeBinaries(agentID)
 	var b strings.Builder
 	b.WriteString(PosixPathSetupScript())
+	lookup := `_b=""; for _cand in `
+	for i, cand := range bins {
+		if i > 0 {
+			lookup += " "
+		}
+		lookup += posixSingleQuote(cand)
+	}
+	lookup += `; do _c=$(command -v "$_cand" 2>/dev/null || true); if [ -n "$_c" ]; then _b="$_c"; break; fi; done; `
 	if bp := strings.TrimSpace(binPath); bp != "" {
 		b.WriteString("_b=" + posixSingleQuote(bp) + `; `)
-		b.WriteString(`if [ ! -x "$_b" ]; then _b=$(command -v ` + posixSingleQuote(id) + ` 2>/dev/null || true); fi; `)
+		b.WriteString(`if [ ! -x "$_b" ]; then ` + lookup + `fi; `)
 	} else {
-		b.WriteString(`_b=$(command -v ` + posixSingleQuote(id) + ` 2>/dev/null || true); `)
+		b.WriteString(lookup)
 	}
 	b.WriteString(`[ -n "$_b" ] || exit 127; `)
 	var quotedArgs []string
@@ -244,8 +371,16 @@ func ProbeLocalModels(ctx context.Context, agentID, binPath string) ([]ProbedMod
 	bin := strings.TrimSpace(binPath)
 	if bin == "" {
 		var err error
-		bin, err = exec.LookPath(id)
-		if err != nil {
+		for _, cand := range modelProbeBinaries(id) {
+			bin, err = exec.LookPath(cand)
+			if err == nil && bin != "" {
+				break
+			}
+		}
+		if bin == "" {
+			if err == nil {
+				err = exec.ErrNotFound
+			}
 			return nil, err
 		}
 	}

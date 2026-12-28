@@ -50,6 +50,8 @@ func ParseDoc(spec AgentConfigSpec, raw, settingsRaw, authRaw string) *Doc {
 		parseOpenCode(d, raw)
 	case FormatGeminiSettings:
 		parseGemini(d, raw)
+	case FormatMiniMaxYAML:
+		parseMiniMaxYAML(d, raw)
 	case FormatGenericJSON:
 		parseGenericJSON(d, raw)
 	default:
@@ -108,6 +110,9 @@ func RenderDoc(d *Doc) (mainText, settingsText, authText string, err error) {
 	case FormatGeminiSettings:
 		mainText, err = renderGemini(d)
 		return mainText, settingsText, authText, err
+	case FormatMiniMaxYAML:
+		mainText = renderMiniMaxYAML(d)
+		return mainText, settingsText, authText, nil
 	case FormatGenericJSON:
 		mainText, err = renderGenericJSON(d)
 		return mainText, settingsText, authText, err

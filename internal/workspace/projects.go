@@ -454,9 +454,8 @@ func (w *Workspace) sessionSummaryForTab(tabIdx int, t *Tab) (sess sidebarSessio
 		if ag := w.navAgentFor(t, n); ag != nil {
 			agID = ag.name
 			state = ag.state
-			if title == "" || strings.EqualFold(title, "shell") {
-				title = ag.name
-			}
+			msg := navAgentDisplayMsg(ag, n)
+			title = navAgentTitle(msg, title, ag.name)
 		}
 		if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap != nil && ap.Sess != nil {
 			snap := ap.Sess.Snapshot()
@@ -533,6 +532,8 @@ func findPresetOrAlias(label string) (string, bool) {
 		return "kimi", true
 	case strings.Contains(l, "qwen"):
 		return "qwen", true
+	case strings.Contains(l, "minimax") || l == "mcode" || strings.HasPrefix(l, "mcode ") || strings.HasPrefix(l, "mcode-"):
+		return "minimax", true
 	case strings.Contains(l, "cursor"):
 		return "cursor", true
 	case strings.Contains(l, "copilot"):
@@ -668,6 +669,19 @@ func (w *Workspace) sidebarProjects(query string) (pinned []sidebarSession, proj
 				if agID == "" && len(pi.Command) > 0 {
 					agID, _ = findPresetOrAlias(filepath.Base(pi.Command[0]))
 				}
+				if pi.Status.State != "" {
+					name := firstNonEmpty(pi.Status.App, pi.Label, pi.Title)
+					if name != "" {
+						title = navAgentTitle(pi.Status.Msg, firstNonEmpty(pi.Label, pi.Title), name)
+					}
+					if agID == "" && pi.Status.App != "" {
+						if id, ok := findPresetOrAlias(pi.Status.App); ok {
+							agID = id
+						} else {
+							agID = pi.Status.App
+						}
+					}
+				}
 				bgUpdated := pi.CreatedAt
 				if pi.Status.At.After(bgUpdated) {
 					bgUpdated = pi.Status.At
@@ -703,19 +717,12 @@ func (w *Workspace) sidebarProjects(query string) (pinned []sidebarSession, proj
 					targetID = ai.TargetID
 				}
 				proj := ensureProj(targetID, ai.Cwd, false)
-				title := ""
-				if ai.Label != "" && !isGenericAgentLabel(ai.Label, ai.AgentID, ai.AgentName) {
-					title = strings.TrimSpace(ai.Label)
+				msg := strings.TrimSpace(ai.Title)
+				if msg == "" {
+					msg = strings.TrimSpace(ai.Activity)
 				}
-				if title == "" {
-					title = strings.TrimSpace(ai.Title)
-				}
-				if title == "" {
-					title = strings.TrimSpace(ai.Label)
-				}
-				if title == "" {
-					title = strings.TrimSpace(ai.AgentName)
-				}
+				name := firstNonEmpty(ai.AgentID, ai.Label, ai.AgentName, ai.ID)
+				title := navAgentTitle(msg, ai.Label, name)
 				if title == "" {
 					title = ai.ID
 				}

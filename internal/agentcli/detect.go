@@ -96,6 +96,7 @@ func searchDirs() []string {
 			add(filepath.Join(home, ".pi", "agent", "bin"))
 			add(filepath.Join(home, ".opencode", "bin"))
 			add(filepath.Join(home, ".claude", "local"))
+			add(filepath.Join(home, ".minimax", "bin"))
 			add(filepath.Join(home, ".bun", "bin"))
 			add(filepath.Join(home, ".local", "bin"))
 			add(filepath.Join(home, ".cargo", "bin"))
@@ -107,6 +108,7 @@ func searchDirs() []string {
 			add(filepath.Join(home, ".npm-global", "bin"))
 			add(filepath.Join(home, ".cargo", "bin"))
 			add(filepath.Join(home, ".agy", "bin"))
+			add(filepath.Join(home, ".minimax", "bin"))
 		}
 		add("/opt/homebrew/bin")
 		add("/usr/local/bin")

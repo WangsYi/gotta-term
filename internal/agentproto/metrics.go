@@ -137,6 +137,11 @@ func lookupModelTokenRates(model string) (modelTokenRates, bool) {
 		return modelTokenRates{inPerM: 0.40, outPerM: 1.20, cacheReadPerM: 0.10, cacheWritePerM: 0.40}, true
 	case strings.Contains(m, "glm"):
 		return modelTokenRates{inPerM: 0.50, outPerM: 2.0, cacheReadPerM: 0.12, cacheWritePerM: 0.50}, true
+	case strings.Contains(m, "minimax"):
+		if strings.Contains(m, "flash") {
+			return modelTokenRates{inPerM: 0.15, outPerM: 0.60, cacheReadPerM: 0.04, cacheWritePerM: 0.15}, true
+		}
+		return modelTokenRates{inPerM: 0.30, outPerM: 1.20, cacheReadPerM: 0.06, cacheWritePerM: 0.30}, true
 	default:
 		return modelTokenRates{}, false
 	}

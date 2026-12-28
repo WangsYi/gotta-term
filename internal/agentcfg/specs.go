@@ -18,6 +18,7 @@ const (
 	FormatCodexTOML        ConfigFormat = "codex_toml"
 	FormatOpenCodeJSON     ConfigFormat = "opencode_json"
 	FormatGeminiSettings   ConfigFormat = "gemini_settings_json"
+	FormatMiniMaxYAML      ConfigFormat = "minimax_yaml"
 	FormatGenericJSON      ConfigFormat = "generic_json"
 	FormatGenericText      ConfigFormat = "generic_text"
 )
@@ -41,7 +42,7 @@ type AgentConfigSpec struct {
 // form editor for this agent (beyond opening the raw config file).
 func (s AgentConfigSpec) SupportsStructuredEditor() bool {
 	switch s.Format {
-	case FormatPiModelsJSON, FormatClaudeSettings, FormatCodexTOML, FormatOpenCodeJSON, FormatGeminiSettings, FormatGenericJSON:
+	case FormatPiModelsJSON, FormatClaudeSettings, FormatCodexTOML, FormatOpenCodeJSON, FormatGeminiSettings, FormatMiniMaxYAML, FormatGenericJSON:
 		return true
 	default:
 		return false
@@ -150,6 +151,16 @@ func BuiltinSpecs() []AgentConfigSpec {
 			AuthRelPath:   ".kimi/credentials.json",
 			Format:        FormatGenericText,
 			LoginArgs:     []string{"login"},
+		},
+		{
+			AgentID:       "minimax",
+			DisplayName:   "MiniMax Code",
+			ConfigRelPath: ".minimax/config.yaml",
+			AuthRelPath:   ".minimax/auth/auth.json",
+			Format:        FormatMiniMaxYAML,
+			LoginArgs:     []string{"login"},
+			SupportsMulti: true,
+			DefaultAPI:    "openai-completions",
 		},
 		{
 			AgentID:       "aider",

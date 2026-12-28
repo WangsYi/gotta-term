@@ -239,6 +239,8 @@ func ForAgent(name string) *ui.SVG {
 		file = "kimi"
 	case n == "qwen" || strings.HasPrefix(n, "qwen"):
 		file = "qwen"
+	case n == "minimax" || n == "mcode" || strings.HasPrefix(n, "minimax") || strings.HasPrefix(n, "mcode-"):
+		file = "minimax"
 	case n == "cline" || strings.HasPrefix(n, "cline"):
 		file = "cline"
 	case n == "amp" || strings.HasPrefix(n, "amp-"):

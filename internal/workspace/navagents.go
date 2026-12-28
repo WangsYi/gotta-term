@@ -85,6 +85,26 @@ func (w *Workspace) navAgentEntries() []navAgentEntry {
 	return w.allAgentEntries(w.outlineQ())
 }
 
+// navAgentDisplayMsg returns the message/title shown for a live agent leaf,
+// preferring a non-generic AgentSessionPane title when idle or no live status
+// message is present.
+func navAgentDisplayMsg(a *navAgent, n *PaneNode) string {
+	if a == nil {
+		return ""
+	}
+	msg := a.msg
+	if n != nil {
+		if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap != nil {
+			if t := strings.TrimSpace(ap.Title()); t != "" && !isGenericAgentLabel(t, ap.AgentID, ap.agentDisplayName()) {
+				if msg == "" || strings.EqualFold(a.state, "idle") {
+					msg = t
+				}
+			}
+		}
+	}
+	return msg
+}
+
 // allAgentEntries collects active pane and background daemon agents matching q
 // (pass "" for all agents regardless of sidebar filter).
 func (w *Workspace) allAgentEntries(q string) []navAgentEntry {
@@ -103,22 +123,13 @@ func (w *Workspace) allAgentEntries(q string) []navAgentEntry {
 			if a == nil || a.name == "" || !outlineHit(q, a.name, a.state, a.msg, where) {
 				continue
 			}
-	msg := a.msg
-	if n != nil {
-		if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap != nil {
-			if t := strings.TrimSpace(ap.Title()); t != "" && !isGenericAgentLabel(t, ap.AgentID, ap.agentDisplayName()) {
-				if msg == "" || strings.EqualFold(a.state, "idle") {
-					msg = t
-				}
-			}
-		}
-	}
-	rows = append(rows, navAgentEntry{
-		ti: ti, node: n, tab: t,
-		name: a.name, state: a.state, msg: msg,
-		screen: !a.told,
-		where:  where,
-	})
+			msg := navAgentDisplayMsg(a, n)
+			rows = append(rows, navAgentEntry{
+				ti: ti, node: n, tab: t,
+				name: a.name, state: a.state, msg: msg,
+				screen: !a.told,
+				where:  where,
+			})
 		}
 	}
 	if w.daemon != nil {

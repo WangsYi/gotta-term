@@ -1,0 +1,14 @@
+{
+  "source": "gotta",
+  "comment": [
+    "Identity aliases for MiniMax Code (mcode) terminal sessions so panes",
+    "running mcode are recognized when no OSC 7501 status has been emitted."
+  ],
+  "agents": [
+    {
+      "id": "minimax",
+      "aliases": ["mcode", "minimax-code", "minimax code"],
+      "rules": []
+    }
+  ]
+}
