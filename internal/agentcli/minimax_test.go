@@ -28,6 +28,28 @@ func TestMiniMaxPresetAndAliases(t *testing.T) {
 		if p.SkillRelPath != ".minimax/skills/gotta/SKILL.md" {
 			t.Fatalf("unexpected skill path: %q", p.SkillRelPath)
 		}
+		if p.Flags.AdvisorFlag != "--advisor" || p.Flags.ModeFlag != "--mode" || p.Flags.PTCFlag != "--ptc" || p.Flags.NoPTCFlag != "--no-ptc" || p.Flags.ProfileFlag != "--profile" {
+			t.Fatalf("unexpected minimax CLI flags: %+v", p.Flags)
+		}
+		if p.StructuredFlags.PTCFlag != "--ptc" || p.StructuredFlags.NoPTCFlag != "--no-ptc" || p.StructuredFlags.ProfileFlag != "--profile" {
+			t.Fatalf("unexpected minimax structured flags: %+v", p.StructuredFlags)
+		}
+	}
+	p, _ := FindPreset("minimax")
+	ptcOn, ptcOff := true, false
+	argv := BuildCommand(p, "mcode", LaunchOptions{
+		Advisor:     "minimax/MiniMax-M4",
+		ContextMode: "lightweight",
+		PTC:         &ptcOn,
+		Profile:     "work",
+	})
+	wantJoin := "mcode --advisor minimax/MiniMax-M4 --mode lightweight --ptc --profile work"
+	if got := strings.Join(argv, " "); got != wantJoin {
+		t.Fatalf("BuildCommand = %q, want %q", got, wantJoin)
+	}
+	argvOff := BuildCommand(p, "mcode", LaunchOptions{PTC: &ptcOff})
+	if got := strings.Join(argvOff, " "); got != "mcode --no-ptc" {
+		t.Fatalf("BuildCommand --no-ptc = %q", got)
 	}
 }
 

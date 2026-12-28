@@ -15,8 +15,8 @@ const (
 	DefaultEditorSize       float32 = 14
 	DefaultEditorLineHeight float32 = 1.45
 
-	// Independent structured conversation body font size in DIPs (matches SizeItem).
-	DefaultChatSize float32 = SizeItem
+	// Independent structured conversation body font size in DIPs (two sizes above SizeItem).
+	DefaultChatSize float32 = SizeItem + 2
 
 	// Native 100% scale; OS DPI and OS Accessibility TextScale apply natively.
 	DefaultUITextScale float32 = 1.0
@@ -87,9 +87,9 @@ func SetChatFontSize(sz float32) {
 func ChatFontSize() float32 { return math.Float32frombits(chatSizeBits.Load()) }
 
 // ChatScale scales a conversation content size proportionally to ChatFontSize
-// (relative to DefaultChatSize) and multiplies by TextScale.
+// (relative to SizeItem) and multiplies by TextScale.
 func ChatScale(size float32) float32 {
-	return Scale(size * (ChatFontSize() / DefaultChatSize))
+	return Scale(size * (ChatFontSize() / SizeItem))
 }
 
 // MonoFamily returns the primary monospace family name, falling back to

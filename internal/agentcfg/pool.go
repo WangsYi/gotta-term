@@ -44,9 +44,16 @@ func (g GatewaySettings) Origin() string {
 type PoolConfig struct {
 	Version      int               `json:"version"`
 	DefaultModel string            `json:"default_model,omitempty"`
+	RoleModels   map[string]string `json:"role_models,omitempty"` // canonical slots: fast, subagent, advisor, reasoning
+	SmallModel   string            `json:"small_model,omitempty"` // legacy alias migrated to RoleModels[SlotFast]
 	Gateway      GatewaySettings   `json:"gateway"`
 	Providers    []ProviderConfig  `json:"providers,omitempty"`
 	AgentModes   map[string]string `json:"agent_modes,omitempty"`
+}
+
+// PoolRoleSlots returns the ordered canonical cross-agent model role slots.
+func PoolRoleSlots() []string {
+	return []string{SlotFast, SlotSubagent, SlotAdvisor, SlotReasoning}
 }
 
 // NewGatewayToken returns a random virtual bearer token written into agent
@@ -83,6 +90,45 @@ func (p *PoolConfig) Normalize() {
 	}
 	if p.AgentModes == nil {
 		p.AgentModes = map[string]string{}
+	}
+	if p.RoleModels == nil {
+		p.RoleModels = map[string]string{}
+	}
+	if sm := strings.TrimSpace(p.SmallModel); sm != "" {
+		if strings.TrimSpace(p.RoleModels[SlotFast]) == "" {
+			p.RoleModels[SlotFast] = sm
+		}
+		p.SmallModel = ""
+	}
+}
+
+// RoleModel returns the configured model for a canonical slot (fast, subagent,
+// advisor, reasoning).
+func (p *PoolConfig) RoleModel(slot string) string {
+	if p == nil {
+		return ""
+	}
+	if v := strings.TrimSpace(p.RoleModels[slot]); v != "" {
+		return v
+	}
+	if slot == SlotFast {
+		return strings.TrimSpace(p.SmallModel)
+	}
+	return ""
+}
+
+// SetRoleModel sets or clears a canonical slot in p.RoleModels.
+func (p *PoolConfig) SetRoleModel(slot, model string) {
+	if p == nil {
+		return
+	}
+	if p.RoleModels == nil {
+		p.RoleModels = map[string]string{}
+	}
+	if v := strings.TrimSpace(model); v != "" {
+		p.RoleModels[slot] = v
+	} else {
+		delete(p.RoleModels, slot)
 	}
 }
 
@@ -133,6 +179,12 @@ func (p *PoolConfig) Clone() *PoolConfig {
 	cp.AgentModes = make(map[string]string, len(p.AgentModes))
 	for k, v := range p.AgentModes {
 		cp.AgentModes[k] = v
+	}
+	if p.RoleModels != nil {
+		cp.RoleModels = make(map[string]string, len(p.RoleModels))
+		for k, v := range p.RoleModels {
+			cp.RoleModels[k] = v
+		}
 	}
 	return &cp
 }
@@ -272,6 +324,22 @@ func BuildSyncedDoc(doc *Doc, pool *PoolConfig, mode string) *Doc {
 	cp := doc.Clone()
 	pool.Normalize()
 
+	if cp.RoleModels == nil {
+		cp.RoleModels = map[string]string{}
+	}
+	applyPoolRoles := func(transform func(string) string) {
+		for _, role := range cp.Spec.ModelRoles {
+			if role.PoolSlot == "" {
+				continue
+			}
+			val := pool.RoleModel(role.PoolSlot)
+			if val == "" {
+				continue
+			}
+			cp.RoleModels[role.ID] = transform(val)
+		}
+	}
+
 	switch mode {
 	case ModeDirect:
 		if cp.Spec.SupportsMulti {
@@ -293,6 +361,7 @@ func BuildSyncedDoc(doc *Doc, pool *PoolConfig, mode string) *Doc {
 			if pool.DefaultModel != "" {
 				cp.DefaultModel = pool.DefaultModel
 			}
+			applyPoolRoles(func(v string) string { return v })
 		} else if len(pool.Providers) > 0 {
 			picked := pool.Providers[0]
 			if pid, _, ok := strings.Cut(pool.DefaultModel, "/"); ok {
@@ -312,6 +381,12 @@ func BuildSyncedDoc(doc *Doc, pool *PoolConfig, mode string) *Doc {
 					cp.DefaultModel = pool.DefaultModel
 				}
 			}
+			applyPoolRoles(func(v string) string {
+				if _, mid, ok := strings.Cut(v, "/"); ok {
+					return mid
+				}
+				return v
+			})
 		}
 
 	case ModeGateway:
@@ -369,6 +444,12 @@ func BuildSyncedDoc(doc *Doc, pool *PoolConfig, mode string) *Doc {
 			} else if len(models) > 0 {
 				cp.DefaultModel = "gotta-gateway/" + models[0].ID
 			}
+			applyPoolRoles(func(v string) string {
+				if strings.HasPrefix(v, "gotta-gateway/") {
+					return v
+				}
+				return "gotta-gateway/" + v
+			})
 		} else {
 			cp.Providers = []ProviderConfig{gwProvider}
 			if pool.DefaultModel != "" {
@@ -376,6 +457,7 @@ func BuildSyncedDoc(doc *Doc, pool *PoolConfig, mode string) *Doc {
 			} else if len(models) > 0 {
 				cp.DefaultModel = models[0].ID
 			}
+			applyPoolRoles(func(v string) string { return v })
 		}
 	}
 	return cp

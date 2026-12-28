@@ -41,10 +41,13 @@ type acpDriver struct {
 	opts            SessionOpts
 	emit            func(Event)
 	nextID          atomic.Int64
-	sessionID       string
-	canListSessions bool
-	canForkSessions bool
-	authMethods     []string
+	sessionID            string
+	canListSessions      bool
+	canForkSessions      bool
+	supportsSideQuestion bool
+	supportsPromptQueue  bool
+	extMethods           map[string]bool
+	authMethods          []string
 
 	mu                  sync.Mutex
 	pending             map[int64]chan rpcEnvelope
@@ -64,6 +67,7 @@ type acpDriver struct {
 	thoughtConfigID     string
 	sawConfigOptions    bool
 	modeConfigID        string
+	permConfigID        string
 	fastConfigID        string
 }
 
@@ -491,6 +495,30 @@ func (d *acpDriver) SetMode(ctx context.Context, mode string) error {
 	return err
 }
 
+func (d *acpDriver) SetPermissionMode(ctx context.Context, mode string) error {
+	mode = strings.TrimSpace(mode)
+	if mode == "" {
+		return nil
+	}
+	d.mu.Lock()
+	sid := d.sessionID
+	cfgID := d.permConfigID
+	d.mu.Unlock()
+	if sid == "" || cfgID == "" {
+		return nil
+	}
+	res, err := d.call(ctx, "session/set_config_option", map[string]any{
+		"sessionId": sid,
+		"configId":  cfgID,
+		"value":     mode,
+	})
+	if err == nil {
+		d.parseACPSessionMeta(res)
+		d.emit(Event{Kind: "permission_mode", PermissionMode: mode})
+	}
+	return err
+}
+
 func (d *acpDriver) SetFastMode(ctx context.Context, enabled bool) error {
 	d.mu.Lock()
 	sid := d.sessionID
@@ -633,6 +661,12 @@ func (d *acpDriver) readLoop() {
 			d.handleUpdate(env.Params)
 		case "session/request_permission":
 			d.handlePermission(env.ID, env.Params)
+		case "mcode/session/goal_update":
+			d.handleGoalUpdate(env.Params)
+		case "mcode/session/delegation_update":
+			d.handleDelegationUpdate(env.Params)
+		case "mcode/session/queue_update":
+			// Observed cleanly; Gotta manages local prompt queueing alongside runtime updates.
 		}
 	})
 	_ = d.tr.Wait()
@@ -1108,6 +1142,36 @@ func (d *acpDriver) parseInitResult(raw json.RawMessage) {
 			}
 		}
 	}
+	if meta := mapVal(m, "_meta"); meta != nil {
+		if sq := mapVal(meta, "sideQuestion"); sq != nil {
+			if sup, ok := sq["supported"].(bool); ok && sup {
+				d.supportsSideQuestion = true
+			}
+		}
+		if pq := mapVal(meta, "promptQueueing"); pq != nil {
+			if sup, ok := pq["supported"].(bool); ok && sup {
+				d.supportsPromptQueue = true
+			}
+		}
+		if exts := mapVal(meta, "minimax-code/extensions"); exts != nil {
+			methods := map[string]bool{}
+			for _, it := range sliceVal(exts, "methods") {
+				if name, ok := it.(string); ok && strings.TrimSpace(name) != "" {
+					methods[strings.TrimSpace(name)] = true
+				}
+			}
+			d.mu.Lock()
+			d.extMethods = methods
+			d.mu.Unlock()
+		}
+	}
+}
+
+func (d *acpDriver) hasExtMethod(method string) bool {
+	d.mu.Lock()
+	ok := d.extMethods[method]
+	d.mu.Unlock()
+	return ok
 }
 
 func (d *acpDriver) parseACPSessionMeta(raw json.RawMessage) {
@@ -1177,6 +1241,9 @@ func (d *acpDriver) parseACPSessionMeta(raw json.RawMessage) {
 }
 
 func (d *acpDriver) emitCapabilities() {
+	hasSteer := d.hasExtMethod("mcode/session/steer")
+	hasGoal := d.hasExtMethod("mcode/session/goal/create")
+	hasBTW := d.hasExtMethod("mcode/session/btw") || d.supportsSideQuestion
 	caps := Capabilities{
 		Permission:      PermissionToggle,
 		Models:          true,
@@ -1187,10 +1254,12 @@ func (d *acpDriver) emitCapabilities() {
 		Clear:           true,
 		ListSessions:    d.canListSessions,
 		Resume:          true,
+		Steer:           hasSteer,
+		Goal:            hasGoal,
 		Subagents:       true,
 		SubagentInspect: true,
 		Fork:            d.canForkSessions,
-		SideQuestion:    d.canForkSessions,
+		SideQuestion:    d.canForkSessions || hasBTW,
 		SideChat:        d.canForkSessions,
 	}
 	d.emit(Event{Kind: "capabilities", Capabilities: &caps})
@@ -1302,6 +1371,27 @@ func (d *acpDriver) parseACPConfigOptions(cfgs []any, isFullSnapshot bool) {
 			if curVal != "" || len(modes) > 0 {
 				d.emit(Event{Kind: "mode", Mode: curVal, Modes: modes})
 			}
+		case "_permission", "permission", "permission_mode":
+			if rawID != "" {
+				d.mu.Lock()
+				d.permConfigID = rawID
+				d.mu.Unlock()
+			}
+			var pmodes []ModeOption
+			for _, rawOpt := range sliceVal(cm, "options") {
+				if om, ok := rawOpt.(map[string]any); ok {
+					if id := strVal(om, "value", "id"); id != "" {
+						pmodes = append(pmodes, ModeOption{
+							ID:          id,
+							Name:        strVal(om, "name", "label"),
+							Description: strVal(om, "description"),
+						})
+					}
+				}
+			}
+			if curVal != "" || len(pmodes) > 0 {
+				d.emit(Event{Kind: "permission_mode", PermissionMode: curVal, PermissionModes: pmodes})
+			}
 		case "service_tier", "speed", "fast":
 			sawFast = true
 			if rawID != "" {
@@ -1405,6 +1495,28 @@ func (d *acpDriver) ForkSession(ctx context.Context, _ string, _ bool) (string, 
 }
 
 func (d *acpDriver) AskSideQuestion(ctx context.Context, question string, onDelta func(string)) (string, error) {
+	if d.hasExtMethod("mcode/session/btw") || d.supportsSideQuestion {
+		d.mu.Lock()
+		sid := d.sessionID
+		d.mu.Unlock()
+		if sid != "" {
+			res, err := d.call(ctx, "mcode/session/btw", map[string]any{
+				"sessionId": sid,
+				"question":  strings.TrimSpace(question),
+			})
+			if err == nil {
+				ans := extractSideQuestionAnswer(res)
+				if ans != "" && onDelta != nil {
+					onDelta(ans)
+				}
+				return ans, nil
+			}
+			// Fall back to session/fork only when fork is advertised.
+			if !d.canForkSessions {
+				return "", err
+			}
+		}
+	}
 	forkID, err := d.ForkSession(ctx, "", true)
 	if err != nil {
 		return "", err
@@ -1424,6 +1536,181 @@ func (d *acpDriver) AskSideQuestion(ctx context.Context, question string, onDelt
 		"prompt":    []map[string]any{{"type": "text", "text": question}},
 	})
 	return strings.TrimSpace(ss.buf.String()), err
+}
+
+func extractSideQuestionAnswer(raw json.RawMessage) string {
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return ""
+	}
+	for _, k := range []string{"answer", "text", "content", "reply", "response"} {
+		if s := strVal(m, k); s != "" {
+			return s
+		}
+	}
+	if msg := mapVal(m, "message"); msg != nil {
+		if s := strVal(msg, "text", "content"); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func (d *acpDriver) SendSteer(ctx context.Context, text string, _ []ImageBlock) error {
+	if !d.hasExtMethod("mcode/session/steer") {
+		return fmt.Errorf("acp agent does not advertise mcode/session/steer")
+	}
+	d.mu.Lock()
+	sid := d.sessionID
+	d.mu.Unlock()
+	if sid == "" {
+		return fmt.Errorf("acp session not initialized")
+	}
+	_, err := d.call(ctx, "mcode/session/steer", map[string]any{
+		"sessionId": sid,
+		"text":      strings.TrimSpace(text),
+	})
+	return err
+}
+
+func (d *acpDriver) SetGoal(ctx context.Context, objective string) error {
+	obj := strings.TrimSpace(objective)
+	if !d.hasExtMethod("mcode/session/goal/create") {
+		return fmt.Errorf("acp agent does not advertise mcode/session/goal/create")
+	}
+	d.mu.Lock()
+	sid := d.sessionID
+	d.mu.Unlock()
+	if sid == "" {
+		return fmt.Errorf("acp session not initialized")
+	}
+	_, err := d.call(ctx, "mcode/session/goal/create", map[string]any{
+		"sessionId": sid,
+		"objective": obj,
+	})
+	if err != nil && d.hasExtMethod("mcode/session/goal/patch") {
+		_, err = d.call(ctx, "mcode/session/goal/patch", map[string]any{
+			"sessionId": sid,
+			"objective": obj,
+			"status":    "active",
+		})
+	}
+	if err == nil {
+		d.emit(Event{Kind: "goal", Goal: obj})
+	}
+	return err
+}
+
+func (d *acpDriver) ClearGoal(ctx context.Context) error {
+	if !d.hasExtMethod("mcode/session/goal/clear") {
+		return fmt.Errorf("acp agent does not advertise mcode/session/goal/clear")
+	}
+	d.mu.Lock()
+	sid := d.sessionID
+	d.mu.Unlock()
+	if sid == "" {
+		return nil
+	}
+	_, err := d.call(ctx, "mcode/session/goal/clear", map[string]any{
+		"sessionId": sid,
+	})
+	if err == nil {
+		d.emit(Event{Kind: "goal", Goal: ""})
+	}
+	return err
+}
+
+func (d *acpDriver) GetGoal(ctx context.Context) (string, error) {
+	if !d.hasExtMethod("mcode/session/goal/get") {
+		return "", nil
+	}
+	d.mu.Lock()
+	sid := d.sessionID
+	d.mu.Unlock()
+	if sid == "" {
+		return "", nil
+	}
+	res, err := d.call(ctx, "mcode/session/goal/get", map[string]any{
+		"sessionId": sid,
+	})
+	if err != nil {
+		return "", err
+	}
+	var m map[string]any
+	if json.Unmarshal(res, &m) != nil {
+		return "", nil
+	}
+	if g := mapVal(m, "goal"); g != nil {
+		return strVal(g, "objective", "title"), nil
+	}
+	return "", nil
+}
+
+func (d *acpDriver) handleGoalUpdate(raw json.RawMessage) {
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return
+	}
+	obj := ""
+	if g := mapVal(m, "goal"); g != nil {
+		obj = strVal(g, "objective", "title")
+	}
+	d.emit(Event{Kind: "goal", Goal: obj})
+}
+
+func (d *acpDriver) handleDelegationUpdate(raw json.RawMessage) {
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return
+	}
+	snap := mapVal(m, "snapshot")
+	if snap == nil {
+		snap = m
+	}
+	for _, rawMem := range sliceVal(snap, "members") {
+		mm, ok := rawMem.(map[string]any)
+		if !ok {
+			continue
+		}
+		id := strVal(mm, "sessionId", "id", "memberId")
+		if id == "" {
+			continue
+		}
+		title := strVal(mm, "title", "agentName", "name", "role")
+		if title == "" {
+			title = id
+		}
+		st := strings.ToLower(strVal(mm, "status", "state"))
+		cardSt := "running"
+		switch st {
+		case "completed", "done", "succeeded", "finished", "idle":
+			cardSt = "done"
+		case "failed", "error", "cancelled", "canceled", "stopped":
+			cardSt = "error"
+		}
+		card := ActivityCard{
+			ID:        id,
+			Kind:      "subagent",
+			Title:     title,
+			Status:    cardSt,
+			Role:      strVal(mm, "role", "agentName"),
+			Model:     strVal(mm, "model"),
+			Prompt:    strVal(mm, "prompt", "task", "description"),
+			Output:    strVal(mm, "summary", "output"),
+			Detail:    strVal(mm, "summary", "detail", "status"),
+			UpdatedAt: time.Now(),
+		}
+		d.mu.Lock()
+		if prev := d.subagents[id]; prev != nil && !prev.StartedAt.IsZero() {
+			card.StartedAt = prev.StartedAt
+		} else {
+			card.StartedAt = card.UpdatedAt
+		}
+		cp := card
+		d.subagents[id] = &cp
+		d.mu.Unlock()
+		d.emit(Event{Kind: "activity_upsert", Activity: &card})
+	}
 }
 
 func (d *acpDriver) OpenSideThread(ctx context.Context) (string, error) {

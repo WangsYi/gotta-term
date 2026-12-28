@@ -227,7 +227,7 @@ func ForAgent(name string) *ui.SVG {
 		file = "codex"
 	case n == "gemini" || strings.HasPrefix(n, "gemini"):
 		file = "gemini"
-	case n == "pi" || n == "π" || strings.HasPrefix(n, "pi-"):
+	case n == "pi" || n == "π" || strings.HasPrefix(n, "pi-") || n == "omp" || strings.HasPrefix(n, "omp-") || n == "oh-my-pi":
 		file = "pi"
 	case n == "cursor" || strings.HasPrefix(n, "cursor"):
 		file = "cursor"

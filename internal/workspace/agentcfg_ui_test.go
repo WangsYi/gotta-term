@@ -191,9 +191,15 @@ func TestSettingsMachinesPageRendersModelConfigCard(t *testing.T) {
 
 	texts := strings.Join(tt.Texts(), " | ")
 	for _, want := range []string{
-		i18n.T("gotta.agentcfg.title", "Pi"),
+		i18n.T("gotta.hub.tab_agents"),
+		i18n.T("gotta.hub.tab_pool"),
+		i18n.T("gotta.hub.tab_gateway"),
+		"Pi",
 		i18n.T("gotta.agentcfg.providers"),
 		i18n.T("gotta.agentcfg.add_provider"),
+		i18n.T("gotta.pool.mode_native"),
+		i18n.T("gotta.pool.mode_direct"),
+		i18n.T("gotta.pool.mode_gateway"),
 	} {
 		if !strings.Contains(texts, want) {
 			t.Fatalf("Settings -> Machines missing %q in UI: %s", want, texts)

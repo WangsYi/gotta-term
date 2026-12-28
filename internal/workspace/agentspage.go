@@ -44,6 +44,8 @@ type AgentsPane struct {
 	scroll              ui.ScrollState
 	cfg                 agentCfgState
 	poolUI              poolUIState
+	hubTab              int // 0=agents, 1=pool, 2=gateway
+	agentSearch         string
 }
 
 // NewAgentsPane creates the studio leaf centered on targetID.
@@ -368,9 +370,13 @@ func (a *AgentsPane) View(c *ui.Context) ui.Element {
 	})
 }
 
-// renderEmbedded renders the Environments & Agents manager inside Settings
-// using a single-row machine selector bar (scales cleanly to 20+ SSH hosts).
+// renderEmbedded renders the redesigned 3-tab Environments, Agents, Provider Pool
+// & Local Gateway hub inside Settings.
 func (a *AgentsPane) renderEmbedded(c *ui.Context, u *ui.Theme) {
+	a.renderMachinesHub(c, u)
+}
+
+func (a *AgentsPane) renderEmbeddedLegacyUnused(c *ui.Context, u *ui.Theme) {
 	w := a.W
 	targets := w.ListEnvTargets()
 	sel, agentID := a.resolveEffectiveTargetAndAgent(targets)

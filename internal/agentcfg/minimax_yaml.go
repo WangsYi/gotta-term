@@ -114,7 +114,7 @@ func parseMiniMaxYAML(d *Doc, raw string) {
 	if strings.TrimSpace(raw) == "" {
 		return
 	}
-	providers, _, _ := extractMiniMaxYAML(d, raw)
+	providers, _, _, _, _ := extractMiniMaxYAML(d, raw)
 	d.Providers = providers
 	if d.ActiveProvider == "" && d.DefaultModel != "" {
 		if prov, _, ok := strings.Cut(d.DefaultModel, "/"); ok && prov != "" {
@@ -123,7 +123,7 @@ func parseMiniMaxYAML(d *Doc, raw string) {
 	}
 }
 
-func extractMiniMaxYAML(d *Doc, raw string) (providers []ProviderConfig, extras map[string]minimaxYAMLProviderExtras, remaining []string) {
+func extractMiniMaxYAML(d *Doc, raw string) (providers []ProviderConfig, extras map[string]minimaxYAMLProviderExtras, advisorExtras []string, advPolicyExtras []string, remaining []string) {
 	norm := strings.ReplaceAll(stripUTF8BOM(raw), "\r\n", "\n")
 	lines := strings.Split(norm, "\n")
 	extras = map[string]minimaxYAMLProviderExtras{}
@@ -142,6 +142,132 @@ func extractMiniMaxYAML(d *Doc, raw string) (providers []ProviderConfig, extras 
 						d.DefaultModel = yamlUnquote(v)
 					}
 					i++
+					continue
+				case "defaultAdvisor":
+					i++
+					start := i
+					for i < len(lines) {
+						t := strings.TrimSpace(lines[i])
+						if t != "" && !strings.HasPrefix(t, "#") && yamlIndent(lines[i]) == 0 {
+							break
+						}
+						i++
+					}
+					var advIndent = -1
+					for _, al := range lines[start:i] {
+						at := strings.TrimSpace(al)
+						if at != "" && !strings.HasPrefix(at, "#") {
+							if ind := yamlIndent(al); ind > 0 {
+								advIndent = ind
+								break
+							}
+						}
+					}
+					inThinking := false
+					thinkingIndent := -1
+					for _, al := range lines[start:i] {
+						at := strings.TrimSpace(al)
+						if at == "" || strings.HasPrefix(at, "#") {
+							continue
+						}
+						ind := yamlIndent(al)
+						if inThinking {
+							if ind > thinkingIndent {
+								if tk, tv, tok := yamlSplitKV(at); tok && tk == "effort" {
+									if d != nil {
+										if d.RoleEfforts == nil {
+											d.RoleEfforts = map[string]string{}
+										}
+										if ev := yamlUnquote(tv); ev != "" {
+											d.RoleEfforts["advisor"] = ev
+										}
+									}
+									continue
+								}
+								continue
+							}
+							inThinking = false
+						}
+						if advIndent > 0 && ind == advIndent {
+							if ak, av, aok := yamlSplitKV(at); aok {
+								if ak == "model" {
+									if d != nil {
+										if d.RoleModels == nil {
+											d.RoleModels = map[string]string{}
+										}
+										if mv := yamlUnquote(av); mv != "" {
+											d.RoleModels["advisor"] = mv
+										}
+									}
+									continue
+								}
+								if ak == "contextWindow" {
+									if d != nil {
+										if d.EnvVars == nil {
+											d.EnvVars = map[string]string{}
+										}
+										if cv := yamlUnquote(av); cv != "" {
+											d.EnvVars["minimax.defaultAdvisor.contextWindow"] = cv
+										}
+									}
+									continue
+								}
+								if ak == "enabled" {
+									continue
+								}
+								if ak == "thinking" {
+									inThinking = true
+									thinkingIndent = ind
+									continue
+								}
+							}
+						}
+						advisorExtras = append(advisorExtras, al)
+					}
+					continue
+				case "advisor":
+					i++
+					start := i
+					for i < len(lines) {
+						t := strings.TrimSpace(lines[i])
+						if t != "" && !strings.HasPrefix(t, "#") && yamlIndent(lines[i]) == 0 {
+							break
+						}
+						i++
+					}
+					polIndent := -1
+					for _, al := range lines[start:i] {
+						at := strings.TrimSpace(al)
+						if at != "" && !strings.HasPrefix(at, "#") {
+							if ind := yamlIndent(al); ind > 0 {
+								polIndent = ind
+								break
+							}
+						}
+					}
+					for _, al := range lines[start:i] {
+						at := strings.TrimSpace(al)
+						if at == "" || strings.HasPrefix(at, "#") {
+							continue
+						}
+						if polIndent > 0 && yamlIndent(al) == polIndent {
+							if ak, av, aok := yamlSplitKV(at); aok {
+								switch ak {
+								case "enabled", "mode", "reviewSchedule", "reviewEverySteps", "reviewIntervalMs", "timeoutMs":
+									if d != nil {
+										if d.EnvVars == nil {
+											d.EnvVars = map[string]string{}
+										}
+										if val := yamlUnquote(av); val != "" {
+											d.EnvVars["minimax.advisor."+ak] = val
+										}
+									}
+									continue
+								}
+							}
+						}
+						advPolicyExtras = append(advPolicyExtras, al)
+					}
 					continue
 				case "minimaxModelSource":
 					if d != nil {
@@ -176,7 +302,7 @@ func extractMiniMaxYAML(d *Doc, raw string) (providers []ProviderConfig, extras 
 		remaining = append(remaining, line)
 		i++
 	}
-	return providers, extras, remaining
+	return providers, extras, advisorExtras, advPolicyExtras, remaining
 }
 
 func parseMiniMaxProvidersBlock(lines []string) ([]ProviderConfig, map[string]minimaxYAMLProviderExtras) {
@@ -476,7 +602,7 @@ func parseMiniMaxModelsBlock(lines []string, modelsKeyIndent int) ([]ModelEntry,
 }
 
 func renderMiniMaxYAML(d *Doc) string {
-	_, extras, remaining := extractMiniMaxYAML(nil, d.RawText)
+	_, extras, advisorExtras, advPolicyExtras, remaining := extractMiniMaxYAML(nil, d.RawText)
 
 	// Trim trailing blank lines from remaining so output stays neat.
 	for len(remaining) > 0 && strings.TrimSpace(remaining[len(remaining)-1]) == "" {
@@ -488,6 +614,63 @@ func renderMiniMaxYAML(d *Doc) string {
 		b.WriteString("defaultModel: ")
 		b.WriteString(yamlQuote(dm))
 		b.WriteByte('\n')
+	}
+	adv := strings.TrimSpace(d.RoleModels["advisor"])
+	advEff := strings.TrimSpace(d.RoleEfforts["advisor"])
+	hasEff := advEff != "" && !strings.EqualFold(advEff, "default")
+	advCtx := strings.TrimSpace(d.EnvVars["minimax.defaultAdvisor.contextWindow"])
+	if adv != "" || hasEff || advCtx != "" || len(advisorExtras) > 0 {
+		b.WriteString("defaultAdvisor:\n")
+		if adv != "" {
+			b.WriteString("  enabled: true\n")
+			b.WriteString("  model: ")
+			b.WriteString(yamlQuote(adv))
+			b.WriteByte('\n')
+		} else {
+			b.WriteString("  enabled: false\n")
+		}
+		if hasEff {
+			b.WriteString("  thinking:\n    effort: ")
+			b.WriteString(yamlQuote(advEff))
+			b.WriteByte('\n')
+		}
+		if advCtx != "" {
+			if n, err := strconv.Atoi(advCtx); err == nil && n > 0 {
+				fmt.Fprintf(&b, "  contextWindow: %d\n", n)
+			}
+		}
+		for _, al := range advisorExtras {
+			b.WriteString(al)
+			b.WriteByte('\n')
+		}
+	}
+	var polLines []string
+	for _, k := range []string{"enabled", "mode", "reviewSchedule", "reviewEverySteps", "reviewIntervalMs", "timeoutMs"} {
+		v := strings.TrimSpace(d.EnvVars["minimax.advisor."+k])
+		if v == "" {
+			continue
+		}
+		switch k {
+		case "enabled":
+			polLines = append(polLines, "  enabled: "+v)
+		case "reviewEverySteps", "reviewIntervalMs", "timeoutMs":
+			if n, err := strconv.Atoi(v); err == nil && n > 0 {
+				polLines = append(polLines, fmt.Sprintf("  %s: %d", k, n))
+			}
+		default:
+			polLines = append(polLines, "  "+k+": "+yamlQuote(v))
+		}
+	}
+	if len(polLines) > 0 || len(advPolicyExtras) > 0 {
+		b.WriteString("advisor:\n")
+		for _, pl := range polLines {
+			b.WriteString(pl)
+			b.WriteByte('\n')
+		}
+		for _, al := range advPolicyExtras {
+			b.WriteString(al)
+			b.WriteByte('\n')
+		}
 	}
 	for _, l := range remaining {
 		b.WriteString(l)

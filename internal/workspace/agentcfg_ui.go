@@ -43,6 +43,8 @@ type agentCfgState struct {
 	showProviderPicker bool
 	providerQuery      string
 	authBusy           bool
+	roleBufs           map[string]*string
+	roleBufDoc         *agentcfg.Doc
 	seq                uint64
 }
 
@@ -53,6 +55,49 @@ func (s *agentCfgState) ensureMaps() {
 	if s.newModelBufs == nil {
 		s.newModelBufs = map[int]string{}
 	}
+	if s.roleBufs == nil {
+		s.roleBufs = map[string]*string{}
+	}
+}
+
+func (s *agentCfgState) roleBuf(doc *agentcfg.Doc, roleID string) *string {
+	s.ensureMaps()
+	key := doc.TargetID + "\x00" + doc.Spec.AgentID + "\x00" + roleID
+	cur := ""
+	if doc.RoleModels != nil {
+		cur = doc.RoleModels[roleID]
+	}
+	p, ok := s.roleBufs[key]
+	if !ok {
+		v := cur
+		p = &v
+		s.roleBufs[key] = p
+		return p
+	}
+	if s.roleBufDoc != doc {
+		*p = cur
+	}
+	return p
+}
+
+func (s *agentCfgState) envBuf(doc *agentcfg.Doc, envKey string) *string {
+	s.ensureMaps()
+	key := doc.TargetID + "\x00" + doc.Spec.AgentID + "\x00env\x00" + envKey
+	cur := ""
+	if doc.EnvVars != nil {
+		cur = doc.EnvVars[envKey]
+	}
+	p, ok := s.roleBufs[key]
+	if !ok {
+		v := cur
+		p = &v
+		s.roleBufs[key] = p
+		return p
+	}
+	if s.roleBufDoc != doc {
+		*p = cur
+	}
+	return p
 }
 
 func (w *Workspace) resolveTargetFSAndHome(targetID, probedHome string) (vfs.FS, string, error) {
@@ -985,7 +1030,7 @@ func (a *AgentsPane) renderAuthEntriesStrip(c *ui.Context, u *ui.Theme, sel envT
 		return
 	}
 	ui.Column(c).FillWidth().Gap(4).Children(func() {
-		const perRow = 3
+		const perRow = 2
 		for off := 0; off < len(doc.AuthEntries); off += perRow {
 			end := min(off+perRow, len(doc.AuthEntries))
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
@@ -1190,15 +1235,12 @@ func (a *AgentsPane) renderProviderEditorCard(c *ui.Context, u *ui.Theme, doc *a
 					catBtn = catBtn.Background(theme.PillHover(u))
 				}
 				catBtn.PopoverMenuButton(func(m *ui.Menu) {
-					if len(cat.Models) <= 30 {
-						if m.Item(i18n.T("gotta.agentcfg.catalog_add_all", len(cat.Models))).Chosen() {
-							mergeCatalogModels(pc, cat.Models)
-							a.W.changed()
-						}
-						m.Separator()
+					if m.Item(i18n.T("gotta.agentcfg.catalog_add_all", len(cat.Models))).Chosen() {
+						mergeCatalogModels(pc, cat.Models)
+						a.W.changed()
 					}
-					limit := min(len(cat.Models), 40)
-					for _, cm := range cat.Models[:limit] {
+					m.Separator()
+					for _, cm := range cat.Models {
 						cm := cm
 						lbl := cm.ID
 						if cm.ContextWindow > 0 {

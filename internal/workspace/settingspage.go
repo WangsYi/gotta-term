@@ -313,7 +313,7 @@ func (w *Workspace) settingsOverlay(c *ui.Context, _ *theme.Theme) {
 			ui.Row(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).
 				Padding(34, 48).Justify(ui.Center).AlignItems(ui.Center).PassThrough().Children(func() {
 				st := theme.CurrentStyle()
-				card := ui.Row(c).Grow(1).Shrink(1).MaxWidth(1120).FillHeight().MaxHeight(790).MinHeight(0).
+				card := ui.Row(c).Grow(1).Shrink(1).MaxWidth(1180).FillHeight().MaxHeight(820).MinHeight(0).
 					Radius(st.ModalRadius).Background(t.Background).
 					Shadow(0, 24, 60, 0, ui.RGBA(0, 0, 0, 0.56)).Clip()
 				if st.ModalBorderW > 0 {
@@ -590,6 +590,30 @@ func (s *SettingsPane) renderSurface(c *ui.Context, t *ui.Theme, modal bool) {
 				})
 			}
 		})
+
+		if s.Page == "Machines" {
+			if s.query != "" && !s.pageMatches(s.Page, v) {
+				ui.Column(c).FillWidth().Padding(6, 34, 40, 34).Children(func() {
+					ui.Text(c, i18n.T("gotta.settings.no_match", s.query)).TextColor(t.TextMuted)
+				})
+				return
+			}
+			if !s.machinesProbed && s.W != nil {
+				s.machinesProbed = true
+				s.W.ProbeAllEnvironments()
+			}
+			body := ui.Column(c).FillWidth().Grow(1).Shrink(1).MinWidth(0).MinHeight(0).Padding(4, 24, 18, 24)
+			if s.lastPage != s.Page {
+				body.Jump("pg", 0)
+				s.lastPage = s.Page
+			}
+			pv := body.AnimateTo("pg", 1, animPop)
+			body = body.Opacity(0.25 + 0.75*pv).Translate(0, 6*(1-pv))
+			body.Children(func() {
+				s.ensureAgentsPane("").renderEmbedded(c, t)
+			})
+			return
+		}
 
 		ui.Scroll(c).Grow(1).Shrink(1).MinWidth(0).MinHeight(0).FillWidth().Children(func() {
 			ui.Row(c).FillWidth().Justify(ui.Center).Children(func() {

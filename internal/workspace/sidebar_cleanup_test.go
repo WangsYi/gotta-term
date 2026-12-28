@@ -64,7 +64,7 @@ func TestSidebarCleanupActiveFilterAndIconStatusBar(t *testing.T) {
 	}
 	w.OpenSettingsPage("Machines")
 	tt.Frame()
-	if !tt.HasText(i18n.T("gotta.env.agents_section")) {
+	if !tt.HasText(i18n.T("gotta.hub.tab_agents")) {
 		t.Fatalf("Settings → Machines missing embedded Agents & Machines content: %v", tt.Texts())
 	}
 	w.CloseSettings()

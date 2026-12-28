@@ -24,6 +24,7 @@ import (
 	"github.com/egoist/mygo/transfer"
 	"github.com/egoist/mygo/ui"
 
+	"gotta/internal/agentcfg"
 	"gotta/internal/agentcli"
 	"gotta/internal/agentproto"
 	"gotta/internal/daemon"
@@ -96,6 +97,11 @@ type AgentSessionPane struct {
 	modelScroll          ui.ScrollState
 	modelPickerQuery     string
 	modelPickerAgentID   string
+	modelPickerRole      string // "" = main session model, otherwise agentcfg.ModelRoleSpec.ID
+	modelRoleCache       map[string]map[string]string
+	modelRoleEfforts     map[string]map[string]string
+	modelRoleCandidates  map[string][]agentproto.ModelOption
+	modelRoleLoading     map[string]bool
 	wantModelSearchFocus bool
 	lastModelQuery       string
 	slashIdx             int
@@ -5161,6 +5167,21 @@ type modelPickerItem struct {
 	sublabel   string
 	active     bool
 	crossAgent bool
+	clearRole  bool
+}
+
+// OpenModelPickerForScene opens the composer model picker popover on the
+// requested role ("" = main) for -tags scenes visual verification.
+func (p *AgentSessionPane) OpenModelPickerForScene(role string) {
+	if p.Sess != nil {
+		p.openModelPicker(p.Sess.Snapshot())
+	} else {
+		p.showModelPicker = true
+	}
+	p.modelPickerRole = role
+	if p.W != nil {
+		p.W.changed()
+	}
 }
 
 func (p *AgentSessionPane) openModelPicker(snap agentproto.Snapshot) {
@@ -5168,9 +5189,17 @@ func (p *AgentSessionPane) openModelPicker(snap agentproto.Snapshot) {
 	p.showResumePicker = false
 	p.modelPickerQuery = ""
 	p.lastModelQuery = ""
+	p.modelPickerRole = ""
 	p.modelPickerAgentID = p.AgentID
 	if p.modelPickerAgentID == "" {
 		p.modelPickerAgentID = snap.AgentID
+	}
+	// Refresh on-disk roles for the active agent when reopening the popover.
+	if p.modelRoleCache != nil {
+		delete(p.modelRoleCache, p.modelRoleKey(p.modelPickerAgentID))
+	}
+	if p.modelRoleEfforts != nil {
+		delete(p.modelRoleEfforts, p.modelRoleKey(p.modelPickerAgentID))
 	}
 	p.wantModelSearchFocus = true
 	p.modelScroll.Y = 0
@@ -5181,6 +5210,253 @@ func (p *AgentSessionPane) openModelPicker(snap agentproto.Snapshot) {
 			break
 		}
 	}
+}
+
+func (p *AgentSessionPane) modelRoleKey(agentID string) string {
+	return strings.TrimSpace(p.TargetID) + "\x00" + strings.ToLower(strings.TrimSpace(agentID))
+}
+
+func (p *AgentSessionPane) cachedRoleModel(agentID, roleID string) string {
+	if roleID == "" || p.modelRoleCache == nil {
+		return ""
+	}
+	return strings.TrimSpace(p.modelRoleCache[p.modelRoleKey(agentID)][roleID])
+}
+
+func (p *AgentSessionPane) cachedRoleEffort(agentID, roleID string) string {
+	if roleID == "" || p.modelRoleEfforts == nil {
+		return ""
+	}
+	return strings.TrimSpace(p.modelRoleEfforts[p.modelRoleKey(agentID)][roleID])
+}
+
+func (p *AgentSessionPane) ensureModelRolesLoaded(agentID string) {
+	if p.W == nil || strings.TrimSpace(agentID) == "" {
+		return
+	}
+	spec, ok := agentcfg.FindSpec(agentID)
+	if !ok || len(spec.ModelRoles) == 0 {
+		return
+	}
+	key := p.modelRoleKey(agentID)
+	if p.modelRoleCache == nil {
+		p.modelRoleCache = map[string]map[string]string{}
+	}
+	if p.modelRoleEfforts == nil {
+		p.modelRoleEfforts = map[string]map[string]string{}
+	}
+	if p.modelRoleLoading == nil {
+		p.modelRoleLoading = map[string]bool{}
+	}
+	if _, loaded := p.modelRoleCache[key]; loaded || p.modelRoleLoading[key] {
+		return
+	}
+	p.modelRoleLoading[key] = true
+	w := p.W
+	targetID := p.TargetID
+	probedHome := ""
+	if dm := w.daemonMgrFor(); dm != nil {
+		if pr, ok := dm.envProbes[targetID]; ok {
+			probedHome = pr.HomeDir
+		}
+	}
+	go func() {
+		fsys, home, err := w.resolveTargetFSAndHome(targetID, probedHome)
+		var roles map[string]string
+		var efforts map[string]string
+		var cands []agentproto.ModelOption
+		if err == nil {
+			if doc, lerr := agentcfg.Load(fsys, targetID, home, spec); lerr == nil && doc != nil {
+				roles = make(map[string]string, len(doc.RoleModels))
+				for k, v := range doc.RoleModels {
+					roles[k] = v
+				}
+				efforts = make(map[string]string, len(doc.RoleEfforts))
+				for k, v := range doc.RoleEfforts {
+					efforts[k] = v
+				}
+				for _, id := range doc.AllModelIDs() {
+					cands = append(cands, agentproto.ModelOption{ID: id, Name: id})
+				}
+			}
+		}
+		if roles == nil {
+			roles = map[string]string{}
+		}
+		if efforts == nil {
+			efforts = map[string]string{}
+		}
+		w.post(func() {
+			delete(p.modelRoleLoading, key)
+			if p.modelRoleCache == nil {
+				p.modelRoleCache = map[string]map[string]string{}
+			}
+			if p.modelRoleEfforts == nil {
+				p.modelRoleEfforts = map[string]map[string]string{}
+			}
+			p.modelRoleCache[key] = roles
+			p.modelRoleEfforts[key] = efforts
+			if len(cands) > 0 {
+				if p.modelRoleCandidates == nil {
+					p.modelRoleCandidates = map[string][]agentproto.ModelOption{}
+				}
+				p.modelRoleCandidates[key] = cands
+			}
+			w.changed()
+		})
+	}()
+}
+
+func (p *AgentSessionPane) setAgentRoleEffort(agentID, roleID, effort string) {
+	spec, ok := agentcfg.FindSpec(agentID)
+	if !ok || roleID == "" {
+		return
+	}
+	roleLabel := roleID
+	for _, r := range spec.ModelRoles {
+		if r.ID == roleID {
+			roleLabel = i18n.T(r.LabelKey)
+			break
+		}
+	}
+	key := p.modelRoleKey(agentID)
+	if p.modelRoleEfforts == nil {
+		p.modelRoleEfforts = map[string]map[string]string{}
+	}
+	if p.modelRoleEfforts[key] == nil {
+		p.modelRoleEfforts[key] = map[string]string{}
+	}
+	val := strings.ToLower(strings.TrimSpace(effort))
+	if val == "" || val == "default" || val == "auto" {
+		delete(p.modelRoleEfforts[key], roleID)
+	} else {
+		p.modelRoleEfforts[key][roleID] = val
+	}
+	if p.W == nil {
+		return
+	}
+	w := p.W
+	targetID := p.TargetID
+	probedHome := ""
+	if dm := w.daemonMgrFor(); dm != nil {
+		if pr, ok := dm.envProbes[targetID]; ok {
+			probedHome = pr.HomeDir
+		}
+	}
+	go func() {
+		fsys, home, err := w.resolveTargetFSAndHome(targetID, probedHome)
+		if err == nil {
+			var doc *agentcfg.Doc
+			doc, err = agentcfg.Load(fsys, targetID, home, spec)
+			if err == nil {
+				if doc.RoleEfforts == nil {
+					doc.RoleEfforts = map[string]string{}
+				}
+				if val == "" || val == "default" || val == "auto" {
+					delete(doc.RoleEfforts, roleID)
+				} else {
+					doc.RoleEfforts[roleID] = val
+				}
+				err = agentcfg.Save(fsys, doc)
+			}
+		}
+		w.post(func() {
+			if err != nil {
+				w.say(i18n.T("gotta.composer.role_save_failed", spec.DisplayName, roleLabel, err.Error()))
+			} else {
+				w.say(i18n.T("gotta.composer.role_effort_saved", spec.DisplayName, roleLabel, thinkingLevelDisplay(val)))
+			}
+			w.changed()
+		})
+	}()
+}
+
+func (p *AgentSessionPane) setAgentRoleModel(agentID, roleID, modelID, displayLabel string) {
+	spec, ok := agentcfg.FindSpec(agentID)
+	if !ok || roleID == "" {
+		return
+	}
+	roleLabel := roleID
+	for _, r := range spec.ModelRoles {
+		if r.ID == roleID {
+			roleLabel = i18n.T(r.LabelKey)
+			break
+		}
+	}
+	key := p.modelRoleKey(agentID)
+	if p.modelRoleCache == nil {
+		p.modelRoleCache = map[string]map[string]string{}
+	}
+	if p.modelRoleCache[key] == nil {
+		p.modelRoleCache[key] = map[string]string{}
+	}
+	val := strings.TrimSpace(modelID)
+	if val != "" {
+		p.modelRoleCache[key][roleID] = val
+	} else {
+		delete(p.modelRoleCache[key], roleID)
+	}
+	if p.W == nil {
+		return
+	}
+	w := p.W
+	targetID := p.TargetID
+	probedHome := ""
+	if dm := w.daemonMgrFor(); dm != nil {
+		if pr, ok := dm.envProbes[targetID]; ok {
+			probedHome = pr.HomeDir
+		}
+	}
+	go func() {
+		fsys, home, err := w.resolveTargetFSAndHome(targetID, probedHome)
+		if err == nil {
+			var doc *agentcfg.Doc
+			doc, err = agentcfg.Load(fsys, targetID, home, spec)
+			if err == nil {
+				if doc.RoleModels == nil {
+					doc.RoleModels = map[string]string{}
+				}
+				if val != "" {
+					doc.RoleModels[roleID] = val
+				} else {
+					delete(doc.RoleModels, roleID)
+				}
+				err = agentcfg.Save(fsys, doc)
+			}
+		}
+		w.post(func() {
+			if err != nil {
+				w.say(i18n.T("gotta.composer.role_save_failed", spec.DisplayName, roleLabel, err.Error()))
+			} else if val == "" {
+				w.say(i18n.T("gotta.composer.role_cleared", spec.DisplayName, roleLabel))
+			} else {
+				lbl := displayLabel
+				if lbl == "" {
+					lbl = val
+				}
+				w.say(i18n.T("gotta.composer.role_saved", spec.DisplayName, roleLabel, lbl))
+			}
+			w.changed()
+		})
+	}()
+}
+
+func modelRolePillLabel(role agentcfg.ModelRoleSpec) string {
+	switch role.ID {
+	case "advisor":
+		if role.PoolSlot == agentcfg.SlotAdvisor {
+			return i18n.T("gotta.pool.slot_tag_advisor")
+		}
+	case "secondary":
+		return i18n.T("gotta.pool.slot_tag_subagent")
+	case "small":
+		return i18n.T("gotta.pool.slot_tag_fast")
+	case "review":
+		return i18n.T("gotta.composer.role_pill_review")
+	case "subagent":
+		return i18n.T("gotta.pool.slot_tag_subagent")
+	}
+	return role.ID
 }
 
 func (p *AgentSessionPane) pickerAgents() []agentcli.DetectedAgent {
@@ -5236,10 +5512,27 @@ func (p *AgentSessionPane) buildModelPickerItems(snap agentproto.Snapshot, agent
 				return cached
 			}
 		}
+		if p.modelRoleCandidates != nil {
+			if cands := p.modelRoleCandidates[p.modelRoleKey(agID)]; len(cands) > 0 {
+				return cands
+			}
+		}
 		return nil
 	}
 
+	roleID := strings.TrimSpace(p.modelPickerRole)
+	activeModelFor := func(agID string, cross bool) string {
+		if roleID != "" {
+			return p.cachedRoleModel(agID, roleID)
+		}
+		if cross {
+			return ""
+		}
+		return snap.Usage.Model
+	}
+
 	appendModels := func(items []modelPickerItem, ag agentcli.DetectedAgent, cross bool) []modelPickerItem {
+		activeTarget := activeModelFor(ag.Preset.ID, cross)
 		for _, opt := range modelsFor(ag.Preset.ID) {
 			lbl := opt.DisplayName()
 			sub := opt.Provider
@@ -5264,7 +5557,7 @@ func (p *AgentSessionPane) buildModelPickerItems(snap agentproto.Snapshot, agent
 				modelID:    opt.ID,
 				label:      lbl,
 				sublabel:   sub,
-				active:     !cross && modelOptionActive(snap.Usage.Model, opt),
+				active:     modelOptionActive(activeTarget, opt),
 				crossAgent: cross,
 			})
 		}
@@ -5272,6 +5565,22 @@ func (p *AgentSessionPane) buildModelPickerItems(snap agentproto.Snapshot, agent
 	}
 
 	var items []modelPickerItem
+	if roleID != "" {
+		selAg, ok := agentMeta[strings.ToLower(selID)]
+		if !ok {
+			selAg = agentcli.DetectedAgent{Preset: agentcli.Preset{ID: selID, Name: selID}}
+		}
+		if q == "" && p.cachedRoleModel(selID, roleID) != "" {
+			items = append(items, modelPickerItem{
+				agentID:   selAg.Preset.ID,
+				agentName: selAg.Preset.Name,
+				label:     i18n.T("gotta.agentcfg.role_clear"),
+				clearRole: true,
+			})
+		}
+		items = appendModels(items, selAg, false)
+		return items
+	}
 	if q != "" {
 		// Unified search across current agent + all installed agents & cached models
 		if curAg, ok := agentMeta[strings.ToLower(curID)]; ok {
@@ -5329,6 +5638,20 @@ func (p *AgentSessionPane) activateModelPickerItem(it modelPickerItem) {
 	if !p.showModelPicker && it.modelID == "" && it.agentID == "" {
 		return
 	}
+	if roleID := strings.TrimSpace(p.modelPickerRole); roleID != "" {
+		targetAgent := it.agentID
+		if targetAgent == "" {
+			targetAgent = p.modelPickerAgentID
+		}
+		if it.clearRole {
+			p.setAgentRoleModel(targetAgent, roleID, "", "")
+			return
+		}
+		if it.modelID != "" {
+			p.setAgentRoleModel(targetAgent, roleID, it.modelID, it.label)
+			return
+		}
+	}
 	if it.crossAgent && it.agentID != "" && !strings.EqualFold(it.agentID, p.AgentID) {
 		p.showModelPicker = false
 		p.wantFocus = true
@@ -5355,18 +5678,24 @@ func (p *AgentSessionPane) activateModelPickerItem(it modelPickerItem) {
 
 func thinkingLevelDisplay(lvl string) string {
 	switch strings.ToLower(strings.TrimSpace(lvl)) {
-	case "", "default", "auto":
+	case "", "default":
 		return i18n.T("gotta.composer.think_default")
+	case "auto":
+		return i18n.T("gotta.composer.think_auto")
 	case "off", "none":
 		return i18n.T("gotta.composer.think_off")
-	case "low", "minimal":
+	case "minimal":
+		return i18n.T("gotta.composer.think_minimal")
+	case "low":
 		return i18n.T("gotta.composer.think_low")
 	case "medium", "med":
 		return i18n.T("gotta.composer.think_medium")
 	case "high":
 		return i18n.T("gotta.composer.think_high")
-	case "xhigh", "max":
+	case "xhigh":
 		return i18n.T("gotta.composer.think_xhigh")
+	case "max":
+		return i18n.T("gotta.composer.think_max")
 	default:
 		return lvl
 	}
@@ -5397,10 +5726,39 @@ func (p *AgentSessionPane) renderModelPickerPopover(c *ui.Context, u *ui.Theme, 
 	if selectedAgentID == "" {
 		selectedAgentID = p.AgentID
 	}
+	selSpec, selHasSpec := agentcfg.FindSpec(selectedAgentID)
+	var selRoles []agentcfg.ModelRoleSpec
+	if selHasSpec && len(selSpec.ModelRoles) > 0 {
+		selRoles = selSpec.ModelRoles
+		p.ensureModelRolesLoaded(selectedAgentID)
+	}
 	caps := snap.EffectiveCapabilities()
-	thinkOpts := thinkingOptionsFor(snap)
-	showBottomSlider := strings.EqualFold(selectedAgentID, p.AgentID) && len(thinkOpts) > 0
-	showModeFooter := strings.EqualFold(selectedAgentID, p.AgentID) && p.modelPickerQuery == "" && (len(snap.AvailableModes) > 0 || caps.FastMode)
+	activeRoleID := strings.TrimSpace(p.modelPickerRole)
+	var activeRoleSpec *agentcfg.ModelRoleSpec
+	if activeRoleID != "" {
+		for i := range selRoles {
+			if selRoles[i].ID == activeRoleID {
+				activeRoleSpec = &selRoles[i]
+				break
+			}
+		}
+	}
+	var thinkOpts []string
+	curThink := snap.ThinkingLevel
+	sliderForRole := activeRoleSpec != nil
+	if sliderForRole {
+		if activeRoleSpec.SupportsEffort {
+			thinkOpts = agentcfg.RoleEffortOptions(selectedAgentID)
+			curThink = p.cachedRoleEffort(selectedAgentID, activeRoleSpec.ID)
+			if curThink == "" && len(thinkOpts) > 0 {
+				curThink = thinkOpts[0]
+			}
+		}
+	} else if strings.EqualFold(selectedAgentID, p.AgentID) {
+		thinkOpts = thinkingOptionsFor(snap)
+	}
+	showBottomSlider := len(thinkOpts) > 0
+	showModeFooter := !sliderForRole && strings.EqualFold(selectedAgentID, p.AgentID) && p.modelPickerQuery == "" && (len(snap.AvailableModes) > 0 || len(snap.AvailablePermissionModes) > 0 || caps.FastMode)
 
 	ui.PopoverBase(c, anchor, &p.showModelPicker, func(panel ui.Element) {
 		panel.Key("model-picker-popover").AttachTo(anchor, ui.AnchorTopLeft, ui.AnchorBottomLeft).
@@ -5468,6 +5826,7 @@ func (p *AgentSessionPane) renderModelPickerPopover(c *ui.Context, u *ui.Theme, 
 						}
 						animHoverBg(btn, "bg", btnBg).OnClick(func() {
 							p.modelPickerAgentID = ag.Preset.ID
+							p.modelPickerRole = ""
 							p.modelPickerQuery = ""
 							p.lastModelQuery = ""
 							p.modelIdx = 0
@@ -5505,8 +5864,67 @@ func (p *AgentSessionPane) renderModelPickerPopover(c *ui.Context, u *ui.Theme, 
 				// Vertical hairline divider between rail and model list
 				ui.Box(c).Width(1).FillHeight().Background(theme.ChromeDivider(u))
 
-				// Right Scrollable Model List
-				ui.Column(c).Grow(1).MinWidth(200).Padding(6, 6).Children(func() {
+				// Right Role Strip + Scrollable Model List
+				ui.Column(c).Grow(1).MinWidth(200).Padding(6, 6).Gap(5).Children(func() {
+					if len(selRoles) > 0 && p.modelPickerQuery == "" {
+						type rolePill struct {
+							id, label, tip string
+							slot           string
+						}
+						pills := make([]rolePill, 0, len(selRoles)+1)
+						pills = append(pills, rolePill{id: "", label: i18n.T("gotta.agentcfg.role_main"), tip: i18n.T("gotta.agentcfg.role_main")})
+						for _, r := range selRoles {
+							pills = append(pills, rolePill{
+								id:    r.ID,
+								label: modelRolePillLabel(r),
+								tip:   i18n.T(r.LabelKey),
+								slot:  r.PoolSlot,
+							})
+						}
+						const perRow = 5
+						ui.Column(c).FillWidth().Padding(0, 4, 2, 4).Gap(4).Children(func() {
+							for off := 0; off < len(pills); off += perRow {
+								end := min(off+perRow, len(pills))
+								ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+									for _, pl := range pills[off:end] {
+										pl := pl
+										active := p.modelPickerRole == pl.id
+										chip := ui.Row(c).Height(21).Padding(0, 7).Gap(4).Radius(6).
+											AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(pl.tip)
+										fg := u.TextMuted
+										if active {
+											chip = chip.Background(theme.PillActive(u)).Border(1, theme.PillActiveBorder(u))
+											fg = u.Accent
+										} else if chip.Hovered() {
+											chip = chip.Background(theme.PillHover(u))
+											fg = u.Text
+										}
+										hasVal := pl.id != "" && p.cachedRoleModel(selectedAgentID, pl.id) != ""
+										chip.OnClick(func() {
+											p.modelPickerRole = pl.id
+											p.modelIdx = 0
+											p.modelScroll.Y = 0
+											if p.W != nil {
+												p.W.changed()
+											}
+										}).Children(func() {
+											if hasVal {
+												ui.Box(c).Size(5, 5).Radius(3).Background(poolSlotColor(u, pl.slot)).Shrink(0)
+											} else {
+												ui.Box(c).Size(0, 0)
+											}
+											ui.Text(c, pl.label).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+												FontWeight(600).TextColor(fg).SingleLine()
+										})
+									}
+									ui.Spacer(c)
+								})
+							}
+						})
+						ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
+					} else {
+						ui.Box(c).Size(0, 0)
+					}
 					if len(items) == 0 {
 						msg := i18n.T("gotta.composer.no_models")
 						if p.modelPickerQuery != "" {
@@ -5530,7 +5948,7 @@ func (p *AgentSessionPane) renderModelPickerPopover(c *ui.Context, u *ui.Theme, 
 										row = row.Background(theme.PillHover(u))
 									}
 									lblCol := u.Text
-									if it.crossAgent && it.modelID == "" {
+									if (it.crossAgent && it.modelID == "") || it.clearRole {
 										lblCol = u.Accent
 									}
 									row.OnClick(func() {
@@ -5575,41 +5993,136 @@ func (p *AgentSessionPane) renderModelPickerPopover(c *ui.Context, u *ui.Theme, 
 				})
 			})
 
-			// 3. Bottom Thinking Effort Segmented Dot-Slider Bar (capability-gated!)
+			// 3. Bottom Thinking Effort Filled Progress-Bar Slider (role-aware & capability-gated!)
 			if showBottomSlider {
 				ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
-				ui.Row(c).FillWidth().Height(40).Padding(0, 12).Gap(10).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, thinkingLevelDisplay(snap.ThinkingLevel)).
-						FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
-						TextColor(u.Text).MinWidth(42).SingleLine()
-					ui.Row(c).Grow(1).Height(24).Radius(12).Background(u.Text.Alpha(0.09)).
-						Padding(0, 8).AlignItems(ui.Center).Children(func() {
-						for _, lvl := range thinkOpts {
-							lvl := lvl
-							isCur := strings.EqualFold(snap.ThinkingLevel, lvl)
-							stop := ui.Row(c).Grow(1).Height(22).Justify(ui.Center).AlignItems(ui.Center).
-								Cursor(ui.CursorPointer).Tooltip(thinkingLevelDisplay(lvl)).Label(thinkingLevelDisplay(lvl))
-							stop.OnClick(func() {
-								if p.Sess != nil {
-									sess := p.Sess
-									p.runSessionOp("thinking", i18n.T("gotta.op.switching_thinking", thinkingLevelDisplay(lvl)), func() error {
-										return sess.SetThinking(context.Background(), lvl)
-									})
-								}
-								if p.W != nil {
-									p.W.say(i18n.T("gotta.composer.think_hint", thinkingLevelDisplay(lvl)))
-								}
-							}).Children(func() {
-								if isCur {
-									ui.Box(c).Size(12, 12).Radius(6).Background(u.Text).
-										Border(2, u.Accent)
-								} else if stop.Hovered() {
-									ui.Box(c).Size(7, 7).Radius(3.5).Background(u.Text.Alpha(0.75))
-								} else {
-									ui.Box(c).Size(4, 4).Radius(2).Background(u.TextMuted.Alpha(0.55))
-								}
-							})
+				curIdx := 0
+				for i, lvl := range thinkOpts {
+					if strings.EqualFold(curThink, lvl) {
+						curIdx = i
+						break
+					}
+				}
+				lowCur := strings.ToLower(strings.TrimSpace(curThink))
+				isOff := lowCur == "off" || lowCur == "none"
+				barCol := u.Accent
+				if sliderForRole && activeRoleSpec != nil {
+					if rc := poolSlotColor(u, activeRoleSpec.PoolSlot); rc.A > 0 && activeRoleSpec.PoolSlot != "" {
+						barCol = rc
+					}
+				}
+				if isOff {
+					barCol = u.TextMuted
+				}
+				ui.Row(c).FillWidth().Height(46).Padding(0, 12).Gap(10).AlignItems(ui.Center).Children(func() {
+					ui.Row(c).MinWidth(58).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
+						if sliderForRole && activeRoleSpec != nil {
+							ui.Box(c).Size(6, 6).Radius(3).Background(barCol).Shrink(0)
+						} else {
+							ui.Icon(c, icons.Brain).Size(12, 12).TextColor(barCol).Shrink(0)
 						}
+						lblCol := u.Text
+						if isOff {
+							lblCol = u.TextMuted
+						}
+						ui.Text(c, thinkingLevelDisplay(curThink)).
+							FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+							TextColor(lblCol).SingleLine()
+					})
+
+					// Continuous filled progress-bar slider (seamless fill + thumb + invisible step hit zones)
+					n := len(thinkOpts)
+					filledWeight := float32(curIdx + 1)
+					emptyWeight := float32(n - curIdx - 1)
+					if isOff {
+						filledWeight = 0
+						emptyWeight = float32(n)
+					}
+					trackBg := u.Text.Alpha(0.08)
+					trackBd := u.Text.Alpha(0.11)
+					fillAlpha := float32(0.88)
+					if n > 1 && !isOff {
+						fillAlpha = 0.72 + 0.28*float32(curIdx+1)/float32(n)
+					}
+					ui.Box(c).Grow(1).Height(22).Radius(11).
+						Background(trackBg).Border(1, trackBd).Clip().Children(func() {
+						// Layer 1: seamless continuous fill bar with circular thumb at right tip
+						ui.Row(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).Gap(0).
+							Padding(2, 2).AlignItems(ui.Center).PassThrough().Children(func() {
+							if isOff {
+								ui.Row(c).Size(16, 16).Radius(8).
+									Background(ui.RGBA(255, 255, 255, 0.85)).
+									Border(1, ui.RGBA(0, 0, 0, 0.25)).
+									Shadow(0, 1, 3, 0, ui.RGBA(0, 0, 0, 0.30)).Shrink(0)
+							} else {
+								ui.Row(c).Grow(filledWeight).FillHeight().Radius(9).
+									Background(barCol.Alpha(fillAlpha)).
+									Justify(ui.End).AlignItems(ui.Center).Padding(0, 2, 0, 0).Children(func() {
+									ui.Box(c).Size(12, 12).Radius(6).
+										Background(ui.RGBA(255, 255, 255, 0.94)).
+										Border(1, ui.RGBA(0, 0, 0, 0.16)).
+										Shadow(0, 1, 3, 0, ui.RGBA(0, 0, 0, 0.28)).Shrink(0)
+								})
+							}
+							if emptyWeight > 0 {
+								ui.Box(c).Grow(emptyWeight).FillHeight()
+							} else {
+								ui.Box(c).Size(0, 0)
+							}
+						})
+
+						// Layer 2: full-height clickable step hit zones + subtle unfilled ticks
+						ui.Row(c).Absolute().Top(0).Bottom(0).Left(0).Right(0).Gap(0).
+							AlignItems(ui.Center).Children(func() {
+							for i, lvl := range thinkOpts {
+								i, lvl := i, lvl
+								filled := !isOff && i <= curIdx
+								stop := ui.Row(c).Grow(1).FillHeight().
+									Justify(ui.Center).AlignItems(ui.Center).
+									Cursor(ui.CursorPointer).
+									Tooltip(thinkingLevelDisplay(lvl)).Label(thinkingLevelDisplay(lvl))
+								hovered := stop.Hovered()
+								if hovered {
+									stop = stop.Background(u.Text.Alpha(0.08))
+								}
+								stop.OnClick(func() {
+									if sliderForRole && activeRoleSpec != nil {
+										p.setAgentRoleEffort(selectedAgentID, activeRoleSpec.ID, lvl)
+										return
+									}
+									if p.Sess != nil {
+										sess := p.Sess
+										p.runSessionOp("thinking", i18n.T("gotta.op.switching_thinking", thinkingLevelDisplay(lvl)), func() error {
+											return sess.SetThinking(context.Background(), lvl)
+										})
+									}
+									if p.W != nil {
+										p.W.say(i18n.T("gotta.composer.think_hint", thinkingLevelDisplay(lvl)))
+									}
+								}).Children(func() {
+									isHead := i == curIdx
+									if isHead {
+										ui.Box(c).Size(0, 0)
+									} else if filled {
+										dotA := float32(0.46)
+										dotSz := float32(3)
+										if hovered {
+											dotA = 0.88
+											dotSz = 5
+										}
+										ui.Box(c).Size(dotSz, dotSz).Radius(dotSz / 2).Background(ui.RGBA(255, 255, 255, dotA))
+									} else {
+										dotA := float32(0.32)
+										dotSz := float32(3)
+										if hovered {
+											dotA = 0.80
+											dotSz = 5
+										}
+										ui.Box(c).Size(dotSz, dotSz).Radius(dotSz / 2).Background(u.TextMuted.Alpha(dotA))
+									}
+								})
+							}
+						})
 					})
 				})
 			}
@@ -5647,6 +6160,44 @@ func (p *AgentSessionPane) renderModelPickerPopover(c *ui.Context, u *ui.Theme, 
 						}
 					}
 					ui.Spacer(c)
+					if len(snap.AvailablePermissionModes) > 0 {
+						pmLabel := snap.PermissionMode
+						for _, pm := range snap.AvailablePermissionModes {
+							if strings.EqualFold(pm.ID, snap.PermissionMode) {
+								pmLabel = pm.DisplayName()
+								break
+							}
+						}
+						if pmLabel == "" {
+							pmLabel = i18n.T("gotta.composer.perm_mode")
+						}
+						pmBtn := ui.Row(c).Height(22).Padding(0, 7).Gap(4).Radius(6).
+							Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+							AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+							Tooltip(i18n.T("gotta.composer.perm_mode"))
+						if pmBtn.Hovered() {
+							pmBtn = pmBtn.Background(theme.PillHover(u))
+						}
+						pmBtn.PopoverMenuButton(func(m *ui.Menu) {
+							for _, pm := range snap.AvailablePermissionModes {
+								pm := pm
+								if m.Item(pm.DisplayName()).Checked(strings.EqualFold(snap.PermissionMode, pm.ID)).Chosen() {
+									if p.Sess != nil {
+										sess := p.Sess
+										id := pm.ID
+										p.runSessionOp("permission", i18n.T("gotta.op.switching_mode", pm.DisplayName()), func() error {
+											return sess.SetPermissionMode(context.Background(), id)
+										})
+									}
+								}
+							}
+						}, ui.PopoverMenuButtonOptions{At: ui.AnchorTopEnd, Self: ui.AnchorBottomEnd}).Children(func() {
+							ui.Icon(c, icons.Lock).Size(10, 10).TextColor(u.TextMuted)
+							ui.Text(c, pmLabel).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+								FontWeight(500).TextColor(u.Text).SingleLine()
+							ui.Icon(c, icons.ChevDown).Size(9, 9).TextColor(u.TextMuted)
+						})
+					}
 					if caps.FastMode {
 						fCol := u.TextMuted
 						fChip := ui.Row(c).Height(22).Padding(0, 8).Gap(4).Radius(6).

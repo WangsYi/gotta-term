@@ -13,6 +13,10 @@ type LaunchOptions struct {
 	ParentSessionID string   `json:"parent_session_id,omitempty"`
 	ContinueLatest  bool     `json:"continue_latest,omitempty"`
 	Model           string   `json:"model,omitempty"`
+	Advisor         string   `json:"advisor,omitempty"`      // e.g. MiniMax `--advisor <provider/model|off>`
+	ContextMode     string   `json:"context_mode,omitempty"` // e.g. MiniMax `--mode standard|lightweight`
+	PTC             *bool    `json:"ptc,omitempty"`          // true -> `--ptc`, false -> `--no-ptc`
+	Profile         string   `json:"profile,omitempty"`      // e.g. MiniMax `--profile <name>`
 	ExtraArgs       []string `json:"extra_args,omitempty"`
 }
 
@@ -33,6 +37,22 @@ func BuildCommand(preset Preset, resolvedPath string, opts LaunchOptions) []stri
 	}
 	if m := strings.TrimSpace(opts.Model); m != "" && preset.Flags.ModelFlag != "" {
 		argv = append(argv, preset.Flags.ModelFlag, m)
+	}
+	if adv := strings.TrimSpace(opts.Advisor); adv != "" && preset.Flags.AdvisorFlag != "" {
+		argv = append(argv, preset.Flags.AdvisorFlag, adv)
+	}
+	if cm := strings.TrimSpace(opts.ContextMode); cm != "" && preset.Flags.ModeFlag != "" {
+		argv = append(argv, preset.Flags.ModeFlag, cm)
+	}
+	if opts.PTC != nil {
+		if *opts.PTC && preset.Flags.PTCFlag != "" {
+			argv = append(argv, preset.Flags.PTCFlag)
+		} else if !*opts.PTC && preset.Flags.NoPTCFlag != "" {
+			argv = append(argv, preset.Flags.NoPTCFlag)
+		}
+	}
+	if prof := strings.TrimSpace(opts.Profile); prof != "" && preset.Flags.ProfileFlag != "" {
+		argv = append(argv, preset.Flags.ProfileFlag, prof)
 	}
 	if opts.Yolo {
 		argv = append(argv, preset.YoloArgs...)

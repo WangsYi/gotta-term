@@ -228,6 +228,7 @@ func (s *Session) Snapshot() Snapshot {
 	}
 	cp.SideThreads = s.sideThreadsSnapshotLocked()
 	cp.AvailableModes = append([]ModeOption(nil), s.snap.AvailableModes...)
+	cp.AvailablePermissionModes = append([]ModeOption(nil), s.snap.AvailablePermissionModes...)
 	cp.AvailableThinking = append([]string(nil), s.snap.AvailableThinking...)
 	cp.AvailableModels = cloneModelOptions(s.snap.AvailableModels)
 	cp.AvailableCommands = append([]SlashCommand(nil), s.snap.AvailableCommands...)
@@ -1323,6 +1324,34 @@ func (s *Session) SetThinking(ctx context.Context, level string) error {
 }
 
 // SetMode switches the active execution, permission, or collaboration mode.
+// SetPermissionMode updates the session's runtime permission mode when
+// supported by the driver (e.g. MiniMax Code ACP `_permission` configOption).
+func (s *Session) SetPermissionMode(ctx context.Context, mode string) error {
+	mode = strings.TrimSpace(mode)
+	if s == nil || mode == "" {
+		return nil
+	}
+	s.mu.Lock()
+	drv := s.driver
+	s.mu.Unlock()
+	pd, ok := drv.(PermissionModeDriver)
+	if !ok {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := pd.SetPermissionMode(ctx, mode); err != nil {
+		return err
+	}
+	s.mu.Lock()
+	s.snap.PermissionMode = mode
+	s.mu.Unlock()
+	s.notifyChange()
+	return nil
+}
+
+// SetMode switches the active execution, permission, or collaboration mode.
 func (s *Session) SetMode(ctx context.Context, mode string) error {
 	mode = strings.TrimSpace(mode)
 	if s == nil || mode == "" {
@@ -2254,6 +2283,13 @@ func (s *Session) applyEvent(ev Event) {
 		}
 		if len(ev.Modes) > 0 {
 			s.snap.AvailableModes = append([]ModeOption(nil), ev.Modes...)
+		}
+	case "permission_mode":
+		if ev.PermissionMode != "" {
+			s.snap.PermissionMode = ev.PermissionMode
+		}
+		if len(ev.PermissionModes) > 0 {
+			s.snap.AvailablePermissionModes = append([]ModeOption(nil), ev.PermissionModes...)
 		}
 	case "fast_mode":
 		if ev.FastMode != nil {

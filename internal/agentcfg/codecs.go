@@ -29,6 +29,8 @@ func ParseDoc(spec AgentConfigSpec, raw, settingsRaw, authRaw string) *Doc {
 		RawText:     raw,
 		SettingsRaw: settingsRaw,
 		AuthRaw:     authRaw,
+		RoleModels:  map[string]string{},
+		RoleEfforts: map[string]string{},
 		EnvVars:     map[string]string{},
 	}
 	if strings.TrimSpace(authRaw) != "" {
@@ -52,6 +54,14 @@ func ParseDoc(spec AgentConfigSpec, raw, settingsRaw, authRaw string) *Doc {
 		parseGemini(d, raw)
 	case FormatMiniMaxYAML:
 		parseMiniMaxYAML(d, raw)
+	case FormatKimiTOML:
+		parseKimiTOML(d, raw)
+	case FormatOMPYAML:
+		parseOMPYAML(d, raw, settingsRaw)
+	case FormatContinueYAML:
+		parseContinueYAML(d, raw)
+	case FormatVibeTOML:
+		parseVibeTOML(d, raw)
 	case FormatGenericJSON:
 		parseGenericJSON(d, raw)
 	default:
@@ -112,6 +122,21 @@ func RenderDoc(d *Doc) (mainText, settingsText, authText string, err error) {
 		return mainText, settingsText, authText, err
 	case FormatMiniMaxYAML:
 		mainText = renderMiniMaxYAML(d)
+		return mainText, settingsText, authText, nil
+	case FormatKimiTOML:
+		mainText = renderKimiTOML(d)
+		return mainText, settingsText, authText, nil
+	case FormatOMPYAML:
+		mainText = renderOMPYAML(d)
+		if d.Spec.SettingsRelPath != "" && (ompHasRoleConfig(d.DefaultModel, d.RoleModels) || strings.Contains(d.SettingsRaw, "modelRoles:")) {
+			settingsText = renderOMPConfigYAML(d.SettingsRaw, d.DefaultModel, d.RoleModels, d.RoleEfforts)
+		}
+		return mainText, settingsText, authText, nil
+	case FormatContinueYAML:
+		mainText = renderContinueYAML(d)
+		return mainText, settingsText, authText, nil
+	case FormatVibeTOML:
+		mainText = renderVibeTOML(d)
 		return mainText, settingsText, authText, nil
 	case FormatGenericJSON:
 		mainText, err = renderGenericJSON(d)
@@ -378,6 +403,21 @@ func parseClaude(d *Doc, raw string) {
 			d.EnvVars[k] = sv
 		}
 	}
+	if d.RoleModels == nil {
+		d.RoleModels = map[string]string{}
+	}
+	if s := strings.TrimSpace(d.EnvVars["CLAUDE_CODE_SUBAGENT_MODEL"]); s != "" {
+		d.RoleModels["subagent"] = s
+	}
+	if s := strings.TrimSpace(d.EnvVars["ANTHROPIC_DEFAULT_HAIKU_MODEL"]); s != "" {
+		d.RoleModels["haiku"] = s
+	}
+	if s := strings.TrimSpace(d.EnvVars["ANTHROPIC_DEFAULT_SONNET_MODEL"]); s != "" {
+		d.RoleModels["sonnet"] = s
+	}
+	if s := strings.TrimSpace(d.EnvVars["ANTHROPIC_DEFAULT_OPUS_MODEL"]); s != "" {
+		d.RoleModels["opus"] = s
+	}
 	baseURL := d.EnvVars["ANTHROPIC_BASE_URL"]
 	apiKey := d.EnvVars["ANTHROPIC_AUTH_TOKEN"]
 	if apiKey == "" {
@@ -428,6 +468,26 @@ func renderClaude(d *Doc) (string, error) {
 			}
 		}
 	}
+	if s := strings.TrimSpace(d.RoleModels["subagent"]); s != "" {
+		env["CLAUDE_CODE_SUBAGENT_MODEL"] = s
+	} else {
+		delete(env, "CLAUDE_CODE_SUBAGENT_MODEL")
+	}
+	if s := strings.TrimSpace(d.RoleModels["haiku"]); s != "" {
+		env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = s
+	} else {
+		delete(env, "ANTHROPIC_DEFAULT_HAIKU_MODEL")
+	}
+	if s := strings.TrimSpace(d.RoleModels["sonnet"]); s != "" {
+		env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = s
+	} else {
+		delete(env, "ANTHROPIC_DEFAULT_SONNET_MODEL")
+	}
+	if s := strings.TrimSpace(d.RoleModels["opus"]); s != "" {
+		env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = s
+	} else {
+		delete(env, "ANTHROPIC_DEFAULT_OPUS_MODEL")
+	}
 	if len(env) == 0 {
 		delete(m, "env")
 	}
@@ -446,6 +506,12 @@ func parseOpenCode(d *Doc, raw string) {
 		return
 	}
 	d.DefaultModel = strField(m, "model")
+	if sm := strField(m, "small_model"); sm != "" {
+		if d.RoleModels == nil {
+			d.RoleModels = map[string]string{}
+		}
+		d.RoleModels["small"] = sm
+	}
 	provs := mapField(m, "provider")
 	for _, pid := range sortedKeys(provs) {
 		pm := mapField(provs, pid)
@@ -489,6 +555,11 @@ func renderOpenCode(d *Doc) (string, error) {
 	}
 	if strings.TrimSpace(d.DefaultModel) != "" {
 		root["model"] = strings.TrimSpace(d.DefaultModel)
+	}
+	if sm := strings.TrimSpace(d.RoleModels["small"]); sm != "" {
+		root["small_model"] = sm
+	} else {
+		delete(root, "small_model")
 	}
 	provs := ensureMap(root, "provider")
 	keep := map[string]bool{}
@@ -726,6 +797,13 @@ func parseCodexTOML(d *Doc, raw, authRaw string) {
 			switch k {
 			case "model":
 				d.DefaultModel = v
+			case "review_model":
+				if v != "" {
+					if d.RoleModels == nil {
+						d.RoleModels = map[string]string{}
+					}
+					d.RoleModels["review"] = v
+				}
 			case "model_provider":
 				d.ActiveProvider = v
 			}
@@ -797,7 +875,7 @@ func renderCodexTOML(d *Doc) string {
 		}
 		if !hasSection(kept) && strings.Contains(trim, "=") {
 			k := strings.TrimSpace(strings.SplitN(trim, "=", 2)[0])
-			if k == "model" || k == "model_provider" {
+			if k == "model" || k == "model_provider" || k == "review_model" {
 				continue
 			}
 		}
@@ -810,6 +888,9 @@ func renderCodexTOML(d *Doc) string {
 	var head []string
 	if strings.TrimSpace(d.DefaultModel) != "" {
 		head = append(head, "model = "+strconv.Quote(strings.TrimSpace(d.DefaultModel)))
+	}
+	if rm := strings.TrimSpace(d.RoleModels["review"]); rm != "" {
+		head = append(head, "review_model = "+strconv.Quote(rm))
 	}
 	activeProv := strings.TrimSpace(d.ActiveProvider)
 	if activeProv == "" && len(d.Providers) > 0 && d.Providers[0].ID != "openai" {

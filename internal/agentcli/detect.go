@@ -91,9 +91,12 @@ func searchDirs() []string {
 		if lad := os.Getenv("LOCALAPPDATA"); lad != "" {
 			add(filepath.Join(lad, "pnpm"))
 			add(filepath.Join(lad, "agy", "bin"))
+			add(filepath.Join(lad, "Tern", "omp", "bin"))
 		}
 		if home != "" {
 			add(filepath.Join(home, ".pi", "agent", "bin"))
+			add(filepath.Join(home, ".omp", "bin"))
+			add(filepath.Join(home, ".kimi-code", "bin"))
 			add(filepath.Join(home, ".opencode", "bin"))
 			add(filepath.Join(home, ".claude", "local"))
 			add(filepath.Join(home, ".minimax", "bin"))
@@ -108,6 +111,8 @@ func searchDirs() []string {
 			add(filepath.Join(home, ".npm-global", "bin"))
 			add(filepath.Join(home, ".cargo", "bin"))
 			add(filepath.Join(home, ".agy", "bin"))
+			add(filepath.Join(home, ".kimi-code", "bin"))
+			add(filepath.Join(home, ".omp", "bin"))
 			add(filepath.Join(home, ".minimax", "bin"))
 		}
 		add("/opt/homebrew/bin")

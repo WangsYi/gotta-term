@@ -215,6 +215,61 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		ws.OpenOverviewRichDemo()
 	case a == "acp-demo":
 		ws.OpenAgentDemo()
+	case strings.HasPrefix(a, "model-picker-roles-demo:"):
+		rest := strings.TrimPrefix(a, "model-picker-roles-demo:")
+		agID, role := rest, ""
+		if idx := strings.IndexByte(rest, ':'); idx >= 0 {
+			agID, role = rest[:idx], rest[idx+1:]
+		}
+		agName, proto, models := "MiniMax Code", "acp", []agentproto.ModelOption{
+			{ID: "minimax/MiniMax-M4", Name: "M4"},
+			{ID: "deepseek/DeepSeek-Flash-1214", Name: "DeepSeek-Flash-1214"},
+			{ID: "minimax/MiniMax-M3.1-Flash", Name: "M3.1-Flash"},
+			{ID: "minimax/MiniMax-M3", Name: "M3"},
+			{ID: "kimi-code-plan-cn/k3", Name: "kimi-code-plan-cn/k3"},
+		}
+		thinkOpts := []string{"default", "low", "medium", "high", "xhigh", "max"}
+		if agID == "omp" {
+			agName, proto = "Oh My Pi (omp)", "rpc"
+			models = []agentproto.ModelOption{
+				{ID: "kimi-code-plan-cn/k3.2-flash", Name: "k3.2-flash"},
+				{ID: "minimax/MiniMax-M4", Name: "M4"},
+				{ID: "deepseek/deepseek-v4-flash", Name: "deepseek-v4-flash"},
+				{ID: "qwen/Qwen3.7-Plus", Name: "Qwen3.7-Plus"},
+			}
+			thinkOpts = []string{"auto", "minimal", "low", "medium", "high", "xhigh", "max"}
+		}
+		ws.OpenAgentDemo()
+		if tb := ws.ActiveTab(); tb != nil && tb.Focused != nil {
+			if ap, ok := tb.Focused.Leaf.(*workspace.AgentSessionPane); ok {
+				ap.AgentID = agID
+				ap.Sess = agentproto.NewDemoSession(agentproto.Snapshot{
+					AgentID:                  agID,
+					AgentName:                agName,
+					Protocol:                 proto,
+					TargetID:                 "local",
+					Cwd:                      `E:\work\warp-go`,
+					State:                    agentproto.StateIdle,
+					Usage:                    agentproto.Usage{Model: models[0].ID},
+					ThinkingLevel:            "high",
+					AvailableThinking:        thinkOpts,
+					AvailableModels:          models,
+					AvailableModes: []agentproto.ModeOption{
+						{ID: "default", Name: "Default"},
+						{ID: "plan", Name: "Plan"},
+					},
+					PermissionMode: "default",
+					AvailablePermissionModes: []agentproto.ModeOption{
+						{ID: "default", Name: "Default"},
+						{ID: "acceptEdits", Name: "Accept Edits"},
+						{ID: "bypassPermissions", Name: "Bypass"},
+						{ID: "auto", Name: "Auto"},
+						{ID: "off", Name: "Off"},
+					},
+				})
+				ap.OpenModelPickerForScene(role)
+			}
+		}
 	case a == "mermaid-bubble-demo":
 		ws.OpenAgentDemo()
 		if tb := ws.ActiveTab(); tb != nil && tb.Focused != nil {
@@ -475,6 +530,13 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 			page = "Keyboard shortcuts"
 		}
 		ws.OpenSettingsPage(page)
+	case strings.HasPrefix(a, "hub-tab:"):
+		idx, _ := strconv.Atoi(strings.TrimPrefix(a, "hub-tab:"))
+		ws.SetMachinesHubTab(idx)
+	case strings.HasPrefix(a, "hub-agent:"):
+		ws.SetMachinesHubAgent(strings.TrimPrefix(a, "hub-agent:"))
+	case a == "hub-seed-pool":
+		ws.SeedPoolDemoForScene()
 	case strings.HasPrefix(a, "settings-search:"):
 		if sp := ws.ActiveSettingsPane(); sp != nil {
 			sp.SetQuery(strings.TrimPrefix(a, "settings-search:"))

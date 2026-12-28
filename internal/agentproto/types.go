@@ -207,8 +207,10 @@ type Snapshot struct {
 	Yolo              bool           `json:"yolo,omitempty"`
 	SupportsApproval  bool           `json:"supports_approval,omitempty"`
 	Capabilities      Capabilities   `json:"capabilities,omitempty"`
-	Mode              string         `json:"mode,omitempty"`
-	AvailableModes    []ModeOption   `json:"available_modes,omitempty"`
+	Mode                     string         `json:"mode,omitempty"`
+	AvailableModes           []ModeOption   `json:"available_modes,omitempty"`
+	PermissionMode           string         `json:"permission_mode,omitempty"`
+	AvailablePermissionModes []ModeOption   `json:"available_permission_modes,omitempty"`
 	FastMode          bool           `json:"fast_mode,omitempty"`
 	SupportsFastMode  bool           `json:"supports_fast_mode,omitempty"`
 	ThinkingLevel     string         `json:"thinking_level,omitempty"`
@@ -379,6 +381,8 @@ type Event struct {
 	Models           []ModelOption
 	Mode             string
 	Modes            []ModeOption
+	PermissionMode   string
+	PermissionModes  []ModeOption
 	FastMode         *bool
 	SupportsFastMode *bool
 	SupportsApproval *bool
@@ -496,10 +500,19 @@ type ReviewDriver interface {
 }
 
 // GoalDriver is an optional interface for thread-level objective tracking (e.g. Codex thread/goal/*).
+// GoalDriver is an optional interface for managing persistent session goals.
 type GoalDriver interface {
 	SetGoal(ctx context.Context, objective string) error
 	ClearGoal(ctx context.Context) error
 	GetGoal(ctx context.Context) (string, error)
+}
+
+// PermissionModeDriver is an optional interface implemented by drivers that
+// expose an independent runtime permission mode selector (e.g. MiniMax Code
+// ACP `_permission` configOption: default / acceptEdits / bypassPermissions /
+// auto / off).
+type PermissionModeDriver interface {
+	SetPermissionMode(ctx context.Context, mode string) error
 }
 
 // RevertDriver is an optional interface for reverting the latest turn (e.g. Codex thread/revert).

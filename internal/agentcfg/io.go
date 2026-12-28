@@ -51,6 +51,13 @@ func Load(fsys vfs.FS, targetID, home string, spec AgentConfigSpec) (*Doc, error
 		authPath = joinHome(fsys, home, spec.AuthRelPath)
 	}
 	raw := readOptional(fsys, cfgPath)
+	if strings.TrimSpace(raw) == "" && spec.Format == FormatOMPYAML {
+		// Fall back to legacy ~/.omp/agent/models.json if models.yml is absent.
+		legacyPath := joinHome(fsys, home, ".omp/agent/models.json")
+		if leg := readOptional(fsys, legacyPath); strings.TrimSpace(leg) != "" {
+			raw = leg
+		}
+	}
 	setRaw := readOptional(fsys, setPath)
 	authRaw := readOptional(fsys, authPath)
 	d := ParseDoc(spec, raw, setRaw, authRaw)

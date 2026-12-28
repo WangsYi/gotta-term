@@ -19,6 +19,10 @@ const (
 	FormatOpenCodeJSON     ConfigFormat = "opencode_json"
 	FormatGeminiSettings   ConfigFormat = "gemini_settings_json"
 	FormatMiniMaxYAML      ConfigFormat = "minimax_yaml"
+	FormatKimiTOML         ConfigFormat = "kimi_toml"
+	FormatOMPYAML          ConfigFormat = "omp_models_yaml"
+	FormatContinueYAML     ConfigFormat = "continue_yaml"
+	FormatVibeTOML         ConfigFormat = "vibe_toml"
 	FormatGenericJSON      ConfigFormat = "generic_json"
 	FormatGenericText      ConfigFormat = "generic_text"
 )
@@ -33,27 +37,60 @@ type LoginMethod struct {
 	Provider string   `json:"provider,omitempty"`
 }
 
+// Canonical cross-agent model role slots used by PoolConfig and mapped
+// declaratively to each agent's native configuration keys.
+const (
+	SlotFast      = "fast"      // lightweight/fast utility model (titles, scouting, simple chores)
+	SlotSubagent  = "subagent"  // delegated / parallel subagent worker model
+	SlotAdvisor   = "advisor"   // stronger reviewer / advisor / code review model
+	SlotReasoning = "reasoning" // deep analysis / architectural planning model
+)
+
+// ModelRoleSpec declares an optional secondary/specialized model slot supported
+// by an agent's native configuration format, mapped to a canonical pool slot
+// when PoolSlot is non-empty.
+type ModelRoleSpec struct {
+	ID             string `json:"id"`
+	LabelKey       string `json:"label_key"`
+	PoolSlot       string `json:"pool_slot,omitempty"`       // canonical Slot* key synced from PoolConfig.RoleModels
+	SupportsEffort bool   `json:"supports_effort,omitempty"` // true = native config supports per-role thinking effort
+}
+
+// RoleEffortOptions returns the native thinking-effort choices supported by an
+// agent's secondary role configuration.
+func RoleEffortOptions(agentID string) []string {
+	switch strings.ToLower(strings.TrimSpace(agentID)) {
+	case "minimax", "kimi":
+		return []string{"default", "low", "medium", "high", "xhigh", "max"}
+	case "omp":
+		return []string{"auto", "minimal", "low", "medium", "high", "xhigh", "max"}
+	default:
+		return nil
+	}
+}
+
 // AgentConfigSpec declares where a coding-agent CLI stores its configuration,
 // auth file, how to launch interactive login, and which API schema it speaks.
 type AgentConfigSpec struct {
-	AgentID         string        `json:"agent_id"`
-	DisplayName     string        `json:"display_name"`
-	ConfigRelPath   string        `json:"config_rel_path"`             // relative to user home dir (POSIX slashes)
-	SettingsRelPath string        `json:"settings_rel_path,omitempty"` // optional secondary settings file (e.g. Pi settings.json)
-	AuthRelPath     string        `json:"auth_rel_path,omitempty"`     // optional separate auth file (e.g. Codex auth.json)
-	Format          ConfigFormat  `json:"format"`
-	LoginArgs       []string      `json:"login_args,omitempty"` // args passed to the agent binary for default login
-	LoginHint       string        `json:"login_hint,omitempty"` // e.g. "/login" when login is inside interactive TUI
-	LoginMethods    []LoginMethod `json:"login_methods,omitempty"`
-	SupportsMulti   bool          `json:"supports_multi"` // multiple named providers & model lists
-	DefaultAPI      string        `json:"default_api,omitempty"`
+	AgentID         string          `json:"agent_id"`
+	DisplayName     string          `json:"display_name"`
+	ConfigRelPath   string          `json:"config_rel_path"`             // relative to user home dir (POSIX slashes)
+	SettingsRelPath string          `json:"settings_rel_path,omitempty"` // optional secondary settings file (e.g. Pi settings.json)
+	AuthRelPath     string          `json:"auth_rel_path,omitempty"`     // optional separate auth file (e.g. Codex auth.json)
+	Format          ConfigFormat    `json:"format"`
+	LoginArgs       []string        `json:"login_args,omitempty"` // args passed to the agent binary for default login
+	LoginHint       string          `json:"login_hint,omitempty"` // e.g. "/login" when login is inside interactive TUI
+	LoginMethods    []LoginMethod   `json:"login_methods,omitempty"`
+	ModelRoles      []ModelRoleSpec `json:"model_roles,omitempty"`
+	SupportsMulti   bool            `json:"supports_multi"` // multiple named providers & model lists
+	DefaultAPI      string          `json:"default_api,omitempty"`
 }
 
 // SupportsStructuredEditor reports whether Gotta provides a rich Provider/Model
 // form editor for this agent (beyond opening the raw config file).
 func (s AgentConfigSpec) SupportsStructuredEditor() bool {
 	switch s.Format {
-	case FormatPiModelsJSON, FormatClaudeSettings, FormatCodexTOML, FormatOpenCodeJSON, FormatGeminiSettings, FormatMiniMaxYAML, FormatGenericJSON:
+	case FormatPiModelsJSON, FormatClaudeSettings, FormatCodexTOML, FormatOpenCodeJSON, FormatGeminiSettings, FormatMiniMaxYAML, FormatKimiTOML, FormatOMPYAML, FormatContinueYAML, FormatVibeTOML, FormatGenericJSON:
 		return true
 	default:
 		return false
@@ -79,6 +116,31 @@ func BuiltinSpecs() []AgentConfigSpec {
 			DefaultAPI:    "openai-completions",
 		},
 		{
+			AgentID:         "omp",
+			DisplayName:     "Oh My Pi (omp)",
+			ConfigRelPath:   ".omp/agent/models.yml",
+			SettingsRelPath: ".omp/agent/config.yml",
+			AuthRelPath:     ".omp/agent/auth.json",
+			Format:          FormatOMPYAML,
+			LoginHint:       "/login",
+			LoginMethods: []LoginMethod{
+				{ID: "oauth-tui", LabelKey: "gotta.agentcfg.login_tui"},
+				{ID: "api-key", LabelKey: "gotta.agentcfg.login_add_key", Kind: "api_key"},
+			},
+			ModelRoles: []ModelRoleSpec{
+				{ID: "smol", LabelKey: "gotta.agentcfg.role_smol", PoolSlot: SlotFast, SupportsEffort: true},
+				{ID: "tiny", LabelKey: "gotta.agentcfg.role_tiny", PoolSlot: SlotFast, SupportsEffort: true},
+				{ID: "task", LabelKey: "gotta.agentcfg.role_task", PoolSlot: SlotSubagent, SupportsEffort: true},
+				{ID: "slow", LabelKey: "gotta.agentcfg.role_slow", PoolSlot: SlotReasoning, SupportsEffort: true},
+				{ID: "plan", LabelKey: "gotta.agentcfg.role_plan", PoolSlot: SlotReasoning, SupportsEffort: true},
+				{ID: "advisor", LabelKey: "gotta.agentcfg.role_advisor", PoolSlot: SlotAdvisor, SupportsEffort: true},
+				{ID: "commit", LabelKey: "gotta.agentcfg.role_commit", SupportsEffort: true},
+				{ID: "vision", LabelKey: "gotta.agentcfg.role_vision", SupportsEffort: true},
+			},
+			SupportsMulti: true,
+			DefaultAPI:    "openai-completions",
+		},
+		{
 			AgentID:       "claude",
 			DisplayName:   "Claude Code",
 			ConfigRelPath: ".claude/settings.json",
@@ -88,6 +150,12 @@ func BuiltinSpecs() []AgentConfigSpec {
 			LoginMethods: []LoginMethod{
 				{ID: "oauth-tui", LabelKey: "gotta.agentcfg.login_tui"},
 				{ID: "api-key", LabelKey: "gotta.agentcfg.login_add_key", Kind: "api_key", Provider: "anthropic"},
+			},
+			ModelRoles: []ModelRoleSpec{
+				{ID: "subagent", LabelKey: "gotta.agentcfg.role_subagent", PoolSlot: SlotSubagent},
+				{ID: "haiku", LabelKey: "gotta.agentcfg.role_haiku", PoolSlot: SlotFast},
+				{ID: "sonnet", LabelKey: "gotta.agentcfg.role_sonnet"},
+				{ID: "opus", LabelKey: "gotta.agentcfg.role_opus", PoolSlot: SlotReasoning},
 			},
 			DefaultAPI: "anthropic-messages",
 		},
@@ -103,6 +171,9 @@ func BuiltinSpecs() []AgentConfigSpec {
 				{ID: "device-auth", LabelKey: "gotta.agentcfg.login_device", Args: []string{"login", "--device-auth"}},
 				{ID: "api-key", LabelKey: "gotta.agentcfg.login_add_key", Kind: "api_key", Provider: "openai"},
 			},
+			ModelRoles: []ModelRoleSpec{
+				{ID: "review", LabelKey: "gotta.agentcfg.role_review", PoolSlot: SlotAdvisor},
+			},
 			SupportsMulti: true,
 			DefaultAPI:    "openai-responses",
 		},
@@ -116,6 +187,9 @@ func BuiltinSpecs() []AgentConfigSpec {
 			LoginMethods: []LoginMethod{
 				{ID: "oauth", LabelKey: "gotta.agentcfg.login_oauth", Args: []string{"auth", "login"}},
 				{ID: "api-key", LabelKey: "gotta.agentcfg.login_add_key", Kind: "api_key"},
+			},
+			ModelRoles: []ModelRoleSpec{
+				{ID: "small", LabelKey: "gotta.agentcfg.role_small", PoolSlot: SlotFast},
 			},
 			SupportsMulti: true,
 			DefaultAPI:    "openai-completions",
@@ -175,10 +249,19 @@ func BuiltinSpecs() []AgentConfigSpec {
 		{
 			AgentID:       "kimi",
 			DisplayName:   "Kimi Code CLI",
-			ConfigRelPath: ".kimi/config.toml",
-			AuthRelPath:   ".kimi/credentials.json",
-			Format:        FormatGenericText,
+			ConfigRelPath: ".kimi-code/config.toml",
+			AuthRelPath:   ".kimi-code/credentials.json",
+			Format:        FormatKimiTOML,
 			LoginArgs:     []string{"login"},
+			LoginMethods: []LoginMethod{
+				{ID: "oauth", LabelKey: "gotta.agentcfg.login_oauth", Args: []string{"login"}},
+				{ID: "api-key", LabelKey: "gotta.agentcfg.login_add_key", Kind: "api_key"},
+			},
+			ModelRoles: []ModelRoleSpec{
+				{ID: "secondary", LabelKey: "gotta.agentcfg.role_subagent", PoolSlot: SlotSubagent, SupportsEffort: true},
+			},
+			SupportsMulti: true,
+			DefaultAPI:    "openai-completions",
 		},
 		{
 			AgentID:       "minimax",
@@ -195,6 +278,9 @@ func BuiltinSpecs() []AgentConfigSpec {
 				{ID: "use-token-plan", LabelKey: "gotta.agentcfg.login_use_token_plan", Args: []string{"provider", "use", "token-plan"}, Kind: "source"},
 				{ID: "use-api-key", LabelKey: "gotta.agentcfg.login_use_api_key", Args: []string{"provider", "use", "api-key"}, Kind: "source"},
 				{ID: "logout", LabelKey: "gotta.agentcfg.logout", Args: []string{"logout"}, Kind: "logout"},
+			},
+			ModelRoles: []ModelRoleSpec{
+				{ID: "advisor", LabelKey: "gotta.agentcfg.role_advisor", PoolSlot: SlotAdvisor, SupportsEffort: true},
 			},
 			SupportsMulti: true,
 			DefaultAPI:    "openai-completions",
@@ -216,8 +302,10 @@ func BuiltinSpecs() []AgentConfigSpec {
 			AgentID:       "continue",
 			DisplayName:   "Continue CLI",
 			ConfigRelPath: ".continue/config.yaml",
-			Format:        FormatGenericText,
+			Format:        FormatContinueYAML,
 			LoginArgs:     []string{"login"},
+			SupportsMulti: true,
+			DefaultAPI:    "openai-completions",
 		},
 		{
 			AgentID:       "amazon-q",
@@ -230,7 +318,9 @@ func BuiltinSpecs() []AgentConfigSpec {
 			AgentID:       "vibe",
 			DisplayName:   "Mistral Vibe",
 			ConfigRelPath: ".vibe/config.toml",
-			Format:        FormatGenericText,
+			Format:        FormatVibeTOML,
+			SupportsMulti: true,
+			DefaultAPI:    "openai-completions",
 		},
 		{
 			AgentID:       "forge",
@@ -347,6 +437,8 @@ type Doc struct {
 	SettingsRaw    string
 	AuthRaw        string
 	DefaultModel   string
+	RoleModels     map[string]string
+	RoleEfforts    map[string]string
 	ActiveProvider string
 	Providers      []ProviderConfig
 	EnvVars        map[string]string
@@ -367,6 +459,18 @@ func (d *Doc) Clone() *Doc {
 	for i, p := range d.Providers {
 		p.Models = slices.Clone(p.Models)
 		cp.Providers[i] = p
+	}
+	if d.RoleModels != nil {
+		cp.RoleModels = make(map[string]string, len(d.RoleModels))
+		for k, v := range d.RoleModels {
+			cp.RoleModels[k] = v
+		}
+	}
+	if d.RoleEfforts != nil {
+		cp.RoleEfforts = make(map[string]string, len(d.RoleEfforts))
+		for k, v := range d.RoleEfforts {
+			cp.RoleEfforts[k] = v
+		}
 	}
 	if d.EnvVars != nil {
 		cp.EnvVars = make(map[string]string, len(d.EnvVars))
@@ -394,6 +498,9 @@ func (d *Doc) AllModelIDs() []string {
 		out = append(out, id)
 	}
 	add(d.DefaultModel)
+	for _, r := range d.Spec.ModelRoles {
+		add(d.RoleModels[r.ID])
+	}
 	for _, p := range d.Providers {
 		for _, m := range p.Models {
 			if d.Spec.SupportsMulti && p.ID != "" && !strings.Contains(m.ID, "/") {

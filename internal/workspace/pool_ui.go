@@ -1,9 +1,11 @@
 package workspace
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -23,8 +25,14 @@ type poolUIState struct {
 	portBuf       string
 	statusMsg     string
 	errMsg        string
+	selectedIdx   int
+	modelQuery    string
+	revealToken   bool
+	fetchingIdx   int
 	revealKeys    map[int]bool
 	newModelBufs  map[int]string
+	roleBufs      map[string]*string
+	roleBufPool   *agentcfg.PoolConfig
 }
 
 func (s *poolUIState) ensureMaps() {
@@ -34,6 +42,28 @@ func (s *poolUIState) ensureMaps() {
 	if s.newModelBufs == nil {
 		s.newModelBufs = map[int]string{}
 	}
+	if s.roleBufs == nil {
+		s.roleBufs = map[string]*string{}
+	}
+	if !s.loaded {
+		s.fetchingIdx = -1
+	}
+}
+
+func (s *poolUIState) roleBuf(pool *agentcfg.PoolConfig, slot string) *string {
+	s.ensureMaps()
+	cur := pool.RoleModel(slot)
+	p, ok := s.roleBufs[slot]
+	if !ok {
+		v := cur
+		p = &v
+		s.roleBufs[slot] = p
+		return p
+	}
+	if s.roleBufPool != pool {
+		*p = cur
+	}
+	return p
 }
 
 func (w *Workspace) ensureGlobalPool() *agentcfg.PoolConfig {
@@ -362,6 +392,71 @@ func (a *AgentsPane) envGlobalPoolCard(c *ui.Context, u *ui.Theme, sel envTarget
 	})
 }
 
+func (a *AgentsPane) fetchPoolProviderModels(idx int) {
+	pool := a.ensurePoolUIState()
+	if idx < 0 || idx >= len(pool.Providers) || a.poolUI.fetchingIdx >= 0 {
+		return
+	}
+	pc := pool.Providers[idx]
+	if strings.TrimSpace(pc.BaseURL) == "" {
+		a.poolUI.errMsg = i18n.T("gotta.agentcfg.missing_base_url")
+		a.W.changed()
+		return
+	}
+	a.poolUI.fetchingIdx = idx
+	a.poolUI.errMsg = ""
+	a.poolUI.statusMsg = ""
+	w := a.W
+	resolvedKey := agentcfg.ResolveAPIKey(pc)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		found, err := agentcfg.FetchRemoteModels(ctx, pc.BaseURL, resolvedKey, pc.API)
+		cancel()
+		w.post(func() {
+			a.poolUI.fetchingIdx = -1
+			if err != nil {
+				a.poolUI.errMsg = err.Error()
+				w.changed()
+				return
+			}
+			p := a.ensurePoolUIState()
+			if idx < len(p.Providers) {
+				before := len(p.Providers[idx].Models)
+				mergeCatalogModels(&p.Providers[idx], found)
+				added := len(p.Providers[idx].Models) - before
+				a.poolUI.statusMsg = i18n.T("gotta.agentcfg.fetched_models", len(found), added)
+			}
+			w.changed()
+		})
+	}()
+}
+
+func (a *AgentsPane) regenerateGatewayToken() {
+	pool := a.ensurePoolUIState()
+	pool.Gateway.Token = agentcfg.NewGatewayToken()
+	if err := a.W.saveAndApplyGlobalPool(pool); err != nil {
+		a.poolUI.errMsg = err.Error()
+		a.poolUI.statusMsg = ""
+	} else {
+		a.poolUI.errMsg = ""
+		a.poolUI.statusMsg = i18n.T("gotta.hub.gw_token_regenerated")
+	}
+	a.W.changed()
+}
+
+func countManagedAgents(pool *agentcfg.PoolConfig) int {
+	if pool == nil {
+		return 0
+	}
+	n := 0
+	for _, sp := range agentcfg.BuiltinSpecs() {
+		if pool.ModeFor(sp.AgentID) != agentcfg.ModeNative {
+			n++
+		}
+	}
+	return n
+}
+
 func (a *AgentsPane) addPoolProvider(pool *agentcfg.PoolConfig, presetID string) {
 	if presetID == "" {
 		id := "custom"
@@ -441,15 +536,12 @@ func (a *AgentsPane) renderPoolProviderCard(c *ui.Context, u *ui.Theme, pool *ag
 					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
 					Tooltip(i18n.T("gotta.agentcfg.catalog_models_tip"))
 				catBtn.PopoverMenuButton(func(m *ui.Menu) {
-					if len(cat.Models) <= 30 {
-						if m.Item(i18n.T("gotta.agentcfg.catalog_add_all", len(cat.Models))).Chosen() {
-							mergeCatalogModels(pc, cat.Models)
-							a.W.changed()
-						}
-						m.Separator()
+					if m.Item(i18n.T("gotta.agentcfg.catalog_add_all", len(cat.Models))).Chosen() {
+						mergeCatalogModels(pc, cat.Models)
+						a.W.changed()
 					}
-					limit := min(len(cat.Models), 40)
-					for _, cm := range cat.Models[:limit] {
+					m.Separator()
+					for _, cm := range cat.Models {
 						cm := cm
 						lbl := cm.ID
 						if cm.ContextWindow > 0 {

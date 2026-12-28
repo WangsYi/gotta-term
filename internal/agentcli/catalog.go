@@ -18,6 +18,11 @@ type CLIFlags struct {
 	ModelFlag     string   `json:"model_flag,omitempty"`
 	ThinkingFlag  string   `json:"thinking_flag,omitempty"`
 	MCPConfigFlag string   `json:"mcp_config_flag,omitempty"`
+	AdvisorFlag   string   `json:"advisor_flag,omitempty"`
+	ModeFlag      string   `json:"mode_flag,omitempty"`
+	PTCFlag       string   `json:"ptc_flag,omitempty"`
+	NoPTCFlag     string   `json:"no_ptc_flag,omitempty"`
+	ProfileFlag   string   `json:"profile_flag,omitempty"`
 }
 
 // InstallSpec declares package identifiers and native self-update arguments
@@ -660,13 +665,40 @@ func Catalog() []Preset {
 				ResumeFlag:   []string{"--session"},
 				ContinueArgs: []string{"--continue"},
 				ModelFlag:    "--model",
+				AdvisorFlag:  "--advisor",
+				ModeFlag:     "--mode",
+				PTCFlag:      "--ptc",
+				NoPTCFlag:    "--no-ptc",
+				ProfileFlag:  "--profile",
 			},
 			StructuredMode: "acp",
 			StructuredArgs: []string{"acp"},
+			StructuredFlags: CLIFlags{
+				PTCFlag:     "--ptc",
+				NoPTCFlag:   "--no-ptc",
+				ProfileFlag: "--profile",
+			},
 			Install: InstallSpec{
 				NpmPkg:           "@minimax-ai/code",
 				GitHubRepo:       "MiniMax-AI/minimax-code",
 				NativeUpdateArgs: []string{"update"},
+			},
+		},
+		{
+			ID:              "omp",
+			Name:            "Oh My Pi (omp)",
+			Aliases:         []string{"oh-my-pi", "omp-cli"},
+			Binaries:        []string{"omp"},
+			PromptFlag:      "-p",
+			SkillRelPath:    ".omp/agent/skills/gotta/SKILL.md",
+			SupportsOSC7501: true,
+			Flags: CLIFlags{
+				ResumeFlag:   []string{"--resume"},
+				ContinueArgs: []string{"--continue"},
+				ModelFlag:    "--model",
+			},
+			Install: InstallSpec{
+				NpmPkg: "@oh-my-pi/pi-coding-agent",
 			},
 		},
 	}
