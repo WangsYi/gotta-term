@@ -3330,6 +3330,30 @@ func (p *AgentSessionPane) renderStatusStrip(c *ui.Context, u *ui.Theme, snap ag
 			ui.Box(c).Size(0, 0)
 		}
 
+		if !compactStrip && p.W != nil {
+			if br := p.W.cachedGitBranchFor(p.TargetID, p.CWD()); br != "" {
+				brBtn := ui.Row(c).Height(20).Padding(0, 5).Gap(4).Radius(4).
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(1)
+				brBg := ui.Transparent
+				brCol := u.TextMuted
+				if brBtn.Hovered() {
+					brBg = theme.PillHover(u)
+					brCol = u.Text
+				}
+				animHoverBg(brBtn, "bg", brBg).Tooltip(i18n.T("gotta.git.toggle") + ": " + br).OnClick(func() {
+					p.W.OpenProjectInGit(p.TargetID, p.CWD())
+				}).Children(func() {
+					ui.Icon(c, icons.GitBranch).Size(11, 11).TextColor(brCol).Shrink(0)
+					ui.Text(c, br).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(brCol).
+						MaxWidth(120).SingleLine().Ellipsis("…")
+				})
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
+
 		act := singleLinePreview(stripInlineBackticks(formatLiveActivity(snap.ActivityOrApproval(), snap.State)), 100)
 		if p.pendingLabel != "" {
 			act = p.pendingLabel
@@ -4187,8 +4211,11 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 				compW := p.composerHandle.Bounds(c).W
 				compactBar := compW > 0 && compW < 480
 				mdlName := shortModelLabel(snap.Usage.Model, snap.AvailableModels)
+				if mdlName == "" && len(snap.AvailableModels) > 0 {
+					mdlName = snap.AvailableModels[0].DisplayName()
+				}
 				if mdlName == "" {
-					mdlName = p.Title()
+					mdlName = p.agentDisplayName()
 				}
 				thinkOpts := thinkingOptionsFor(snap)
 				mdlMinW := float32(100)

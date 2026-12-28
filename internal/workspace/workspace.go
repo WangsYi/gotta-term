@@ -264,6 +264,7 @@ type Workspace struct {
 	// Kettu Project-first navigation & session history.
 	projects         []ProjectRef
 	projectUpdatedAt map[string]time.Time
+	gitBranches      map[string]*cachedGitBranch
 	navHistory       []*Tab
 	navCursor        int
 	navSuppress      bool

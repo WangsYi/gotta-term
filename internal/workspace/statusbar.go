@@ -1,10 +1,12 @@
 package workspace
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -159,6 +161,117 @@ func statusEnvForTarget(u *ui.Theme, targetID, cwd string) (*ui.SVG, string, str
 	return icons.Monitor, "", i18n.T("gotta.status.local"), theme.StatusDone(u), cwd
 }
 
+type cachedGitBranch struct {
+	branch    string
+	fetchedAt time.Time
+	loading   bool
+}
+
+const (
+	gitBranchTTLLocal = 15 * time.Second
+	gitBranchTTLSSH   = 30 * time.Second
+)
+
+func (w *Workspace) gitTargetForTargetAndDir(targetID, dir string) *gitTarget {
+	targetID = strings.TrimSpace(targetID)
+	dir = strings.TrimSpace(dir)
+	if dir == "" || dir == "." {
+		return nil
+	}
+	switch {
+	case strings.HasPrefix(targetID, "ssh:"):
+		host := strings.TrimPrefix(targetID, "ssh:")
+		if host == "" {
+			return nil
+		}
+		return &gitTarget{kind: "ssh", host: host, dir: dir, sh: w.sshFSFor(host, nil, nil)}
+	case strings.HasPrefix(targetID, "wsl:"):
+		distro := strings.TrimPrefix(targetID, "wsl:")
+		if distro == "" {
+			return nil
+		}
+		return &gitTarget{kind: "wsl", distro: distro, dir: dir}
+	default:
+		return &gitTarget{kind: "local", dir: dir}
+	}
+}
+
+// cachedGitBranchFor returns the cached current git branch for (targetID, dir)
+// and refreshes it asynchronously off the UI thread when stale or missing.
+func (w *Workspace) cachedGitBranchFor(targetID, dir string) string {
+	if w == nil {
+		return ""
+	}
+	targetID = strings.TrimSpace(targetID)
+	if targetID == "" {
+		targetID = "local"
+	}
+	dir = strings.TrimSpace(dir)
+	if dir == "" || dir == "." {
+		return ""
+	}
+	// Fast path: reuse live git panel status when already bound to this workspace.
+	if w.git != nil && w.git.st != nil && w.git.st.Branch != "" && w.git.tgt != nil {
+		if w.sameProject(targetID, dir, gitTargetID(w.git.tgt), w.git.tgt.dir) {
+			return w.git.st.Branch
+		}
+	}
+	if w.gitBranches == nil {
+		w.gitBranches = map[string]*cachedGitBranch{}
+	}
+	key := projectKey(targetID, dir)
+	entry, ok := w.gitBranches[key]
+	if !ok {
+		entry = &cachedGitBranch{}
+		w.gitBranches[key] = entry
+	}
+	ttl := gitBranchTTLLocal
+	if strings.HasPrefix(targetID, "ssh:") {
+		ttl = gitBranchTTLSSH
+	}
+	if !entry.loading && (entry.fetchedAt.IsZero() || time.Since(entry.fetchedAt) > ttl) {
+		gt := w.gitTargetForTargetAndDir(targetID, dir)
+		if gt != nil {
+			entry.loading = true
+			cli := w.gitClient(gt)
+			go func(k string) {
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				br, err := cli.CurrentBranch(ctx)
+				if err != nil {
+					br = ""
+				}
+				br = strings.TrimSpace(br)
+				w.post(func() {
+					if e := w.gitBranches[k]; e != nil {
+						e.loading = false
+						e.fetchedAt = time.Now()
+						if e.branch != br {
+							e.branch = br
+							w.changed()
+						}
+					}
+				})
+			}(key)
+		}
+	}
+	return entry.branch
+}
+
+func gitTargetID(gt *gitTarget) string {
+	if gt == nil {
+		return "local"
+	}
+	switch gt.kind {
+	case "ssh":
+		return "ssh:" + gt.host
+	case "wsl":
+		return "wsl:" + gt.distro
+	default:
+		return "local"
+	}
+}
+
 func (w *Workspace) statusGitBranch() string {
 	if tp := w.focusedTerm(); tp != nil && tp.Sess != nil {
 		if br := tp.Sess.GitBranch(); br != "" {
@@ -167,6 +280,11 @@ func (w *Workspace) statusGitBranch() string {
 	}
 	if w.git != nil && w.git.st != nil && w.git.st.Branch != "" {
 		return w.git.st.Branch
+	}
+	if t := w.ActiveTab(); t != nil && t.Focused != nil {
+		if ap, ok := t.Focused.Leaf.(*AgentSessionPane); ok && ap != nil {
+			return w.cachedGitBranchFor(ap.TargetID, ap.CWD())
+		}
 	}
 	return ""
 }

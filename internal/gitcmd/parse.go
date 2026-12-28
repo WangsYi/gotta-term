@@ -267,6 +267,24 @@ func ParseNameStatus(out []byte) []CommitFile {
 
 // --- commands the parsers pair with -----------------------------------------
 
+// CurrentBranch returns the active branch name (or short commit SHA on a
+// detached HEAD). Returns "" without error when the directory is not a git repo.
+func (c *Client) CurrentBranch(ctx context.Context) (string, error) {
+	out, err := c.Query(ctx, "rev-parse", "--abbrev-ref", "HEAD")
+	if err != nil {
+		return "", err
+	}
+	br := strings.TrimSpace(string(out))
+	if br == "HEAD" {
+		if sha, serr := c.Query(ctx, "rev-parse", "--short", "HEAD"); serr == nil {
+			if s := strings.TrimSpace(string(sha)); s != "" {
+				return s, nil
+			}
+		}
+	}
+	return br, nil
+}
+
 // Status refreshes the change list; a merge probe tags along only when
 // conflicts show.
 func (c *Client) Status(ctx context.Context) (*Status, error) {
