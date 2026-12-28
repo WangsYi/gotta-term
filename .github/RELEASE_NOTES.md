@@ -9,15 +9,15 @@
 - **`release-manifest.json`** — 版本与更新渠道清单。
 
 ### 本次更新
-- **新增集中式代理登录、服务商、模型与方案管理（类 Magpie，覆盖本机 / WSL / SSH）**：
-  - 新增 `internal/agentcfg` 配置引擎，内置 **23 个常见代理的配置规范**（Pi、Claude Code、Codex CLI、OpenCode、Gemini CLI、Qwen、Kimi、Cursor、Copilot、Amp、Cline、Crush、Aider、Goose、Continue 等）与 **10 个一键服务商预设**（OpenAI、Anthropic、DeepSeek、OpenRouter、GLM、Kimi、MiniMax、Qwen、Ollama、LiteLLM / 自定义）。
-  - 提供无损往返编解码（保留未知字段、注释与原有 `hooks` / `mcpServers` / TOML 表）：支持 Pi（`models.json` + `settings.json`）、Claude Code（`settings.json`）、Codex CLI（`config.toml` + `auth.json`）、OpenCode（`opencode.json`）、Gemini CLI（`settings.json`）及通用 JSON 代理；支持在线拉取 `/v1/models` 自动去重合并、掩码 API Key 编辑、原子写入与 `.bak` 自动备份（本地 `0600` 权限）。
-  - 新增 Magpie 式 **全局方案（Profiles）**，支持一键跨代理切换默认模型与服务商；保存后可一键重启运行中的相关会话。
-- **新增统一多 Provider Auth 凭据管理**：
-  - 统一解析 **Pi / OpenCode / Kimi / Qwen / Claude / Codex / Gemini** 及通用多服务商 `auth.json` / 凭据文件（仅读取元信息，绝不回显 Token/Key 明文），自动识别秒/毫秒过期时间与有效/已过期状态，支持自动换行显示并**单项原子移除**（保留同一文件内的其他已登录服务商）。
-  - 服务商卡片自动联动显示 `OAuth` / `OAuth · 已过期` 徽章；代理卡片新增一键 **登录**（在对应环境分屏终端拉起原生 CLI 登录流程）。
-- **修复 Windows UTF-8 BOM 配置文件解析**：
-  - 统一剥离记事本 / PowerShell 5.1 写入的 UTF-8 BOM（`\xef\xbb\xbf`），避免 `auth.json` 与 `config.toml` 首行解析失败。
+- **修复点击会话导致项目跳顶排序问题**：
+  - 切换或点击已有会话（`Activate`）不再更新项目时间戳 `projectUpdatedAt`，侧边栏项目与项目内会话顺序保持稳定固定；新建项目与新建会话的排序行为不变。
+- **重整顶栏右上角分屏与检视按钮，杜绝与窗口控制按钮重叠**：
+  - 精确重写顶栏标签条宽度计算（完整扣除左右内边距、固定兄弟间距、侧边栏展开/`+` 按钮及滚动箭头宽度，取消空间不足时强制撑宽标签的钳制），确保 `<`、`>`、`+` 始终完整显示。
+  - 新增独立的 Lucide 分屏图标（`Columns2` 向右分屏 / `Rows2` 向下分屏），与右侧检视面板图标（`PanelRight`）清晰区分；按钮统一为 `26×26`，分组间增加竖向分割线，并把系统标题栏占位放回顶栏直接子节点，保证按钮右边缘严格位于窗口控制按钮左侧。
+  - 顶栏宽度较窄（`< 760`，含更新角标时 `< 850`）时，自动将两个分屏按钮折叠为单个下拉按钮（菜单含向右/向下/向左/向上四个分屏方向）。
+  - 收紧更新角标边距，避免额外偏移。
+- **默认启动窗口改为最大化**：
+  - 正常启动与新建窗口默认以最大化（`Maximized: true`）铺满屏幕，保留系统任务栏与窗口控制按钮，还原尺寸仍为 `1280×780`；从标签栏拖拽拆出的新窗口继续按落点大小打开。
 
 ---
 
@@ -31,14 +31,14 @@
 - **`release-manifest.json`** — Version and channel manifest.
 
 ### What's New
-- **Added centralized Magpie-style Agent Auth, Provider, Model & Profile manager (Local / WSL / SSH)**:
-  - New `internal/agentcfg` engine with declarative specs for **23 coding agents** and **10 one-click provider presets** (OpenAI, Anthropic, DeepSeek, OpenRouter, Zhipu GLM, Kimi, MiniMax, Qwen, Ollama, LiteLLM/Custom).
-  - Lossless codecs preserving unknown fields, comments, hooks, MCP configs, and unrelated TOML tables for Pi, Claude Code, Codex CLI, OpenCode, Gemini CLI, and generic JSON agents. Includes `/v1/models` live discovery & dedup, masked API key editing, atomic writes with `.bak` backups (`0600` perms locally), and Magpie-style cross-agent **Profiles** plus one-click restart of running sessions.
-- **Added multi-provider Auth management across Pi, OpenCode, Kimi, Qwen, Claude, Codex, Gemini & generic JSON stores**:
-  - Safely extracts provider name, auth type (`OAuth` / `Key` / `Token`), account label, and expiry status without ever exposing raw tokens/keys. Displays wrapping status pills with re-login and atomic single-provider removal, and links `OAuth` / `OAuth · Expired` badges directly onto matching provider cards.
-  - Added quick per-card Login action opening the native CLI login flow in a split terminal on the target environment.
-- **Fixed UTF-8 BOM parsing for Windows-edited configs**:
-  - Automatically strips leading UTF-8 BOM (`\xef\xbb\xbf`) written by PowerShell 5.1 / Notepad so `auth.json` and `config.toml` parse reliably.
+- **Fixed project reordering when clicking a session**:
+  - Activating an existing session (`Activate`) no longer bumps `projectUpdatedAt`, keeping sidebar project and session order fixed. Creating new projects or sessions still records timestamps as before.
+- **Redesigned top-bar split & inspector controls to prevent overlap with window caption buttons**:
+  - Fixed tab-strip width math to account for horizontal padding, flex gaps across all siblings, sidebar/`+` buttons, and scroll arrows without forcing tab widths wider than available space.
+  - Added distinct `Columns2` (Split Right) and `Rows2` (Split Down) icons separated from the `PanelRight` inspector toggle by a subtle vertical divider (`26×26` compact controls). Moved the OS caption spacer directly under the top bar and tightened update badge margins so controls always stay cleanly left of minimize/maximize/close.
+  - On narrow bars (`< 760` DIP, or `< 850` with an update badge), Split Right and Split Down automatically collapse into a single Split dropdown menu offering all four directions (Right / Down / Left / Up).
+- **Default window now opens maximized**:
+  - Normal launches and new windows start maximized (`Maximized: true`), keeping the taskbar and window controls while restoring to `1280×780`. Tear-off windows dragged from the tab strip keep their dropped window size.
 
 ### SHA-256 校验和 / Checksums
 ```
