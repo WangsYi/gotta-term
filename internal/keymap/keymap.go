@@ -92,6 +92,8 @@ var Defaults = []Binding{
 	{Action: "explorer:toggle", Desc: "Toggle project explorer", Win: "Alt+1", I18N: "workspace.binding.toggle_project_explorer", Group: GroupGeneral},
 	{Action: "git:toggle", Desc: "Toggle git panel", Win: "Alt+2", I18N: "gotta.git.toggle", Group: GroupGeneral},
 	{Action: "perf:toggle", Desc: "Toggle performance panel", Win: "Alt+3", I18N: "gotta.perf.toggle", Group: GroupGeneral},
+	{Action: "browser:open", Desc: "Open built-in browser", Win: "", I18N: "gotta.browser.open", Group: GroupGeneral},
+	{Action: "browser:split-right", Desc: "Open browser to the side", Win: "", I18N: "gotta.browser.open_side", Group: GroupGeneral},
 	// Ctrl+S saves the editor's file (Warp's code editor save).
 	{Action: "editor:save", Desc: "Save file", Win: "Ctrl+S", I18N: "gotta.editor.save", Group: GroupEditor},
 	// Batch B: terminal actions (util/bindings.rs keystrokes).

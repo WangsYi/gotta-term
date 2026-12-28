@@ -15,6 +15,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
 	"github.com/egoist/mygo/ui/markdown"
@@ -72,6 +73,12 @@ type File struct {
 	ImgH int
 	Bin  []byte // fileBinary's head bytes, hex-dumped
 	Size int64  // size on disk, shown in the footer
+
+	// Lazy HTML preview state (created only when Preview is toggled on).
+	HTMLWeb    *mygo.WebView
+	HTMLOff    func()
+	HTMLWebErr string
+	HTMLRev    uint64
 
 	// LSP per-document state (UI thread only unless guarded).
 	lspOpened        bool
@@ -147,6 +154,10 @@ type Pane struct {
 	// workspace's `git add` hook. Args: the file's fs and path.
 	OnMerged func(fsys vfs.FS, path string)
 	md       markdown.Options // preview state (image cache)
+
+	// Optional lazy WebView host & external URL handler for HTML preview.
+	webFactory WebViewFactory
+	onOpenURL  func(string)
 
 	// UI-thread work queue for off-thread LSP callbacks.
 	workMu    sync.Mutex
@@ -761,6 +772,7 @@ func (p *Pane) dropFile(idx int) {
 	if f.Vid != nil {
 		f.Vid.Close()
 	}
+	destroyHTMLWebView(f)
 	p.files = append(p.files[:idx], p.files[idx+1:]...)
 	if p.active >= len(p.files) {
 		p.active = len(p.files) - 1
@@ -858,6 +870,7 @@ func (p *Pane) Close() {
 		if f.Vid != nil {
 			f.Vid.Close()
 		}
+		destroyHTMLWebView(f)
 	}
 	p.files, p.active = nil, -1
 	p.invalidate()

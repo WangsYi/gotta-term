@@ -100,6 +100,8 @@ func (p *Pane) View(c *ui.Context) ui.Element {
 			ui.Box(c).Grow(1).Center().Padding(12).Children(func() {
 				ui.Image(c, f.Img).Fit(ui.Contain)
 			})
+		case f.Preview && isHTML(f.Name()):
+			p.htmlPreviewBody(c, u, f)
 		case f.Preview && isMarkdown(f.Name()):
 			p.md.LoadImage = p.mdImages(f)
 			mdTh := markdown.DefaultTheme(u)
@@ -310,13 +312,19 @@ func (p *Pane) footer(c *ui.Context, u *ui.Theme, f *File) {
 			if f.Buf == nil { // a remote file still probing
 				return
 			}
-			if isMarkdown(f.Name()) || isSVG(f.Name()) {
+			if isMarkdown(f.Name()) || isSVG(f.Name()) || isHTML(f.Name()) {
 				label := i18n.T("gotta.editor.preview")
 				if f.Preview {
 					label = i18n.T("gotta.editor.source")
 				}
 				ui.Text(c, label).TextColor(u.Accent).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine().Shrink(0).Cursor(ui.CursorPointer).
-					OnClick(func() { f.Preview = !f.Preview; p.invalidate() })
+					OnClick(func() {
+						f.Preview = !f.Preview
+						if !f.Preview {
+							destroyHTMLWebView(f)
+						}
+						p.invalidate()
+					})
 			} else {
 				ui.Box(c).Size(0, 0)
 			}

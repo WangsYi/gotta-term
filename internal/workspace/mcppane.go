@@ -573,6 +573,33 @@ func (m *MCPHubPane) renderContent(c *ui.Context, u *ui.Theme, embedded bool) {
 						}).Children(func() {
 							ui.Text(c, uiLbl).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(uiFg).SingleLine()
 						})
+						exposeBr := settings.Current().Values().AgentExposeBrowserMCP
+						brLbl := i18n.T("gotta.mcp.browser_bridge_off")
+						brBg := theme.InputBg(u)
+						brBd := theme.CardBorder(u)
+						brFg := u.TextMuted
+						if exposeBr {
+							brLbl = i18n.T("gotta.mcp.browser_bridge_on")
+							brBg = theme.BadgeTeal(u).Alpha(0.14)
+							brBd = theme.BadgeTeal(u).Alpha(0.35)
+							brFg = theme.BadgeTeal(u)
+						}
+						brBtn := ui.Row(c).Height(22).Padding(0, 8).Radius(5).
+							Background(brBg).Border(1, brBd).
+							AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+							Tooltip(i18n.T("gotta.mcp.browser_bridge_tip"))
+						if brBtn.Hovered() {
+							brBtn = brBtn.Background(theme.PillHover(u))
+						}
+						brBtn.OnClick(func() {
+							next := !settings.Current().Values().AgentExposeBrowserMCP
+							settings.Current().Set(func(vv *settings.Values) { vv.AgentExposeBrowserMCP = next })
+							if m.W != nil {
+								m.W.changed()
+							}
+						}).Children(func() {
+							ui.Text(c, brLbl).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(brFg).SingleLine()
+						})
 						ui.Row(c).Padding(2, 7).Radius(5).Background(theme.BadgeTeal(u).Alpha(0.14)).Shrink(0).Children(func() {
 							ui.Text(c, fmt.Sprintf("%d", len(tools))).FontSize(fonts.Scale(fonts.SizeBadge)).
 								FontWeight(600).TextColor(theme.BadgeTeal(u)).SingleLine()

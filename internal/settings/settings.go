@@ -150,6 +150,10 @@ type Values struct {
 	// lightweight per-session gotta-ui MCP bridge (ui_render_widget, ui_ask_form,
 	// ui_patch_state). Defaults to true so local CLIs can render native AG-UI cards.
 	AgentExposeUIMCP bool `key:"agent.expose_ui_mcp"`
+	// AgentExposeBrowserMCP controls whether local structured sessions receive
+	// the opt-in gotta-browser MCP bridge at launch time. Default false so
+	// normal coding sessions keep smaller tool lists and warm prompt caches.
+	AgentExposeBrowserMCP bool `key:"agent.expose_browser_mcp"`
 	// Voice input settings (system mic + Xiaomi RC003 ATVV remote, 4 ASR backends).
 	VoiceEnabled            bool   `key:"voice.enabled"`
 	VoiceSource             string `key:"voice.source"`
@@ -540,6 +544,7 @@ func applyParsed(v *Values, m map[string]string) {
 	s("agent.default", &v.DefaultAgent)
 	s("agent.working_send_mode", &v.AgentWorkingSendMode)
 	b("agent.expose_ui_mcp", &v.AgentExposeUIMCP)
+	b("agent.expose_browser_mcp", &v.AgentExposeBrowserMCP)
 	b("voice.enabled", &v.VoiceEnabled)
 	s("voice.source", &v.VoiceSource)
 	s("voice.provider", &v.VoiceProvider)
@@ -721,7 +726,7 @@ func (s *Store) marshal() string {
 	}
 	b.WriteString("\n[resume]\n")
 	w("", "strip_dangerous_flags", strconv.FormatBool(v.ResumeStripDangerousFlags))
-	if v.DefaultAgent != "" || v.AgentWorkingSendMode != "" || !v.AgentExposeUIMCP {
+	if v.DefaultAgent != "" || v.AgentWorkingSendMode != "" || !v.AgentExposeUIMCP || v.AgentExposeBrowserMCP {
 		b.WriteString("\n[agent]\n")
 		if v.DefaultAgent != "" {
 			w("", "default", q(v.DefaultAgent))
@@ -730,6 +735,9 @@ func (s *Store) marshal() string {
 			w("", "working_send_mode", q(v.AgentWorkingSendMode))
 		}
 		w("", "expose_ui_mcp", strconv.FormatBool(v.AgentExposeUIMCP))
+		if v.AgentExposeBrowserMCP {
+			w("", "expose_browser_mcp", strconv.FormatBool(v.AgentExposeBrowserMCP))
+		}
 	}
 	b.WriteString("\n[voice]\n")
 	w("", "enabled", strconv.FormatBool(v.VoiceEnabled))

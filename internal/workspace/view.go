@@ -14,6 +14,7 @@ import (
 	"github.com/egoist/mygo/ui/editor"
 
 	"gotta/internal/agentproto"
+	"gotta/internal/browserpane"
 	"gotta/internal/editorpane"
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
@@ -955,6 +956,8 @@ func (w *Workspace) topTabPill(c *ui.Context, th *theme.Theme, i int, width floa
 						ic = icons.ListTree
 					case *editorpane.Pane:
 						ic = icons.File
+					case *browserpane.Pane:
+						ic = icons.Globe
 					case *SettingsPane:
 						ic = icons.Settings
 					case *AgentsPane:
@@ -1158,6 +1161,8 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 					ic = icons.ListTree
 				case *editorpane.Pane:
 					ic = icons.File
+				case *browserpane.Pane:
+					ic = icons.Globe
 				case *SettingsPane:
 					ic = icons.Settings
 				case *AgentsPane:
@@ -1823,6 +1828,10 @@ func (w *Workspace) Run(action string) {
 		w.OpenLSPConfig()
 	case "editor:workspace-symbols":
 		w.OpenWorkspaceSymbolsPalette()
+	case "browser:open":
+		w.OpenBrowser("")
+	case "browser:split-right":
+		w.OpenBrowserSplit("")
 	case "editor:install-lsp":
 		if ep := w.focusedEditor(); ep != nil {
 			w.runEditorLSPAction(ep, action)

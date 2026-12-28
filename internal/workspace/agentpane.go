@@ -153,6 +153,7 @@ type AgentSessionPane struct {
 	artifactAnnComment   string
 	claudeMCPConfig      string
 	uiBridge         *sessionUIBridge
+	browserBridge    *sessionBrowserBridge
 	widgetFormVals   map[string]map[string]string
 	widgetCollapsed  map[string]bool
 	lastUserPrompt   string
@@ -419,6 +420,10 @@ func (p *AgentSessionPane) Close() {
 	if p.uiBridge != nil {
 		p.uiBridge.Close()
 		p.uiBridge = nil
+	}
+	if p.browserBridge != nil {
+		p.browserBridge.Close()
+		p.browserBridge = nil
 	}
 	if p.claudeMCPConfig != "" {
 		mcphub.CleanupClaudeMCPConfig(p.claudeMCPConfig)
@@ -8291,23 +8296,46 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 	}
 
 	exposeUI := targetID == "local" && settings.Current().Values().AgentExposeUIMCP
+	exposeBrowser := settings.Current().Values().AgentExposeBrowserMCP
+	if req.ExposeBrowserMCP != nil {
+		exposeBrowser = *req.ExposeBrowserMCP
+	}
+	exposeBrowser = targetID == "local" && exposeBrowser
 	mcpServers, claudeCfg, extraEnv := w.sessionMCPConfig(preset.ID, targetID, strings.TrimSpace(req.Cwd))
 	var uiBridge *sessionUIBridge
-	if exposeUI {
+	var browserBridge *sessionBrowserBridge
+	claudeExtras := map[string]any{}
+	if exposeUI || exposeBrowser {
 		if hub := w.ensureMCPHub(); hub != nil {
-			uiBridge = newSessionUIBridge(w, hub)
-			if desc, ok := hub.SessionMCPDescriptor("gotta-ui", uiBridge.sessionKey); ok {
-				mcpServers = append(mcpServers, desc)
+			if exposeUI {
+				uiBridge = newSessionUIBridge(w, hub)
+				if desc, ok := hub.SessionMCPDescriptor("gotta-ui", uiBridge.sessionKey); ok {
+					mcpServers = append(mcpServers, desc)
+				}
+				if preset.StructuredMode == "claude-stream" {
+					if extraEntry, ok := hub.SessionClaudeMCPConfig(uiBridge.sessionKey); ok {
+						claudeExtras["gotta-ui"] = extraEntry
+					}
+				}
 			}
-			if preset.StructuredMode == "claude-stream" {
-				if extraEntry, ok := hub.SessionClaudeMCPConfig(uiBridge.sessionKey); ok {
-					if claudeCfg != "" {
-						mcphub.CleanupClaudeMCPConfig(claudeCfg)
-						claudeCfg = ""
+			if exposeBrowser {
+				browserBridge = newSessionBrowserBridge(w, hub)
+				if desc, ok := hub.SessionMCPDescriptor("gotta-browser", browserBridge.sessionKey); ok {
+					mcpServers = append(mcpServers, desc)
+				}
+				if preset.StructuredMode == "claude-stream" {
+					if extraEntry, ok := hub.SessionClaudeMCPConfig(browserBridge.sessionKey); ok {
+						claudeExtras["gotta-browser"] = extraEntry
 					}
-					if cfg, err := hub.WriteClaudeMCPConfigWithExtra(preset.ID, strings.TrimSpace(req.Cwd), false, map[string]any{"gotta-ui": extraEntry}); err == nil {
-						claudeCfg = cfg
-					}
+				}
+			}
+			if len(claudeExtras) > 0 {
+				if claudeCfg != "" {
+					mcphub.CleanupClaudeMCPConfig(claudeCfg)
+					claudeCfg = ""
+				}
+				if cfg, err := hub.WriteClaudeMCPConfigWithExtra(preset.ID, strings.TrimSpace(req.Cwd), false, claudeExtras); err == nil {
+					claudeCfg = cfg
 				}
 			}
 		}
@@ -8516,6 +8544,9 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 			if uiBridge != nil {
 				uiBridge.Close()
 			}
+			if browserBridge != nil {
+				browserBridge.Close()
+			}
 			if claudeCfg != "" {
 				mcphub.CleanupClaudeMCPConfig(claudeCfg)
 			}
@@ -8543,6 +8574,9 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 					if uiBridge != nil {
 						uiBridge.Close()
 					}
+					if browserBridge != nil {
+						browserBridge.Close()
+					}
 					if claudeCfg != "" {
 						mcphub.CleanupClaudeMCPConfig(claudeCfg)
 					}
@@ -8552,6 +8586,7 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 				placeholderPane.Sess = sess
 				placeholderPane.claudeMCPConfig = claudeCfg
 				placeholderPane.uiBridge = uiBridge
+				placeholderPane.browserBridge = browserBridge
 				placeholderPane.cachedSnapSess = nil
 				placeholderPane.cachedItems = nil
 				placeholderPane.cachedItemsSess = nil
@@ -8586,6 +8621,7 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 		pane := NewAgentSessionPane(w, sess, reqCopy)
 		pane.claudeMCPConfig = claudeCfg
 		pane.uiBridge = uiBridge
+		pane.browserBridge = browserBridge
 		w.post(func() {
 			if ns != nil {
 				ns.launching = false

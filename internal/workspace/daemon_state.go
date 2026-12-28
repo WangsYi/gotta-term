@@ -2693,6 +2693,7 @@ type LaunchAgentRequest struct {
 	ReplaceKillDaemonHost    string    // optional old daemon host to kill before creating replacement
 	ReplaceKillDaemonAgentID string    // optional old daemon agent ID to kill before creating replacement
 	FallbackFreshOnResumeErr bool      // when automatic recovery fails with ResumeSessionID, retry fresh with handoff context
+	ExposeBrowserMCP         *bool     // optional per-session override for gotta-browser MCP injection at launch (nil = follow settings)
 }
 
 // LaunchAgent starts the requested agent (or plain shell when AgentID=="") on

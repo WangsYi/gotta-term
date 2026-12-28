@@ -6,6 +6,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"gotta/internal/browserpane"
 	"gotta/internal/editorpane"
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
@@ -277,6 +278,11 @@ func (w *Workspace) paneHeaderMeta(n *PaneNode) (title, cwd, hostBadge string, i
 			title = i18n.T("gotta.inspector.files")
 		}
 		cwd = p.CWD()
+	case *browserpane.Pane:
+		title = strings.TrimSpace(p.Title())
+		if title == "" {
+			title = i18n.T("gotta.browser.title")
+		}
 	case *termview.Pane:
 		title = strings.TrimSpace(p.Title())
 		cwd = p.CWD()

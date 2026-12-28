@@ -164,6 +164,10 @@ func (w *Workspace) wireEditorPane(ep *editorpane.Pane) {
 	ep.SetConfirm(func(title, msg, yes string, fn func()) {
 		w.askClose(title, " "+msg, yes, 1, fn)
 	})
+	ep.SetWebViewFactory(w.webViewFactory())
+	ep.SetOnOpenURL(func(raw string) {
+		w.post(func() { w.openExternalURL(raw) })
+	})
 	ep.OnTabMenu = func(m *ui.Menu, idx int) {
 		// Windows Explorer only reaches local and WSL (UNC) files; an
 		// SSH file has nothing to reveal.
