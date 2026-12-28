@@ -9,13 +9,10 @@
 - **`release-manifest.json`** — 版本与更新渠道清单。
 
 ### 本次更新
-- **新增 MiniMax Code（`mcode` / `@minimax-ai/code`）完整支持（本机 / WSL / SSH）**：
-  - 接入 CLI 目录、别名识别（`minimax` / `minimax-code` / `mcode`）、安装与升级检测（`npm` `@minimax-ai/code` 及原生 `mcode update`）、Skill 路径（`.minimax/skills/gotta/SKILL.md`）、`~/.minimax/bin` 搜索路径以及 **ACP 结构化会话**（`mcode acp`）。
-  - CLI 启动参数与模型探测按真实 `mcode 0.9.1` / `0.9.2` 实测对齐：使用 `--session <id>` 恢复会话、位置参数 `[prompt]`、`--continue` 与 `--model`；`mcode provider list --json` 探测支持 `custom_provider:` 前缀剥离、对象模型数组解析及末尾日志行过滤。
-  - 新增无损 **MiniMax YAML 配置编解码器**（`~/.minimax/config.yaml`）与凭据状态读取（`~/.minimax/auth/auth.json`），支持 `custom_provider` 服务商增删改、模型上下文/输出/视觉/推理参数编辑、`/v1/models` 在线拉取、`defaultModel` 与全局方案切换，并按 `mcode` 原生 Schema 写回（`kind: custom`、`api`、`options.{apiKey,baseURL,authMode}`、`models.<id>.limit.{context,output}`），完整保留注释、未知字段与 `.bak` 备份。
-  - 新增专属单色品牌图标（`minimax.svg`）、玫瑰红品牌色、Token 单价估算以及终端窗格识别别名规则（`extras/minimax.json`）。
-- **统一顶部项目列表与底部代理面板的会话标题逻辑**：
-  - 抽取 `navAgentDisplayMsg` 并让 `sidebarProjects`（打开的会话、后台守护代理、后台守护窗格）与底部代理面板复用同一套 `navAgentTitle` 优先级，修复顶部列表只显示通用标签（如 `Pi`）而未展示真实会话标题的问题。
+- **修复「设置 → 代理与机器」中模型配置卡片未显示的问题**：
+  - 此前「登录与模型配置」卡片仅挂载在独立 `AgentsPane.View()` 中，未挂载在设置页嵌入视图 `renderEmbedded()` 里。现已补挂并置顶于机器摘要卡正下方，打开 **设置 → 代理与机器** 即可直接管理登录态、默认模型、方案、服务商与模型列表，无需滚动翻找。
+- **修复代理列表排序**：
+  - 代理列表改为 **已安装置顶 → 未安装在后 → 组内按代理名称字母升序排列**，默认选中逻辑同步使用该顺序。
 
 ---
 
@@ -29,13 +26,10 @@
 - **`release-manifest.json`** — Version and channel manifest.
 
 ### What's New
-- **Added full MiniMax Code (`mcode` / `@minimax-ai/code`) support across Local / WSL / SSH**:
-  - Added catalog preset (`minimax` / `minimax-code` / `mcode`), install/update detection (`@minimax-ai/code` & `mcode update`), `~/.minimax/bin` lookup, skill path (`.minimax/skills/gotta/SKILL.md`), and **ACP structured sessions** (`mcode acp`).
-  - Verified against real `mcode 0.9.1` and `0.9.2`: aligned CLI flags (`--session <id>`, positional `[prompt]`, `--continue`, `--model`) and `mcode provider list --json` probing (handles `custom_provider:` prefixes, object model arrays, and trailing log lines).
-  - Added a lossless **MiniMax YAML config codec** (`~/.minimax/config.yaml`) and safe `auth.json` metadata parsing (`~/.minimax/auth/auth.json`), enabling full Provider/Model/Profile editing, `/v1/models` fetch, and native `mcode` schema rendering (`kind: custom`, `api`, `options.{apiKey,baseURL,authMode}`, `models.<id>.limit.{context,output}`) while preserving comments, unknown fields, and `.bak` backups.
-  - Added `minimax.svg` brand icon, accent color, token rate estimates, and terminal screen detection aliases (`extras/minimax.json`).
-- **Unified sidebar agent session titles between top Projects list and bottom Agents panel**:
-  - Shared `navAgentDisplayMsg` and `navAgentTitle` across open sessions, background daemon agents, and status-reporting background panes so the top Projects list displays the exact same headline title as the bottom Agents panel instead of falling back to generic tab labels.
+- **Fixed missing Auth & Model Config card in Settings → Agents & Machines**:
+  - Mounted `envModelConfigCard` inside the embedded Settings view (`renderEmbedded`) directly below the machine summary card so Auth badges, Login, Default Model, Profiles, Providers, and Model editors are immediately visible without scrolling.
+- **Fixed agent list ordering**:
+  - Sorted detected agents with **installed agents pinned first**, then **alphabetically by name** within both installed and uninstalled groups (and aligned default agent selection with the same order).
 
 ### SHA-256 校验和 / Checksums
 ```
