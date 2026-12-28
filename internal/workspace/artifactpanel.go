@@ -401,9 +401,7 @@ func renderArtifactPreview(c *ui.Context, u *ui.Theme, ap *AgentSessionPane, art
 			DataBase64: b64,
 		})
 	case agentproto.ArtifactDiagram:
-		if !renderDiagramBlock(c, u, content) {
-			renderHighlightedCode(c, u, content, art.Lang)
-		}
+		renderDiagramCard(c, u, ap.imgCache, cb, art.Lang, content)
 	case agentproto.ArtifactHTML:
 		lang := art.Lang
 		if lang == "" {

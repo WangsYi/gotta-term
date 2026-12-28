@@ -43,6 +43,7 @@ type AgentsPane struct {
 	studioHnd           ui.Handle
 	scroll              ui.ScrollState
 	cfg                 agentCfgState
+	poolUI              poolUIState
 }
 
 // NewAgentsPane creates the studio leaf centered on targetID.
@@ -501,6 +502,7 @@ func (a *AgentsPane) renderEmbedded(c *ui.Context, u *ui.Theme) {
 		})
 
 		a.envSummaryCard(c, u, sel)
+		a.envGlobalPoolCard(c, u, sel)
 		a.envModelConfigCard(c, u, sel, agentID)
 		a.envAgentsSection(c, u, sel, agentID, avail)
 	})
@@ -747,6 +749,7 @@ func (a *AgentsPane) envStudio(c *ui.Context, u *ui.Theme, sel envTarget, agentI
 			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).MaxWidth(880).Padding(20, 24, 32, 24).Gap(18).Children(func() {
 				a.envSummaryCard(c, u, sel)
 				a.envAgentsSection(c, u, sel, agentID, avail)
+				a.envGlobalPoolCard(c, u, sel)
 				a.envModelConfigCard(c, u, sel, agentID)
 				a.envComposerCard(c, u, sel, agentID)
 			})

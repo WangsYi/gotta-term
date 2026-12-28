@@ -23,19 +23,30 @@ const (
 	FormatGenericText      ConfigFormat = "generic_text"
 )
 
+// LoginMethod declares one GUI-selectable authentication flow for an agent.
+type LoginMethod struct {
+	ID       string   `json:"id"`
+	LabelKey string   `json:"label_key,omitempty"`
+	Label    string   `json:"label,omitempty"`
+	Args     []string `json:"args,omitempty"`
+	Kind     string   `json:"kind,omitempty"` // "" = cli_login, "api_key" = inline GUI key entry, "logout" = cli logout, "source" = switch source
+	Provider string   `json:"provider,omitempty"`
+}
+
 // AgentConfigSpec declares where a coding-agent CLI stores its configuration,
 // auth file, how to launch interactive login, and which API schema it speaks.
 type AgentConfigSpec struct {
-	AgentID         string       `json:"agent_id"`
-	DisplayName     string       `json:"display_name"`
-	ConfigRelPath   string       `json:"config_rel_path"`             // relative to user home dir (POSIX slashes)
-	SettingsRelPath string       `json:"settings_rel_path,omitempty"` // optional secondary settings file (e.g. Pi settings.json)
-	AuthRelPath     string       `json:"auth_rel_path,omitempty"`     // optional separate auth file (e.g. Codex auth.json)
-	Format          ConfigFormat `json:"format"`
-	LoginArgs       []string     `json:"login_args,omitempty"` // args passed to the agent binary for login
-	LoginHint       string       `json:"login_hint,omitempty"` // e.g. "/login" when login is inside interactive TUI
-	SupportsMulti   bool         `json:"supports_multi"`       // multiple named providers & model lists
-	DefaultAPI      string       `json:"default_api,omitempty"`
+	AgentID         string        `json:"agent_id"`
+	DisplayName     string        `json:"display_name"`
+	ConfigRelPath   string        `json:"config_rel_path"`             // relative to user home dir (POSIX slashes)
+	SettingsRelPath string        `json:"settings_rel_path,omitempty"` // optional secondary settings file (e.g. Pi settings.json)
+	AuthRelPath     string        `json:"auth_rel_path,omitempty"`     // optional separate auth file (e.g. Codex auth.json)
+	Format          ConfigFormat  `json:"format"`
+	LoginArgs       []string      `json:"login_args,omitempty"` // args passed to the agent binary for default login
+	LoginHint       string        `json:"login_hint,omitempty"` // e.g. "/login" when login is inside interactive TUI
+	LoginMethods    []LoginMethod `json:"login_methods,omitempty"`
+	SupportsMulti   bool          `json:"supports_multi"` // multiple named providers & model lists
+	DefaultAPI      string        `json:"default_api,omitempty"`
 }
 
 // SupportsStructuredEditor reports whether Gotta provides a rich Provider/Model
@@ -60,8 +71,12 @@ func BuiltinSpecs() []AgentConfigSpec {
 			AuthRelPath:     ".pi/agent/auth.json",
 			Format:          FormatPiModelsJSON,
 			LoginHint:       "/login",
-			SupportsMulti:   true,
-			DefaultAPI:      "openai-completions",
+			LoginMethods: []LoginMethod{
+				{ID: "oauth-tui", LabelKey: "gotta.agentcfg.login_tui"},
+				{ID: "api-key", LabelKey: "gotta.agentcfg.login_add_key", Kind: "api_key"},
+			},
+			SupportsMulti: true,
+			DefaultAPI:    "openai-completions",
 		},
 		{
 			AgentID:       "claude",
@@ -70,7 +85,11 @@ func BuiltinSpecs() []AgentConfigSpec {
 			AuthRelPath:   ".claude/.credentials.json",
 			Format:        FormatClaudeSettings,
 			LoginHint:     "/login",
-			DefaultAPI:    "anthropic-messages",
+			LoginMethods: []LoginMethod{
+				{ID: "oauth-tui", LabelKey: "gotta.agentcfg.login_tui"},
+				{ID: "api-key", LabelKey: "gotta.agentcfg.login_add_key", Kind: "api_key", Provider: "anthropic"},
+			},
+			DefaultAPI: "anthropic-messages",
 		},
 		{
 			AgentID:       "codex",
@@ -79,6 +98,11 @@ func BuiltinSpecs() []AgentConfigSpec {
 			AuthRelPath:   ".codex/auth.json",
 			Format:        FormatCodexTOML,
 			LoginArgs:     []string{"login"},
+			LoginMethods: []LoginMethod{
+				{ID: "oauth", LabelKey: "gotta.agentcfg.login_oauth", Args: []string{"login"}},
+				{ID: "device-auth", LabelKey: "gotta.agentcfg.login_device", Args: []string{"login", "--device-auth"}},
+				{ID: "api-key", LabelKey: "gotta.agentcfg.login_add_key", Kind: "api_key", Provider: "openai"},
+			},
 			SupportsMulti: true,
 			DefaultAPI:    "openai-responses",
 		},
@@ -89,6 +113,10 @@ func BuiltinSpecs() []AgentConfigSpec {
 			AuthRelPath:   ".local/share/opencode/auth.json",
 			Format:        FormatOpenCodeJSON,
 			LoginArgs:     []string{"auth", "login"},
+			LoginMethods: []LoginMethod{
+				{ID: "oauth", LabelKey: "gotta.agentcfg.login_oauth", Args: []string{"auth", "login"}},
+				{ID: "api-key", LabelKey: "gotta.agentcfg.login_add_key", Kind: "api_key"},
+			},
 			SupportsMulti: true,
 			DefaultAPI:    "openai-completions",
 		},
@@ -159,6 +187,15 @@ func BuiltinSpecs() []AgentConfigSpec {
 			AuthRelPath:   ".minimax/auth/auth.json",
 			Format:        FormatMiniMaxYAML,
 			LoginArgs:     []string{"login"},
+			LoginMethods: []LoginMethod{
+				{ID: "oauth-cn", LabelKey: "gotta.agentcfg.login_oauth_cn", Args: []string{"login", "--region", "cn"}},
+				{ID: "oauth-global", LabelKey: "gotta.agentcfg.login_oauth_global", Args: []string{"login", "--region", "global"}},
+				{ID: "oauth-nobrowser", LabelKey: "gotta.agentcfg.login_nobrowser", Args: []string{"login", "--no-browser"}},
+				{ID: "official-key", LabelKey: "gotta.agentcfg.login_official_key", Kind: "api_key", Provider: "minimax"},
+				{ID: "use-token-plan", LabelKey: "gotta.agentcfg.login_use_token_plan", Args: []string{"provider", "use", "token-plan"}, Kind: "source"},
+				{ID: "use-api-key", LabelKey: "gotta.agentcfg.login_use_api_key", Args: []string{"provider", "use", "api-key"}, Kind: "source"},
+				{ID: "logout", LabelKey: "gotta.agentcfg.logout", Args: []string{"logout"}, Kind: "logout"},
+			},
 			SupportsMulti: true,
 			DefaultAPI:    "openai-completions",
 		},
@@ -245,29 +282,24 @@ func FindSpec(agentID string) (AgentConfigSpec, bool) {
 	return AgentConfigSpec{}, false
 }
 
-// ProviderPreset defines a one-click Magpie-style provider template.
+// ProviderPreset defines a one-click provider template backed by the embedded
+// models.dev catalog plus local inference server presets.
 type ProviderPreset struct {
-	ID      string `json:"id"`
-	Name    string `json:"name"`
-	BaseURL string `json:"base_url"`
-	API     string `json:"api"`
-	EnvKey  string `json:"env_key,omitempty"`
+	ID       string       `json:"id"`
+	Name     string       `json:"name"`
+	BaseURL  string       `json:"base_url,omitempty"`
+	API      string       `json:"api"`
+	EnvKey   string       `json:"env_key,omitempty"`
+	Doc      string       `json:"doc,omitempty"`
+	Featured bool         `json:"featured,omitempty"`
+	Models   []ModelEntry `json:"models,omitempty"`
 }
 
-// ProviderPresets lists common LLM providers and local inference servers.
+// ProviderPresets lists all bundled LLM providers and local inference servers
+// (featured providers first, then alphabetical by name).
 func ProviderPresets() []ProviderPreset {
-	return []ProviderPreset{
-		{ID: "openai", Name: "OpenAI", BaseURL: "https://api.openai.com/v1", API: "openai-responses", EnvKey: "OPENAI_API_KEY"},
-		{ID: "anthropic", Name: "Anthropic", BaseURL: "https://api.anthropic.com", API: "anthropic-messages", EnvKey: "ANTHROPIC_API_KEY"},
-		{ID: "deepseek", Name: "DeepSeek", BaseURL: "https://api.deepseek.com/v1", API: "openai-completions", EnvKey: "DEEPSEEK_API_KEY"},
-		{ID: "openrouter", Name: "OpenRouter", BaseURL: "https://openrouter.ai/api/v1", API: "openai-completions", EnvKey: "OPENROUTER_API_KEY"},
-		{ID: "glm", Name: "Zhipu GLM", BaseURL: "https://open.bigmodel.cn/api/paas/v4", API: "openai-completions", EnvKey: "ZHIPU_API_KEY"},
-		{ID: "kimi", Name: "Kimi / Moonshot", BaseURL: "https://api.moonshot.cn/v1", API: "openai-completions", EnvKey: "MOONSHOT_API_KEY"},
-		{ID: "minimax", Name: "MiniMax", BaseURL: "https://api.minimaxi.com/v1", API: "openai-completions", EnvKey: "MINIMAX_API_KEY"},
-		{ID: "qwen", Name: "Qwen (DashScope)", BaseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1", API: "openai-completions", EnvKey: "DASHSCOPE_API_KEY"},
-		{ID: "ollama", Name: "Ollama (Local)", BaseURL: "http://127.0.0.1:11434/v1", API: "openai-completions"},
-		{ID: "litellm", Name: "LiteLLM / Custom", BaseURL: "http://127.0.0.1:4000/v1", API: "openai-completions"},
-	}
+	loadCatalog()
+	return slices.Clone(catalogLoaded)
 }
 
 // KnownAPIs returns the supported wire API protocols.

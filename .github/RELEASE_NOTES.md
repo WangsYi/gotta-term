@@ -9,14 +9,21 @@
 - **`release-manifest.json`** — 版本与更新渠道清单。
 
 ### 本次更新
-- **本地离线语音双模型升级：SenseVoice Small INT8 常驻预热 + 新增 Nemotron 3.5 ASR (0.6B) 流式引擎**：
-  - 新增纯 Go RFC 6455 loopback WebSocket 客户端与驻留 sidecar 服务池（零 cgo、零新增 `go.mod` 依赖、按需懒启动、5 分钟空闲自动回收、退出时自动清理）。
-  - **SenseVoice Small INT8** 优先走常驻 `sherpa-onnx-offline-websocket-server.exe`（默认运行时升级至 `sherpa-onnx v2.0.4 static MT no-tts`），彻底消除每次说话重新冷启动进程加载 230 MB 模型的延迟：**实测中文识别耗时从 `5.33s` 降至 `~186ms`（提速近 30 倍）**。
-  - 新增独立 **Nemotron 3.5 ASR (0.6B 160ms INT8)** 流式引擎，走常驻 `sherpa-onnx-online-websocket-server.exe` 分块流式推理并支持实时回调 `onPartial`（实测首字延迟 `~750–880ms`）；支持自动重采样至 16 kHz 并修复 `segment` 递增时的重复文本输出。
-  - 在 **设置 → 语音 → 识别引擎** 中并列独立提供 `SenseVoice` 与 `Nemotron 3.5`，各自显示安装状态与一键下载。
-- **修复代理配置页「登录」按钮只打开空终端的问题**：
-  - `LaunchAgentRequest` 新增 `ExtraArgs` 并透传至 `agentcli.BuildCommand`。
-  - 点击 **「登录」** 现直接在新标签页执行对应认证命令（如 `mcode.cmd login`、`codex login`、`opencode auth login`、`kimi login`、`cursor-agent login`、`cline auth`、`goose configure`），并自动关闭设置弹窗，立刻显示 OAuth URL / 授权码。
+- **多方式登录与 GUI 级 API Key 配置**：
+  - 为 `MiniMax Code`、`Codex CLI`、`OpenCode`、`Pi`、`Claude Code` 增加声明式 **`登录 ▾`** 下拉菜单，覆盖 OAuth（中国区 / 国际区 / `--no-browser` 无浏览器链接）、设备码登录、TUI `/login`、切换凭据源与退出登录。
+  - **MiniMax Code** 支持直接在 GUI 内联输入框设置官方 API Key（密钥仅经由环境变量传入，不写入命令行参数或日志），并显示 `minimaxModelSource` 凭据源标签。
+  - 服务商编辑卡片不再截断超过 6 个的模型，全部模型标签自动换行显示；支持一键添加多个自定义服务商（`custom`、`custom-2`…）。
+- **接入 `models.dev` 开源服务商目录（333 家 / 10,867 个模型）**：
+  - 内置压缩版 `providers.json.gz`（~124 KB，支持离线加载及 `scripts/refresh-providers.py` 构建期刷新），补齐常见厂商默认地址与 `ollama` / `lmstudio` / `vllm` / `litellm` 本地服务预设，并保留 `glm` / `kimi` / `qwen` 旧别名兼容。
+  - **`+ 添加服务商 333`** 升级为可搜索内联面板（支持按名称、ID、URL、环境变量过滤与回车直选，协议列与模型数角标对齐），服务商卡片新增 **`目录模型`** 快捷菜单以带入上下文窗口等元数据。
+- **全局服务商池 + 内置 Magpie 式本地反代网关**：
+  - 设置 → **代理与机器** 新增 **`全局服务商池与本地网关`** 卡片，配置集中存于 `providers.json`（`0600` 原子写 + `.bak` 备份），支持 **一键导入** 与 **一键同步全部**。
+  - 内置纯 Go loopback 反向代理（`127.0.0.1:18790`），支持虚拟 Token 鉴权、`/health`、`/v1/models`，以及 **OpenAI Chat / OpenAI Responses / Anthropic Messages** 同协议直通与跨协议流式 / `tool_use` 互转（无密钥日志泄露）。
+  - 每个代理卡片新增 **`原生 | 直连 | 网关`** 三段切换开关：切到 **网关** 时仅向代理配置文件写入本地地址与虚拟 Token，绝不泄露真实上游 API Key。
+- **Mermaid 图表渲染引擎升级 + 查看原文 + 用户聊天气泡**：
+  - 接入纯 Go 零 CGO 的 `pele-go v0.2.0`（支持 33 种 Mermaid 图表），完整解析 CSS 变量适配深/浅色主题并支持点击放大。
+  - 图表卡片头部新增 **`查看原文` / `查看图表`** 切换与复制按钮，语法错误时自动回退至高亮原文。
+  - 聊天消息中的用户输入改为**右对齐主题色圆角气泡**，悬停引用/复制按钮移至气泡左侧，对话双方一目了然。
 
 ---
 
@@ -30,14 +37,21 @@
 - **`release-manifest.json`** — Version and channel manifest.
 
 ### What's New
-- **Local offline voice upgraded with warm WS sidecars + NVIDIA Nemotron 3.5 ASR (0.6B) streaming**:
-  - Added a zero-dependency pure-Go RFC 6455 loopback WebSocket client and lazy warm sidecar pool (`5m` idle auto-shutdown + clean exit via `StopAllSherpaServers`).
-  - **SenseVoice Small INT8** now runs over a resident `sherpa-onnx-offline-websocket-server` (default runtime upgraded to `sherpa-onnx v2.0.4 static MT no-tts`), eliminating the `~5.3s` per-utterance cold start and cutting warm Chinese recognition to **`~186ms`**.
-  - Added standalone **Nemotron 3.5 ASR (0.6B 160ms INT8)** streaming support via `sherpa-onnx-online-websocket-server` with live `onPartial` streaming callbacks (`~750–880ms` first partial), 16 kHz linear resampling, and duplicate-segment fix.
-  - Exposed `SenseVoice` and `Nemotron 3.5` as separate providers in **Settings → Voice** with independent status detection and one-click download.
-- **Fixed agent "Login" button opening an idle shell**:
-  - Added `ExtraArgs` to `LaunchAgentRequest` and forwarded it to `agentcli.BuildCommand`.
-  - Clicking **Login** now launches the exact native auth command (e.g. `mcode login`, `codex login`, `opencode auth login`, `kimi login`, `cursor-agent login`, `cline auth`, `goose configure`) in a dedicated tab and automatically closes the Settings modal.
+- **Multi-method login & GUI API key configuration**:
+  - Added declarative `Login ▾` dropdown menus for `MiniMax Code`, `Codex CLI`, `OpenCode`, `Pi`, and `Claude Code` covering OAuth (China / Global / `--no-browser`), device-code auth, TUI `/login`, credential source switching, and logout.
+  - Added an inline masked official API key editor for **MiniMax Code** (key passed strictly via env var, never argv/logs) and `minimaxModelSource` badge display.
+  - Provider editor cards now wrap all model chips (no `+N` truncation) and allow adding multiple custom providers (`custom`, `custom-2`, …).
+- **Embedded `models.dev` provider catalog (333 providers / 10,867 models)**:
+  - Bundled `internal/agentcfg/providers.json.gz` (~124 KB gzipped, refreshed softly via `scripts/refresh-providers.py` during release builds) with default endpoints for major vendors plus `ollama`, `lmstudio`, `vllm`, and `litellm`, keeping legacy `glm` / `kimi` / `qwen` aliases.
+  - Replaced the 10-item dropdown with a searchable **`+ Add provider 333`** panel and added a **`Catalog`** quick-add menu per provider card with real context/output metadata.
+- **Global Provider Pool & built-in Magpie-style local reverse proxy gateway**:
+  - Added the **Global Provider Pool & Gateway** card in **Settings → Agents & Machines**, persisted in `providers.json` (`0600` atomic write + `.bak`), with one-click **Import to pool** and **Sync all**.
+  - Added a pure-Go loopback reverse proxy (`127.0.0.1:18790`) with constant-time virtual token auth, `/health`, `/v1/models`, same-protocol SSE passthrough, and **OpenAI Chat / OpenAI Responses / Anthropic Messages** streaming & `tool_use` translation (secret-free request ring buffer).
+  - Added per-agent **`Native | Direct | Gateway`** mode switching; Gateway mode writes only the loopback endpoint and virtual token into agent config files, keeping upstream API keys centralized.
+- **Upgraded Mermaid diagram rendering, View Source toggle & user chat bubbles**:
+  - Switched diagram rendering to pure-Go `pele-go v0.2.0` (33 Mermaid diagram types) with full CSS variable theme resolution for Dark/Light modes and click-to-zoom lightbox support.
+  - Added **`Source` / `Diagram`** toggle and copy buttons on diagram headers with automatic syntax-highlighted fallback on parse errors.
+  - Styled user chat messages as **right-aligned accent-tinted rounded bubbles** (with hover quote/copy actions to the left) to clearly separate user prompts from assistant replies.
 
 ### SHA-256 校验和 / Checksums
 ```

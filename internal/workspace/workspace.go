@@ -26,6 +26,8 @@ import (
 	"gotta/internal/gitcmd"
 	"gotta/internal/i18n"
 	"gotta/internal/lsp"
+	"gotta/internal/agentcfg"
+	"gotta/internal/gateway"
 	"gotta/internal/mcphub"
 	"gotta/internal/notify"
 	"gotta/internal/project"
@@ -274,6 +276,9 @@ type Workspace struct {
 	mcpMu    sync.Mutex
 	mcpStore *mcphub.Store
 	mcpHub   *mcphub.Server
+	gwMu     sync.Mutex
+	gwPool   *agentcfg.PoolConfig
+	gwSrv    *gateway.Server
 
 	// Multi-workspace LSP engine & VFS-backed Project Manager (lazy-init).
 	lspMu           sync.Mutex
@@ -1191,6 +1196,13 @@ func (w *Workspace) CloseSources() {
 	w.mcpMu.Unlock()
 	if hub != nil {
 		_ = hub.Close()
+	}
+	w.gwMu.Lock()
+	gw := w.gwSrv
+	w.gwSrv = nil
+	w.gwMu.Unlock()
+	if gw != nil {
+		_ = gw.Stop()
 	}
 }
 

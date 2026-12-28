@@ -143,6 +143,17 @@ func extractMiniMaxYAML(d *Doc, raw string) (providers []ProviderConfig, extras 
 					}
 					i++
 					continue
+				case "minimaxModelSource":
+					if d != nil {
+						if d.EnvVars == nil {
+							d.EnvVars = map[string]string{}
+						}
+						d.EnvVars["minimaxModelSource"] = yamlUnquote(v)
+					}
+					// Keep line in remaining so renderMiniMaxYAML preserves it verbatim.
+					remaining = append(remaining, line)
+					i++
+					continue
 				case "custom_provider":
 					i++
 					start := i

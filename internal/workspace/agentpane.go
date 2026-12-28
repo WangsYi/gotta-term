@@ -2411,43 +2411,14 @@ func (p *AgentSessionPane) renderNestedStep(c *ui.Context, u *ui.Theme, ent agen
 func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentproto.Entry, brandCol ui.Color) {
 	switch ent.Kind {
 	case agentproto.EntryUser:
-		// Delta document-flow prompt line: clean avatar pill + selectable prompt text + attached images + hover/context actions.
+		// Right-aligned tinted chat bubble so user prompts stand out clearly from assistant responses.
 		cb := p.mdCallbacks()
-		row := ui.Row(c).FillWidth().Gap(10).Padding(2, 0).AlignItems(ui.Start)
+		row := ui.Row(c).FillWidth().Gap(6).Padding(8, 0, 2, 0).AlignItems(ui.Start)
 		rowHovered := row.Hovered()
 		row.Children(func() {
-			ui.Row(c).Size(20, 20).Radius(6).Background(u.Accent.Alpha(0.16)).
-				Justify(ui.Center).AlignItems(ui.Center).Shrink(0).Unselectable().Children(func() {
-				ui.Text(c, "Y").FontSize(10).FontWeight(700).TextColor(u.Accent).SingleLine()
-			})
-			txtCol := ui.Column(c).Grow(1).MinWidth(0).Gap(6).Selectable().SelectionColor(u.Accent.Alpha(0.32))
-			txtCol.ContextMenu(func(m *ui.Menu) {
-				if m.Item(i18n.T("gotta.proto.copy_msg")).Chosen() {
-					p.copyText(ent.Text)
-				}
-				if m.Item(i18n.T("gotta.chat.quote")).Chosen() {
-					p.quoteToPrompt(ent.Text)
-				}
-				if m.Item(i18n.T("gotta.chat.edit_resend")).Chosen() {
-					p.Prompt = ent.Text
-					p.wantFocus = true
-					if p.W != nil {
-						p.W.changed()
-					}
-				}
-				m.Separator()
-				m.EditItems()
-			}).Children(func() {
-				if strings.TrimSpace(ent.Text) != "" {
-					ui.Text(c, ent.Text).FontSize(fonts.ChatScale(fonts.SizeItem)).FontWeight(500).
-						TextColor(u.Text).Wrap()
-				}
-				for _, ib := range ent.Images {
-					renderImageBlock(c, u, p.imgCache, cb, ib)
-				}
-			})
+			ui.Spacer(c)
 			if rowHovered {
-				ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Unselectable().Children(func() {
+				ui.Row(c).Gap(2).Padding(4, 0, 0, 0).AlignItems(ui.Center).Shrink(0).Unselectable().Children(func() {
 					qBtn := ui.Row(c).Size(22, 22).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
 						Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.chat.quote"))
 					if qBtn.Hovered() {
@@ -2468,6 +2439,40 @@ func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentprot
 			} else {
 				ui.Box(c).Size(0, 0)
 			}
+			bubbleBg := u.Accent.Alpha(0.14)
+			bubbleBd := u.Accent.Alpha(0.32)
+			if !u.Dark {
+				bubbleBg = u.Accent.Alpha(0.10)
+				bubbleBd = u.Accent.Alpha(0.28)
+			}
+			bubble := ui.Column(c).MaxWidth(680).Padding(9, 14).Gap(6).Radius(12).
+				Background(bubbleBg).Border(1, bubbleBd).
+				Shrink(1).MinWidth(0).Selectable().SelectionColor(u.Accent.Alpha(0.32))
+			bubble.ContextMenu(func(m *ui.Menu) {
+				if m.Item(i18n.T("gotta.proto.copy_msg")).Chosen() {
+					p.copyText(ent.Text)
+				}
+				if m.Item(i18n.T("gotta.chat.quote")).Chosen() {
+					p.quoteToPrompt(ent.Text)
+				}
+				if m.Item(i18n.T("gotta.chat.edit_resend")).Chosen() {
+					p.Prompt = ent.Text
+					p.wantFocus = true
+					if p.W != nil {
+						p.W.changed()
+					}
+				}
+				m.Separator()
+				m.EditItems()
+			}).Children(func() {
+				if strings.TrimSpace(ent.Text) != "" {
+					ui.Text(c, ent.Text).FontSize(fonts.ChatScale(fonts.SizeItem)).FontWeight(400).
+						TextColor(u.Text).Wrap()
+				}
+				for _, ib := range ent.Images {
+					renderImageBlock(c, u, p.imgCache, cb, ib)
+				}
+			})
 		})
 
 	case agentproto.EntryThought:

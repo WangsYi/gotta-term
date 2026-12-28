@@ -94,8 +94,10 @@ trap cleanup_build EXIT
 if command -v python3 >/dev/null 2>&1; then
 	python3 scripts/refresh-agent-rules.py || \
 		echo "WARNING: agent rules not refreshed; shipping the committed bundle"
+	python3 scripts/refresh-providers.py || \
+		echo "WARNING: provider catalog not refreshed; shipping the committed bundle"
 else
-	echo "WARNING: no python3 on PATH; shipping the committed agent rules bundle"
+	echo "WARNING: no python3 on PATH; shipping the committed agent rules & provider bundles"
 fi
 
 rm -rf build/.staging-* build/.tmp-base resources/daemon

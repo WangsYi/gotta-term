@@ -215,6 +215,27 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		ws.OpenOverviewRichDemo()
 	case a == "acp-demo":
 		ws.OpenAgentDemo()
+	case a == "mermaid-bubble-demo":
+		ws.OpenAgentDemo()
+		if tb := ws.ActiveTab(); tb != nil && tb.Focused != nil {
+			if ap, ok := tb.Focused.Leaf.(*workspace.AgentSessionPane); ok {
+				ap.Sess = agentproto.NewDemoSession(agentproto.Snapshot{
+					AgentID:   "claude",
+					AgentName: "Claude Code",
+					Protocol:  "stream-json",
+					TargetID:  "local",
+					Cwd:       `E:\work\warp-go`,
+					SessionID: "demo-mermaid-01",
+					State:     agentproto.StateIdle,
+					Entries: []agentproto.Entry{
+						{ID: "u-1", Kind: agentproto.EntryUser, Timestamp: time.Now().Add(-60 * time.Second), Text: "画一下本地网关路由和协议互转的流程图，并加上用户气泡。"},
+						{ID: "a-1", Kind: agentproto.EntryAssistant, Timestamp: time.Now().Add(-45 * time.Second), Text: "以下是请求路由与协议互转流程：\n\n```mermaid\nflowchart TD\n  A[Agent CLI] --> B{协议一致?}\n  B -->|是| C[直通转发 SSE]\n  B -->|否| D[协议互转]\n  D --> E[OpenAI Chat / Responses / Anthropic]\n  C --> F((上游模型))\n  E --> F\n```\n\n右上角可点击 **查看原文** 或 **复制** 源码，点击图表可放大。"},
+						{ID: "u-2", Kind: agentproto.EntryUser, Timestamp: time.Now().Add(-20 * time.Second), Text: "继续补充时序图"},
+						{ID: "a-2", Kind: agentproto.EntryAssistant, Timestamp: time.Now().Add(-10 * time.Second), Text: "```mermaid\nsequenceDiagram\n  participant C as Claude CLI\n  participant G as Gotta Gateway\n  participant U as DeepSeek\n  C->>G: POST /v1/messages (gt-token)\n  G->>U: POST /v1/chat/completions (sk-real)\n  U-->>G: SSE chunks\n  G-->>C: Anthropic SSE events\n```"},
+					},
+				})
+			}
+		}
 	case a == "prompt-suggest-demo":
 		ws.OpenAgentDemo()
 		if tb := ws.ActiveTab(); tb != nil && tb.Focused != nil {

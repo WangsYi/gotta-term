@@ -1,9 +1,12 @@
 package workspace
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
+	"runtime"
 	"strings"
 	"time"
 
@@ -32,9 +35,15 @@ type agentCfgState struct {
 	newModelBufs   map[int]string
 	profiles       []agentcfg.Profile
 	profilesLoaded bool
-	addingProfile  bool
-	newProfileName string
-	seq            uint64
+	addingProfile     bool
+	newProfileName    string
+	showOfficialKey    bool
+	officialKeyBuf     string
+	officialKeyReveal  bool
+	showProviderPicker bool
+	providerQuery      string
+	authBusy           bool
+	seq                uint64
 }
 
 func (s *agentCfgState) ensureMaps() {
@@ -132,6 +141,11 @@ func (a *AgentsPane) reloadAgentCfg(sel envTarget, spec agentcfg.AgentConfigSpec
 	a.cfg.errMsg = ""
 	a.cfg.statusMsg = ""
 	a.cfg.showSavedHint = false
+	a.cfg.showOfficialKey = false
+	a.cfg.officialKeyBuf = ""
+	a.cfg.officialKeyReveal = false
+	a.cfg.showProviderPicker = false
+	a.cfg.providerQuery = ""
 	a.cfg.fetchingIdx = -1
 	clear(a.cfg.revealKeys)
 	clear(a.cfg.newModelBufs)
@@ -266,16 +280,43 @@ func (a *AgentsPane) fetchProviderModels(idx int) {
 
 func (a *AgentsPane) launchAgentLogin(sel envTarget, ag agentcli.DetectedAgent) {
 	spec, _ := agentcfg.FindSpec(ag.Preset.ID)
+	a.launchAgentLoginMethod(sel, ag, agentcfg.LoginMethod{
+		ID:   "default",
+		Args: spec.LoginArgs,
+	})
+}
+
+func (a *AgentsPane) launchAgentLoginMethod(sel envTarget, ag agentcli.DetectedAgent, m agentcfg.LoginMethod) {
+	spec, _ := agentcfg.FindSpec(ag.Preset.ID)
+	switch m.Kind {
+	case "api_key":
+		if ag.Preset.ID == "minimax" {
+			a.cfg.showOfficialKey = true
+			a.cfg.officialKeyBuf = ""
+			a.cfg.errMsg = ""
+			a.W.changed()
+			return
+		}
+		if doc := a.cfg.doc; doc != nil {
+			a.addProviderCard(doc, spec, m.Provider)
+			a.W.changed()
+		}
+		return
+	case "source":
+		a.runAgentAuthCmd(sel, ag, m.Args, nil, i18n.T("gotta.agentcfg.saved_toast", spec.DisplayName))
+		return
+	}
+
 	bin := ag.Path
 	if bin == "" && len(ag.Preset.Binaries) > 0 {
 		bin = ag.Preset.Binaries[0]
 	}
 	cmd := bin
-	if len(spec.LoginArgs) > 0 {
-		cmd = bin + " " + strings.Join(spec.LoginArgs, " ")
+	if len(m.Args) > 0 {
+		cmd = bin + " " + strings.Join(m.Args, " ")
 	}
 	hint := i18n.T("gotta.agentcfg.login_started", ag.Preset.Name, cmd)
-	if spec.LoginHint != "" {
+	if spec.LoginHint != "" && len(m.Args) == 0 {
 		hint += " (" + spec.LoginHint + ")"
 	}
 	a.W.say(hint)
@@ -285,12 +326,163 @@ func (a *AgentsPane) launchAgentLogin(sel envTarget, ag agentcli.DetectedAgent) 
 		BinaryPath: ag.Path,
 		Cwd:        a.Cwd,
 		Label:      ag.Preset.Name + " Login",
-		ExtraArgs:  append([]string(nil), spec.LoginArgs...),
+		ExtraArgs:  append([]string(nil), m.Args...),
 		Placement:  "tab",
 	}
 	a.W.settingsOpen = false
 	a.W.LaunchAgent(req)
 	a.W.changed()
+}
+
+func (a *AgentsPane) addProviderCard(doc *agentcfg.Doc, spec agentcfg.AgentConfigSpec, presetID string) {
+	if doc == nil {
+		return
+	}
+	var pc agentcfg.ProviderConfig
+	if presetID == "" {
+		id := "custom"
+		if spec.SupportsMulti {
+			for n := 2; providerIDExists(doc.Providers, id); n++ {
+				id = fmt.Sprintf("custom-%d", n)
+			}
+		}
+		api := spec.DefaultAPI
+		if api == "" {
+			api = "openai-completions"
+		}
+		pc = agentcfg.ProviderConfig{ID: id, Name: "Custom", API: api}
+	} else {
+		if pre, found := agentcfg.FindProviderPreset(presetID); found {
+			id := pre.ID
+			if spec.SupportsMulti && providerIDExists(doc.Providers, id) {
+				for n := 2; providerIDExists(doc.Providers, id); n++ {
+					id = fmt.Sprintf("%s-%d", pre.ID, n)
+				}
+			}
+			pc = agentcfg.ProviderConfig{
+				ID:      id,
+				Name:    pre.Name,
+				BaseURL: pre.BaseURL,
+				API:     pre.API,
+				EnvKey:  pre.EnvKey,
+			}
+		} else {
+			pc = agentcfg.ProviderConfig{ID: presetID, Name: presetID, API: spec.DefaultAPI}
+		}
+	}
+	if spec.SupportsMulti {
+		doc.Providers = append(doc.Providers, pc)
+	} else {
+		doc.Providers = []agentcfg.ProviderConfig{pc}
+	}
+}
+
+func providerIDExists(list []agentcfg.ProviderConfig, id string) bool {
+	for _, p := range list {
+		if strings.EqualFold(p.ID, id) {
+			return true
+		}
+	}
+	return false
+}
+
+func (a *AgentsPane) applyOfficialMiniMaxKey(sel envTarget, ag agentcli.DetectedAgent, key string) {
+	key = strings.TrimSpace(key)
+	if key == "" {
+		a.cfg.errMsg = i18n.T("gotta.agentcfg.official_key_ph")
+		a.W.changed()
+		return
+	}
+	const envName = "GOTTA_MINIMAX_API_KEY"
+	a.runAgentAuthCmd(sel, ag, []string{"provider", "set-minimax-key", "--api-key-env", envName}, []string{envName + "=" + key}, i18n.T("gotta.agentcfg.official_key_saved"))
+}
+
+func (a *AgentsPane) runAgentAuthCmd(sel envTarget, ag agentcli.DetectedAgent, args, extraEnv []string, okMsg string) {
+	if a.cfg.authBusy {
+		return
+	}
+	spec, _ := agentcfg.FindSpec(ag.Preset.ID)
+	bin := ag.Path
+	if bin == "" && len(ag.Preset.Binaries) > 0 {
+		bin = ag.Preset.Binaries[0]
+	}
+	if bin == "" {
+		a.cfg.errMsg = i18n.T("gotta.agent.not_installed", ag.Preset.Name)
+		a.W.changed()
+		return
+	}
+	a.cfg.authBusy = true
+	a.cfg.errMsg = ""
+	a.cfg.statusMsg = ""
+	w := a.W
+	targetID := sel.ID
+	go func() {
+		var out bytes.Buffer
+		var err error
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		switch {
+		case strings.HasPrefix(targetID, "ssh:") || strings.HasPrefix(targetID, "wsl:"):
+			// Build POSIX script keeping secret env var scoped to the single command.
+			var envPrefix strings.Builder
+			for _, kv := range extraEnv {
+				if k, v, ok := strings.Cut(kv, "="); ok {
+					envPrefix.WriteString(k + "='" + strings.ReplaceAll(v, "'", `'\''`) + "' ")
+				}
+			}
+			line := envPrefix.String() + agentcli.BuildPosixShellLine(append([]string{bin}, args...))
+			if strings.HasPrefix(targetID, "wsl:") {
+				distro := strings.TrimPrefix(targetID, "wsl:")
+				cmd := exec.CommandContext(ctx, "wsl.exe", "-d", distro, "--", "sh", "-lc", agentcli.PosixPathSetupScript()+line)
+				cmd.Stdout = &out
+				cmd.Stderr = &out
+				err = cmd.Run()
+			} else {
+				host := strings.TrimPrefix(targetID, "ssh:")
+				if fsys := w.sshFSFor(host, nil, nil); fsys != nil {
+					var b []byte
+					b, err = fsys.Exec(agentcli.PosixPathSetupScript()+line, 20*time.Second)
+					out.Write(b)
+				} else {
+					err = fmt.Errorf("SSH host %s not connected", host)
+				}
+			}
+		default:
+			var cmd *exec.Cmd
+			lower := strings.ToLower(bin)
+			if runtime.GOOS == "windows" && (strings.HasSuffix(lower, ".cmd") || strings.HasSuffix(lower, ".bat")) {
+				comspec := os.Getenv("COMSPEC")
+				if comspec == "" {
+					comspec = "cmd.exe"
+				}
+				cmdArgs := append([]string{"/d", "/c", bin}, args...)
+				cmd = exec.CommandContext(ctx, comspec, cmdArgs...)
+			} else {
+				cmd = exec.CommandContext(ctx, bin, args...)
+			}
+			cmd.Env = append(os.Environ(), extraEnv...)
+			cmd.Stdout = &out
+			cmd.Stderr = &out
+			err = cmd.Run()
+		}
+		w.post(func() {
+			a.cfg.authBusy = false
+			if err != nil {
+				msg := strings.TrimSpace(out.String())
+				if msg == "" {
+					msg = err.Error()
+				}
+				a.cfg.errMsg = msg
+			} else {
+				a.cfg.showOfficialKey = false
+				a.cfg.officialKeyBuf = ""
+				a.reloadAgentCfg(sel, spec)
+				a.cfg.statusMsg = okMsg
+				w.say(okMsg)
+			}
+			w.changed()
+		})
+	}()
 }
 
 func (a *AgentsPane) openAgentConfigFile(sel envTarget, doc *agentcfg.Doc) {
@@ -426,6 +618,15 @@ func (a *AgentsPane) envModelConfigCard(c *ui.Context, u *ui.Theme, sel envTarge
 					} else {
 						ui.Box(c).Size(0, 0)
 					}
+					if a.cfg.doc != nil && a.cfg.doc.EnvVars["minimaxModelSource"] != "" {
+						src := a.cfg.doc.EnvVars["minimaxModelSource"]
+						ui.Row(c).Padding(1, 6).Radius(5).Background(u.Accent.Alpha(0.12)).Shrink(0).Children(func() {
+							ui.Text(c, i18n.T("gotta.agentcfg.source_label", src)).
+								FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.Accent).SingleLine()
+						})
+					} else {
+						ui.Box(c).Size(0, 0)
+					}
 				})
 				pathTxt := spec.ConfigRelPath
 				if a.cfg.doc != nil && a.cfg.doc.ConfigPath != "" {
@@ -435,9 +636,43 @@ func (a *AgentsPane) envModelConfigCard(c *ui.Context, u *ui.Theme, sel envTarge
 					TextColor(u.TextMuted).SingleLine().Ellipsis("…")
 			})
 
-			deltaGhostBtn(c, u, i18n.T("gotta.agentcfg.login"), false, func() {
-				a.launchAgentLogin(sel, detected)
-			})
+			if len(spec.LoginMethods) > 1 {
+				loginBtn := ui.Row(c).Height(28).Padding(0, 10).Gap(4).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Shrink(0)
+				loginBtn = applyControlChrome(loginBtn, u, st, theme.InputBg(u), theme.CardBorder(u))
+				if loginBtn.Hovered() {
+					loginBtn = loginBtn.Background(theme.PillHover(u))
+				}
+				loginBtn.PopoverMenuButton(func(m *ui.Menu) {
+					prevGroup := ""
+					for _, lm := range spec.LoginMethods {
+						lm := lm
+						grp := lm.Kind
+						if grp == "api_key" {
+							grp = ""
+						}
+						if prevGroup != "" && grp != prevGroup {
+							m.Separator()
+						}
+						prevGroup = grp
+						lbl := lm.Label
+						if lm.LabelKey != "" {
+							lbl = i18n.T(lm.LabelKey)
+						}
+						if m.Item(lbl).Chosen() {
+							a.launchAgentLoginMethod(sel, detected, lm)
+						}
+					}
+				}, ui.PopoverMenuButtonOptions{At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd}).Children(func() {
+					ui.Text(c, i18n.T("gotta.agentcfg.login")).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).
+						TextColor(u.Text).SingleLine()
+					ui.Icon(c, icons.ChevDown).Size(10, 10).TextColor(u.TextMuted)
+				})
+			} else {
+				deltaGhostBtn(c, u, i18n.T("gotta.agentcfg.login"), false, func() {
+					a.launchAgentLogin(sel, detected)
+				})
+			}
 			deltaGhostBtn(c, u, i18n.T("gotta.agentcfg.open_file"), a.cfg.doc == nil, func() {
 				a.openAgentConfigFile(sel, a.cfg.doc)
 			})
@@ -470,11 +705,132 @@ func (a *AgentsPane) envModelConfigCard(c *ui.Context, u *ui.Theme, sel envTarge
 			}
 		})
 
+		// Connection mode strip (Native / Direct / Gateway) + Import to global pool
+		pool := a.ensurePoolUIState()
+		curMode := pool.ModeFor(spec.AgentID)
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Row(c).Padding(2, 2).Gap(2).Radius(6).
+				Background(theme.InputBg(u)).Border(1, theme.ChromeDivider(u)).
+				AlignItems(ui.Center).Tooltip(i18n.T("gotta.pool.mode_tip")).Shrink(0).Children(func() {
+				for _, opt := range []struct{ id, key string }{
+					{agentcfg.ModeNative, "gotta.pool.mode_native"},
+					{agentcfg.ModeDirect, "gotta.pool.mode_direct"},
+					{agentcfg.ModeGateway, "gotta.pool.mode_gateway"},
+				} {
+					opt := opt
+					active := curMode == opt.id
+					bg := ui.Transparent
+					fg := u.TextMuted
+					if active {
+						bg = u.Accent.Alpha(0.18)
+						fg = u.Accent
+					}
+					seg := ui.Row(c).Height(20).Padding(0, 8).Radius(4).Background(bg).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+					if !active && seg.Hovered() {
+						seg = seg.Background(theme.PillHover(u))
+						fg = u.Text
+					}
+					seg.OnClick(func() {
+						if curMode != opt.id {
+							a.switchAgentPoolMode(sel, spec, opt.id)
+						}
+					}).Children(func() {
+						weight := 400
+						if active {
+							weight = 600
+						}
+						ui.Text(c, i18n.T(opt.key)).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+							FontWeight(weight).TextColor(fg).SingleLine()
+					})
+				}
+			})
+			if a.cfg.doc != nil && len(a.cfg.doc.Providers) > 0 {
+				deltaGhostBtn(c, u, i18n.T("gotta.pool.import_here"), false, func() {
+					p := a.ensurePoolUIState()
+					added := agentcfg.ImportProvidersFromDoc(p, a.cfg.doc)
+					if err := a.W.saveAndApplyGlobalPool(p); err != nil {
+						a.cfg.errMsg = err.Error()
+					} else {
+						a.cfg.errMsg = ""
+						a.cfg.statusMsg = i18n.T("gotta.pool.imported_fmt", added)
+						a.poolUI.expanded = true
+					}
+					a.W.changed()
+				})
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
+			ui.Spacer(c)
+		})
+
 		// Magpie-style global Profiles strip
 		a.renderProfilesStrip(c, u, sel, spec)
 
 		// Per-provider OAuth / API-key auth entries (Pi, OpenCode, Kimi, Claude, Codex, Gemini, etc.)
 		a.renderAuthEntriesStrip(c, u, sel, detected)
+
+		// Inline official API key input (e.g. MiniMax Code `provider set-minimax-key`)
+		if a.cfg.showOfficialKey && spec.AgentID == "minimax" {
+			ui.Row(c).FillWidth().Padding(8, 10).Gap(6).Radius(6).
+				Background(theme.SidebarBg(u)).Border(1, u.Accent.Alpha(0.45)).AlignItems(ui.Center).Children(func() {
+				keyInp := ui.TextInput(c, &a.cfg.officialKeyBuf).Grow(1).MinWidth(140).Height(26).Padding(2, 8).Radius(5).
+					Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+					Placeholder(i18n.T("gotta.agentcfg.official_key_ph")).
+					Background(theme.InputBg(u)).Border(1, theme.ChromeDivider(u)).
+					OnSubmit(func() {
+						a.applyOfficialMiniMaxKey(sel, detected, a.cfg.officialKeyBuf)
+					})
+				if !a.cfg.officialKeyReveal {
+					keyInp.Password()
+				}
+				eyeBtn := ui.Box(c).Size(24, 24).Radius(5).Center().Cursor(ui.CursorPointer).Shrink(0).
+					Tooltip(i18n.T("gotta.agentcfg.toggle_key"))
+				if eyeBtn.Hovered() {
+					eyeBtn = eyeBtn.Background(theme.PillHover(u))
+				}
+				eyeBtn.OnClick(func() {
+					a.cfg.officialKeyReveal = !a.cfg.officialKeyReveal
+					a.W.changed()
+				}).Children(func() {
+					col := u.TextMuted
+					if a.cfg.officialKeyReveal {
+						col = u.Accent
+					}
+					ui.Icon(c, icons.Lock).Size(11, 11).TextColor(col)
+				})
+				applyLbl := i18n.T("gotta.agentcfg.official_key_apply")
+				if a.cfg.authBusy {
+					applyLbl = i18n.T("gotta.agentcfg.saving")
+				}
+				ab := ui.Row(c).Height(26).Padding(0, 10).Radius(5).Background(u.Accent).
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+				if a.cfg.authBusy {
+					ab = ab.Background(u.Accent.Alpha(0.5))
+				} else if ab.Hovered() {
+					ab = ab.Background(u.Accent.Alpha(0.88))
+				}
+				ab.OnClick(func() {
+					if !a.cfg.authBusy {
+						a.applyOfficialMiniMaxKey(sel, detected, a.cfg.officialKeyBuf)
+					}
+				}).Children(func() {
+					ui.Text(c, applyLbl).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+						TextColor(u.AccentText).SingleLine()
+				})
+				cls := ui.Box(c).Size(22, 22).Radius(5).Center().Cursor(ui.CursorPointer).Shrink(0).
+					OnClick(func() {
+						a.cfg.showOfficialKey = false
+						a.cfg.officialKeyBuf = ""
+						a.W.changed()
+					})
+				cls.Children(func() {
+					ui.Text(c, "×").FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted)
+				})
+			})
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
 
 		// Inline loading / error / saved status strip
 		switch {
@@ -545,7 +901,8 @@ func (a *AgentsPane) envModelConfigCard(c *ui.Context, u *ui.Theme, sel envTarge
 			}
 		})
 
-		// Providers header + Add Provider Preset button
+		// Providers header + searchable provider picker toggle
+		_, _, totalPresets := agentcfg.CatalogMeta()
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.Text(c, i18n.T("gotta.agentcfg.providers")).FontSize(fonts.Scale(fonts.SizeCaption)).
 				FontWeight(600).TextColor(u.Text).SingleLine()
@@ -555,51 +912,35 @@ func (a *AgentsPane) envModelConfigCard(c *ui.Context, u *ui.Theme, sel envTarge
 			addBtn := ui.Row(c).Height(24).Padding(0, 9).Gap(4).Radius(6).
 				Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
 				AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-			if addBtn.Hovered() {
+			if a.cfg.showProviderPicker {
+				addBtn = addBtn.Background(u.Accent.Alpha(0.14)).Border(1, u.Accent.Alpha(0.5))
+			} else if addBtn.Hovered() {
 				addBtn = addBtn.Background(theme.PillHover(u))
 			}
-			addBtn.PopoverMenuButton(func(m *ui.Menu) {
-				for _, pre := range agentcfg.ProviderPresets() {
-					pre := pre
-					if m.Item(pre.Name + " (" + pre.ID + ")").Chosen() {
-						id := pre.ID
-						// Avoid colliding with an existing provider ID on multi-provider agents.
-						if spec.SupportsMulti {
-							exists := false
-							for _, ep := range doc.Providers {
-								if ep.ID == id {
-									exists = true
-									break
-								}
-							}
-							if exists {
-								id = fmt.Sprintf("%s-%d", pre.ID, len(doc.Providers)+1)
-							}
-							doc.Providers = append(doc.Providers, agentcfg.ProviderConfig{
-								ID:      id,
-								Name:    pre.Name,
-								BaseURL: pre.BaseURL,
-								API:     pre.API,
-								EnvKey:  pre.EnvKey,
-							})
-						} else {
-							doc.Providers = []agentcfg.ProviderConfig{{
-								ID:      pre.ID,
-								Name:    pre.Name,
-								BaseURL: pre.BaseURL,
-								API:     pre.API,
-								EnvKey:  pre.EnvKey,
-							}}
-						}
-						a.W.changed()
-					}
+			addBtn.OnClick(func() {
+				a.cfg.showProviderPicker = !a.cfg.showProviderPicker
+				if !a.cfg.showProviderPicker {
+					a.cfg.providerQuery = ""
 				}
-			}, ui.PopoverMenuButtonOptions{At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd}).Children(func() {
+				a.W.changed()
+			}).Children(func() {
 				ui.Icon(c, icons.Plus).Size(11, 11).TextColor(u.TextMuted)
 				ui.Text(c, i18n.T("gotta.agentcfg.add_provider")).FontSize(fonts.Scale(fonts.SizeBadge)).
 					TextColor(u.Text).SingleLine()
+				if totalPresets > 0 {
+					ui.Text(c, fmt.Sprintf("%d", totalPresets)).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+						TextColor(u.TextMuted).SingleLine()
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
 			})
 		})
+
+		if a.cfg.showProviderPicker {
+			a.renderProviderPicker(c, u, doc, spec, totalPresets)
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
 
 		// Provider cards
 		for i := range doc.Providers {
@@ -840,6 +1181,44 @@ func (a *AgentsPane) renderProviderEditorCard(c *ui.Context, u *ui.Theme, doc *a
 				ui.Box(c).Size(0, 0)
 			}
 			ui.Spacer(c)
+			if cat, ok := agentcfg.FindProviderPreset(pc.ID); ok && len(cat.Models) > 0 {
+				catBtn := ui.Row(c).Height(22).Padding(0, 8).Gap(4).Radius(5).
+					Background(theme.InputBg(u)).Border(1, theme.ChromeDivider(u)).
+					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+					Tooltip(i18n.T("gotta.agentcfg.catalog_models_tip"))
+				if catBtn.Hovered() {
+					catBtn = catBtn.Background(theme.PillHover(u))
+				}
+				catBtn.PopoverMenuButton(func(m *ui.Menu) {
+					if len(cat.Models) <= 30 {
+						if m.Item(i18n.T("gotta.agentcfg.catalog_add_all", len(cat.Models))).Chosen() {
+							mergeCatalogModels(pc, cat.Models)
+							a.W.changed()
+						}
+						m.Separator()
+					}
+					limit := min(len(cat.Models), 40)
+					for _, cm := range cat.Models[:limit] {
+						cm := cm
+						lbl := cm.ID
+						if cm.ContextWindow > 0 {
+							lbl += fmt.Sprintf("  (%dk)", cm.ContextWindow/1000)
+						}
+						has := hasModelID(pc.Models, cm.ID)
+						if m.Item(lbl).Checked(has).Chosen() && !has {
+							pc.Models = append(pc.Models, cm)
+							a.W.changed()
+						}
+					}
+				}, ui.PopoverMenuButtonOptions{At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd}).Children(func() {
+					ui.Text(c, i18n.T("gotta.agentcfg.catalog_models")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+						TextColor(u.Text).SingleLine()
+					ui.Text(c, fmt.Sprintf("%d", len(cat.Models))).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+						TextColor(u.TextMuted).SingleLine()
+				})
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
 			fetchLbl := i18n.T("gotta.agentcfg.fetch_models")
 			if fetching {
 				fetchLbl = i18n.T("gotta.agentcfg.fetching_models")
@@ -889,62 +1268,201 @@ func (a *AgentsPane) renderProviderEditorCard(c *ui.Context, u *ui.Theme, doc *a
 			})
 		})
 
-		// Row 3: Model list chips + inline add model input
-		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
-			shown := min(len(pc.Models), 6)
-			for mi := 0; mi < shown; mi++ {
-				mi := mi
-				me := pc.Models[mi]
-				fullID := me.ID
-				if doc.Spec.SupportsMulti && pc.ID != "" && !strings.Contains(fullID, "/") {
-					fullID = pc.ID + "/" + me.ID
-				}
-				isDef := doc.DefaultModel == fullID || doc.DefaultModel == me.ID
-				bg := theme.InputBg(u)
-				bd := theme.ChromeDivider(u)
-				fg := u.TextMuted
-				if isDef {
-					bg = u.Accent.Alpha(0.16)
-					bd = u.Accent.Alpha(0.5)
-					fg = u.Accent
-				}
-				chip := ui.Row(c).Height(21).Padding(0, 6).Gap(4).Radius(5).
-					Background(bg).Border(1, bd).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(1).MinWidth(0).
-					Tooltip(i18n.T("gotta.agentcfg.set_default_tip"))
-				chip.OnClick(func() {
-					doc.DefaultModel = fullID
-					a.W.changed()
-				}).Children(func() {
-					ui.Text(c, me.ID).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
-						TextColor(fg).SingleLine().Ellipsis("…")
-					rm := ui.Box(c).Size(12, 12).Center().Cursor(ui.CursorPointer).Shrink(0).OnClick(func() {
-						pc.Models = append(pc.Models[:mi], pc.Models[mi+1:]...)
-						a.W.changed()
-					})
-					rm.Children(func() {
-						ui.Text(c, "×").FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted)
-					})
-				})
-			}
-			if len(pc.Models) > shown {
-				ui.Text(c, fmt.Sprintf("+%d", len(pc.Models)-shown)).
-					FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).Shrink(0)
-			}
-			ui.Spacer(c)
-			buf := a.cfg.newModelBufs[idx]
-			ui.TextInput(c, &buf).Width(130).Height(22).Padding(1, 6).Radius(5).
-				Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
-				Placeholder(i18n.T("gotta.agentcfg.add_model_ph")).
-				Background(theme.InputBg(u)).Border(1, theme.ChromeDivider(u)).
-				OnChange(func() { a.cfg.newModelBufs[idx] = buf }).
-				OnSubmit(func() {
-					mid := strings.TrimSpace(a.cfg.newModelBufs[idx])
-					if mid != "" {
-						pc.Models = append(pc.Models, agentcfg.ModelEntry{ID: mid, Name: mid})
-						a.cfg.newModelBufs[idx] = ""
-						a.W.changed()
+		// Row 3: Wrapped model chips (all models visible & editable) + add model input
+		ui.Column(c).FillWidth().Gap(5).Children(func() {
+			const modelsPerRow = 4
+			for off := 0; off < len(pc.Models); off += modelsPerRow {
+				end := min(off+modelsPerRow, len(pc.Models))
+				ui.Row(c).FillWidth().Gap(5).AlignItems(ui.Center).Children(func() {
+					for mi := off; mi < end; mi++ {
+						mi := mi
+						me := pc.Models[mi]
+						fullID := me.ID
+						if doc.Spec.SupportsMulti && pc.ID != "" && !strings.Contains(fullID, "/") {
+							fullID = pc.ID + "/" + me.ID
+						}
+						isDef := doc.DefaultModel == fullID || doc.DefaultModel == me.ID
+						bg := theme.InputBg(u)
+						bd := theme.ChromeDivider(u)
+						fg := u.TextMuted
+						if isDef {
+							bg = u.Accent.Alpha(0.16)
+							bd = u.Accent.Alpha(0.5)
+							fg = u.Accent
+						}
+						chip := ui.Row(c).Height(21).Padding(0, 6).Gap(4).Radius(5).
+							Background(bg).Border(1, bd).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(1).MinWidth(0).
+							Tooltip(i18n.T("gotta.agentcfg.set_default_tip"))
+						chip.OnClick(func() {
+							doc.DefaultModel = fullID
+							a.W.changed()
+						}).Children(func() {
+							ui.Text(c, me.ID).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+								TextColor(fg).SingleLine().Ellipsis("…")
+							rm := ui.Box(c).Size(12, 12).Center().Cursor(ui.CursorPointer).Shrink(0).OnClick(func() {
+								pc.Models = append(pc.Models[:mi], pc.Models[mi+1:]...)
+								a.W.changed()
+							})
+							rm.Children(func() {
+								ui.Text(c, "×").FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted)
+							})
+						})
 					}
+					ui.Spacer(c)
 				})
+			}
+			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+				buf := a.cfg.newModelBufs[idx]
+				ui.TextInput(c, &buf).Width(180).Height(22).Padding(1, 6).Radius(5).
+					Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+					Placeholder(i18n.T("gotta.agentcfg.add_model_ph")).
+					Background(theme.InputBg(u)).Border(1, theme.ChromeDivider(u)).
+					OnChange(func() { a.cfg.newModelBufs[idx] = buf }).
+					OnSubmit(func() {
+						mid := strings.TrimSpace(a.cfg.newModelBufs[idx])
+						if mid != "" {
+							pc.Models = append(pc.Models, agentcfg.ModelEntry{ID: mid, Name: mid})
+							a.cfg.newModelBufs[idx] = ""
+							a.W.changed()
+						}
+					})
+				ui.Spacer(c)
+			})
 		})
 	})
+}
+
+func (a *AgentsPane) renderProviderPicker(c *ui.Context, u *ui.Theme, doc *agentcfg.Doc, spec agentcfg.AgentConfigSpec, total int) {
+	renderCatalogPickerPanel(c, u, &a.cfg.providerQuery, total, func(presetID string) {
+		a.addProviderCard(doc, spec, presetID)
+		a.cfg.showProviderPicker = false
+		a.cfg.providerQuery = ""
+		a.W.changed()
+	}, func() {
+		a.cfg.showProviderPicker = false
+		a.cfg.providerQuery = ""
+		a.W.changed()
+	})
+}
+
+func renderCatalogPickerPanel(c *ui.Context, u *ui.Theme, query *string, total int, onPick func(presetID string), onClose func()) {
+	matches := agentcfg.FilterProviderPresets(*query)
+	const maxShown = 80
+	shown := matches
+	if len(shown) > maxShown {
+		shown = shown[:maxShown]
+	}
+
+	ui.Column(c).FillWidth().Padding(10, 12).Gap(8).Radius(8).
+		Background(theme.SidebarBg(u)).Border(1, u.Accent.Alpha(0.42)).Children(func() {
+		// Row 1: search input + count + custom button + close
+		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+			ui.TextInput(c, query).Grow(1).MinWidth(140).Height(26).Padding(2, 8).Radius(6).
+				FontSize(fonts.Scale(fonts.SizeBadge)).
+				Placeholder(i18n.T("gotta.agentcfg.provider_search_ph")).
+				Background(theme.InputBg(u)).Border(1, theme.ChromeDivider(u)).
+				AutoFocus().
+				OnSubmit(func() {
+					if len(matches) > 0 {
+						onPick(matches[0].ID)
+					}
+				}).
+				OnShortcut(0, ui.KeyEscape, func() { onClose() })
+			countLbl := fmt.Sprintf("%d", len(matches))
+			if strings.TrimSpace(*query) != "" && total > 0 {
+				countLbl = fmt.Sprintf("%d / %d", len(matches), total)
+			}
+			ui.Text(c, countLbl).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine().Shrink(0)
+			customBtn := ui.Row(c).Height(26).Padding(0, 9).Gap(4).Radius(6).
+				Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+			if customBtn.Hovered() {
+				customBtn = customBtn.Background(theme.PillHover(u))
+			}
+			customBtn.OnClick(func() { onPick("") }).Children(func() {
+				ui.Icon(c, icons.Plus).Size(10, 10).TextColor(u.TextMuted)
+				ui.Text(c, i18n.T("gotta.agentcfg.custom_provider")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+					TextColor(u.Text).SingleLine()
+			})
+			cls := ui.Box(c).Size(22, 22).Radius(5).Center().Cursor(ui.CursorPointer).Shrink(0).
+				OnClick(func() { onClose() })
+			cls.Children(func() {
+				ui.Text(c, "×").FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted)
+			})
+		})
+
+		if len(shown) == 0 {
+			ui.Text(c, i18n.T("gotta.agentcfg.provider_no_match")).FontSize(fonts.Scale(fonts.SizeBadge)).
+				TextColor(u.TextMuted)
+			return
+		}
+
+		// Row 2: scrollable results
+		ui.Scroll(c).FillWidth().MaxHeight(240).Children(func() {
+			ui.Column(c).FillWidth().Padding(0, 10, 0, 0).Gap(3).Children(func() {
+				for _, pre := range shown {
+					pre := pre
+					row := ui.Row(c).FillWidth().Padding(6, 10).Gap(8).Radius(6).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer).
+						Background(theme.InputBg(u))
+					if row.Hovered() {
+						row = row.Background(theme.PillHover(u))
+					}
+					row.OnClick(func() { onPick(pre.ID) }).Children(func() {
+						ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
+							ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, pre.Name).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+									TextColor(u.Text).SingleLine().Ellipsis("…")
+								ui.Text(c, pre.ID).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+									TextColor(u.TextMuted).SingleLine().Shrink(0)
+								ui.Spacer(c)
+							})
+							sub := pre.BaseURL
+							if sub == "" {
+								sub = pre.EnvKey
+							}
+							if sub != "" {
+								ui.Text(c, sub).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+									TextColor(u.TextMuted).SingleLine().Ellipsis("…")
+							} else {
+								ui.Box(c).Size(0, 0)
+							}
+						})
+						if len(pre.Models) > 0 {
+							ui.Row(c).Width(36).Height(18).Radius(4).Background(u.Accent.Alpha(0.12)).
+								Center().Shrink(0).Children(func() {
+								ui.Text(c, fmt.Sprintf("%d", len(pre.Models))).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+									TextColor(u.Accent).SingleLine()
+							})
+						} else {
+							ui.Box(c).Size(36, 0).Shrink(0)
+						}
+						apiTag := pre.API
+						if apiTag == "" {
+							apiTag = "openai-completions"
+						}
+						ui.Text(c, apiTag).Width(134).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+							TextColor(u.TextMuted).SingleLine().Shrink(0)
+					})
+				}
+			})
+		})
+	})
+}
+
+func hasModelID(list []agentcfg.ModelEntry, id string) bool {
+	for _, m := range list {
+		if m.ID == id {
+			return true
+		}
+	}
+	return false
+}
+
+func mergeCatalogModels(pc *agentcfg.ProviderConfig, catalog []agentcfg.ModelEntry) {
+	for _, cm := range catalog {
+		if !hasModelID(pc.Models, cm.ID) {
+			pc.Models = append(pc.Models, cm)
+		}
+	}
 }

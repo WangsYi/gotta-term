@@ -254,3 +254,148 @@ func TestLaunchAgentLoginBuildsLoginArgvAndClosesSettings(t *testing.T) {
 		t.Fatal("expected settings modal closed after clicking Login")
 	}
 }
+
+func TestMiniMaxMultiMethodLoginCustomProviderAndWrappedModels(t *testing.T) {
+	testStore(t)
+	home := t.TempDir()
+	mmDir := filepath.Join(home, ".minimax")
+	if err := os.MkdirAll(mmDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	cfgYAML := `defaultModel: relay-a/model-1
+minimaxModelSource: token_plan
+custom_provider:
+  relay-a:
+    name: Relay A
+    kind: custom
+    enabled: true
+    api: openai-completions
+    options:
+      baseURL: https://relay-a.example.com/v1
+      apiKey: sk-a
+    models:
+      model-1: {}
+      model-2: {}
+      model-3: {}
+      model-4: {}
+      model-5: {}
+      model-6: {}
+      model-7: {}
+      model-8: {}
+`
+	if err := os.WriteFile(filepath.Join(mmDir, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	w := newWS(t)
+	defer w.CloseSources()
+	dm := w.daemonMgrFor()
+	dm.envProbes["local"] = agentcli.EnvProbeResult{
+		TargetID: "local",
+		HomeDir:  home,
+		Agents: []agentcli.DetectedAgent{
+			{Preset: agentcli.Preset{ID: "minimax", Name: "MiniMax Code", Binaries: []string{"mcode"}}, Installed: true, Path: "mcode"},
+		},
+	}
+
+	w.OpenSettingsPage("Machines")
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 960)
+	waitFor(t, tt, func() bool {
+		return w.settingsPane != nil && w.settingsPane.agentsPane != nil &&
+			w.settingsPane.agentsPane.cfg.doc != nil && !w.settingsPane.agentsPane.cfg.loading
+	}, "MiniMax config loaded in Settings -> Machines")
+	tt.Frame()
+
+	texts := strings.Join(tt.Texts(), " | ")
+	// 1. Source badge visible.
+	if !strings.Contains(texts, i18n.T("gotta.agentcfg.source_label", "token_plan")) {
+		t.Fatalf("missing minimaxModelSource badge: %s", texts)
+	}
+	// 2. All 8 models visible (not truncated at 6 with +2!).
+	for _, m := range []string{"model-1", "model-6", "model-7", "model-8"} {
+		if !strings.Contains(texts, m) {
+			t.Fatalf("expected wrapped model chip %q visible: %s", m, texts)
+		}
+	}
+	if strings.Contains(texts, "+2") {
+		t.Fatalf("unexpected +2 truncation badge: %s", texts)
+	}
+
+	// 3. Adding custom provider creates a second provider card with unique ID.
+	ap := w.settingsPane.agentsPane
+	spec, _ := agentcfg.FindSpec("minimax")
+	ap.addProviderCard(ap.cfg.doc, spec, "")
+	ap.addProviderCard(ap.cfg.doc, spec, "")
+	if len(ap.cfg.doc.Providers) != 3 || ap.cfg.doc.Providers[1].ID != "custom" || ap.cfg.doc.Providers[2].ID != "custom-2" {
+		t.Fatalf("unexpected providers after adding custom cards: %+v", ap.cfg.doc.Providers)
+	}
+
+	// 4. Choosing official API key method opens inline key editor without opening terminal.
+	ap.launchAgentLoginMethod(envTarget{ID: "local"}, dm.envProbes["local"].Agents[0], agentcfg.LoginMethod{
+		ID:       "official-key",
+		Kind:     "api_key",
+		Provider: "minimax",
+	})
+	tt.Frame()
+	if !ap.cfg.showOfficialKey {
+		t.Fatal("expected inline official API key editor open")
+	}
+	if !strings.Contains(strings.Join(tt.Texts(), " | "), i18n.T("gotta.agentcfg.official_key_apply")) {
+		t.Fatalf("inline official API key Apply button missing: %v", tt.Texts())
+	}
+}
+
+func TestSearchableProviderPickerAndCatalogModels(t *testing.T) {
+	testStore(t)
+	home := t.TempDir()
+	w := newWS(t)
+	defer w.CloseSources()
+	dm := w.daemonMgrFor()
+	dm.envProbes["local"] = agentcli.EnvProbeResult{
+		TargetID: "local",
+		HomeDir:  home,
+		Agents: []agentcli.DetectedAgent{
+			{Preset: agentcli.Preset{ID: "pi", Name: "Pi", Binaries: []string{"pi"}}, Installed: true, Path: "pi"},
+		},
+	}
+
+	w.OpenSettingsPage("Machines")
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 960)
+	waitFor(t, tt, func() bool {
+		return w.settingsPane != nil && w.settingsPane.agentsPane != nil &&
+			w.settingsPane.agentsPane.cfg.doc != nil && !w.settingsPane.agentsPane.cfg.loading
+	}, "Pi config loaded in Settings -> Machines")
+	tt.Frame()
+
+	ap := w.settingsPane.agentsPane
+	ap.cfg.showProviderPicker = true
+	ap.cfg.providerQuery = "siliconflow"
+	tt.Frame()
+
+	texts := strings.Join(tt.Texts(), " | ")
+	if !strings.Contains(texts, "siliconflow-cn") {
+		t.Fatalf("expected siliconflow-cn in filtered picker texts: %s", texts)
+	}
+	if !strings.Contains(texts, i18n.T("gotta.agentcfg.custom_provider")) {
+		t.Fatalf("expected custom provider button in picker: %s", texts)
+	}
+
+	spec, _ := agentcfg.FindSpec("pi")
+	ap.addProviderCard(ap.cfg.doc, spec, "siliconflow-cn")
+	if len(ap.cfg.doc.Providers) != 1 || ap.cfg.doc.Providers[0].BaseURL == "" {
+		t.Fatalf("expected siliconflow-cn card with BaseURL, got %+v", ap.cfg.doc.Providers)
+	}
+	cat, ok := agentcfg.FindProviderPreset("siliconflow-cn")
+	if !ok || len(cat.Models) == 0 {
+		t.Fatalf("expected bundled models for siliconflow-cn, got ok=%v len=%d", ok, len(cat.Models))
+	}
+	mergeCatalogModels(&ap.cfg.doc.Providers[0], cat.Models[:1])
+	mergeCatalogModels(&ap.cfg.doc.Providers[0], cat.Models[:1])
+	if len(ap.cfg.doc.Providers[0].Models) != 1 {
+		t.Fatalf("expected deduped catalog model merge, got %d", len(ap.cfg.doc.Providers[0].Models))
+	}
+	tt.Frame()
+	if !strings.Contains(strings.Join(tt.Texts(), " | "), i18n.T("gotta.agentcfg.catalog_models")) {
+		t.Fatalf("expected catalog models button on provider card: %v", tt.Texts())
+	}
+}

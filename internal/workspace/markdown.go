@@ -42,18 +42,23 @@ type cachedImageEntry struct {
 	isSVG   bool
 	loading bool
 	err     string
+	width   float32
+	height  float32
+	label   string
 }
 
 type mdImageCache struct {
-	mu       sync.Mutex
-	entries  map[string]*cachedImageEntry
-	copiedAt map[string]time.Time
+	mu             sync.Mutex
+	entries        map[string]*cachedImageEntry
+	copiedAt       map[string]time.Time
+	diagramShowRaw map[string]bool
 }
 
 func newMDImageCache() *mdImageCache {
 	return &mdImageCache{
-		entries:  map[string]*cachedImageEntry{},
-		copiedAt: map[string]time.Time{},
+		entries:        map[string]*cachedImageEntry{},
+		copiedAt:       map[string]time.Time{},
+		diagramShowRaw: map[string]bool{},
 	}
 }
 
@@ -502,9 +507,8 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 
 			case mdCode:
 				if isDiagramLang(blk.lang) {
-					if renderDiagramBlock(c, u, blk.text) {
-						break
-					}
+					renderDiagramCard(c, u, cache, cb, blk.lang, blk.text)
+					break
 				}
 				ui.Column(c).FillWidth().Radius(8).Background(theme.InputBg(u)).
 					Border(1, theme.CardBorder(u)).Children(func() {
