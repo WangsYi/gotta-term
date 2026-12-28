@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/ui"
 
+	"gotta/internal/agentcfg"
 	"gotta/internal/agentcli"
 	"gotta/internal/config"
 	"gotta/internal/editorpane"
@@ -41,6 +42,7 @@ type AgentsPane struct {
 	Placement           string // "tab", "split-right", "split-below"
 	studioHnd           ui.Handle
 	scroll              ui.ScrollState
+	cfg                 agentCfgState
 }
 
 // NewAgentsPane creates the studio leaf centered on targetID.
@@ -744,6 +746,7 @@ func (a *AgentsPane) envStudio(c *ui.Context, u *ui.Theme, sel envTarget, agentI
 			ui.Column(c).Grow(1).Shrink(1).MinWidth(0).MaxWidth(880).Padding(20, 24, 32, 24).Gap(18).Children(func() {
 				a.envSummaryCard(c, u, sel)
 				a.envAgentsSection(c, u, sel, agentID, avail)
+				a.envModelConfigCard(c, u, sel, agentID)
 				a.envComposerCard(c, u, sel, agentID)
 			})
 		})
@@ -1131,6 +1134,33 @@ func (a *AgentsPane) envAgentCard(c *ui.Context, u *ui.Theme, sel envTarget, ag 
 				SingleLine().Ellipsis("…").Grow(1).MinWidth(40)
 			if ag.RealPath != "" && ag.RealPath != ag.Path {
 				pt.Tooltip(ag.Path + "\n→ " + ag.RealPath)
+			}
+
+			// Quick Login icon for any installed agent with a known config spec.
+			if ag.Installed {
+				if spec, hasSpec := agentcfg.FindSpec(ag.Preset.ID); hasSpec {
+					loginTip := i18n.T("gotta.agentcfg.login") + " " + ag.Preset.Name
+					if spec.LoginHint != "" {
+						loginTip += " (" + spec.LoginHint + ")"
+					}
+					lb := ui.Row(c).Size(20, 20).Radius(5).Background(theme.InputBg(u)).
+						Border(1, theme.CardBorder(u)).Justify(ui.Center).AlignItems(ui.Center).
+						Cursor(ui.CursorPointer).Shrink(0).Tooltip(loginTip).Label(loginTip)
+					if lb.Hovered() {
+						lb = lb.Background(theme.PillHover(u))
+					}
+					lb.OnClick(func() {
+						a.AgentID = ag.Preset.ID
+						a.agentPickedManually = true
+						a.launchAgentLogin(sel, ag)
+					}).Children(func() {
+						ui.Icon(c, icons.Lock).Size(10, 10).TextColor(u.TextMuted).Shrink(0)
+					})
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
+			} else {
+				ui.Box(c).Size(0, 0)
 			}
 
 			// Show skill state consistently on all installed or skill-applicable cards
