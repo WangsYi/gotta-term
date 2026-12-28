@@ -29,6 +29,7 @@ import (
 	"gotta/internal/theme"
 	"gotta/internal/updater"
 	"gotta/internal/vfs"
+	"gotta/internal/voice"
 	"gotta/internal/workspace"
 )
 
@@ -344,6 +345,7 @@ func main() {
 			mygo.App.Quit()
 		}
 	})
+	defer voice.StopAllSherpaServers()
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
 	}

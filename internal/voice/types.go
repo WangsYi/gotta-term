@@ -23,6 +23,7 @@ const (
 	ProviderSiliconFlow = "siliconflow"
 	ProviderOpenAI      = "openai"
 	ProviderLocal       = "local"
+	ProviderNemotron    = "nemotron"
 
 	SourceMic    = "mic"
 	SourceRemote = "remote"
@@ -124,6 +125,8 @@ func NewTranscriber(cfg Config) (Transcriber, error) {
 		return NewOpenAITranscriber("OpenAI", base, cfg.OpenAIAPIKey, mdl, cfg.Language)
 	case ProviderLocal:
 		return NewLocalTranscriber(cfg.LocalDir, cfg.LocalThreads, cfg.LocalUseITN, cfg.Language)
+	case ProviderNemotron:
+		return NewNemotronTranscriber(cfg.LocalDir, cfg.LocalThreads, cfg.Language)
 	default:
 		return nil, fmt.Errorf("unknown voice ASR provider %q", cfg.Provider)
 	}
@@ -138,8 +141,10 @@ func NormalizeProvider(p string) string {
 		return ProviderSiliconFlow
 	case ProviderOpenAI:
 		return ProviderOpenAI
-	case ProviderLocal:
+	case ProviderLocal, "sensevoice", "sense-voice":
 		return ProviderLocal
+	case ProviderNemotron, "nemotron-3.5", "nemotron3.5":
+		return ProviderNemotron
 	default:
 		return ProviderDoubao
 	}
@@ -159,6 +164,8 @@ func IsProviderConfigured(cfg Config) bool {
 		return strings.TrimSpace(cfg.OpenAIAPIKey) != ""
 	case ProviderLocal:
 		return LocalStatus(cfg.LocalDir).Installed
+	case ProviderNemotron:
+		return NemotronStatus(cfg.LocalDir).Installed
 	default:
 		return false
 	}

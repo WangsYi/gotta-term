@@ -50,6 +50,39 @@ func DownloadLocalRuntime(ctx context.Context, dir, mirrorPrefix string, onProgr
 	return nil
 }
 
+// DownloadNemotronRuntime downloads sherpa-onnx v2.0.4 (if not already present)
+// and the NVIDIA Nemotron 3.5 ASR 0.6B (160ms INT8) archive into dir.
+func DownloadNemotronRuntime(ctx context.Context, dir, mirrorPrefix string, onProgress func(stage string, done, total int64)) error {
+	if strings.TrimSpace(dir) == "" {
+		return fmt.Errorf("target voice directory is empty")
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	applyMirror := func(u string) string {
+		m := strings.TrimRight(strings.TrimSpace(mirrorPrefix), "/")
+		if m != "" && strings.HasPrefix(u, "https://github.com/") {
+			return m + "/" + u
+		}
+		return u
+	}
+	cli := &http.Client{Timeout: 15 * time.Minute}
+	cur := NemotronStatus(dir)
+	if cur.WSServerPath == "" && cur.BinaryPath == "" {
+		if err := downloadAndExtractTarBZ2(ctx, cli, applyMirror(DefaultSherpaDownloadURL), dir, "sherpa-onnx", onProgress); err != nil {
+			return fmt.Errorf("download sherpa-onnx: %w", err)
+		}
+	}
+	if err := downloadAndExtractTarBZ2(ctx, cli, applyMirror(DefaultNemotronURL), dir, "Nemotron 3.5 ASR INT8", onProgress); err != nil {
+		return fmt.Errorf("download Nemotron 3.5 ASR: %w", err)
+	}
+	info := NemotronStatus(dir)
+	if !info.Installed {
+		return fmt.Errorf("downloaded archive incomplete (%s)", info.MissingHint)
+	}
+	return nil
+}
+
 func downloadAndExtractTarBZ2(ctx context.Context, cli *http.Client, rawURL, dstDir, stage string, onProgress func(string, int64, int64)) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, nil)
 	if err != nil {

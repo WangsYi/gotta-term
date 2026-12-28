@@ -537,12 +537,12 @@ func (vc *voiceController) Close() {
 	}
 }
 
-func (vc *voiceController) StartLocalDownload() {
+func (vc *voiceController) startDownload(initialStage string, fn func(context.Context, string, string, func(string, int64, int64)) error) {
 	if !vc.dlBusy.CompareAndSwap(false, true) {
 		return
 	}
 	vc.dlErr = ""
-	vc.dlStage = "sherpa-onnx"
+	vc.dlStage = initialStage
 	vc.dlPct = 0
 	vc.w.changed()
 	v := settings.Current().Values()
@@ -555,7 +555,7 @@ func (vc *voiceController) StartLocalDownload() {
 		var lastStage string
 		lastPct := -1
 		var lastPost time.Time
-		err := voice.DownloadLocalRuntime(context.Background(), dir, mirror, func(stage string, done, total int64) {
+		err := fn(context.Background(), dir, mirror, func(stage string, done, total int64) {
 			pct := 0
 			if total > 0 {
 				pct = int(done * 100 / total)
@@ -582,6 +582,14 @@ func (vc *voiceController) StartLocalDownload() {
 			}
 		})
 	}()
+}
+
+func (vc *voiceController) StartLocalDownload() {
+	vc.startDownload("sherpa-onnx", voice.DownloadLocalRuntime)
+}
+
+func (vc *voiceController) StartNemotronDownload() {
+	vc.startDownload("Nemotron 3.5 ASR INT8", voice.DownloadNemotronRuntime)
 }
 
 func (p *AgentSessionPane) renderVoiceComposerButton(c *ui.Context, u *ui.Theme) {
@@ -799,19 +807,20 @@ func (s *SettingsPane) voiceWidgets(v settings.Values) []widget {
 			},
 		},
 		{
-			terms:  "voice asr provider doubao siliconflow openai groq whisper local sherpa sensevoice 识别引擎 豆包 硅基流动 本地 离线",
+			terms:  "voice asr provider doubao siliconflow openai groq whisper local sherpa sensevoice nemotron 识别引擎 豆包 硅基流动 本地 离线",
 			header: i18n.T("gotta.voice.provider"),
 			render: func(c *ui.Context) {
 				t := c.Theme()
 				prov := voice.NormalizeProvider(v.VoiceProvider)
 				settingRow(c, t, i18n.T("gotta.voice.provider"), "", func() {
-					ids := []string{voice.ProviderSystem, voice.ProviderDoubao, voice.ProviderSiliconFlow, voice.ProviderOpenAI, voice.ProviderLocal}
+					ids := []string{voice.ProviderSystem, voice.ProviderDoubao, voice.ProviderSiliconFlow, voice.ProviderOpenAI, voice.ProviderLocal, voice.ProviderNemotron}
 					labels := []string{
 						i18n.T("gotta.voice.prov_system"),
 						i18n.T("gotta.voice.prov_doubao"),
 						i18n.T("gotta.voice.prov_siliconflow"),
 						i18n.T("gotta.voice.prov_openai"),
 						i18n.T("gotta.voice.prov_local"),
+						i18n.T("gotta.voice.prov_nemotron"),
 					}
 					idx := 0
 					for i, id := range ids {
@@ -918,6 +927,52 @@ func (s *SettingsPane) voiceWidgets(v settings.Values) []widget {
 					rowDivider(c, t)
 					s.switchRow(c, t, "ITN (Inverse Text Normalization)", "", v.VoiceLocalUseITN, false,
 						func(vv *settings.Values, b bool) { vv.VoiceLocalUseITN = b })
+				case voice.ProviderNemotron:
+					dir := strings.TrimSpace(v.VoiceLocalDir)
+					if dir == "" {
+						dir = defaultVoiceLocalDir()
+					}
+					info := voice.NemotronStatus(dir)
+					desc := info.MissingHint
+					downloading := vc != nil && vc.dlBusy.Load()
+					if info.Installed {
+						desc = i18n.T("gotta.voice.local_installed", fmt.Sprintf("%.0f", float64(info.TotalBytes)/(1024*1024)))
+					} else if downloading {
+						stage := vc.dlStage
+						if stage == "" {
+							stage = "Nemotron 3.5 ASR INT8"
+						}
+						desc = i18n.T("gotta.voice.local_downloading", fmt.Sprintf("%s %d%%", stage, vc.dlPct))
+					} else if vc != nil && vc.dlErr != "" {
+						desc = vc.dlErr
+					}
+					dlLabel := i18n.T("gotta.voice.nemotron_download")
+					if info.BinaryPath != "" {
+						dlLabel = i18n.T("gotta.voice.nemotron_download_model")
+					}
+					settingRow(c, t, i18n.T("gotta.voice.nemotron_status"), "", func() {
+						ui.Text(c, desc).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(t.TextMuted).
+							MaxWidth(240).SingleLine().Ellipsis("…").Tooltip(desc)
+						if !info.Installed {
+							if downloading {
+								ui.Row(c).Height(26).Padding(0, 10).Gap(6).Radius(theme.CurrentStyle().ControlRadius).
+									Background(theme.PillHover(t)).AlignItems(ui.Center).Shrink(0).Children(func() {
+									ui.Spinner(c).Size(12, 12).TextColor(t.Accent)
+									ui.Text(c, i18n.T("gotta.voice.local_downloading_btn")).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(t.TextMuted).SingleLine()
+								})
+							} else {
+								btn := ui.Row(c).Height(26).Padding(0, 10).Radius(theme.CurrentStyle().ControlRadius).
+									Background(t.Accent).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+								btn.OnClick(func() {
+									if vc != nil {
+										vc.StartNemotronDownload()
+									}
+								}).Children(func() {
+									ui.Text(c, dlLabel).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).TextColor(t.AccentText).SingleLine()
+								})
+							}
+						}
+					})
 				}
 				rowDivider(c, t)
 				voiceInputRow(i18n.T("gotta.voice.hotwords"), "hotwords", v.VoiceHotwords, "gotta, mygo, driver_codex.go", false, func(vv *settings.Values, s string) { vv.VoiceHotwords = s })

@@ -3,6 +3,7 @@ package voice
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -11,27 +12,29 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
 	// DefaultLocalModelDirName is stored inside %APPDATA%\gotta\voice\.
 	DefaultLocalModelDirName = "sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17"
-	DefaultSherpaDownloadURL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v1.10.46/sherpa-onnx-v1.10.46-win-x64-static.tar.bz2"
+	DefaultSherpaDownloadURL = "https://github.com/k2-fsa/sherpa-onnx/releases/download/v2.0.4/sherpa-onnx-v2.0.4-win-x64-static-MT-Release-no-tts.tar.bz2"
 	DefaultSenseVoiceURL     = "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"
 )
 
 // LocalInfo summarizes whether the offline sherpa-onnx + SenseVoiceSmall runtime is installed.
 type LocalInfo struct {
-	Dir         string
-	BinaryPath  string
-	ModelPath   string
-	TokensPath  string
-	Installed   bool
-	TotalBytes  int64
-	MissingHint string
+	Dir          string
+	BinaryPath   string
+	WSServerPath string
+	ModelPath    string
+	TokensPath   string
+	Installed    bool
+	TotalBytes   int64
+	MissingHint  string
 }
 
-// LocalStatus inspects dir for the sherpa-onnx offline CLI and SenseVoice model files.
+// LocalStatus inspects dir for the sherpa-onnx offline CLI/WS server and SenseVoice model files.
 func LocalStatus(dir string) LocalInfo {
 	info := LocalInfo{Dir: dir}
 	if strings.TrimSpace(dir) == "" {
@@ -42,18 +45,15 @@ func LocalStatus(dir string) LocalInfo {
 	if runtime.GOOS == "windows" {
 		binName += ".exe"
 	}
-	candidates := []string{
-		filepath.Join(dir, binName),
-		filepath.Join(dir, "bin", binName),
-	}
-	if matches, _ := filepath.Glob(filepath.Join(dir, "sherpa-onnx-*", "bin", binName)); len(matches) > 0 {
-		candidates = append(candidates, matches...)
-	}
-	for _, c := range candidates {
-		if st, err := os.Stat(c); err == nil && !st.IsDir() {
-			info.BinaryPath = c
+	info.WSServerPath = findSherpaBinary(dir, "sherpa-onnx-offline-websocket-server")
+	info.BinaryPath = findSherpaBinary(dir, "sherpa-onnx-offline")
+	if info.BinaryPath != "" {
+		if st, err := os.Stat(info.BinaryPath); err == nil {
 			info.TotalBytes += st.Size()
-			break
+		}
+	} else if info.WSServerPath != "" {
+		if st, err := os.Stat(info.WSServerPath); err == nil {
+			info.TotalBytes += st.Size()
 		}
 	}
 	modelCandidates := []string{
@@ -78,10 +78,10 @@ func LocalStatus(dir string) LocalInfo {
 			info.TokensPath = ""
 		}
 	}
-	info.Installed = info.BinaryPath != "" && info.ModelPath != "" && info.TokensPath != ""
+	info.Installed = (info.BinaryPath != "" || info.WSServerPath != "") && info.ModelPath != "" && info.TokensPath != ""
 	if !info.Installed {
 		var miss []string
-		if info.BinaryPath == "" {
+		if info.BinaryPath == "" && info.WSServerPath == "" {
 			miss = append(miss, binName)
 		}
 		if info.ModelPath == "" {
@@ -127,6 +127,72 @@ func (l *LocalTranscriber) Transcribe(ctx context.Context, clip AudioClip, _ str
 	if len(clip.PCM) == 0 {
 		return "", nil
 	}
+	if l.info.WSServerPath != "" {
+		if txt, err := l.transcribeWS(ctx, clip); err == nil {
+			return txt, nil
+		}
+		if l.info.BinaryPath == "" {
+			return "", fmt.Errorf("sherpa-onnx websocket server failed and CLI fallback missing")
+		}
+	}
+	return l.transcribeCLI(ctx, clip)
+}
+
+func (l *LocalTranscriber) transcribeWS(ctx context.Context, clip AudioClip) (string, error) {
+	itn := "0"
+	if l.useITN {
+		itn = "1"
+	}
+	lang := l.language
+	if lang == "" {
+		lang = "auto"
+	}
+	args := []string{
+		"--sense-voice-model=" + l.info.ModelPath,
+		"--tokens=" + l.info.TokensPath,
+		"--sense-voice-language=" + lang,
+		"--sense-voice-use-itn=" + itn,
+		"--num-threads=" + strconv.Itoa(l.threads),
+	}
+	key := "sv-ws|" + l.info.WSServerPath + "|" + strings.Join(args, "|")
+	addr, err := ensureSherpaServer(key, l.info.WSServerPath, args)
+	if err != nil {
+		return "", err
+	}
+	ws, err := dialLocalWS(addr, 5*time.Second)
+	if err != nil {
+		return "", err
+	}
+	defer ws.Close()
+
+	sr := clip.SampleRate
+	if sr <= 0 {
+		sr = DefaultSampleRate
+	}
+	audio := pcm16ToFloat32Bytes(clip.PCM, sr, sr)
+	payload := make([]byte, 8+len(audio))
+	binary.LittleEndian.PutUint32(payload[0:4], uint32(sr))
+	binary.LittleEndian.PutUint32(payload[4:8], uint32(len(audio)))
+	copy(payload[8:], audio)
+
+	if err := ws.SendBinary(payload); err != nil {
+		return "", err
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return "", ctx.Err()
+	}
+	reply, err := ws.ReadText(20 * time.Second)
+	if err != nil {
+		return "", err
+	}
+	_ = ws.SendText("Done")
+	if txt, _, _, ok := parseSherpaJSONText(reply); ok {
+		return txt, nil
+	}
+	return ParseSherpaOutput(reply), nil
+}
+
+func (l *LocalTranscriber) transcribeCLI(ctx context.Context, clip AudioClip) (string, error) {
 	tmp, err := os.CreateTemp("", "gotta-voice-*.wav")
 	if err != nil {
 		return "", err
