@@ -98,7 +98,7 @@ func (w *Workspace) updateBadge(c *ui.Context, th *theme.Theme) {
 		return
 	}
 	pill := ui.Row(c.Key("update-badge")).Height(22).Shrink(0).AlignSelf(ui.Center).
-		AlignItems(ui.Center).Padding(0, 8).Margin(0, 6, 0, 0).Radius(11).
+		AlignItems(ui.Center).Padding(0, 6).Margin(0, 0, 0, 2).Radius(11).
 		Background(fg.Alpha(0.16)).Border(1, fg.Alpha(0.45))
 	if pill.Hovered() {
 		pill = pill.Background(fg.Alpha(0.28))

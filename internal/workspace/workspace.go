@@ -178,6 +178,7 @@ type Workspace struct {
 	tabScroll    int
 	tabScrollFor int
 	tabStripHnd  ui.Handle
+	topBarHnd    ui.Handle
 
 	// explorerOpen tracks whether the left Navigator sidebar is expanded;
 	// explorer holds the file-tree state and left sidebar split width.
@@ -1133,10 +1134,6 @@ func (w *Workspace) Activate(i int) {
 	}
 	w.Active = i
 	w.Tabs[i].Unread = false
-	if f := w.Tabs[i].Focused; f != nil && f.Leaf != nil && !isUtilityLeaf(f.Leaf) {
-		tID, dir := w.leafTargetAndDir(f)
-		w.touchProject(tID, dir)
-	}
 	w.rememberSpaceTab(w.Tabs[i])
 	w.recordNavVisit(w.Tabs[i])
 	w.markStateDirty()

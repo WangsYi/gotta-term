@@ -97,7 +97,8 @@ func newWindow(w *workspace.Workspace) { openWindow(w, 0, 0) }
 // (0, 0) means no point — the window goes where the OS puts it.
 func openWindow(w *workspace.Workspace, sx, sy int32) {
 	x, y := 0, 0
-	if sx != 0 || sy != 0 {
+	maximized := sx == 0 && sy == 0
+	if !maximized {
 		x, y = workspace.DropWindowPos(sx, sy, winW, winH)
 	}
 	win := mygo.NewWindow(mygo.WindowOptions{
@@ -106,6 +107,7 @@ func openWindow(w *workspace.Workspace, sx, sy int32) {
 		Height:         winH,
 		X:              x,
 		Y:              y,
+		Maximized:      maximized,
 		TitleBarStyle:  mygo.TitleBarHidden,
 		TitleBarHeight: workspace.ScaledTitleBarHeight(settings.Current().Values().UIZoom),
 		Content:        ui.View(func(c *ui.Context) { w.View(c) }),

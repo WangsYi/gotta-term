@@ -613,25 +613,51 @@ func (w *Workspace) leafView(c *ui.Context, th *theme.Theme, t *Tab, n *PaneNode
 
 // --- Delta architectural top bar with Gotta multi-tab strip -----------------
 
+const (
+	stripPadStart  = float32(8)
+	stripPadEnd    = float32(6)
+	stripPadX      = stripPadStart + stripPadEnd
+	stripGap       = float32(4)
+	stripBtnW      = float32(26)
+	topCtrlSize    = float32(26)
+	topCtrlGap     = float32(2)
+	topSplitFoldW  = float32(760)
+	tabMaxPillW    = float32(188)
+)
+
 func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 	u := c.Theme()
 	barH, capH := tabBarHeight(c), captionBarHeight(c)
 	bar := ui.Row(c).Height(barH).FillWidth().MinWidth(0).DragWindow().Clip().
-		Background(theme.ChromeBg(u))
+		Background(theme.ChromeBg(u)).Bind(&w.topBarHnd)
 	at := w.ActiveTab()
+	barW := w.topBarHnd.Bounds(c).W
+	hasUpdate := w.updateBadgeShown(updater.Default().Snapshot())
+	foldSplit := barW > 0 && (barW < topSplitFoldW || (hasUpdate && barW < topSplitFoldW+90))
 
 	bar.Children(func() {
 		// Left cluster: expand-sidebar toggle + multi-tab strip + new tab (+) button.
-		stripRow := ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(barH).Padding(0, 6, 0, 8).Gap(4).
+		stripRow := ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(barH).Padding(0, stripPadEnd, 0, stripPadStart).Gap(stripGap).
 			AlignItems(ui.Center).Clip().Bind(&w.tabStripHnd)
-		avail := w.tabStripHnd.Bounds(c).W
-		if avail <= 60 {
-			avail = 600
+		stripW := w.tabStripHnd.Bounds(c).W
+		if stripW <= 0 {
+			if barW > 0 {
+				estRight := float32(260)
+				if c.TitleBar().Right == 0 {
+					estRight = 110
+				}
+				stripW = max(120, barW-estRight)
+			} else {
+				stripW = 240
+			}
 		}
+		sideBtnW := float32(0)
 		if !w.explorerOpen {
-			avail -= 30
+			sideBtnW = stripBtnW
 		}
-		avail -= 38 // reserve room for + button
+		// stripRow always mounts 4 non-tab siblings: sidebar-open-btn, start arrow, end arrow, addBtn.
+		// So for N visible tabs there are N + 3 flex gaps.
+		baseAvail := stripW - stripPadX - sideBtnW - stripBtnW - 3*stripGap
 
 		vis := w.spaceTabs(w.curSpaceKey())
 		if len(vis) == 0 && len(w.Tabs) > 0 {
@@ -639,9 +665,18 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 				vis = append(vis, i)
 			}
 		}
-		maxShow := int(avail / tabMinWidth)
+		maxNoArrow := int(baseAvail / (tabMinWidth + stripGap))
+		scrollShown := len(vis) > maxNoArrow && len(vis) > 1
+		tabSpace := baseAvail
+		if scrollShown {
+			tabSpace -= 2 * tabScrollArrowW
+		}
+		maxShow := int(tabSpace / (tabMinWidth + stripGap))
 		if maxShow < 1 {
 			maxShow = 1
+		}
+		if !scrollShown && len(vis) <= maxShow {
+			tabSpace = baseAvail
 		}
 		if w.tabScrollFor != w.Active {
 			w.tabScrollFor = w.Active
@@ -667,26 +702,30 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 			w.tabScroll = 0
 		}
 		end := min(len(vis), w.tabScroll+maxShow)
-		scrollShown := len(vis) > maxShow
+		shown := end - w.tabScroll
+		scrollShown = len(vis) > shown
 		if scrollShown {
-			avail -= 2 * tabScrollArrowW
+			tabSpace = baseAvail - 2*tabScrollArrowW
+		} else {
+			tabSpace = baseAvail
 		}
 		tabW := float32(160)
-		if end > w.tabScroll {
-			tabW = avail / float32(end-w.tabScroll)
-			if tabW < tabMinWidth {
-				tabW = tabMinWidth
+		if shown > 0 {
+			fitW := (tabSpace - float32(shown)*stripGap) / float32(shown)
+			if fitW > tabMaxPillW {
+				fitW = tabMaxPillW
 			}
-			if tabW > 188 {
-				tabW = 188
+			if fitW < 24 {
+				fitW = 24
 			}
+			tabW = fitW
 		}
 
 		stripRow.Children(func() {
 			ctrlRad := theme.CurrentStyle().ControlRadius
 			if !w.explorerOpen {
-				sb := ui.Row(c).Key("sidebar-open-btn").Size(26, 26).Radius(ctrlRad).Justify(ui.Center).AlignItems(ui.Center).
-					Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.sidebar.toggle")).Label(i18n.T("gotta.sidebar.toggle"))
+				sb := ui.Row(c).Key("sidebar-open-btn").Size(stripBtnW, stripBtnW).Radius(ctrlRad).Justify(ui.Center).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.sidebar.toggle")).Label(i18n.T("gotta.sidebar.toggle"))
 				sbBg := ui.Transparent
 				if sb.Hovered() {
 					sbBg = theme.PillHover(u)
@@ -717,7 +756,7 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 				}
 			})
 
-			addBtn := ui.Row(c).Size(26, 26).Radius(ctrlRad).Justify(ui.Center).AlignItems(ui.Center).
+			addBtn := ui.Row(c).Size(stripBtnW, stripBtnW).Radius(ctrlRad).Justify(ui.Center).AlignItems(ui.Center).
 				Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.newsession.title")).
 				Label(i18n.T("gotta.newsession.title"))
 			addBg := ui.Transparent
@@ -731,62 +770,93 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 			})
 		})
 
-		// Right cluster: layout splits, right drawer toggle, update badge, main menu, OS caption spacer.
-		ui.Row(c).Height(capH).AlignSelf(ui.Start).Shrink(0).AlignItems(ui.Center).Children(func() {
+		// Right cluster: layout splits (collapses into one dropdown on narrow bars),
+		// right inspector drawer toggle, and optional update badge.
+		ui.Row(c).Height(capH).AlignSelf(ui.Start).Shrink(0).Gap(topCtrlGap).AlignItems(ui.Center).Children(func() {
 			ctrlRad := theme.CurrentStyle().ControlRadius
 			canSplit := at != nil && at.Focused != nil && !isUtilityLeaf(at.Focused.Leaf)
-			splitR := ui.Row(c).Size(28, 28).Radius(ctrlRad).Justify(ui.Center).AlignItems(ui.Center).
-				Tooltip(i18n.T("terminal.menu.split_pane_right")).Label(i18n.T("terminal.menu.split_pane_right"))
-			splitRBg := ui.Transparent
-			if canSplit {
-				splitR = splitR.Cursor(ui.CursorPointer)
-				if splitR.Hovered() {
-					splitRBg = theme.PillHover(u)
+			if foldSplit {
+				splitBtn := ui.Row(c).Key("split-menu-btn").Size(topCtrlSize, topCtrlSize).Radius(ctrlRad).
+					Justify(ui.Center).AlignItems(ui.Center).Shrink(0).
+					Tooltip(i18n.T("gotta.menu.split_pane")).Label(i18n.T("gotta.menu.split_pane"))
+				if canSplit {
+					splitBg := ui.Transparent
+					if splitBtn.Hovered() {
+						splitBg = theme.PillHover(u)
+					}
+					splitBtn = animHoverBg(splitBtn.Cursor(ui.CursorPointer), "bg", splitBg).Menu(func(m *ui.Menu) {
+						if m.Item(i18n.T("terminal.menu.split_pane_right")).Chosen() {
+							_ = at.Split(w, DirH, true)
+						}
+						if m.Item(i18n.T("terminal.menu.split_pane_down")).Chosen() {
+							_ = at.Split(w, DirV, true)
+						}
+						if m.Item(i18n.T("terminal.menu.split_pane_left")).Chosen() {
+							_ = at.Split(w, DirH, false)
+						}
+						if m.Item(i18n.T("terminal.menu.split_pane_up")).Chosen() {
+							_ = at.Split(w, DirV, false)
+						}
+					})
+				} else {
+					splitBtn = splitBtn.Opacity(0.30)
 				}
-				splitR = animHoverBg(splitR, "bg", splitRBg)
-				splitR.OnClick(func() {
-					_ = at.Split(w, DirH, true)
+				splitBtn.Children(func() {
+					ui.Icon(c, icons.LayoutGrid).Size(13, 13).TextColor(u.TextMuted)
 				})
 			} else {
-				splitR = splitR.Opacity(0.30)
-			}
-			splitR.Children(func() {
-				ui.Icon(c, icons.PanelRight).Size(13, 13).TextColor(u.TextMuted)
-			})
-
-			splitD := ui.Row(c).Size(28, 28).Radius(ctrlRad).Justify(ui.Center).AlignItems(ui.Center).
-				Tooltip(i18n.T("terminal.menu.split_pane_down")).Label(i18n.T("terminal.menu.split_pane_down"))
-			splitDBg := ui.Transparent
-			if canSplit {
-				splitD = splitD.Cursor(ui.CursorPointer)
-				if splitD.Hovered() {
-					splitDBg = theme.PillHover(u)
+				splitR := ui.Row(c).Key("split-right-btn").Size(topCtrlSize, topCtrlSize).Radius(ctrlRad).
+					Justify(ui.Center).AlignItems(ui.Center).Shrink(0).
+					Tooltip(i18n.T("terminal.menu.split_pane_right")).Label(i18n.T("terminal.menu.split_pane_right"))
+				if canSplit {
+					splitRBg := ui.Transparent
+					if splitR.Hovered() {
+						splitRBg = theme.PillHover(u)
+					}
+					splitR = animHoverBg(splitR.Cursor(ui.CursorPointer), "bg", splitRBg)
+					splitR.OnClick(func() {
+						_ = at.Split(w, DirH, true)
+					})
+				} else {
+					splitR = splitR.Opacity(0.30)
 				}
-				splitD = animHoverBg(splitD, "bg", splitDBg)
-				splitD.OnClick(func() {
-					_ = at.Split(w, DirV, true)
+				splitR.Children(func() {
+					ui.Icon(c, icons.Columns2).Size(13, 13).TextColor(u.TextMuted)
 				})
-			} else {
-				splitD = splitD.Opacity(0.30)
-			}
-			splitD.Children(func() {
-				ui.Icon(c, icons.PanelBottom).Size(13, 13).TextColor(u.TextMuted)
-			})
-			ui.Box(c).Width(4).Shrink(0)
 
+				splitD := ui.Row(c).Key("split-down-btn").Size(topCtrlSize, topCtrlSize).Radius(ctrlRad).
+					Justify(ui.Center).AlignItems(ui.Center).Shrink(0).
+					Tooltip(i18n.T("terminal.menu.split_pane_down")).Label(i18n.T("terminal.menu.split_pane_down"))
+				if canSplit {
+					splitDBg := ui.Transparent
+					if splitD.Hovered() {
+						splitDBg = theme.PillHover(u)
+					}
+					splitD = animHoverBg(splitD.Cursor(ui.CursorPointer), "bg", splitDBg)
+					splitD.OnClick(func() {
+						_ = at.Split(w, DirV, true)
+					})
+				} else {
+					splitD = splitD.Opacity(0.30)
+				}
+				splitD.Children(func() {
+					ui.Icon(c, icons.Rows2).Size(13, 13).TextColor(u.TextMuted)
+				})
+			}
+
+			ui.Box(c).Width(1).Height(14).Margin(0, 2, 0, 2).Shrink(0).Background(theme.ChromeDivider(u))
 			w.rightDrawerToggleButton(c, u)
 			w.updateBadge(c, th)
-			capRight := c.TitleBar().Right
-			if capRight > 0 {
-				pad := capRight + 6
-				if pad < 0 {
-					pad = 0
-				}
-				ui.Box(c).Width(pad).Height(capH).Shrink(0)
-			} else {
-				ui.Box(c).Width(6).Shrink(0)
-			}
 		})
+
+		// Keep the OS caption spacer as a direct child of bar so rightCluster's
+		// right edge sits exactly 6 DIP left of the window caption buttons.
+		capRight := c.TitleBar().Right
+		if capRight > 0 {
+			ui.Box(c).Width(capRight+6).Height(capH).Shrink(0)
+		} else {
+			ui.Box(c).Width(6).Shrink(0)
+		}
 	})
 }
 
@@ -799,8 +869,8 @@ var _ = arrowWidth
 var _ = arrowOpacity
 
 func (w *Workspace) rightDrawerToggleButton(c *ui.Context, u *ui.Theme) {
-	btn := ui.Row(c).Size(28, 28).Radius(theme.CurrentStyle().ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
-		Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.inspector.toggle")).Label(i18n.T("gotta.inspector.toggle"))
+	btn := ui.Row(c).Size(topCtrlSize, topCtrlSize).Radius(theme.CurrentStyle().ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
+		Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.inspector.toggle")).Label(i18n.T("gotta.inspector.toggle"))
 	icCol := u.TextMuted
 	btnBg := ui.Transparent
 	if w.rightOpen {
@@ -877,9 +947,9 @@ func (w *Workspace) topTabPill(c *ui.Context, th *theme.Theme, i int, width floa
 
 	pillW := width - 2
 	if tab.Pinned {
-		pillW = 34
-	} else if pillW < 40 {
-		pillW = 40
+		pillW = min(34, max(22, width-2))
+	} else if pillW < 22 {
+		pillW = 22
 	}
 	st := theme.CurrentStyle()
 	tabRad := st.ControlRadius

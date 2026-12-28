@@ -67,6 +67,8 @@ var glyphFiles = map[string]**ui.SVG{
 	"activity.svg":          &Activity,
 	"panel-top.svg":         &PanelTop,
 	"layout-grid.svg":       &LayoutGrid,
+	"columns-2.svg":         &Columns2,
+	"rows-2.svg":            &Rows2,
 }
 
 var (
@@ -116,6 +118,8 @@ var (
 	Activity       *ui.SVG
 	PanelTop       *ui.SVG
 	LayoutGrid     *ui.SVG
+	Columns2       *ui.SVG
+	Rows2          *ui.SVG
 )
 
 var parsed sync.Map // pack/name → *ui.SVG
