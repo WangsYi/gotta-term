@@ -9,10 +9,11 @@
 - **`release-manifest.json`** — 版本与更新渠道清单。
 
 ### 本次更新
-- **修复「设置 → 代理与机器」中模型配置卡片未显示的问题**：
-  - 此前「登录与模型配置」卡片仅挂载在独立 `AgentsPane.View()` 中，未挂载在设置页嵌入视图 `renderEmbedded()` 里。现已补挂并置顶于机器摘要卡正下方，打开 **设置 → 代理与机器** 即可直接管理登录态、默认模型、方案、服务商与模型列表，无需滚动翻找。
-- **修复代理列表排序**：
-  - 代理列表改为 **已安装置顶 → 未安装在后 → 组内按代理名称字母升序排列**，默认选中逻辑同步使用该顺序。
+- **修复输入框下方模型名误显示为会话名称的问题**：
+  - 当 `snap.Usage.Model` 尚未返回时，不再回退到会话标题 `p.Title()`，改为按 `shortModelLabel(snap.Usage.Model, snap.AvailableModels)` → `snap.AvailableModels[0].DisplayName()` → `p.agentDisplayName()` 的优先级展示。
+- **底部状态栏新增当前工作区 Git 分支显示**：
+  - 新增轻量 `gitcmd.Client.CurrentBranch`（`git rev-parse --abbrev-ref HEAD`，游离 `HEAD` 回退短 SHA）及按 `(targetID, dir)` 异步 TTL 缓存的 `cachedGitBranchFor`（支持本机 / WSL / SSH，不阻塞 UI 线程，优先复用已绑定的 Git 面板实时分支）。
+  - 在会话底部状态栏目录路径右侧展示可点击的分支徽章，点击即可打开该工作区的 Git 面板。
 
 ---
 
@@ -26,10 +27,11 @@
 - **`release-manifest.json`** — Version and channel manifest.
 
 ### What's New
-- **Fixed missing Auth & Model Config card in Settings → Agents & Machines**:
-  - Mounted `envModelConfigCard` inside the embedded Settings view (`renderEmbedded`) directly below the machine summary card so Auth badges, Login, Default Model, Profiles, Providers, and Model editors are immediately visible without scrolling.
-- **Fixed agent list ordering**:
-  - Sorted detected agents with **installed agents pinned first**, then **alphabetically by name** within both installed and uninstalled groups (and aligned default agent selection with the same order).
+- **Fixed composer model pill showing the session title**:
+  - When `snap.Usage.Model` is empty, the composer model pill now falls back to `snap.AvailableModels[0].DisplayName()` and then `p.agentDisplayName()` instead of `p.Title()`.
+- **Added current Git branch badge to the session status bar**:
+  - Added lightweight `gitcmd.Client.CurrentBranch` (`rev-parse --abbrev-ref HEAD` with detached short-SHA fallback) and an async TTL-cached `cachedGitBranchFor` resolver across Local, WSL, and SSH (reusing live Git panel state when bound to the same workspace).
+  - Rendered a clickable branch pill beside the workspace path in `AgentSessionPane`'s bottom status strip that opens the Git inspector drawer.
 
 ### SHA-256 校验和 / Checksums
 ```
