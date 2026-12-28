@@ -217,3 +217,74 @@ func TestGatewayAuthModelsAndProtocolTranslation(t *testing.T) {
 		t.Fatalf("SECRET LEAKED in gateway snapshot: %s", dump)
 	}
 }
+
+func TestGatewayEffectiveOutProtoPerModelEndpoints(t *testing.T) {
+	prov := agentcfg.ProviderConfig{
+		ID:  "commandcode",
+		API: "openai-completions",
+		Models: []agentcfg.ModelEntry{
+			{ID: "claude-sonnet-5-6", Endpoints: []string{"/messages"}},
+			{ID: "deepseek/deepseek-v4.1-flash", Endpoints: []string{"/chat/completions", "/responses", "/messages"}},
+			{ID: "legacy-no-ep"},
+		},
+	}
+	if got := effectiveOutProto(prov, "claude-sonnet-5-6", "openai-completions"); got != "anthropic-messages" {
+		t.Fatalf("claude-sonnet-5-6 from openai-completions = %q, want anthropic-messages", got)
+	}
+	if got := effectiveOutProto(prov, "claude-sonnet-5-6", "anthropic-messages"); got != "anthropic-messages" {
+		t.Fatalf("claude-sonnet-5-6 from anthropic-messages = %q, want anthropic-messages", got)
+	}
+	if got := effectiveOutProto(prov, "deepseek/deepseek-v4.1-flash", "anthropic-messages"); got != "anthropic-messages" {
+		t.Fatalf("multi-endpoint model should prefer passthrough inProto, got %q", got)
+	}
+	if got := effectiveOutProto(prov, "deepseek/deepseek-v4.1-flash", "openai-responses"); got != "openai-responses" {
+		t.Fatalf("multi-endpoint model should prefer openai-responses passthrough, got %q", got)
+	}
+	if got := effectiveOutProto(prov, "legacy-no-ep", "anthropic-messages"); got != "openai-completions" {
+		t.Fatalf("model without endpoints should fall back to provider API, got %q", got)
+	}
+
+	// Verify real /v1/chat/completions call to a /messages-only model on an
+	// openai-completions provider actually hits /provider/v1/messages.
+	var hitPath string
+	var buf bytes.Buffer
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hitPath = r.URL.Path
+		buf.Reset()
+		_, _ = io.Copy(&buf, r.Body)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"content": []map[string]any{{"type": "text", "text": "ok"}},
+			"usage":   map[string]any{"input_tokens": 1, "output_tokens": 1},
+		})
+	}))
+	defer up.Close()
+
+	pool := &agentcfg.PoolConfig{
+		DefaultModel: "commandcode/claude-sonnet-5-6",
+		Gateway:      agentcfg.GatewaySettings{Enabled: true, Port: 19466, Token: "gt-ep-test"},
+		Providers: []agentcfg.ProviderConfig{{
+			ID:      "commandcode",
+			BaseURL: up.URL + "/provider/v1",
+			APIKey:  "sk-ep",
+			API:     "openai-completions",
+			Models:  prov.Models,
+		}},
+	}
+	srv := New(pool)
+	if err := srv.Apply(pool); err != nil {
+		t.Fatalf("Apply: %v", err)
+	}
+	defer srv.Stop()
+
+	req, _ := http.NewRequest("POST", srv.Addr()+"/v1/chat/completions", strings.NewReader(`{"model":"commandcode/claude-sonnet-5-6","messages":[{"role":"user","content":"hi"}]}`))
+	req.Header.Set("Authorization", "Bearer gt-ep-test")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil || resp.StatusCode != 200 {
+		t.Fatalf("chat->messages failed: err=%v resp=%+v", err, resp)
+	}
+	resp.Body.Close()
+	if hitPath != "/provider/v1/messages" {
+		t.Fatalf("expected /provider/v1/messages, got %q", hitPath)
+	}
+}

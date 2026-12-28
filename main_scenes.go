@@ -535,6 +535,8 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		ws.SetMachinesHubTab(idx)
 	case strings.HasPrefix(a, "hub-agent:"):
 		ws.SetMachinesHubAgent(strings.TrimPrefix(a, "hub-agent:"))
+	case strings.HasPrefix(a, "hub-model-popup:"):
+		ws.OpenMachinesModelPopupForScene(strings.TrimPrefix(a, "hub-model-popup:"))
 	case a == "hub-seed-pool":
 		ws.SeedPoolDemoForScene()
 	case strings.HasPrefix(a, "settings-search:"):

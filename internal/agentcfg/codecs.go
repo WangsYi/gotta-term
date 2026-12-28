@@ -1016,11 +1016,13 @@ func FetchRemoteModels(ctx context.Context, baseURL, apiKey, api string) ([]Mode
 	}
 	var parsed struct {
 		Data []struct {
-			ID            string `json:"id"`
-			DisplayName   string `json:"display_name"`
-			ContextWindow int    `json:"context_window"`
-			ContextLength int    `json:"context_length"`
-			MaxTokens     int    `json:"max_tokens"`
+			ID                 string   `json:"id"`
+			Name               string   `json:"name"`
+			DisplayName        string   `json:"display_name"`
+			ContextWindow      int      `json:"context_window"`
+			ContextLength      int      `json:"context_length"`
+			MaxTokens          int      `json:"max_tokens"`
+			SupportedEndpoints []string `json:"supported_endpoints"`
 		} `json:"data"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
@@ -1038,15 +1040,23 @@ func FetchRemoteModels(ctx context.Context, baseURL, apiKey, api string) ([]Mode
 		if cw == 0 {
 			cw = item.ContextLength
 		}
-		name := strings.TrimSpace(item.DisplayName)
-		if name == "" {
-			name = id
+		name := firstNonEmptyStr(item.DisplayName, item.Name, id)
+		var eps []string
+		epSeen := map[string]bool{}
+		for _, ep := range item.SupportedEndpoints {
+			ep = strings.TrimSpace(ep)
+			if ep == "" || epSeen[ep] {
+				continue
+			}
+			epSeen[ep] = true
+			eps = append(eps, ep)
 		}
 		out = append(out, ModelEntry{
 			ID:            id,
 			Name:          name,
 			ContextWindow: cw,
 			MaxTokens:     item.MaxTokens,
+			Endpoints:     eps,
 		})
 	}
 	slices.SortFunc(out, func(a, b ModelEntry) int {

@@ -10,6 +10,7 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/agentcfg"
+	"gotta/internal/agentproto"
 	"gotta/internal/fonts"
 	"gotta/internal/gateway"
 	"gotta/internal/i18n"
@@ -28,6 +29,7 @@ type poolUIState struct {
 	selectedIdx   int
 	modelQuery    string
 	revealToken   bool
+	showCatalog   bool
 	fetchingIdx   int
 	revealKeys    map[int]bool
 	newModelBufs  map[int]string
@@ -137,6 +139,7 @@ func (a *AgentsPane) syncAllAgentsToPool(sel envTarget) {
 		fsys, home, err := w.resolveTargetFSAndHome(targetID, probedHome)
 		synced := 0
 		var firstErr error
+		syncedDocs := map[string]*agentcfg.Doc{}
 		if err != nil {
 			firstErr = err
 		} else {
@@ -145,16 +148,34 @@ func (a *AgentsPane) syncAllAgentsToPool(sel envTarget) {
 				if mode == agentcfg.ModeNative {
 					continue
 				}
-				if _, serr := agentcfg.SyncAgentToPool(fsys, targetID, home, sp, pool, mode); serr != nil {
+				if doc, serr := agentcfg.SyncAgentToPool(fsys, targetID, home, sp, pool, mode); serr != nil {
 					if firstErr == nil {
 						firstErr = fmt.Errorf("%s: %w", sp.DisplayName, serr)
 					}
 				} else {
 					synced++
+					syncedDocs[sp.AgentID] = doc
 				}
 			}
 		}
 		w.post(func() {
+			for aid, doc := range syncedDocs {
+				var opts []agentproto.ModelOption
+				if doc != nil {
+					for _, it := range doc.ModelOptionsGrouped() {
+						lbl := it.Name
+						if lbl == "" {
+							lbl = it.Label
+						}
+						opts = append(opts, agentproto.ModelOption{
+							ID:       it.ID,
+							Name:     lbl,
+							Provider: firstNonEmptyText(it.GroupName, it.GroupID),
+						})
+					}
+				}
+				w.notifyAgentConfigUpdated(targetID, aid, opts)
+			}
 			if firstErr != nil {
 				a.poolUI.errMsg = firstErr.Error()
 			} else if synced == 0 {
@@ -205,6 +226,21 @@ func (a *AgentsPane) switchAgentPoolMode(sel envTarget, spec agentcfg.AgentConfi
 				a.cfg.doc = synced
 				a.cfg.statusMsg = i18n.T("gotta.pool.synced_fmt", 1)
 				a.cfg.showSavedHint = true
+				var opts []agentproto.ModelOption
+				if synced != nil {
+					for _, it := range synced.ModelOptionsGrouped() {
+						lbl := it.Name
+						if lbl == "" {
+							lbl = it.Label
+						}
+						opts = append(opts, agentproto.ModelOption{
+							ID:       it.ID,
+							Name:     lbl,
+							Provider: firstNonEmptyText(it.GroupName, it.GroupID),
+						})
+					}
+				}
+				w.notifyAgentConfigUpdated(targetID, spec.AgentID, opts)
 			}
 			w.changed()
 		})
@@ -393,13 +429,44 @@ func (a *AgentsPane) envGlobalPoolCard(c *ui.Context, u *ui.Theme, sel envTarget
 }
 
 func (a *AgentsPane) fetchPoolProviderModels(idx int) {
+	a.syncPoolProviderModels(idx, false)
+}
+
+func (a *AgentsPane) addAllPoolProviderModels(idx int) {
+	a.syncPoolProviderModels(idx, true)
+}
+
+func (a *AgentsPane) syncPoolProviderModels(idx int, includeCatalog bool) {
 	pool := a.ensurePoolUIState()
 	if idx < 0 || idx >= len(pool.Providers) || a.poolUI.fetchingIdx >= 0 {
 		return
 	}
-	pc := pool.Providers[idx]
-	if strings.TrimSpace(pc.BaseURL) == "" {
-		a.poolUI.errMsg = i18n.T("gotta.agentcfg.missing_base_url")
+	pc := &pool.Providers[idx]
+	targetID := strings.TrimSpace(pc.ID)
+	targetLabel := strings.TrimSpace(pc.Name)
+	if targetLabel == "" {
+		targetLabel = targetID
+	}
+	beforeTotal := len(pc.Models)
+	catAdded := 0
+	if includeCatalog {
+		if cat, ok := agentcfg.FindProviderPreset(pc.ID); ok && len(cat.Models) > 0 {
+			mergeCatalogModels(pc, cat.Models)
+			catAdded = len(pc.Models) - beforeTotal
+		}
+	}
+	baseURL := strings.TrimSpace(pc.BaseURL)
+	if baseURL == "" {
+		if includeCatalog {
+			msg := i18n.T("gotta.hub.pool_added_all_catalog", len(pc.Models), catAdded)
+			if targetLabel != "" {
+				msg = targetLabel + ": " + msg
+			}
+			a.poolUI.statusMsg = msg
+			a.poolUI.errMsg = ""
+		} else {
+			a.poolUI.errMsg = i18n.T("gotta.agentcfg.missing_base_url")
+		}
 		a.W.changed()
 		return
 	}
@@ -407,24 +474,55 @@ func (a *AgentsPane) fetchPoolProviderModels(idx int) {
 	a.poolUI.errMsg = ""
 	a.poolUI.statusMsg = ""
 	w := a.W
-	resolvedKey := agentcfg.ResolveAPIKey(pc)
+	resolvedKey := agentcfg.ResolveAPIKey(*pc)
+	api := pc.API
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
-		found, err := agentcfg.FetchRemoteModels(ctx, pc.BaseURL, resolvedKey, pc.API)
+		found, err := agentcfg.FetchRemoteModels(ctx, baseURL, resolvedKey, api)
 		cancel()
 		w.post(func() {
 			a.poolUI.fetchingIdx = -1
 			if err != nil {
-				a.poolUI.errMsg = err.Error()
+				msg := err.Error()
+				if includeCatalog && catAdded > 0 {
+					msg = i18n.T("gotta.hub.pool_add_all_partial", catAdded, err.Error())
+				}
+				if targetLabel != "" {
+					msg = targetLabel + ": " + msg
+				}
+				a.poolUI.errMsg = msg
 				w.changed()
 				return
 			}
 			p := a.ensurePoolUIState()
-			if idx < len(p.Providers) {
-				before := len(p.Providers[idx].Models)
-				mergeCatalogModels(&p.Providers[idx], found)
-				added := len(p.Providers[idx].Models) - before
-				a.poolUI.statusMsg = i18n.T("gotta.agentcfg.fetched_models", len(found), added)
+			targetIdx := -1
+			if targetID != "" {
+				for i := range p.Providers {
+					if strings.TrimSpace(p.Providers[i].ID) == targetID {
+						targetIdx = i
+						break
+					}
+				}
+			} else if idx < len(p.Providers) {
+				targetIdx = idx
+			}
+			if targetIdx >= 0 {
+				beforeLive := len(p.Providers[targetIdx].Models)
+				mergeCatalogModels(&p.Providers[targetIdx], found)
+				added := len(p.Providers[targetIdx].Models) - beforeTotal
+				if !includeCatalog {
+					added = len(p.Providers[targetIdx].Models) - beforeLive
+				}
+				var msg string
+				if includeCatalog {
+					msg = i18n.T("gotta.hub.pool_added_all_live", len(found), len(p.Providers[targetIdx].Models), added)
+				} else {
+					msg = i18n.T("gotta.agentcfg.fetched_models", len(found), added)
+				}
+				if targetLabel != "" {
+					msg = targetLabel + ": " + msg
+				}
+				a.poolUI.statusMsg = msg
 			}
 			w.changed()
 		})

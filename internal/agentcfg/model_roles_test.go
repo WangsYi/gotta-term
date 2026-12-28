@@ -1,6 +1,9 @@
 package agentcfg
 
 import (
+	"context"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -249,6 +252,40 @@ func TestOpenCodeClaudeCodexMiniMaxModelRoles(t *testing.T) {
 	}
 }
 
+func TestModelOptionsGroupedKeepsAggregatorOwner(t *testing.T) {
+	pool := &PoolConfig{
+		Providers: []ProviderConfig{
+			{
+				ID:     "kimi-code-plan-cn",
+				Name:   "Kimi For Coding",
+				Models: []ModelEntry{{ID: "k3.2-flash"}, {ID: "k3"}},
+			},
+			{
+				ID:     "commandcode",
+				Name:   "CommandCode",
+				Models: []ModelEntry{{ID: "meta/muse-wonder-1.0"}, {ID: "stepfun/Step-3.7-Flash"}},
+			},
+		},
+	}
+	pool.Normalize()
+	items := pool.ModelOptionsGrouped()
+	if len(items) != 4 {
+		t.Fatalf("expected 4 grouped items, got %d: %+v", len(items), items)
+	}
+	for _, it := range items {
+		if strings.HasPrefix(it.ID, "meta/") || strings.HasPrefix(it.ID, "stepfun/") {
+			if it.GroupID != "commandcode" || it.GroupName != "CommandCode" {
+				t.Fatalf("aggregator model %q mis-grouped as (%q, %q), want commandcode", it.ID, it.GroupID, it.GroupName)
+			}
+		}
+		if strings.HasPrefix(it.ID, "kimi-code-plan-cn/") {
+			if it.GroupID != "kimi-code-plan-cn" || it.GroupName != "Kimi For Coding" {
+				t.Fatalf("kimi model %q mis-grouped as (%q, %q)", it.ID, it.GroupID, it.GroupName)
+			}
+		}
+	}
+}
+
 func TestPoolCanonicalRoleSlotsSyncAndLegacyMigration(t *testing.T) {
 	// Legacy small_model migrates cleanly into RoleModels[SlotFast].
 	legacy := &PoolConfig{SmallModel: "p/legacy-fast"}
@@ -395,5 +432,48 @@ func TestPerRoleThinkingEffortRoundTrip(t *testing.T) {
 	}
 	if strings.Contains(ompOut, "p/adv:high") || strings.Contains(ompOut, "p/adv:auto") {
 		t.Fatalf("expected advisor suffix cleared on auto:\n%s", ompOut)
+	}
+}
+
+func TestFetchRemoteModelsParsesNameAndSupportedEndpoints(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/provider/v1/models" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"object": "list",
+			"data": [
+				{"id": "claude-sonnet-5-6", "name": "Claude Sonnet 5.6", "context_length": 1000000, "supported_endpoints": ["/messages", "/messages"]},
+				{"id": "deepseek/deepseek-v4.1-flash", "name": "DeepSeek V4.1 Flash (latest)", "context_length": 1000000, "supported_endpoints": ["/chat/completions", "/responses", "/messages"]},
+				{"id": "anthropic-disp", "display_name": "Anthropic Display", "name": "Ignored Fallback", "context_window": 200000}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	got, err := FetchRemoteModels(context.Background(), srv.URL+"/provider/v1", "test-key", "openai-completions")
+	if err != nil {
+		t.Fatalf("FetchRemoteModels: %v", err)
+	}
+	if len(got) != 3 {
+		t.Fatalf("got %d models, want 3: %+v", len(got), got)
+	}
+	byID := map[string]ModelEntry{}
+	for _, m := range got {
+		byID[m.ID] = m
+	}
+	cs := byID["claude-sonnet-5-6"]
+	if cs.Name != "Claude Sonnet 5.6" || cs.ContextWindow != 1000000 || len(cs.Endpoints) != 1 || cs.Endpoints[0] != "/messages" {
+		t.Fatalf("unexpected claude-sonnet-5-6 entry: %+v", cs)
+	}
+	ds := byID["deepseek/deepseek-v4.1-flash"]
+	if ds.Name != "DeepSeek V4.1 Flash (latest)" || len(ds.Endpoints) != 3 {
+		t.Fatalf("unexpected deepseek entry: %+v", ds)
+	}
+	ad := byID["anthropic-disp"]
+	if ad.Name != "Anthropic Display" || ad.ContextWindow != 200000 {
+		t.Fatalf("expected display_name preferred over name: %+v", ad)
 	}
 }

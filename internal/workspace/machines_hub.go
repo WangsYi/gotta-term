@@ -45,6 +45,20 @@ func (w *Workspace) SetMachinesHubAgent(id string) {
 	w.changed()
 }
 
+// OpenMachinesModelPopupForScene opens a specific grouped model picker popup.
+func (w *Workspace) OpenMachinesModelPopupForScene(key string) {
+	if w.settingsPane == nil {
+		return
+	}
+	ap := w.settingsPane.ensureAgentsPane("")
+	ap.modelPopup.openKey = key
+	ap.modelPopup.openFlag = true
+	ap.modelPopup.query = ""
+	ap.modelPopup.group = ""
+	ap.modelPopup.wantFocus = true
+	w.changed()
+}
+
 // SeedPoolDemoForScene populates the global pool with a sample provider if empty
 // (used only by -tags scenes visual verification).
 func (w *Workspace) SeedPoolDemoForScene() {
@@ -942,37 +956,23 @@ func (a *AgentsPane) renderHubAgentInspector(
 			return
 		}
 
-		// Default model row (when agent has no dedicated Model Roles card above)
-		if len(spec.ModelRoles) == 0 {
-			ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, i18n.T("gotta.agentcfg.default_model")).FontSize(fonts.Scale(fonts.SizeCaption)).
-					TextColor(u.TextMuted).Width(72).Shrink(0)
-				ui.TextInput(c, &doc.DefaultModel).Grow(1).MinWidth(120).Height(26).Padding(2, 8).Radius(6).
-					Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
-					Placeholder("provider/model-id").
-					Background(theme.InputBg(u)).Border(1, theme.ChromeDivider(u))
-				if ids := doc.AllModelIDs(); len(ids) > 1 {
-					pickBtn := ui.Row(c).Height(26).Padding(0, 8).Radius(6).
-						Background(theme.InputBg(u)).Border(1, theme.ChromeDivider(u)).
-						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-					pickBtn.PopoverMenuButton(func(m *ui.Menu) {
-						for _, id := range ids {
-							id := id
-							if m.Item(id).Checked(doc.DefaultModel == id).Chosen() {
-								doc.DefaultModel = id
-								a.W.changed()
-							}
-						}
-					}, ui.PopoverMenuButtonOptions{At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd}).Children(func() {
-						ui.Icon(c, icons.ChevDown).Size(11, 11).TextColor(u.TextMuted)
+			// Default model row (when agent has no dedicated Model Roles card above)
+			if len(spec.ModelRoles) == 0 {
+				nativeOpts := a.buildModelOptionsForAgent(doc, spec, pool, curMode)
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, i18n.T("gotta.agentcfg.default_model")).FontSize(fonts.Scale(fonts.SizeCaption)).
+						TextColor(u.TextMuted).Width(72).Shrink(0)
+					ui.TextInput(c, &doc.DefaultModel).Grow(1).MinWidth(120).Height(26).Padding(2, 8).Radius(6).
+						Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+						Placeholder("provider/model-id").
+						Background(theme.InputBg(u)).Border(1, theme.ChromeDivider(u))
+					a.renderGroupedModelPickerBtn(c, u, "agent:"+spec.AgentID+":default", nativeOpts, doc.DefaultModel, false, 26, func(id string) {
+						doc.DefaultModel = id
 					})
-				} else {
-					ui.Box(c).Size(0, 0)
-				}
-			})
-		} else {
-			ui.Box(c).Size(0, 0)
-		}
+				})
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
 
 		_, _, totalPresets := agentcfg.CatalogMeta()
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
@@ -1055,29 +1055,8 @@ func (a *AgentsPane) renderModelRolesCard(
 	}
 	syncing := a.cfg.roleBufDoc == doc
 
-	// Build deduplicated candidate list from doc (+ pool in Direct/Gateway mode).
-	seen := map[string]bool{}
-	var ids []string
-	addID := func(id string) {
-		id = strings.TrimSpace(id)
-		if id == "" || seen[id] {
-			return
-		}
-		seen[id] = true
-		ids = append(ids, id)
-	}
-	for _, id := range doc.AllModelIDs() {
-		addID(id)
-	}
-	if curMode != agentcfg.ModeNative && pool != nil {
-		for _, id := range pool.AllModelIDs() {
-			if curMode == agentcfg.ModeGateway && spec.SupportsMulti && !strings.HasPrefix(id, "gotta-gateway/") {
-				addID("gotta-gateway/" + id)
-			} else {
-				addID(id)
-			}
-		}
-	}
+	// Build grouped candidates owned by the user's REAL configured providers.
+	groupedOpts := a.buildModelOptionsForAgent(doc, spec, pool, curMode)
 
 	card := ui.Column(c).FillWidth().Padding(14, 16).Gap(8)
 	card = applyCardChrome(card, u, st, u.Surface)
@@ -1106,24 +1085,9 @@ func (a *AgentsPane) renderModelRolesCard(
 				Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
 				Placeholder("provider/model-id").
 				Background(theme.InputBg(u)).Border(1, theme.ChromeDivider(u))
-			if len(ids) > 0 {
-				pickBtn := ui.Row(c).Height(26).Padding(0, 8).Radius(6).
-					Background(theme.InputBg(u)).Border(1, theme.ChromeDivider(u)).
-					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-				pickBtn.PopoverMenuButton(func(m *ui.Menu) {
-					for _, id := range ids {
-						id := id
-						if m.Item(id).Checked(doc.DefaultModel == id).Chosen() {
-							doc.DefaultModel = id
-							a.W.changed()
-						}
-					}
-				}, ui.PopoverMenuButtonOptions{At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd}).Children(func() {
-					ui.Icon(c, icons.ChevDown).Size(11, 11).TextColor(u.TextMuted)
-				})
-			} else {
-				ui.Box(c).Size(0, 0)
-			}
+			a.renderGroupedModelPickerBtn(c, u, "agent:"+spec.AgentID+":main", groupedOpts, doc.DefaultModel, false, 26, func(id string) {
+				doc.DefaultModel = id
+			})
 		})
 
 		// Secondary / specialized role rows
@@ -1148,35 +1112,14 @@ func (a *AgentsPane) renderModelRolesCard(
 					Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
 					Placeholder(i18n.T("gotta.agentcfg.role_unset_ph")).
 					Background(theme.InputBg(u)).Border(1, theme.ChromeDivider(u))
-				if len(ids) > 0 || strings.TrimSpace(*ptr) != "" {
-					pickBtn := ui.Row(c).Height(26).Padding(0, 8).Radius(6).
-						Background(theme.InputBg(u)).Border(1, theme.ChromeDivider(u)).
-						AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-					pickBtn.PopoverMenuButton(func(m *ui.Menu) {
-						if strings.TrimSpace(*ptr) != "" {
-							if m.Item(i18n.T("gotta.agentcfg.role_clear")).Chosen() {
-								*ptr = ""
-								delete(doc.RoleModels, role.ID)
-								a.W.changed()
-							}
-							if len(ids) > 0 {
-								m.Separator()
-							}
-						}
-						for _, id := range ids {
-							id := id
-							if m.Item(id).Checked(strings.TrimSpace(*ptr) == id).Chosen() {
-								*ptr = id
-								doc.RoleModels[role.ID] = id
-								a.W.changed()
-							}
-						}
-					}, ui.PopoverMenuButtonOptions{At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd}).Children(func() {
-						ui.Icon(c, icons.ChevDown).Size(11, 11).TextColor(u.TextMuted)
-					})
-				} else {
-					ui.Box(c).Size(0, 0)
-				}
+				a.renderGroupedModelPickerBtn(c, u, "agent:"+spec.AgentID+":role:"+role.ID, groupedOpts, strings.TrimSpace(*ptr), true, 26, func(id string) {
+					*ptr = id
+					if id == "" {
+						delete(doc.RoleModels, role.ID)
+					} else {
+						doc.RoleModels[role.ID] = id
+					}
+				})
 			})
 			if syncing {
 				if v := strings.TrimSpace(*ptr); v != "" {
@@ -1353,10 +1296,10 @@ func (a *AgentsPane) renderHubPoolTab(
 ) {
 	_, _, totalPresets := agentcfg.CatalogMeta()
 	managedCnt := countManagedAgents(pool)
-	poolIDs := pool.AllModelIDs()
+	poolOpts := pool.ModelOptionsGrouped()
 	syncingRoles := a.poolUI.roleBufPool == pool
 
-	modelPickerCell := func(label string, tagCol ui.Color, val *string, placeholder string, allowClear bool) {
+	modelPickerCell := func(popupKey, label string, tagCol ui.Color, val *string, placeholder string, allowClear bool) {
 		ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Gap(6).AlignItems(ui.Center).Children(func() {
 			ui.Row(c).Width(94).Shrink(0).Gap(5).AlignItems(ui.Center).Children(func() {
 				if tagCol.A > 0 {
@@ -1371,33 +1314,9 @@ func (a *AgentsPane) renderHubPoolTab(
 				Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
 				Placeholder(placeholder).
 				Background(theme.InputBg(u)).Border(1, theme.ChromeDivider(u))
-			if len(poolIDs) > 0 || (allowClear && strings.TrimSpace(*val) != "") {
-				pickBtn := ui.Row(c).Height(26).Padding(0, 7).Radius(6).
-					Background(theme.InputBg(u)).Border(1, theme.ChromeDivider(u)).
-					AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-				pickBtn.PopoverMenuButton(func(m *ui.Menu) {
-					if allowClear && strings.TrimSpace(*val) != "" {
-						if m.Item(i18n.T("gotta.agentcfg.role_clear")).Chosen() {
-							*val = ""
-							a.W.changed()
-						}
-						if len(poolIDs) > 0 {
-							m.Separator()
-						}
-					}
-					for _, id := range poolIDs {
-						id := id
-						if m.Item(id).Checked(*val == id).Chosen() {
-							*val = id
-							a.W.changed()
-						}
-					}
-				}, ui.PopoverMenuButtonOptions{At: ui.AnchorBottomEnd, Self: ui.AnchorTopEnd}).Children(func() {
-					ui.Icon(c, icons.ChevDown).Size(10, 10).TextColor(u.TextMuted)
-				})
-			} else {
-				ui.Box(c).Size(0, 0)
-			}
+			a.renderGroupedModelPickerBtn(c, u, popupKey, poolOpts, *val, allowClear, 26, func(id string) {
+				*val = id
+			})
 		})
 	}
 
@@ -1407,7 +1326,7 @@ func (a *AgentsPane) renderHubPoolTab(
 	toolbar.Children(func() {
 		// Row 1: Main model + summary + Add provider + Sync all + Save
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-			modelPickerCell(i18n.T("gotta.agentcfg.role_main"), u.Accent, &pool.DefaultModel, "provider/model-id", false)
+			modelPickerCell("pool:main", i18n.T("gotta.agentcfg.role_main"), u.Accent, &pool.DefaultModel, "provider/model-id", false)
 			ui.Text(c, i18n.T("gotta.pool.summary_fmt", len(pool.Providers), pool.TotalModels())).
 				FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine().Shrink(0)
 
@@ -1465,7 +1384,7 @@ func (a *AgentsPane) renderHubPoolTab(
 				for _, item := range pair {
 					item := item
 					ptr := a.poolUI.roleBuf(pool, item.slot)
-					modelPickerCell(i18n.T(item.labelKey), poolSlotColor(u, item.slot), ptr, i18n.T("gotta.agentcfg.role_unset_ph"), true)
+					modelPickerCell("pool:slot:"+item.slot, i18n.T(item.labelKey), poolSlotColor(u, item.slot), ptr, i18n.T("gotta.agentcfg.role_unset_ph"), true)
 					if syncingRoles {
 						pool.SetRoleModel(item.slot, *ptr)
 					}
@@ -1554,9 +1473,14 @@ func (a *AgentsPane) renderHubPoolTab(
 						row = row.Background(theme.PillHover(u))
 					}
 					row.OnClick(func() {
-						a.poolUI.selectedIdx = i
-						a.poolUI.modelQuery = ""
-						a.W.changed()
+						if a.poolUI.selectedIdx != i {
+							a.poolUI.selectedIdx = i
+							a.poolUI.modelQuery = ""
+							a.poolUI.showCatalog = false
+							a.poolUI.errMsg = ""
+							a.poolUI.statusMsg = ""
+							a.W.changed()
+						}
 					}).Children(func() {
 						ui.Column(c).Grow(1).MinWidth(0).Gap(1).Children(func() {
 							title := pr.Name
@@ -1654,6 +1578,8 @@ func (a *AgentsPane) renderHubPoolProviderDetail(
 				if a.poolUI.selectedIdx >= len(pool.Providers) {
 					a.poolUI.selectedIdx = max(0, len(pool.Providers)-1)
 				}
+				a.poolUI.statusMsg = ""
+				a.poolUI.errMsg = ""
 				a.W.changed()
 			}).Children(func() {
 				ui.Icon(c, icons.Trash).Size(12, 12).TextColor(u.TextMuted)
@@ -1706,8 +1632,16 @@ func (a *AgentsPane) renderHubPoolProviderDetail(
 	modCard = applyCardChrome(modCard, u, st, u.Surface)
 	modCard.Children(func() {
 		mq := strings.ToLower(strings.TrimSpace(a.poolUI.modelQuery))
+		var missingCat []agentcfg.ModelEntry
+		if hasCat && len(cat.Models) > 0 {
+			for _, cm := range cat.Models {
+				if !hasModelID(pc.Models, cm.ID) {
+					missingCat = append(missingCat, cm)
+				}
+			}
+		}
 
-		// Search / manual add + Add All + Clear
+		// Search / manual add + Add missing + Clear
 		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
 			ui.TextInput(c, &a.poolUI.modelQuery).Grow(1).MinWidth(140).Height(28).Padding(2, 8).Radius(6).
 				Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
@@ -1721,17 +1655,34 @@ func (a *AgentsPane) renderHubPoolProviderDetail(
 						a.W.changed()
 					}
 				})
-			if hasCat && len(cat.Models) > 0 {
-				deltaPrimaryBtn(c, u, i18n.T("gotta.agentcfg.catalog_add_all", len(cat.Models)), func() {
-					mergeCatalogModels(pc, cat.Models)
-					a.W.changed()
-				})
+			hasLive := strings.TrimSpace(pc.BaseURL) != ""
+			if hasLive || (hasCat && len(cat.Models) > 0) {
+				switch {
+				case fetching:
+					deltaGhostBtn(c, u, i18n.T("gotta.agentcfg.fetching_models"), true, nil)
+				case hasLive && len(missingCat) > 0:
+					deltaPrimaryBtn(c, u, i18n.T("gotta.hub.pool_add_all_btn"), func() {
+						a.addAllPoolProviderModels(idx)
+					})
+				case hasLive:
+					deltaGhostBtn(c, u, i18n.T("gotta.hub.pool_add_all_btn"), false, func() {
+						a.addAllPoolProviderModels(idx)
+					})
+				case len(missingCat) > 0:
+					deltaPrimaryBtn(c, u, i18n.T("gotta.agentcfg.catalog_add_all", len(missingCat)), func() {
+						a.addAllPoolProviderModels(idx)
+					})
+				default:
+					deltaGhostBtn(c, u, i18n.T("gotta.hub.pool_catalog_all_added", len(cat.Models)), true, nil)
+				}
 			} else {
 				ui.Box(c).Size(0, 0)
 			}
 			if len(pc.Models) > 0 {
 				deltaGhostBtn(c, u, i18n.T("gotta.hub.pool_clear_models"), false, func() {
 					pc.Models = nil
+					a.poolUI.statusMsg = ""
+					a.poolUI.errMsg = ""
 					a.W.changed()
 				})
 			} else {
@@ -1756,8 +1707,8 @@ func (a *AgentsPane) renderHubPoolProviderDetail(
 			ui.Text(c, i18n.T("gotta.hub.pool_no_models_hint")).FontSize(fonts.Scale(fonts.SizeBadge)).
 				TextColor(u.TextMuted)
 		} else {
-			ui.Scroll(c).FillWidth().MaxHeight(160).Children(func() {
-				ui.Column(c).FillWidth().Padding(0, 8, 0, 0).Gap(4).Children(func() {
+			ui.Scroll(c).FillWidth().MaxHeight(220).Children(func() {
+				ui.Column(c).FillWidth().Padding(2, 8, 2, 0).Gap(4).Children(func() {
 					const perRow = 3
 					for off := 0; off < len(addedShown); off += perRow {
 						end := min(off+perRow, len(addedShown))
@@ -1778,9 +1729,13 @@ func (a *AgentsPane) renderHubPoolProviderDetail(
 									sc := theme.StatusDone(u)
 									bg, bd, fg = sc.Alpha(0.13), sc.Alpha(0.5), sc
 								}
+								tip := i18n.T("gotta.agentcfg.set_default_tip")
+								if me.Name != "" && me.Name != me.ID {
+									tip = me.Name + " (" + me.ID + ")"
+								}
 								chip := ui.Row(c).Height(22).Padding(0, 7).Gap(4).Radius(5).
 									Background(bg).Border(1, bd).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(1).MinWidth(0).
-									Tooltip(i18n.T("gotta.agentcfg.set_default_tip"))
+									Tooltip(tip)
 								chip.OnClick(func() {
 									pool.DefaultModel = fullID
 									a.W.changed()
@@ -1803,7 +1758,7 @@ func (a *AgentsPane) renderHubPoolProviderDetail(
 			})
 		}
 
-		// Section B: Embedded models.dev catalog (inline searchable checklist!)
+		// Section B: Offline models.dev catalog reference (auto-collapses once all catalog items are added)
 		if hasCat && len(cat.Models) > 0 {
 			var catShown []agentcfg.ModelEntry
 			for _, cm := range cat.Models {
@@ -1811,76 +1766,108 @@ func (a *AgentsPane) renderHubPoolProviderDetail(
 					catShown = append(catShown, cm)
 				}
 			}
+			allAdded := len(missingCat) == 0
+			expanded := !allAdded || a.poolUI.showCatalog || mq != ""
 			ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
-			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+			hdr := ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center)
+			if allAdded && mq == "" {
+				hdr = hdr.Cursor(ui.CursorPointer).OnClick(func() {
+					a.poolUI.showCatalog = !a.poolUI.showCatalog
+					a.W.changed()
+				})
+			}
+			hdr.Children(func() {
 				ui.Text(c, i18n.T("gotta.hub.pool_models_catalog")).FontSize(fonts.Scale(fonts.SizeBadge)).
-					FontWeight(600).TextColor(u.Text).SingleLine()
+					FontWeight(600).TextColor(u.TextMuted).SingleLine()
 				ui.Text(c, fmt.Sprintf("%d", len(catShown))).FontSize(fonts.Scale(fonts.SizeBadge)).
 					TextColor(u.TextMuted).SingleLine()
-			})
-			ui.Scroll(c).FillWidth().MaxHeight(260).Children(func() {
-				ui.Column(c).FillWidth().Padding(0, 8, 0, 0).Gap(3).Children(func() {
-					for _, cm := range catShown {
-						cm := cm
-						added := hasModelID(pc.Models, cm.ID)
-						bg := theme.InputBg(u)
-						bd := ui.Transparent
-						if added {
-							bg = theme.StatusDone(u).Alpha(0.10)
-							bd = theme.StatusDone(u).Alpha(0.32)
-						}
-						row := ui.Row(c).FillWidth().Padding(5, 8).Gap(8).Radius(6).
-							Background(bg).Border(1, bd).AlignItems(ui.Center).Cursor(ui.CursorPointer)
-						if row.Hovered() {
-							row = row.Background(bg.Mix(u.Text, 0.06))
-						}
-						row.OnClick(func() {
-							if added {
-								for i := range pc.Models {
-									if pc.Models[i].ID == cm.ID {
-										pc.Models = append(pc.Models[:i], pc.Models[i+1:]...)
-										break
-									}
-								}
-							} else {
-								pc.Models = append(pc.Models, cm)
-							}
-							a.W.changed()
-						}).Children(func() {
-							ui.Text(c, cm.ID).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
-								TextColor(u.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
-							if cm.ContextWindow > 0 {
-								ui.Text(c, fmt.Sprintf("%dk", cm.ContextWindow/1000)).Font(fonts.Family).
-									FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine().Shrink(0)
-							} else {
-								ui.Box(c).Size(0, 0)
-							}
-							if cm.Reasoning {
-								ui.Row(c).Height(16).Padding(0, 4).Radius(4).Background(u.Accent.Alpha(0.12)).Center().Shrink(0).Children(func() {
-									ui.Text(c, i18n.T("gotta.hub.pool_reasoning")).FontSize(fonts.Scale(fonts.SizeBadge - 2)).TextColor(u.Accent).SingleLine()
-								})
-							} else {
-								ui.Box(c).Size(0, 0)
-							}
-							if cm.Images {
-								ui.Row(c).Height(16).Padding(0, 4).Radius(4).Background(theme.HostBadgeBg(u)).Center().Shrink(0).Children(func() {
-									ui.Text(c, i18n.T("gotta.hub.pool_vision")).FontSize(fonts.Scale(fonts.SizeBadge - 2)).TextColor(theme.HostBadgeFg(u)).SingleLine()
-								})
-							} else {
-								ui.Box(c).Size(0, 0)
-							}
-							stLbl := i18n.T("gotta.hub.pool_add_btn")
-							stCol := u.TextMuted
-							if added {
-								stLbl = "✓ " + i18n.T("gotta.hub.pool_all_added")
-								stCol = theme.StatusDone(u)
-							}
-							ui.Text(c, stLbl).Width(54).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
-								FontWeight(600).TextColor(stCol).SingleLine().Shrink(0)
-						})
+				if allAdded {
+					ui.Row(c).Height(16).Padding(0, 5).Radius(4).Background(theme.StatusDone(u).Alpha(0.12)).Center().Shrink(0).Children(func() {
+						ui.Text(c, "✓ "+i18n.T("gotta.hub.pool_all_added")).FontSize(fonts.Scale(fonts.SizeBadge - 2)).
+							FontWeight(600).TextColor(theme.StatusDone(u)).SingleLine()
+					})
+				} else {
+					ui.Text(c, i18n.T("gotta.hub.pool_catalog_missing_fmt", len(missingCat))).
+						FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
+				}
+				ui.Spacer(c)
+				if allAdded && mq == "" {
+					lbl := i18n.T("gotta.hub.pool_catalog_expand")
+					if expanded {
+						lbl = i18n.T("gotta.hub.pool_catalog_collapse")
 					}
-				})
+					ui.Text(c, lbl).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine().Shrink(0)
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
 			})
+			if expanded {
+				ui.Scroll(c).FillWidth().MaxHeight(260).Children(func() {
+					ui.Column(c).FillWidth().Padding(0, 8, 0, 0).Gap(3).Children(func() {
+						for _, cm := range catShown {
+							cm := cm
+							added := hasModelID(pc.Models, cm.ID)
+							bg := theme.InputBg(u)
+							bd := ui.Transparent
+							if added {
+								bg = theme.StatusDone(u).Alpha(0.10)
+								bd = theme.StatusDone(u).Alpha(0.32)
+							}
+							row := ui.Row(c).FillWidth().Padding(5, 8).Gap(8).Radius(6).
+								Background(bg).Border(1, bd).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+							if row.Hovered() {
+								row = row.Background(bg.Mix(u.Text, 0.06))
+							}
+							row.OnClick(func() {
+								if added {
+									for i := range pc.Models {
+										if pc.Models[i].ID == cm.ID {
+											pc.Models = append(pc.Models[:i], pc.Models[i+1:]...)
+											break
+										}
+									}
+								} else {
+									pc.Models = append(pc.Models, cm)
+								}
+								a.W.changed()
+							}).Children(func() {
+								ui.Text(c, cm.ID).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+									TextColor(u.Text).SingleLine().Ellipsis("…").Grow(1).MinWidth(0)
+								if cm.ContextWindow > 0 {
+									ui.Text(c, fmt.Sprintf("%dk", cm.ContextWindow/1000)).Font(fonts.Family).
+										FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine().Shrink(0)
+								} else {
+									ui.Box(c).Size(0, 0)
+								}
+								if cm.Reasoning {
+									ui.Row(c).Height(16).Padding(0, 4).Radius(4).Background(u.Accent.Alpha(0.12)).Center().Shrink(0).Children(func() {
+										ui.Text(c, i18n.T("gotta.hub.pool_reasoning")).FontSize(fonts.Scale(fonts.SizeBadge - 2)).TextColor(u.Accent).SingleLine()
+									})
+								} else {
+									ui.Box(c).Size(0, 0)
+								}
+								if cm.Images {
+									ui.Row(c).Height(16).Padding(0, 4).Radius(4).Background(theme.HostBadgeBg(u)).Center().Shrink(0).Children(func() {
+										ui.Text(c, i18n.T("gotta.hub.pool_vision")).FontSize(fonts.Scale(fonts.SizeBadge - 2)).TextColor(theme.HostBadgeFg(u)).SingleLine()
+									})
+								} else {
+									ui.Box(c).Size(0, 0)
+								}
+								stLbl := i18n.T("gotta.hub.pool_add_btn")
+								stCol := u.TextMuted
+								if added {
+									stLbl = "✓ " + i18n.T("gotta.hub.pool_all_added")
+									stCol = theme.StatusDone(u)
+								}
+								ui.Text(c, stLbl).Width(54).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+									FontWeight(600).TextColor(stCol).SingleLine().Shrink(0)
+							})
+						}
+					})
+				})
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
 		}
 	})
 }

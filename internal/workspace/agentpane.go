@@ -97,6 +97,7 @@ type AgentSessionPane struct {
 	modelScroll          ui.ScrollState
 	modelPickerQuery     string
 	modelPickerAgentID   string
+	modelPickerGroup     string // "" = All provider groups
 	modelPickerRole      string // "" = main session model, otherwise agentcfg.ModelRoleSpec.ID
 	modelRoleCache       map[string]map[string]string
 	modelRoleEfforts     map[string]map[string]string
@@ -1008,7 +1009,7 @@ func (p *AgentSessionPane) View(c *ui.Context) ui.Element {
 	if agentID == "" {
 		agentID = snap.AgentID
 	}
-	if p.W != nil && len(snap.AvailableModels) > 0 {
+	if p.W != nil && len(snap.AvailableModels) > 0 && len(p.W.CachedAgentModels(p.TargetID, agentID)) == 0 {
 		p.W.CacheAgentModels(p.TargetID, agentID, snap.AvailableModels)
 	}
 	brandCol := agentBrandColor(u, agentID)
@@ -5165,6 +5166,8 @@ type modelPickerItem struct {
 	modelID    string // empty means switch to the agent itself without forcing a specific model ID
 	label      string
 	sublabel   string
+	groupID    string
+	groupName  string
 	active     bool
 	crossAgent bool
 	clearRole  bool
@@ -5189,17 +5192,22 @@ func (p *AgentSessionPane) openModelPicker(snap agentproto.Snapshot) {
 	p.showResumePicker = false
 	p.modelPickerQuery = ""
 	p.lastModelQuery = ""
+	p.modelPickerGroup = ""
 	p.modelPickerRole = ""
 	p.modelPickerAgentID = p.AgentID
 	if p.modelPickerAgentID == "" {
 		p.modelPickerAgentID = snap.AgentID
 	}
-	// Refresh on-disk roles for the active agent when reopening the popover.
+	// Refresh on-disk roles & configured provider models for the active agent when reopening.
+	k := p.modelRoleKey(p.modelPickerAgentID)
 	if p.modelRoleCache != nil {
-		delete(p.modelRoleCache, p.modelRoleKey(p.modelPickerAgentID))
+		delete(p.modelRoleCache, k)
 	}
 	if p.modelRoleEfforts != nil {
-		delete(p.modelRoleEfforts, p.modelRoleKey(p.modelPickerAgentID))
+		delete(p.modelRoleEfforts, k)
+	}
+	if p.modelRoleCandidates != nil {
+		delete(p.modelRoleCandidates, k)
 	}
 	p.wantModelSearchFocus = true
 	p.modelScroll.Y = 0
@@ -5275,8 +5283,16 @@ func (p *AgentSessionPane) ensureModelRolesLoaded(agentID string) {
 				for k, v := range doc.RoleEfforts {
 					efforts[k] = v
 				}
-				for _, id := range doc.AllModelIDs() {
-					cands = append(cands, agentproto.ModelOption{ID: id, Name: id})
+				for _, it := range doc.ModelOptionsGrouped() {
+					lbl := it.Name
+					if lbl == "" {
+						lbl = it.Label
+					}
+					cands = append(cands, agentproto.ModelOption{
+						ID:       it.ID,
+						Name:     lbl,
+						Provider: firstNonEmptyText(it.GroupName, it.GroupID),
+					})
 				}
 			}
 		}
@@ -5504,20 +5520,138 @@ func (p *AgentSessionPane) buildModelPickerItems(snap agentproto.Snapshot, agent
 	}
 
 	modelsFor := func(agID string) []agentproto.ModelOption {
-		if strings.EqualFold(agID, curID) && len(snap.AvailableModels) > 0 {
-			return snap.AvailableModels
-		}
-		if p.W != nil {
-			if cached := p.W.CachedAgentModels(p.TargetID, agID); len(cached) > 0 {
-				return cached
-			}
-		}
+		var diskCands []agentproto.ModelOption
 		if p.modelRoleCandidates != nil {
-			if cands := p.modelRoleCandidates[p.modelRoleKey(agID)]; len(cands) > 0 {
-				return cands
+			diskCands = p.modelRoleCandidates[p.modelRoleKey(agID)]
+		}
+		var cached []agentproto.ModelOption
+		if p.W != nil {
+			cached = p.W.CachedAgentModels(p.TargetID, agID)
+		}
+		var base []agentproto.ModelOption
+		if strings.EqualFold(agID, curID) && len(snap.AvailableModels) > 0 {
+			base = snap.AvailableModels
+		} else if len(cached) > 0 {
+			base = cached
+		} else if len(diskCands) > 0 {
+			base = diskCands
+		} else {
+			return nil
+		}
+		// Merge live session options with updated config/cache candidates so
+		// models added in Settings appear immediately (keeping native wire IDs
+		// from the live session and deduplicating custom_provider: prefixes).
+		poolPIDs := map[string]bool{}
+		if p.W != nil {
+			if pool := p.W.ensureGlobalPool(); pool != nil {
+				for _, pr := range pool.Providers {
+					if pid := strings.ToLower(strings.TrimSpace(pr.ID)); pid != "" {
+						poolPIDs[pid] = true
+					}
+				}
 			}
 		}
-		return nil
+		dedupKey := func(m agentproto.ModelOption) string {
+			norm := canonicalModelID(m.ID)
+			raw := strings.TrimPrefix(norm, "gotta-gateway/")
+			if pid, _, ok := strings.Cut(raw, "/"); ok && poolPIDs[pid] {
+				return "pool:" + raw
+			}
+			isGW := strings.HasPrefix(norm, "gotta-gateway/") ||
+				strings.EqualFold(m.Provider, "gotta-gateway") ||
+				strings.EqualFold(m.Provider, "Gotta Gateway")
+			if isGW {
+				return "gw:" + raw
+			}
+			return norm
+		}
+		ownerByID := make(map[string]string, len(diskCands)+len(cached))
+		for _, src := range [][]agentproto.ModelOption{cached, diskCands} {
+			for _, m := range src {
+				if m.Provider != "" {
+					ownerByID[dedupKey(m)] = m.Provider
+				}
+			}
+		}
+		seen := make(map[string]bool, len(base))
+		out := make([]agentproto.ModelOption, 0, len(base)+len(diskCands)+len(cached))
+		appendUnique := func(m agentproto.ModelOption) {
+			if strings.TrimSpace(m.ID) == "" {
+				return
+			}
+			key := dedupKey(m)
+			if seen[key] {
+				return
+			}
+			seen[key] = true
+			if m.Provider == "" {
+				m.Provider = ownerByID[key]
+			}
+			out = append(out, m)
+		}
+		for _, m := range base {
+			appendUnique(m)
+		}
+		for _, src := range [][]agentproto.ModelOption{diskCands, cached} {
+			for _, m := range src {
+				appendUnique(m)
+			}
+		}
+		return out
+	}
+
+	poolOwner := func(modelID string, isGW bool) (string, string) {
+		if p.W == nil {
+			return "", ""
+		}
+		norm := canonicalModelID(modelID)
+		if strings.HasPrefix(norm, "gotta-gateway/") {
+			isGW = true
+		}
+		raw := strings.TrimPrefix(norm, "gotta-gateway/")
+		pool := p.W.ensureGlobalPool()
+		if pool == nil {
+			return "", ""
+		}
+		for _, pr := range pool.Providers {
+			pid := strings.TrimSpace(pr.ID)
+			if pid == "" {
+				continue
+			}
+			pname := firstNonEmptyText(pr.Name, pid)
+			if strings.HasPrefix(raw, strings.ToLower(pid)+"/") {
+				return pid, pname
+			}
+			// Only match bare/vendor-prefixed model IDs against pool.Providers
+			// when routed through gotta-gateway/, so native agent models like
+			// minimax/MiniMax-M4 stay under MiniMax Code instead of being
+			// hijacked by an aggregator (e.g. CommandCode's minimax/minimax-m4).
+			if isGW {
+				for _, m := range pr.Models {
+					if strings.EqualFold(m.ID, raw) {
+						return pid, pname
+					}
+				}
+			}
+		}
+		return "", ""
+	}
+
+	groupFor := func(ag agentcli.DetectedAgent, opt agentproto.ModelOption) (string, string) {
+		isFromGW := strings.EqualFold(opt.Provider, "gotta-gateway") ||
+			strings.EqualFold(opt.Provider, "Gotta Gateway") ||
+			strings.HasPrefix(canonicalModelID(opt.ID), "gotta-gateway/")
+		if gid, gname := poolOwner(opt.ID, isFromGW); gid != "" {
+			return gid, gname
+		}
+		if prov := strings.TrimSpace(opt.Provider); prov != "" && !strings.EqualFold(prov, "gotta-gateway") && !strings.EqualFold(prov, "Gotta Gateway") {
+			return strings.ToLower(prov), prov
+		}
+		agName := firstNonEmptyText(ag.Preset.Name, ag.Preset.ID)
+		if agName == "" {
+			return "__other__", i18n.T("gotta.hub.model_group_other")
+		}
+		return "agent:" + strings.ToLower(ag.Preset.ID), agName
 	}
 
 	roleID := strings.TrimSpace(p.modelPickerRole)
@@ -5544,8 +5678,9 @@ func (p *AgentSessionPane) buildModelPickerItems(snap agentproto.Snapshot, agent
 					sub = cw
 				}
 			}
+			gid, gname := groupFor(ag, opt)
 			if q != "" {
-				hay := strings.ToLower(lbl + " " + opt.ID + " " + opt.Provider + " " + ag.Preset.Name + " " + ag.Preset.ID)
+				hay := strings.ToLower(lbl + " " + opt.ID + " " + opt.Provider + " " + gname + " " + ag.Preset.Name + " " + ag.Preset.ID)
 				if !strings.Contains(hay, q) {
 					continue
 				}
@@ -5557,6 +5692,8 @@ func (p *AgentSessionPane) buildModelPickerItems(snap agentproto.Snapshot, agent
 				modelID:    opt.ID,
 				label:      lbl,
 				sublabel:   sub,
+				groupID:    gid,
+				groupName:  gname,
 				active:     modelOptionActive(activeTarget, opt),
 				crossAgent: cross,
 			})
@@ -5565,11 +5702,11 @@ func (p *AgentSessionPane) buildModelPickerItems(snap agentproto.Snapshot, agent
 	}
 
 	var items []modelPickerItem
+	selAg, ok := agentMeta[strings.ToLower(selID)]
+	if !ok {
+		selAg = agentcli.DetectedAgent{Preset: agentcli.Preset{ID: selID, Name: selID}}
+	}
 	if roleID != "" {
-		selAg, ok := agentMeta[strings.ToLower(selID)]
-		if !ok {
-			selAg = agentcli.DetectedAgent{Preset: agentcli.Preset{ID: selID, Name: selID}}
-		}
 		if q == "" && p.cachedRoleModel(selID, roleID) != "" {
 			items = append(items, modelPickerItem{
 				agentID:   selAg.Preset.ID,
@@ -5581,37 +5718,8 @@ func (p *AgentSessionPane) buildModelPickerItems(snap agentproto.Snapshot, agent
 		items = appendModels(items, selAg, false)
 		return items
 	}
-	if q != "" {
-		// Unified search across current agent + all installed agents & cached models
-		if curAg, ok := agentMeta[strings.ToLower(curID)]; ok {
-			items = appendModels(items, curAg, false)
-		}
-		for _, ag := range agents {
-			if strings.EqualFold(ag.Preset.ID, curID) {
-				continue
-			}
-			before := len(items)
-			items = appendModels(items, ag, true)
-			if len(items) == before && (strings.Contains(strings.ToLower(ag.Preset.Name), q) || strings.Contains(strings.ToLower(ag.Preset.ID), q)) {
-				items = append(items, modelPickerItem{
-					agentID:    ag.Preset.ID,
-					agentName:  ag.Preset.Name,
-					binPath:    ag.Path,
-					label:      i18n.T("gotta.composer.switch_agent_ctx", ag.Preset.Name),
-					sublabel:   ag.Preset.ProtocolBadge(),
-					crossAgent: true,
-				})
-			}
-		}
-		return items
-	}
-
-	selAg, ok := agentMeta[strings.ToLower(selID)]
-	if !ok {
-		selAg = agentcli.DetectedAgent{Preset: agentcli.Preset{ID: selID, Name: selID}}
-	}
 	cross := !strings.EqualFold(selID, curID)
-	if cross {
+	if cross && q == "" {
 		items = append(items, modelPickerItem{
 			agentID:    selAg.Preset.ID,
 			agentName:  selAg.Preset.Name,
@@ -5621,13 +5729,38 @@ func (p *AgentSessionPane) buildModelPickerItems(snap agentproto.Snapshot, agent
 			crossAgent: true,
 		})
 	}
+	// Always scope model search/listing to the selected rail agent so clicking
+	// a filtered model never silently hijacks the session to another agent
+	// (e.g. OpenCode) or mixes duplicate gateway models across agents.
 	items = appendModels(items, selAg, cross)
+	if q != "" {
+		// Offer explicit "Switch to <Agent>" action rows when query matches another agent's name/ID.
+		for _, ag := range agents {
+			if strings.EqualFold(ag.Preset.ID, curID) {
+				continue
+			}
+			if strings.Contains(strings.ToLower(ag.Preset.Name), q) || strings.Contains(strings.ToLower(ag.Preset.ID), q) {
+				items = append(items, modelPickerItem{
+					agentID:    ag.Preset.ID,
+					agentName:  ag.Preset.Name,
+					binPath:    ag.Path,
+					label:      i18n.T("gotta.composer.switch_agent_ctx", ag.Preset.Name),
+					sublabel:   ag.Preset.ProtocolBadge(),
+					groupID:    "__switch__",
+					crossAgent: true,
+				})
+			}
+		}
+		return items
+	}
 	if !cross && len(items) == 0 && strings.TrimSpace(snap.Usage.Model) != "" {
 		items = append(items, modelPickerItem{
 			agentID:   curID,
 			agentName: selAg.Preset.Name,
 			modelID:   snap.Usage.Model,
 			label:     shortModelLabel(snap.Usage.Model, nil),
+			groupID:   "agent:" + strings.ToLower(curID),
+			groupName: firstNonEmptyText(selAg.Preset.Name, curID),
 			active:    true,
 		})
 	}
@@ -5714,7 +5847,40 @@ func (p *AgentSessionPane) renderModelPickerPopover(c *ui.Context, u *ui.Theme, 
 		p.modelIdx = 0
 		p.modelScroll.Y = 0
 	}
-	items := p.buildModelPickerItems(snap, agents)
+	allItems := p.buildModelPickerItems(snap, agents)
+	type pickerGroup struct {
+		id, name string
+		count    int
+	}
+	var groups []pickerGroup
+	groupIdx := map[string]int{}
+	modelCount := 0
+	for _, it := range allItems {
+		if it.clearRole || (it.crossAgent && it.modelID == "") {
+			continue
+		}
+		modelCount++
+		gid := it.groupID
+		if gid == "" {
+			gid = "__other__"
+		}
+		gname := it.groupName
+		if gname == "" {
+			gname = i18n.T("gotta.hub.model_group_other")
+		}
+		if gi, ok := groupIdx[gid]; ok {
+			groups[gi].count++
+		} else {
+			groupIdx[gid] = len(groups)
+			groups = append(groups, pickerGroup{id: gid, name: gname, count: 1})
+		}
+	}
+	if p.modelPickerGroup != "" {
+		if _, ok := groupIdx[p.modelPickerGroup]; !ok {
+			p.modelPickerGroup = ""
+		}
+	}
+	items := filterModelPickerItemsByGroup(allItems, p.modelPickerGroup)
 	if p.modelIdx < 0 {
 		p.modelIdx = 0
 	}
@@ -5826,6 +5992,7 @@ func (p *AgentSessionPane) renderModelPickerPopover(c *ui.Context, u *ui.Theme, 
 						}
 						animHoverBg(btn, "bg", btnBg).OnClick(func() {
 							p.modelPickerAgentID = ag.Preset.ID
+							p.modelPickerGroup = ""
 							p.modelPickerRole = ""
 							p.modelPickerQuery = ""
 							p.lastModelQuery = ""
@@ -5902,6 +6069,7 @@ func (p *AgentSessionPane) renderModelPickerPopover(c *ui.Context, u *ui.Theme, 
 										hasVal := pl.id != "" && p.cachedRoleModel(selectedAgentID, pl.id) != ""
 										chip.OnClick(func() {
 											p.modelPickerRole = pl.id
+											p.modelPickerGroup = ""
 											p.modelIdx = 0
 											p.modelScroll.Y = 0
 											if p.W != nil {
@@ -5925,6 +6093,58 @@ func (p *AgentSessionPane) renderModelPickerPopover(c *ui.Context, u *ui.Theme, 
 					} else {
 						ui.Box(c).Size(0, 0)
 					}
+					if len(groups) >= 2 {
+						type pillOpt struct {
+							id, name string
+							count    int
+						}
+						gPills := make([]pillOpt, 0, len(groups)+1)
+						gPills = append(gPills, pillOpt{id: "", name: i18n.T("gotta.hub.model_group_all"), count: modelCount})
+						for _, g := range groups {
+							gPills = append(gPills, pillOpt{id: g.id, name: g.name, count: g.count})
+						}
+						const perRow = 3
+						ui.Column(c).FillWidth().Padding(0, 4, 2, 4).Gap(4).Children(func() {
+							for off := 0; off < len(gPills); off += perRow {
+								end := min(off+perRow, len(gPills))
+								ui.Row(c).FillWidth().Gap(4).AlignItems(ui.Center).Children(func() {
+									for _, gp := range gPills[off:end] {
+										gp := gp
+										active := p.modelPickerGroup == gp.id
+										fg := u.TextMuted
+										el := ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(5).
+											AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(1).MinWidth(0)
+										if active {
+											el = el.Background(theme.PillActive(u)).Border(1, theme.PillActiveBorder(u))
+											fg = u.Accent
+										} else if el.Hovered() {
+											el = el.Background(theme.PillHover(u))
+											fg = u.Text
+										} else {
+											el = el.Background(theme.InputBg(u)).Border(1, theme.ChromeDivider(u))
+										}
+										el.OnClick(func() {
+											p.modelPickerGroup = gp.id
+											p.modelIdx = 0
+											p.modelScroll.Y = 0
+											if p.W != nil {
+												p.W.changed()
+											}
+										}).Children(func() {
+											ui.Text(c, gp.name).FontSize(fonts.Scale(fonts.SizeBadge - 1.5)).
+												FontWeight(500).TextColor(fg).MaxWidth(104).SingleLine().Ellipsis("…")
+											ui.Text(c, fmt.Sprintf("%d", gp.count)).FontSize(fonts.Scale(fonts.SizeBadge - 2)).
+												TextColor(fg.Alpha(0.75)).SingleLine().Shrink(0)
+										})
+									}
+									ui.Spacer(c)
+								})
+							}
+						})
+						ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
+					} else {
+						ui.Box(c).Size(0, 0)
+					}
 					if len(items) == 0 {
 						msg := i18n.T("gotta.composer.no_models")
 						if p.modelPickerQuery != "" {
@@ -5935,11 +6155,43 @@ func (p *AgentSessionPane) renderModelPickerPopover(c *ui.Context, u *ui.Theme, 
 					} else {
 						ui.Scroll(c).TrackScroll(&p.modelScroll).FillWidth().MaxHeight(236).Children(func() {
 							ui.Column(c).FillWidth().Gap(2).Children(func() {
+								type renderedGroup struct {
+									id, name string
+									indices  []int
+								}
+								var pinned []int
+								var tailActions []int
+								var gBlocks []renderedGroup
+								gSeen := map[string]int{}
 								for i, it := range items {
-									i, it := i, it
+									if it.clearRole || (it.crossAgent && it.modelID == "" && p.modelPickerQuery == "") {
+										pinned = append(pinned, i)
+										continue
+									}
+									if it.crossAgent && it.modelID == "" && p.modelPickerQuery != "" {
+										tailActions = append(tailActions, i)
+										continue
+									}
+									gid := it.groupID
+									if gid == "" {
+										gid = "__other__"
+									}
+									gname := it.groupName
+									if gname == "" {
+										gname = i18n.T("gotta.hub.model_group_other")
+									}
+									if gi, ok := gSeen[gid]; ok {
+										gBlocks[gi].indices = append(gBlocks[gi].indices, i)
+									} else {
+										gSeen[gid] = len(gBlocks)
+										gBlocks = append(gBlocks, renderedGroup{id: gid, name: gname, indices: []int{i}})
+									}
+								}
+								renderRow := func(i int) {
+									it := items[i]
 									focused := i == p.modelIdx
-									row := ui.Row(c).FillWidth().Height(32).Padding(0, 10).Gap(8).Radius(7).
-										AlignItems(ui.Center).Cursor(ui.CursorPointer)
+									row := ui.Row(c).FillWidth().Height(30).Padding(0, 10).Gap(8).Radius(7).
+										AlignItems(ui.Center).Cursor(ui.CursorPointer).Tooltip(it.modelID)
 									if it.active {
 										row = row.Background(u.Text.Alpha(0.11))
 									} else if focused {
@@ -5955,7 +6207,7 @@ func (p *AgentSessionPane) renderModelPickerPopover(c *ui.Context, u *ui.Theme, 
 										p.modelIdx = i
 										p.activateModelPickerItem(it)
 									}).Children(func() {
-										if it.crossAgent || p.modelPickerQuery != "" {
+										if it.crossAgent && it.modelID == "" {
 											icCol := agentBrandColor(u, it.agentID)
 											if icCol.A == 0 {
 												icCol = u.TextMuted
@@ -5964,7 +6216,7 @@ func (p *AgentSessionPane) renderModelPickerPopover(c *ui.Context, u *ui.Theme, 
 										}
 										ui.Text(c, it.label).FontSize(fonts.Scale(fonts.SizeBadge)).
 											FontWeight(500).TextColor(lblCol).Grow(1).MinWidth(80).SingleLine().Ellipsis("…")
-										if it.sublabel != "" {
+										if it.sublabel != "" && len(gBlocks) <= 1 {
 											ui.Text(c, it.sublabel).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
 												TextColor(u.TextMuted).Shrink(0).MaxWidth(110).SingleLine().Ellipsis("…")
 										}
@@ -5972,6 +6224,36 @@ func (p *AgentSessionPane) renderModelPickerPopover(c *ui.Context, u *ui.Theme, 
 											ui.Icon(c, icons.Check).Size(12, 12).TextColor(u.Text).Shrink(0)
 										}
 									})
+								}
+								for _, i := range pinned {
+									renderRow(i)
+								}
+								if len(pinned) > 0 && len(gBlocks) > 0 {
+									ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u)).Margin(2, 4)
+								}
+								for gi, gb := range gBlocks {
+									if gi > 0 {
+										ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u).Alpha(0.6)).Margin(3, 4)
+									}
+									if len(gBlocks) >= 2 || p.modelPickerGroup != "" {
+										ui.Row(c).FillWidth().Padding(4, 10, 2, 10).Gap(6).AlignItems(ui.Center).Children(func() {
+											ui.Text(c, gb.name).FontSize(fonts.Scale(fonts.SizeBadge - 1.5)).
+												FontWeight(600).TextColor(u.TextMuted).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+											ui.Text(c, fmt.Sprintf("%d", len(gb.indices))).FontSize(fonts.Scale(fonts.SizeBadge - 2)).
+												TextColor(u.TextMuted.Alpha(0.75)).SingleLine().Shrink(0)
+										})
+									}
+									for _, i := range gb.indices {
+										renderRow(i)
+									}
+								}
+								if len(tailActions) > 0 {
+									if len(gBlocks) > 0 || len(pinned) > 0 {
+										ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u)).Margin(2, 4)
+									}
+									for _, i := range tailActions {
+										renderRow(i)
+									}
 								}
 							})
 						})
@@ -6598,7 +6880,7 @@ func (p *AgentSessionPane) handleOverlayTextKey(k ui.TextKey, snap agentproto.Sn
 		return false
 
 	case p.showModelPicker:
-		items := p.buildModelPickerItems(snap, p.pickerAgents())
+		items := filterModelPickerItemsByGroup(p.buildModelPickerItems(snap, p.pickerAgents()), p.modelPickerGroup)
 		n := len(items)
 		if k.Mods == 0 {
 			switch k.Key {
@@ -6652,7 +6934,7 @@ func (p *AgentSessionPane) popupKeys(c *ui.Context) {
 		c.OnShortcut(0, ui.KeyEscape, func() { p.closeResumePicker() })
 
 	case p.showModelPicker:
-		items := p.buildModelPickerItems(snap, p.pickerAgents())
+		items := filterModelPickerItemsByGroup(p.buildModelPickerItems(snap, p.pickerAgents()), p.modelPickerGroup)
 		n := len(items)
 		c.OnShortcut(0, ui.KeyDown, func() { p.moveModelSelection(1, n) })
 		c.OnShortcut(0, ui.KeyUp, func() { p.moveModelSelection(-1, n) })
@@ -8404,23 +8686,79 @@ func shortModelLabel(active string, models []agentproto.ModelOption) string {
 	return active
 }
 
+func canonicalModelID(id string) string {
+	s := strings.TrimSpace(id)
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "custom_provider:") {
+		s = s[len("custom_provider:"):]
+	}
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
+func filterModelPickerItemsByGroup(all []modelPickerItem, groupID string) []modelPickerItem {
+	// Always emit items in the exact order rendered visually (pinned -> grouped
+	// stably by first-seen provider -> explicit cross-agent switch tail rows) so
+	// Up/Down/Enter keyboard navigation matches the rendered list 1:1.
+	var pinned, tail []modelPickerItem
+	var gOrder []string
+	gBuckets := map[string][]modelPickerItem{}
+	for _, it := range all {
+		if it.clearRole || (it.crossAgent && it.modelID == "") {
+			if it.clearRole || it.groupID == "" {
+				pinned = append(pinned, it)
+			} else {
+				tail = append(tail, it)
+			}
+			continue
+		}
+		gid := it.groupID
+		if gid == "" {
+			gid = "__other__"
+		}
+		if groupID != "" && gid != groupID {
+			continue
+		}
+		if _, seen := gBuckets[gid]; !seen {
+			gOrder = append(gOrder, gid)
+		}
+		gBuckets[gid] = append(gBuckets[gid], it)
+	}
+	out := make([]modelPickerItem, 0, len(all))
+	out = append(out, pinned...)
+	for _, gid := range gOrder {
+		out = append(out, gBuckets[gid]...)
+	}
+	out = append(out, tail...)
+	return out
+}
+
 func modelOptionActive(active string, opt agentproto.ModelOption) bool {
 	a := strings.TrimSpace(active)
 	if a == "" {
 		return false
 	}
-	if strings.EqualFold(a, opt.ID) || (opt.Name != "" && strings.EqualFold(a, opt.Name)) {
+	ac := canonicalModelID(a)
+	oc := canonicalModelID(opt.ID)
+	if ac == oc || (opt.Name != "" && strings.EqualFold(a, opt.Name)) {
 		return true
 	}
-	aShort := a
-	if _, after, ok := strings.Cut(a, "/"); ok && after != "" {
-		aShort = after
+	aBare := strings.TrimPrefix(ac, "gotta-gateway/")
+	oBare := strings.TrimPrefix(oc, "gotta-gateway/")
+	if aBare == oBare {
+		return true
 	}
-	oShort := opt.ID
-	if _, after, ok := strings.Cut(opt.ID, "/"); ok && after != "" {
-		oShort = after
+	// Only match bare tail when neither side carries a conflicting vendor namespace.
+	if !strings.Contains(aBare, "/") && strings.Contains(oBare, "/") {
+		if _, after, ok := strings.Cut(oBare, "/"); ok && after == aBare {
+			return true
+		}
 	}
-	return oShort != "" && strings.EqualFold(aShort, oShort)
+	if strings.Contains(aBare, "/") && !strings.Contains(oBare, "/") {
+		if _, after, ok := strings.Cut(aBare, "/"); ok && after == oBare {
+			return true
+		}
+	}
+	return false
 }
 
 func resolveModelChoice(models []agentproto.ModelOption, query string) string {

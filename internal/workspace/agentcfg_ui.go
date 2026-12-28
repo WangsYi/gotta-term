@@ -14,6 +14,7 @@ import (
 
 	"gotta/internal/agentcfg"
 	"gotta/internal/agentcli"
+	"gotta/internal/agentproto"
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
@@ -246,29 +247,94 @@ func (a *AgentsPane) saveAgentCfg(sel envTarget) {
 				a.cfg.statusMsg = i18n.T("gotta.agentcfg.saved")
 				a.cfg.showSavedHint = true
 				w.say(i18n.T("gotta.agentcfg.saved_toast", doc.Spec.DisplayName))
-				// Refresh cached model list for this agent/target.
-				if ids := doc.AllModelIDs(); len(ids) > 0 {
-					opts := make([]agentcli.ProbedModel, 0, len(ids))
-					for _, id := range ids {
-						opts = append(opts, agentcli.ProbedModel{ID: id, Name: id})
+				// Refresh cached model list & live composer pickers for this agent/target.
+				var opts []agentproto.ModelOption
+				for _, it := range doc.ModelOptionsGrouped() {
+					lbl := it.Name
+					if lbl == "" {
+						lbl = it.Label
 					}
-					w.cacheProbedModels(targetID, doc.Spec.AgentID, opts)
+					opts = append(opts, agentproto.ModelOption{
+						ID:       it.ID,
+						Name:     lbl,
+						Provider: firstNonEmptyText(it.GroupName, it.GroupID),
+					})
 				}
+				w.notifyAgentConfigUpdated(targetID, doc.Spec.AgentID, opts)
 			}
 			w.changed()
 		})
 	}()
 }
 
-func (w *Workspace) cacheProbedModels(targetID, agentID string, models []agentcli.ProbedModel) {
-	_ = targetID
-	_ = agentID
-	_ = models
-	// Clear cached probes so next picker open refreshes cleanly.
-	if w.daemon != nil {
-		w.daemon.mu.Lock()
-		delete(w.daemon.modelProbed, targetID+"\x00"+agentID)
-		w.daemon.mu.Unlock()
+func firstNonEmptyText(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func (w *Workspace) notifyAgentConfigUpdated(targetID, agentID string, models []agentproto.ModelOption) {
+	if w == nil {
+		return
+	}
+	tID := strings.TrimSpace(targetID)
+	if tID == "" {
+		tID = "local"
+	}
+	aID := strings.ToLower(strings.TrimSpace(agentID))
+	if aID != "" {
+		if len(models) > 0 {
+			w.CacheAgentModels(tID, aID, models)
+		} else {
+			w.ClearCachedAgentModels(tID, aID)
+		}
+		if w.daemon != nil {
+			w.daemon.mu.Lock()
+			if w.daemon.modelProbed != nil {
+				delete(w.daemon.modelProbed, agentModelCacheKey(tID, aID))
+				delete(w.daemon.modelProbed, tID+"\x00"+aID)
+			}
+			w.daemon.mu.Unlock()
+		}
+	}
+	for _, tab := range w.Tabs {
+		if tab == nil {
+			continue
+		}
+		for _, leaf := range tab.Leaves() {
+			pane, ok := leaf.Leaf.(*AgentSessionPane)
+			if !ok || pane == nil {
+				continue
+			}
+			pt := strings.TrimSpace(pane.TargetID)
+			if pt == "" {
+				pt = "local"
+			}
+			if pt != tID {
+				continue
+			}
+			if aID != "" {
+				k := pane.modelRoleKey(aID)
+				delete(pane.modelRoleCache, k)
+				delete(pane.modelRoleEfforts, k)
+				delete(pane.modelRoleCandidates, k)
+				delete(pane.modelRoleLoading, k)
+				if pane.showModelPicker && strings.EqualFold(firstNonEmptyText(pane.modelPickerAgentID, pane.AgentID), aID) {
+					pane.ensureModelRolesLoaded(aID)
+				}
+			} else {
+				pane.modelRoleCache = nil
+				pane.modelRoleEfforts = nil
+				pane.modelRoleCandidates = nil
+				pane.modelRoleLoading = nil
+				if pane.showModelPicker {
+					pane.ensureModelRolesLoaded(firstNonEmptyText(pane.modelPickerAgentID, pane.AgentID))
+				}
+			}
+		}
 	}
 }
 
@@ -1502,9 +1568,28 @@ func hasModelID(list []agentcfg.ModelEntry, id string) bool {
 }
 
 func mergeCatalogModels(pc *agentcfg.ProviderConfig, catalog []agentcfg.ModelEntry) {
+	byID := make(map[string]int, len(pc.Models))
+	for i, m := range pc.Models {
+		byID[m.ID] = i
+	}
 	for _, cm := range catalog {
-		if !hasModelID(pc.Models, cm.ID) {
-			pc.Models = append(pc.Models, cm)
+		if i, ok := byID[cm.ID]; ok {
+			cur := &pc.Models[i]
+			if (cur.Name == "" || cur.Name == cur.ID) && cm.Name != "" && cm.Name != cm.ID {
+				cur.Name = cm.Name
+			}
+			if cur.ContextWindow == 0 && cm.ContextWindow > 0 {
+				cur.ContextWindow = cm.ContextWindow
+			}
+			if cur.MaxTokens == 0 && cm.MaxTokens > 0 {
+				cur.MaxTokens = cm.MaxTokens
+			}
+			if len(cur.Endpoints) == 0 && len(cm.Endpoints) > 0 {
+				cur.Endpoints = append([]string(nil), cm.Endpoints...)
+			}
+			continue
 		}
+		byID[cm.ID] = len(pc.Models)
+		pc.Models = append(pc.Models, cm)
 	}
 }

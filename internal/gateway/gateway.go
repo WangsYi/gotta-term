@@ -395,10 +395,7 @@ func (s *Server) handleInfer(w http.ResponseWriter, r *http.Request, inProto str
 		return
 	}
 	logEnt.Provider = prov.ID
-	outProto := strings.TrimSpace(prov.API)
-	if outProto == "" {
-		outProto = "openai-completions"
-	}
+	outProto := effectiveOutProto(prov, bareModel, inProto)
 	baseURL := strings.TrimRight(strings.TrimSpace(prov.BaseURL), "/")
 	if baseURL == "" {
 		logEnt.Status = http.StatusBadGateway
@@ -433,6 +430,62 @@ func (s *Server) handleInfer(w http.ResponseWriter, r *http.Request, inProto str
 	}
 	logEnt.LatencyMS = time.Since(start).Milliseconds()
 	s.recordLog(logEnt)
+}
+
+func endpointToProto(ep string) string {
+	switch strings.TrimSpace(ep) {
+	case "/messages":
+		return "anthropic-messages"
+	case "/responses":
+		return "openai-responses"
+	case "/chat/completions":
+		return "openai-completions"
+	default:
+		return ""
+	}
+}
+
+func effectiveOutProto(prov agentcfg.ProviderConfig, bareModel, inProto string) string {
+	defaultProto := strings.TrimSpace(prov.API)
+	if defaultProto == "" {
+		defaultProto = "openai-completions"
+	}
+	var eps []string
+	for _, m := range prov.Models {
+		if m.ID == bareModel {
+			eps = m.Endpoints
+			break
+		}
+	}
+	if len(eps) == 0 {
+		return defaultProto
+	}
+	var supported []string
+	hasIn := false
+	hasDefault := false
+	for _, ep := range eps {
+		p := endpointToProto(ep)
+		if p == "" {
+			continue
+		}
+		supported = append(supported, p)
+		if p == inProto {
+			hasIn = true
+		}
+		if p == defaultProto {
+			hasDefault = true
+		}
+	}
+	if len(supported) == 0 {
+		return defaultProto
+	}
+	if hasIn {
+		return inProto
+	}
+	if hasDefault {
+		return defaultProto
+	}
+	return supported[0]
 }
 
 func joinUpstreamURL(baseURL, proto string) string {

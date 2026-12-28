@@ -201,6 +201,46 @@ func (p *PoolConfig) TotalModels() int {
 	return n
 }
 
+// ModelOptionsGrouped returns deduplicated pool models annotated with their
+// owning configured provider so aggregator providers (e.g. CommandCode) keep
+// all of their vendor-prefixed models under one real provider group.
+func (p *PoolConfig) ModelOptionsGrouped() []ModelOptionGroupItem {
+	if p == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []ModelOptionGroupItem
+	for _, pr := range p.Providers {
+		gid := strings.TrimSpace(pr.ID)
+		gname := strings.TrimSpace(pr.Name)
+		if gname == "" {
+			gname = gid
+		}
+		for _, m := range pr.Models {
+			mid := strings.TrimSpace(m.ID)
+			if mid == "" {
+				continue
+			}
+			full := mid
+			if gid != "" && !strings.Contains(mid, "/") {
+				full = gid + "/" + mid
+			}
+			if seen[full] {
+				continue
+			}
+			seen[full] = true
+			out = append(out, ModelOptionGroupItem{
+				ID:        full,
+				Label:     mid,
+				Name:      strings.TrimSpace(m.Name),
+				GroupID:   gid,
+				GroupName: gname,
+			})
+		}
+	}
+	return out
+}
+
 // AllModelIDs returns deduplicated "provider/model" IDs across the pool.
 func (p *PoolConfig) AllModelIDs() []string {
 	if p == nil {

@@ -404,12 +404,13 @@ func KnownAPIs() []string {
 
 // ModelEntry is a single model inside a provider configuration.
 type ModelEntry struct {
-	ID            string `json:"id"`
-	Name          string `json:"name,omitempty"`
-	ContextWindow int    `json:"context_window,omitempty"`
-	MaxTokens     int    `json:"max_tokens,omitempty"`
-	Reasoning     bool   `json:"reasoning,omitempty"`
-	Images        bool   `json:"images,omitempty"`
+	ID            string   `json:"id"`
+	Name          string   `json:"name,omitempty"`
+	ContextWindow int      `json:"context_window,omitempty"`
+	MaxTokens     int      `json:"max_tokens,omitempty"`
+	Reasoning     bool     `json:"reasoning,omitempty"`
+	Images        bool     `json:"images,omitempty"`
+	Endpoints     []string `json:"endpoints,omitempty"`
 }
 
 // ProviderConfig is a unified provider record editable across Pi, Codex,
@@ -479,6 +480,68 @@ func (d *Doc) Clone() *Doc {
 		}
 	}
 	return &cp
+}
+
+// ModelOptionGroupItem represents one selectable model paired with the
+// configured provider that actually owns it (so aggregator providers like
+// CommandCode or OpenRouter stay grouped under that provider rather than
+// leaking raw upstream prefixes such as meta/ or nvidia/).
+type ModelOptionGroupItem struct {
+	ID        string
+	Label     string
+	Name      string
+	GroupID   string
+	GroupName string
+}
+
+// ModelOptionsGrouped returns deduplicated selectable models annotated with
+// their owning configured provider.
+func (d *Doc) ModelOptionsGrouped() []ModelOptionGroupItem {
+	if d == nil {
+		return nil
+	}
+	seen := map[string]bool{}
+	var out []ModelOptionGroupItem
+	add := func(id, label, name, gid, gname string) {
+		id = strings.TrimSpace(id)
+		if id == "" || seen[id] {
+			return
+		}
+		seen[id] = true
+		if label == "" {
+			label = id
+		}
+		out = append(out, ModelOptionGroupItem{
+			ID:        id,
+			Label:     label,
+			Name:      strings.TrimSpace(name),
+			GroupID:   gid,
+			GroupName: gname,
+		})
+	}
+	for _, p := range d.Providers {
+		gid := strings.TrimSpace(p.ID)
+		gname := strings.TrimSpace(p.Name)
+		if gname == "" {
+			gname = gid
+		}
+		for _, m := range p.Models {
+			mid := strings.TrimSpace(m.ID)
+			if mid == "" {
+				continue
+			}
+			full := mid
+			if d.Spec.SupportsMulti && gid != "" && !strings.Contains(mid, "/") {
+				full = gid + "/" + mid
+			}
+			add(full, mid, m.Name, gid, gname)
+		}
+	}
+	add(d.DefaultModel, "", "", "", "")
+	for _, r := range d.Spec.ModelRoles {
+		add(d.RoleModels[r.ID], "", "", "", "")
+	}
+	return out
 }
 
 // AllModelIDs returns all model IDs known from providers (formatted as

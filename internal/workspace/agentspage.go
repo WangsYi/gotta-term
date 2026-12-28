@@ -44,6 +44,7 @@ type AgentsPane struct {
 	scroll              ui.ScrollState
 	cfg                 agentCfgState
 	poolUI              poolUIState
+	modelPopup          modelPopupState
 	hubTab              int // 0=agents, 1=pool, 2=gateway
 	agentSearch         string
 }
