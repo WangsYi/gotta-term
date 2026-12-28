@@ -780,14 +780,13 @@ func parseMarkdownBlocksUncached(text string) []mdBlock {
 		ln := lines[i]
 		tr := strings.TrimSpace(ln)
 
-		// Fenced code block
-		if strings.HasPrefix(tr, "```") {
+		// Fenced code block (CommonMark-compliant backtick/tilde fence length matching)
+		if ch, flen, lang, ok := parseFenceOpen(ln); ok {
 			flushPara()
-			lang := strings.TrimSpace(strings.TrimPrefix(tr, "```"))
 			var codeLines []string
 			i++
 			for i < len(lines) {
-				if strings.HasPrefix(strings.TrimSpace(lines[i]), "```") {
+				if isFenceClose(lines[i], ch, flen) {
 					break
 				}
 				codeLines = append(codeLines, lines[i])
@@ -823,23 +822,34 @@ func parseMarkdownBlocksUncached(text string) []mdBlock {
 			continue
 		}
 
-		// Markdown table header + separator row
-		if strings.HasPrefix(tr, "|") && i+1 < len(lines) && isTableSepLine(strings.TrimSpace(lines[i+1])) {
-			flushPara()
-			var rows [][]string
-			rows = append(rows, parseTableRow(tr))
-			i += 2
-			for i < len(lines) {
-				rt := strings.TrimSpace(lines[i])
-				if !strings.HasPrefix(rt, "|") {
-					i--
-					break
+		// Markdown table header + separator row (supports outer-pipe-less GFM tables, \| escapes, and `a|b` code spans)
+		if hasTablePipe(tr) && i+1 < len(lines) && isTableSepLine(strings.TrimSpace(lines[i+1])) {
+			hdrCells := parseTableRow(tr)
+			sepCells := parseTableRow(strings.TrimSpace(lines[i+1]))
+			if len(hdrCells) > 0 && len(sepCells) == len(hdrCells) {
+				flushPara()
+				rows := [][]string{hdrCells}
+				i += 2
+				for i < len(lines) {
+					rt := strings.TrimSpace(lines[i])
+					if rt == "" || !hasTablePipe(rt) {
+						i--
+						break
+					}
+					if _, _, _, isFence := parseFenceOpen(lines[i]); isFence {
+						i--
+						break
+					}
+					if _, _, isH := parseHeadingLine(rt); isH {
+						i--
+						break
+					}
+					rows = append(rows, parseTableRow(rt))
+					i++
 				}
-				rows = append(rows, parseTableRow(rt))
-				i++
+				out = append(out, mdBlock{kind: mdTable, rows: rows})
+				continue
 			}
-			out = append(out, mdBlock{kind: mdTable, rows: rows})
-			continue
 		}
 
 		// Blockquote >
@@ -961,25 +971,154 @@ func parseStandaloneImage(tr string) (agentproto.ImageBlock, bool) {
 	return ib, true
 }
 
-func isTableSepLine(tr string) bool {
-	if !strings.HasPrefix(tr, "|") || !strings.Contains(tr, "-") {
+func parseFenceOpen(raw string) (ch byte, n int, info string, ok bool) {
+	// CommonMark allows up to 3 leading spaces before a fence opener.
+	spaces := 0
+	for spaces < len(raw) && raw[spaces] == ' ' && spaces < 4 {
+		spaces++
+	}
+	if spaces >= 4 || spaces >= len(raw) {
+		return 0, 0, "", false
+	}
+	s := raw[spaces:]
+	if s[0] != '`' && s[0] != '~' {
+		return 0, 0, "", false
+	}
+	ch = s[0]
+	for n < len(s) && s[n] == ch {
+		n++
+	}
+	if n < 3 {
+		return 0, 0, "", false
+	}
+	info = strings.TrimSpace(s[n:])
+	// Per CommonMark, a backtick fence info string cannot contain backticks
+	// (so inline ```code``` on its own line is not a fence opener).
+	if ch == '`' && strings.ContainsRune(info, '`') {
+		return 0, 0, "", false
+	}
+	if sp := strings.IndexAny(info, " \t"); sp >= 0 {
+		info = info[:sp]
+	}
+	return ch, n, info, true
+}
+
+func isFenceClose(raw string, ch byte, openLen int) bool {
+	spaces := 0
+	for spaces < len(raw) && raw[spaces] == ' ' && spaces < 4 {
+		spaces++
+	}
+	if spaces >= 4 || spaces >= len(raw) {
 		return false
 	}
-	for _, r := range tr {
-		if r != '|' && r != '-' && r != ':' && r != ' ' {
+	s := raw[spaces:]
+	n := 0
+	for n < len(s) && s[n] == ch {
+		n++
+	}
+	if n < openLen {
+		return false
+	}
+	return strings.TrimSpace(s[n:]) == ""
+}
+
+func hasTablePipe(tr string) bool {
+	inTick := 0
+	for i := 0; i < len(tr); i++ {
+		c := tr[i]
+		if c == '\\' && i+1 < len(tr) {
+			i++
+			continue
+		}
+		if c == '`' {
+			start := i
+			for i < len(tr) && tr[i] == '`' {
+				i++
+			}
+			run := i - start
+			if inTick == 0 {
+				inTick = run
+			} else if inTick == run {
+				inTick = 0
+			}
+			i--
+			continue
+		}
+		if c == '|' && inTick == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func isTableSepLine(tr string) bool {
+	if !hasTablePipe(tr) || !strings.Contains(tr, "-") {
+		return false
+	}
+	cells := parseTableRow(tr)
+	if len(cells) == 0 {
+		return false
+	}
+	for _, cell := range cells {
+		cell = strings.TrimSpace(cell)
+		if cell == "" {
 			return false
+		}
+		cell = strings.TrimPrefix(cell, ":")
+		cell = strings.TrimSuffix(cell, ":")
+		if len(cell) == 0 {
+			return false
+		}
+		for i := 0; i < len(cell); i++ {
+			if cell[i] != '-' {
+				return false
+			}
 		}
 	}
 	return true
 }
 
 func parseTableRow(tr string) []string {
-	tr = strings.Trim(tr, "|")
-	parts := strings.Split(tr, "|")
-	out := make([]string, len(parts))
-	for i, p := range parts {
-		out[i] = strings.TrimSpace(p)
+	s := strings.TrimSpace(tr)
+	if strings.HasPrefix(s, "|") {
+		s = s[1:]
 	}
+	if strings.HasSuffix(s, "|") && !strings.HasSuffix(s, `\|`) {
+		s = s[:len(s)-1]
+	}
+	var out []string
+	var cur strings.Builder
+	inTick := 0
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c == '\\' && i+1 < len(s) && s[i+1] == '|' {
+			cur.WriteByte('|')
+			i++
+			continue
+		}
+		if c == '`' {
+			start := i
+			for i < len(s) && s[i] == '`' {
+				cur.WriteByte('`')
+				i++
+			}
+			run := i - start
+			if inTick == 0 {
+				inTick = run
+			} else if inTick == run {
+				inTick = 0
+			}
+			i--
+			continue
+		}
+		if c == '|' && inTick == 0 {
+			out = append(out, strings.TrimSpace(cur.String()))
+			cur.Reset()
+			continue
+		}
+		cur.WriteByte(c)
+	}
+	out = append(out, strings.TrimSpace(cur.String()))
 	return out
 }
 

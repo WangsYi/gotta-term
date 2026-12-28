@@ -3194,15 +3194,13 @@ func (p *AgentSessionPane) renderAssistantEntry(c *ui.Context, u *ui.Theme, ent 
 	}
 	col := ui.Column(c).FillWidth().Padding(4, 2).Gap(8)
 	hovered := col.Hovered()
-	actOpacity := float32(0.32)
+	actOpacity := float32(0.0)
 	if hovered {
 		actOpacity = 1.0
 	}
 	col.Children(func() {
-		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Unselectable().Children(func() {
-			ui.Icon(c, icons.ForAgent(p.AgentID)).Size(14, 14).TextColor(brandCol)
-			ui.Text(c, p.Title()).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
-				TextColor(brandCol).SingleLine()
+		// Compact right-aligned hover action strip without repeating the session title above every reply.
+		ui.Row(c).FillWidth().Height(20).AlignItems(ui.Center).Unselectable().Children(func() {
 			ui.Spacer(c)
 
 			// Always-mounted hover-fading action icons (stable positional IDs)
