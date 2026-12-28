@@ -530,24 +530,90 @@ func (p *AgentSessionPane) CloseFind() {
 }
 
 // StopSession cancels the active turn if one is running.
-// Satisfies workspace session:stop dispatch.
+// If canceling fails because the remote daemon client closed or disconnected,
+// it automatically triggers reconnect/reattach instead of stranding the pane
+// on "Stopping…" forever. Satisfies workspace session:stop dispatch.
 func (p *AgentSessionPane) StopSession() {
 	if p == nil || p.Sess == nil || p.pendingOp == "stop" {
 		return
 	}
 	sess := p.Sess
-	p.runSessionOp("stop", i18n.T("gotta.proto.stopping_active"), func() error {
-		return sess.Cancel()
-	})
+	p.pendingSeq++
+	seq := p.pendingSeq
+	p.pendingOp = "stop"
+	p.pendingLabel = i18n.T("gotta.proto.stopping_active")
+	p.pendingSince = time.Now()
+	if p.W != nil {
+		p.W.changed()
+	}
+	w := p.W
+	go func() {
+		err := sess.Cancel()
+		handle := func() {
+			if p.pendingSeq == seq {
+				p.pendingOp = ""
+				p.pendingLabel = ""
+				p.pendingSince = time.Time{}
+			}
+			if err != nil {
+				if w != nil && strings.HasPrefix(p.TargetID, "ssh:") && isSSHDisconnectedErr(err) {
+					host := strings.TrimPrefix(p.TargetID, "ssh:")
+					msg := i18n.T("gotta.daemon.reconnecting_ssh", host)
+					p.queueErr = msg
+					w.say(msg)
+					var node *PaneNode
+					for _, tb := range w.Tabs {
+						if tb == nil {
+							continue
+						}
+						for _, n := range tb.Leaves() {
+							if n.Leaf == p {
+								node = n
+								break
+							}
+						}
+						if node != nil {
+							break
+						}
+					}
+					if liveCli := w.daemonClient(host); liveCli != nil && node != nil && node.DaemonAgentID != "" && sess.IsDaemonBacked() && !node.reattaching {
+						node.reattaching = true
+						p.pendingOp = "reconnect"
+						p.pendingLabel = msg
+						p.pendingSince = time.Now()
+						go w.reattachPendingAgentLeafOpt(host, liveCli, node, true)
+					} else if node == nil || !node.reattaching {
+						w.ReconnectRemoteDaemon(host)
+					}
+				} else {
+					p.setQueueOrSendErr(err)
+					if w != nil {
+						w.say(err.Error())
+					}
+				}
+			}
+			if w != nil {
+				w.changed()
+			}
+		}
+		if w != nil {
+			w.post(handle)
+		} else {
+			handle()
+		}
+	}()
 }
 
-func (p *AgentSessionPane) ensureElapsedTick(active bool) {
+func (p *AgentSessionPane) ensureElapsedTick(active bool, interval time.Duration) {
 	if !active || p.closed || p.tickActive || p.W == nil {
 		return
 	}
+	if interval <= 0 {
+		interval = time.Second
+	}
 	p.tickActive = true
 	w := p.W
-	time.AfterFunc(time.Second, func() {
+	time.AfterFunc(interval, func() {
 		w.post(func() {
 			p.tickActive = false
 			if p.closed || p.Exited() {
@@ -995,9 +1061,15 @@ func (p *AgentSessionPane) View(c *ui.Context) ui.Element {
 		}
 	}
 
-	// Keep live elapsed timer ticking smoothly while work cycle / turn / op is active.
+	// Keep live elapsed timer ticking while work cycle / turn / op is active.
+	// Throttle long-running turns (>2m) to 10s so idle/waiting turns don't trigger
+	// continuous 1Hz full-tree rebuilds (especially painful over WAN RDP).
 	isActiveTurn := snap.State == agentproto.StateWorking || snap.State == agentproto.StateStarting
-	p.ensureElapsedTick(isActiveTurn || p.pendingOp != "" || p.resuming)
+	tickInterval := time.Second
+	if p.pendingOp == "" && !p.resuming && snap.State == agentproto.StateWorking && !snap.TurnStartedAt.IsZero() && time.Since(snap.TurnStartedAt) >= 2*time.Minute {
+		tickInterval = 10 * time.Second
+	}
+	p.ensureElapsedTick(isActiveTurn || p.pendingOp != "" || p.resuming, tickInterval)
 
 	// Prefetch remote/runtime resumable sessions once the session ID is ready so
 	// History / + menus display existing directory sessions on the very first click.
@@ -1813,7 +1885,11 @@ func (p *AgentSessionPane) timelineItemsFor(snap agentproto.Snapshot) []timeline
 			}
 		}
 	}
-	if canReuse && ((!hasActiveCycle && snap.State != agentproto.StateWorking) || now.Sub(p.cachedItemsAt) < time.Second) {
+	reuseWindow := time.Second
+	if snap.State == agentproto.StateWorking && !snap.TurnStartedAt.IsZero() && time.Since(snap.TurnStartedAt) >= 2*time.Minute {
+		reuseWindow = 10 * time.Second
+	}
+	if canReuse && ((!hasActiveCycle && snap.State != agentproto.StateWorking) || now.Sub(p.cachedItemsAt) < reuseWindow) {
 		return p.cachedItems
 	}
 	items := groupTimelineItems(snap.Entries, snap.State)
@@ -1904,7 +1980,7 @@ func (p *AgentSessionPane) renderTimelineBlocks(c *ui.Context, u *ui.Theme, snap
 	const (
 		virtThreshold = 24
 		timelineGap   = float32(14)
-		overscan      = float32(600)
+		overscan      = float32(260)
 	)
 	virtEnabled := len(items) > virtThreshold && vp.H > 0
 	winTop := p.scroll.Y - overscan

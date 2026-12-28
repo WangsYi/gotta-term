@@ -161,3 +161,36 @@ func (s *Session) MarkRemoteExited(errMsg string) {
 		}
 	}
 }
+
+// MarkRemoteDisconnected records that the proxy event stream broke unexpectedly
+// (without an explicit Close() or frameExited). It clears activeTurn /
+// "__stopping__" and moves any in-flight state to StateError so the UI stops
+// spinning forever and surfaces the disconnect clearly.
+func (s *Session) MarkRemoteDisconnected(errMsg string) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if s.closed || s.remoteExited || s.snap.State == StateExited {
+		s.mu.Unlock()
+		return
+	}
+	if s.snap.State == StateWorking || s.snap.State == StateStarting || s.snap.State == StateBlocked {
+		s.snap.State = StateError
+	}
+	s.activeTurn = false
+	if s.snap.Activity == "__stopping__" || s.snap.Activity == "__sending__" || s.snap.State == StateError {
+		s.snap.Activity = ""
+	}
+	msg := strings.TrimSpace(errMsg)
+	if msg == "" {
+		msg = "daemon stream disconnected"
+	} else if !strings.Contains(strings.ToLower(msg), "daemon") {
+		msg = "daemon stream disconnected: " + msg
+	}
+	s.snap.Err = msg
+	s.rev.Add(1)
+	s.mu.Unlock()
+
+	s.notifyChange()
+}

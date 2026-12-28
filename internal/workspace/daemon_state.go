@@ -566,7 +566,9 @@ func (w *Workspace) AttachDaemonClient(host string, cli *daemon.Client) {
 	if oldCancel, ok := dm.cancels[host]; ok {
 		oldCancel()
 	}
-	if oldCli := dm.clientLocked(host); oldCli != nil && oldCli != cli {
+	oldCli := dm.clientLocked(host)
+	replacedCli := oldCli != nil && oldCli != cli
+	if replacedCli {
 		_ = oldCli.Close()
 	}
 	if host == "local" {
@@ -581,8 +583,9 @@ func (w *Workspace) AttachDaemonClient(host string, cli *daemon.Client) {
 	dm.recordHost(host)
 	w.refreshDaemonHost(host)
 	go w.watchDaemonEvents(ctx, host, cli)
-	// Reattach any restored placeholder native agent or CLI leaves waiting for this host
-	// on the UI thread (avoiding races on w.Tabs and duplicate concurrent reattaches).
+	// Reattach any restored placeholder native agent or CLI leaves waiting for this host,
+	// plus any already-mounted daemon-backed agent leaves whose proxy pointed to the
+	// closed oldCli (avoiding "daemon client closed" stuck stops/sends).
 	w.post(func() {
 		for _, tb := range w.Tabs {
 			if tb == nil {
@@ -597,9 +600,14 @@ func (w *Workspace) AttachDaemonClient(host string, cli *daemon.Client) {
 					continue
 				}
 				if n.DaemonAgentID != "" {
-					if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap.Sess != nil && !ap.Sess.IsDaemonBacked() && ap.Sess.Meta().State == agentproto.StateStarting {
-						n.reattaching = true
-						go w.reattachPendingAgentLeaf(host, cli, n)
+					if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap.Sess != nil {
+						if !ap.Sess.IsDaemonBacked() && ap.Sess.Meta().State == agentproto.StateStarting {
+							n.reattaching = true
+							go w.reattachPendingAgentLeaf(host, cli, n)
+						} else if replacedCli && ap.Sess.IsDaemonBacked() {
+							n.reattaching = true
+							go w.reattachPendingAgentLeafOpt(host, cli, n, false)
+						}
 					}
 				} else if n.DaemonPaneID != "" {
 					if _, ok := n.Leaf.(*reconnectingPane); ok {

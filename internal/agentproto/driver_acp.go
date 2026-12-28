@@ -3,13 +3,20 @@ package agentproto
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"gotta/internal/config"
 )
+
+// acpCancelGrace is how long acpDriver waits after sending a session/cancel
+// notification before force-cancelling the local session/prompt waiter so a
+// hung ACP subprocess or stuck tool call cannot lock a session in StateWorking.
+var acpCancelGrace = 5 * time.Second
 
 type rpcEnvelope struct {
 	JSONRPC string          `json:"jsonrpc,omitempty"`
@@ -48,6 +55,10 @@ type acpDriver struct {
 	pendingToolCmd      map[string]string
 	lastCwd             string
 	closed              bool
+	activePromptGen     uint64
+	activePromptCancel  context.CancelFunc
+	activeCancelTimer   *time.Timer
+	cancelForcedGen     uint64
 	supportsImagePrompt bool
 	modelConfigID       string
 	thoughtConfigID     string
@@ -246,12 +257,41 @@ func (d *acpDriver) SendPromptWithImages(ctx context.Context, text string, image
 		blocks = append(blocks, map[string]any{"type": "text", "text": promptText})
 	}
 
+	turnCtx, turnCancel := context.WithCancel(ctx)
+	d.mu.Lock()
+	if prev := d.activeCancelTimer; prev != nil {
+		prev.Stop()
+		d.activeCancelTimer = nil
+	}
+	if d.activePromptCancel != nil {
+		d.activePromptCancel()
+	}
+	d.activePromptGen++
+	gen := d.activePromptGen
+	d.activePromptCancel = turnCancel
+	d.mu.Unlock()
+
 	go func() {
-		_, err := d.call(ctx, "session/prompt", map[string]any{
+		defer turnCancel()
+		_, err := d.call(turnCtx, "session/prompt", map[string]any{
 			"sessionId": sid,
 			"prompt":    blocks,
 		})
+		d.mu.Lock()
+		forced := d.cancelForcedGen == gen
+		if d.activePromptGen == gen {
+			d.activePromptCancel = nil
+			if d.activeCancelTimer != nil {
+				d.activeCancelTimer.Stop()
+				d.activeCancelTimer = nil
+			}
+		}
+		d.mu.Unlock()
 		if err != nil {
+			if forced && errors.Is(err, context.Canceled) {
+				d.emit(Event{Kind: "turn_done"})
+				return
+			}
 			d.emit(Event{Kind: "error", Err: err.Error()})
 			return
 		}
@@ -294,15 +334,60 @@ func (d *acpDriver) RespondApproval(ctx context.Context, approvalID, optionID st
 func (d *acpDriver) Cancel(ctx context.Context) error {
 	d.mu.Lock()
 	sid := d.sessionID
+	gen := d.activePromptGen
+	cancelFn := d.activePromptCancel
 	d.mu.Unlock()
 	if sid == "" {
+		if cancelFn != nil {
+			d.mu.Lock()
+			d.cancelForcedGen = gen
+			d.mu.Unlock()
+			cancelFn()
+		}
 		return nil
 	}
-	return d.wr.writeJSON(map[string]any{
+	err := d.wr.writeJSON(map[string]any{
 		"jsonrpc": "2.0",
 		"method":  "session/cancel",
 		"params":  map[string]any{"sessionId": sid},
 	})
+	if err != nil {
+		// Dead pipe: abort the local session/prompt waiter immediately.
+		d.mu.Lock()
+		if d.activePromptGen == gen && d.activePromptCancel != nil {
+			d.cancelForcedGen = gen
+			fn := d.activePromptCancel
+			d.activePromptCancel = nil
+			d.mu.Unlock()
+			fn()
+		} else {
+			d.mu.Unlock()
+		}
+		return err
+	}
+	if cancelFn != nil && acpCancelGrace > 0 {
+		d.mu.Lock()
+		if d.activePromptGen == gen && d.activePromptCancel != nil {
+			if d.activeCancelTimer != nil {
+				d.activeCancelTimer.Stop()
+			}
+			d.activeCancelTimer = time.AfterFunc(acpCancelGrace, func() {
+				d.mu.Lock()
+				if d.activePromptGen != gen || d.activePromptCancel == nil {
+					d.mu.Unlock()
+					return
+				}
+				d.cancelForcedGen = gen
+				fn := d.activePromptCancel
+				d.activePromptCancel = nil
+				d.activeCancelTimer = nil
+				d.mu.Unlock()
+				fn()
+			})
+		}
+		d.mu.Unlock()
+	}
+	return nil
 }
 
 func (d *acpDriver) SetYolo(enabled bool) {
@@ -466,6 +551,14 @@ func (d *acpDriver) ClearSession(ctx context.Context) error {
 
 func (d *acpDriver) Close() error {
 	d.mu.Lock()
+	if prev := d.activeCancelTimer; prev != nil {
+		prev.Stop()
+		d.activeCancelTimer = nil
+	}
+	if fn := d.activePromptCancel; fn != nil {
+		d.activePromptCancel = nil
+		fn()
+	}
 	if !d.closed {
 		d.closed = true
 		for id, ch := range d.pending {

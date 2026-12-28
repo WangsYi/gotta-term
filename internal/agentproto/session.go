@@ -1951,30 +1951,95 @@ func (s *Session) recordSystemError(err error) {
 	s.notifyChange()
 }
 
+func isCancelDisconnectErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "daemon client closed") ||
+		strings.Contains(low, "daemon connection unavailable") ||
+		strings.Contains(low, "ssh: not connected") ||
+		strings.Contains(low, "use of closed network connection") ||
+		strings.Contains(low, "broken pipe") ||
+		strings.Contains(low, "connection reset") ||
+		strings.Contains(low, "session closed") ||
+		strings.Contains(low, "not found")
+}
+
 // Cancel interrupts the active agent turn and suppresses auto-flushing the next
 // queued prompt on the resulting turn_done until the next explicit user send.
 func (s *Session) Cancel() error {
 	s.mu.Lock()
 	if s.proxy != nil {
 		pr := s.proxy
+		prevActivity := s.snap.Activity
 		s.snap.Activity = "__stopping__"
+		s.rev.Add(1)
 		s.mu.Unlock()
 		s.notifyChange()
 		_, err := pr.Action(context.Background(), ProxyActionRequest{
 			Action: "cancel",
 		})
+		if err != nil {
+			s.mu.Lock()
+			if !s.closed {
+				if isCancelDisconnectErr(err) {
+					s.activeTurn = false
+					if s.snap.State != StateExited {
+						s.snap.State = StateError
+					}
+					if s.snap.Activity == "__stopping__" {
+						s.snap.Activity = ""
+					}
+					s.snap.Err = err.Error()
+				} else if s.snap.Activity == "__stopping__" {
+					s.snap.Activity = prevActivity
+				}
+				s.rev.Add(1)
+			}
+			s.mu.Unlock()
+			s.notifyChange()
+		}
 		return err
 	}
+	prevActivity := s.snap.Activity
 	s.cancelSuppressFlush = true
 	s.syncQueueLocked()
 	s.snap.Activity = "__stopping__"
 	drv := s.driver
+	s.rev.Add(1)
 	s.mu.Unlock()
 	s.notifyChange()
 	if drv == nil {
+		s.mu.Lock()
+		if !s.closed && s.snap.Activity == "__stopping__" {
+			s.snap.Activity = prevActivity
+			s.rev.Add(1)
+		}
+		s.mu.Unlock()
+		s.notifyChange()
 		return nil
 	}
-	return drv.Cancel(context.Background())
+	err := drv.Cancel(context.Background())
+	if err != nil {
+		s.mu.Lock()
+		if !s.closed {
+			if s.snap.Activity == "__stopping__" {
+				s.snap.Activity = prevActivity
+			}
+			if isCancelDisconnectErr(err) {
+				s.activeTurn = false
+				if s.snap.State != StateExited {
+					s.snap.State = StateError
+				}
+				s.snap.Err = err.Error()
+			}
+			s.rev.Add(1)
+		}
+		s.mu.Unlock()
+		s.notifyChange()
+	}
+	return err
 }
 
 // Close shuts down the underlying agent transport (or detaches only the

@@ -584,6 +584,7 @@ func (c *Client) AttachAgent(ctx context.Context, agentID string) (*agentproto.S
 		for {
 			ftyp, fpayload, err := readFrame(br)
 			if err != nil {
+				sess.MarkRemoteDisconnected(err.Error())
 				return
 			}
 			switch ftyp {

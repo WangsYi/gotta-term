@@ -1085,7 +1085,49 @@ func scanBareURL(s string, start int) (urlStr string, end int, ok bool) {
 	return u, start + len(u), true
 }
 
+const (
+	maxInlineRunCacheEntries = 512
+	maxCodeTokenCacheEntries = 2048
+)
+
+var (
+	inlineRunCacheMu sync.Mutex
+	inlineRunCache   = map[string][]inlineRun{}
+	inlineRunOrder   []string
+
+	codeTokenCacheMu sync.Mutex
+	codeTokenCache   = map[string][]codeTok{}
+	codeTokenOrder   []string
+)
+
 func parseInlineRuns(s string) []inlineRun {
+	if s == "" {
+		return nil
+	}
+	inlineRunCacheMu.Lock()
+	if cached, ok := inlineRunCache[s]; ok {
+		inlineRunCacheMu.Unlock()
+		return cached
+	}
+	inlineRunCacheMu.Unlock()
+
+	runs := parseInlineRunsUncached(s)
+
+	inlineRunCacheMu.Lock()
+	if _, exists := inlineRunCache[s]; !exists {
+		if len(inlineRunOrder) >= maxInlineRunCacheEntries {
+			evict := inlineRunOrder[0]
+			inlineRunOrder = inlineRunOrder[1:]
+			delete(inlineRunCache, evict)
+		}
+		inlineRunOrder = append(inlineRunOrder, s)
+		inlineRunCache[s] = runs
+	}
+	inlineRunCacheMu.Unlock()
+	return runs
+}
+
+func parseInlineRunsUncached(s string) []inlineRun {
 	var runs []inlineRun
 	flushPlain := func(p string) {
 		if p != "" {
@@ -1706,6 +1748,34 @@ func isIdentPart(b byte) bool {
 }
 
 func tokenizeCodeLine(line, lang string) []codeTok {
+	if line == "" {
+		return nil
+	}
+	key := lang + "\x00" + line
+	codeTokenCacheMu.Lock()
+	if cached, ok := codeTokenCache[key]; ok {
+		codeTokenCacheMu.Unlock()
+		return cached
+	}
+	codeTokenCacheMu.Unlock()
+
+	out := tokenizeCodeLineUncached(line, lang)
+
+	codeTokenCacheMu.Lock()
+	if _, exists := codeTokenCache[key]; !exists {
+		if len(codeTokenOrder) >= maxCodeTokenCacheEntries {
+			evict := codeTokenOrder[0]
+			codeTokenOrder = codeTokenOrder[1:]
+			delete(codeTokenCache, evict)
+		}
+		codeTokenOrder = append(codeTokenOrder, key)
+		codeTokenCache[key] = out
+	}
+	codeTokenCacheMu.Unlock()
+	return out
+}
+
+func tokenizeCodeLineUncached(line, lang string) []codeTok {
 	var out []codeTok
 	n := len(line)
 	i := 0
