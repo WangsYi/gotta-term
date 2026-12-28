@@ -221,3 +221,36 @@ func TestSortDetectedAgentsInstalledFirstThenAlphabetical(t *testing.T) {
 		}
 	}
 }
+
+func TestLaunchAgentLoginBuildsLoginArgvAndClosesSettings(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	defer w.CloseSources()
+	w.settingsOpen = true
+
+	spec, ok := agentcfg.FindSpec("minimax")
+	if !ok || len(spec.LoginArgs) == 0 {
+		t.Fatalf("expected minimax login args, got %+v", spec)
+	}
+	preset, ok := agentcli.FindPreset("minimax")
+	if !ok {
+		t.Fatal("missing minimax preset")
+	}
+	argv := agentcli.BuildCommand(preset, `C:\Users\me\.minimax-code\mcode.cmd`, agentcli.LaunchOptions{
+		ExtraArgs: spec.LoginArgs,
+	})
+	if len(argv) != 2 || argv[1] != "login" {
+		t.Fatalf("unexpected login argv: %v", argv)
+	}
+
+	ap := NewAgentsPane(w, "local")
+	ap.Cwd = t.TempDir()
+	ap.launchAgentLogin(envTarget{ID: "local"}, agentcli.DetectedAgent{
+		Preset:    preset,
+		Installed: true,
+		Path:      "cmd.exe",
+	})
+	if w.settingsOpen {
+		t.Fatal("expected settings modal closed after clicking Login")
+	}
+}

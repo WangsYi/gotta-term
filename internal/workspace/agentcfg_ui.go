@@ -285,15 +285,12 @@ func (a *AgentsPane) launchAgentLogin(sel envTarget, ag agentcli.DetectedAgent) 
 		BinaryPath: ag.Path,
 		Cwd:        a.Cwd,
 		Label:      ag.Preset.Name + " Login",
-		Placement:  "split-right",
+		ExtraArgs:  append([]string(nil), spec.LoginArgs...),
+		Placement:  "tab",
 	}
-	if len(spec.LoginArgs) > 0 {
-		// Launch interactive login in a plain shell on that exact target so
-		// OAuth browser URLs / device codes render natively.
-		req.AgentID = ""
-		req.Prompt = cmd
-	}
+	a.W.settingsOpen = false
 	a.W.LaunchAgent(req)
+	a.W.changed()
 }
 
 func (a *AgentsPane) openAgentConfigFile(sel envTarget, doc *agentcfg.Doc) {

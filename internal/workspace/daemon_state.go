@@ -2681,6 +2681,7 @@ type LaunchAgentRequest struct {
 	ContinueLatest  bool
 	Model           string
 	ThinkingLevel   string
+	ExtraArgs       []string
 	ParentSessionID string
 	PriorEntries    []agentproto.Entry
 	HandoffContext  string
@@ -2729,6 +2730,7 @@ func (w *Workspace) LaunchAgent(req LaunchAgentRequest) {
 			ResumeSessionID: req.ResumeSessionID,
 			ContinueLatest:  req.ContinueLatest,
 			Model:           req.Model,
+			ExtraArgs:       req.ExtraArgs,
 		})
 	}
 
