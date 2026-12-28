@@ -182,8 +182,24 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 	var initTitleAuth bool
 	var initCwd string
 	var resumedHistory []Entry
+	var resumeErr error
 	if rid := strings.TrimSpace(opts.ResumeSessionID); rid != "" {
-		if rres, rerr := d.call(ctx, "thread/resume", map[string]any{"threadId": rid}); rerr == nil {
+		var rres json.RawMessage
+		var rerr error
+		for attempt := 0; attempt < 2; attempt++ {
+			rres, rerr = d.call(ctx, "thread/resume", map[string]any{"threadId": rid})
+			if rerr == nil {
+				break
+			}
+			if attempt == 0 {
+				select {
+				case <-time.After(300 * time.Millisecond):
+				case <-ctx.Done():
+					return ctx.Err()
+				}
+			}
+		}
+		if rerr == nil {
 			var rp struct {
 				Thread struct {
 					ID         string `json:"id"`
@@ -223,6 +239,8 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 				}
 			}
 			d.mu.Unlock()
+		} else {
+			resumeErr = rerr
 		}
 	}
 	if threadID == "" {
@@ -270,6 +288,12 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 		d.hasAuthTitle.Store(true)
 	}
 	emit(Event{Kind: "session_id", SessionID: threadID})
+	if resumeErr != nil {
+		emit(Event{
+			Kind: "resume_fallback",
+			Text: fmt.Sprintf("未能恢复原 Codex 会话 (%s): %v — 已开启新会话，下一条消息将自动附带历史上下文摘要。", strings.TrimSpace(opts.ResumeSessionID), resumeErr),
+		})
+	}
 	if initCwd != "" {
 		d.emitCwdIfChanged(initCwd)
 	}
@@ -282,7 +306,7 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 	emit(Event{Kind: "fast_mode", FastMode: &fastOff, SupportsFastMode: &supFast})
 	emit(Event{Kind: "thinking", ThinkingLevels: []string{"low", "medium", "high", "xhigh"}})
 	emit(Event{Kind: "commands", Commands: append([]SlashCommand(nil), codexBuiltinCommands...)})
-	if len(resumedHistory) == 0 && strings.TrimSpace(opts.ResumeSessionID) != "" {
+	if len(resumedHistory) == 0 && resumeErr == nil && strings.TrimSpace(opts.ResumeSessionID) != "" {
 		resumedHistory = LoadLocalHistoryEntries("codex", threadID, cwd)
 	}
 	if len(resumedHistory) > 0 {

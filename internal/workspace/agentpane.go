@@ -8497,6 +8497,9 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 					// Recovery resume failed (e.g. session file not yet created after /clear):
 					// retry fresh on the same daemon carrying prior entries + handoff context.
 					fallbackReq := createReq
+					if strings.TrimSpace(fallbackReq.HandoffNotice) == "" {
+						fallbackReq.HandoffNotice = i18n.T("gotta.agent.resume_fallback_notice", preset.Name, createReq.ResumeSessionID)
+					}
 					fallbackReq.ResumeSessionID = ""
 					fallbackReq.ContinueLatest = false
 					if strings.TrimSpace(fallbackReq.HandoffContext) == "" && len(req.PriorEntries) > 0 {
@@ -8558,6 +8561,9 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 			}
 			sess, err = agentproto.NewSession(context.Background(), directOpts)
 			if err != nil && req.FallbackFreshOnResumeErr && strings.TrimSpace(directOpts.ResumeSessionID) != "" {
+				if strings.TrimSpace(directOpts.HandoffNotice) == "" {
+					directOpts.HandoffNotice = i18n.T("gotta.agent.resume_fallback_notice", preset.Name, directOpts.ResumeSessionID)
+				}
 				directOpts.ResumeSessionID = ""
 				directOpts.ContinueLatest = false
 				if strings.TrimSpace(directOpts.HandoffContext) == "" && len(req.PriorEntries) > 0 {

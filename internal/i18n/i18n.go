@@ -1181,6 +1181,7 @@ var messages = map[string][2]string{
 	"gotta.agent.retry_turn":      {"Retry turn", "重试本轮"},
 	"gotta.agent.save_artifact":   {"Save as artifact", "保存为产物"},
 	"gotta.agent.saved_artifact":  {"Saved to Artifacts", "已保存到产物"},
+	"gotta.agent.resume_fallback_notice": {"Could not resume {0} session ({1}). Started a new session with carried context summary.", "未能恢复 {0} 原会话（{1}），已开启新会话并自动附带历史上下文摘要。"},
 	"gotta.agent.steer_hint":      {"Ctrl+Enter steers immediately while working", "运行中按 Ctrl+Enter 立即引导"},
 
 	// Statusbar / Sidebar / Palette

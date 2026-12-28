@@ -606,7 +606,7 @@ func (w *Workspace) AttachDaemonClient(host string, cli *daemon.Client) {
 							go w.reattachPendingAgentLeaf(host, cli, n)
 						} else if replacedCli && ap.Sess.IsDaemonBacked() {
 							n.reattaching = true
-							go w.reattachPendingAgentLeafOpt(host, cli, n, false)
+							go w.reattachPendingAgentLeafOpt(host, cli, n, true)
 						}
 					}
 				} else if n.DaemonPaneID != "" {
@@ -3179,6 +3179,14 @@ func (w *Workspace) ReattachBackgroundAgent(host, agentID string) {
 			Label:    lbl,
 		})
 		w.post(func() {
+			// Re-check inside UI thread so concurrent reattach calls cannot spawn duplicate tabs.
+			if existingTab, existingNode := w.findDaemonAgentTabAndLeaf(host, agentID); existingTab != nil {
+				sess.Close()
+				w.Activate(indexOf(w.Tabs, existingTab))
+				existingTab.Focused = existingNode
+				w.changed()
+				return
+			}
 			w.mountLaunchedPane(pane, host, "", launchMountOpts{
 				targetID:      displayTarget,
 				projectDir:    cwd,

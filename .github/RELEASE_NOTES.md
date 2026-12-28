@@ -9,11 +9,13 @@
 - **`release-manifest.json`** — 版本与更新渠道清单。
 
 ### 本次更新
-- **移除助手回复上方重复的标题行**：
-  - `EntryAssistant` 不再在每段输出顶部重复渲染代理图标与完整会话标题，仅保留右上角紧凑的 `20px` 操作栏（收藏为 Artifact / 分叉 / 引用 / 复制），平时透明隐藏、悬停淡入显示，对话阅读更清爽。
-- **修复长输出中 Markdown 表格与代码围栏引发的解析错乱**：
-  - 实现符合 CommonMark 的 `parseFenceOpen` / `isFenceClose`：严格匹配同字符（`` ` `` 或 `~`）、闭合长度 `≥` 开启长度且尾部仅允许空白；info string 含反引号的行（如行首 ```` ```inline``` ````）不再误判为开启围栏，彻底避免 4 反引号嵌套 3 反引号或 `~~~` 围栏提前闭合导致后续章节、表格、代码块全部反相吞并。
-  - 修复 `parseTableRow` / `isTableSepLine` / `hasTablePipe`：支持转义管道符 `\|` 与行内代码跨度 `` `a | b` ``，保留首尾空列，兼容无外边框 `|` 的标准 GFM 表格，要求表头与分隔行列数一致并在空行 / 围栏 / 标题处立即终止表格。
+- **修复更新后 Codex 会话重复及回复丢失上下文的问题**：
+  - `driver_codex.go` 在 `thread/resume` 失败后先等待 `300ms` 重试一次；若仍失败，不再静默回退到空的 `thread/start`，而是发出 `resume_fallback` 事件（显式记录原 `threadID` 与原因），并且不再对回退后的新线程加载旧的本地历史。
+  - `session.go` 收到 `resume_fallback` 时自动生成 `BuildHandoffContext` 注入 `pendingHandoff`（确保下一条消息携带历史上下文摘要），并在时间线中追加可见警告。
+  - `FallbackFreshOnResumeErr`（守护进程与直连两条路径）触发回退时统一显示中英文提示；`packNodeWithKeep` 在重连期间 `snap.SessionID` 暂时为空时保留 `pendingRestore.AgentResumeToken`。
+- **修复并发重连重复挂 tab 与守护进程升级接管竞态**：
+  - `ReattachBackgroundAgent` 在回到 UI 线程挂载前二次校验 `findDaemonAgentTabAndLeaf`，防止并发重连生成重复标签页。
+  - `AttachDaemonClient` 替换旧的已关闭 `oldCli` 后将 `reattachPendingAgentLeafOpt` 的 `replaceLive` 由 `false` 修正为 `true`，解决新守护进程接管时关闭新连接或遇到 `not found` 卡在 `exited` 的问题（`TestEndToEndDaemonUpgradeFallbackFreshAndSendPrompt` 恢复为 `0.10s` PASS）。
 
 ---
 
@@ -27,11 +29,13 @@
 - **`release-manifest.json`** — Version and channel manifest.
 
 ### What's New
-- **Removed repeated session title header above every assistant reply**:
-  - `EntryAssistant` no longer repeats the agent icon and full session title above each output block; only the compact `20px` right-aligned action strip (Bookmark / Fork / Quote / Copy) remains, fading in on hover.
-- **Fixed Markdown table and fenced code block parsing corrupting long outputs**:
-  - Implemented CommonMark-compliant `parseFenceOpen` / `isFenceClose` matching fence character (`` ` `` or `~`), length `>=` opener length, and trailing-whitespace-only closing lines, preventing nested 3-backtick blocks, tilde fences, or inline ```` ```code``` ```` lines from prematurely closing or inverting subsequent headings, tables, and code blocks.
-  - Updated `parseTableRow` / `isTableSepLine` / `hasTablePipe` to respect `\|` escapes and inline code spans (`` `a | b` ``), preserve empty edge cells, support outer-pipe-less GFM tables, enforce column-count match with the separator row, and terminate cleanly at blank lines, fences, or headings.
+- **Fixed Codex session duplication and silent context loss on update/resume**:
+  - `driver_codex.go` now retries `thread/resume` once after `300ms`; if it still fails, instead of silently falling back to an empty `thread/start`, it emits a `resume_fallback` event naming the failed `threadID` and error, and skips loading stale local history for the new thread.
+  - `session.go` handles `resume_fallback` by populating `pendingHandoff` via `BuildHandoffContext` (so the next user prompt carries conversation context) and appending a visible system warning.
+  - Added localized `gotta.agent.resume_fallback_notice` for `FallbackFreshOnResumeErr` (both daemon and direct paths), and preserved `pendingRestore.AgentResumeToken` during saves while `snap.SessionID` is still empty.
+- **Fixed concurrent reattach tab duplication and daemon upgrade reattach race**:
+  - `ReattachBackgroundAgent` now re-checks `findDaemonAgentTabAndLeaf` on the UI thread before mounting, closing any duplicate session if another concurrent reattach already mounted the tab.
+  - `AttachDaemonClient` now passes `replaceLive = true` to `reattachPendingAgentLeafOpt` when replacing a closed `oldCli`, preventing new sessions from being discarded or stranded in `exited` state after daemon upgrades (`TestEndToEndDaemonUpgradeFallbackFreshAndSendPrompt` now passes in `0.10s`).
 
 ### SHA-256 校验和 / Checksums
 ```

@@ -421,6 +421,8 @@ func packNodeWithKeep(n *PaneNode, keep map[string]bool) *NodeState {
 					st.AgentResumeToken = strings.TrimSpace(snap.SessionFile)
 				} else if strings.TrimSpace(snap.SessionID) != "" {
 					st.AgentResumeToken = strings.TrimSpace(snap.SessionID)
+				} else if n.pendingRestore != nil && strings.TrimSpace(n.pendingRestore.AgentResumeToken) != "" {
+					st.AgentResumeToken = strings.TrimSpace(n.pendingRestore.AgentResumeToken)
 				}
 				st.AgentModel = snap.Usage.Model
 				st.AgentThinking = snap.ThinkingLevel

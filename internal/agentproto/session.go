@@ -2150,6 +2150,19 @@ func (s *Session) applyEvent(ev Event) {
 			cp := s.buildSavedSessionLocked(s.snap.Title, 0)
 			recordSess = &cp
 		}
+	case "resume_fallback":
+		if s.pendingHandoff == "" && len(s.snap.Entries) > 0 {
+			s.pendingHandoff = BuildHandoffContext(s.snap)
+		}
+		if msg := strings.TrimSpace(ev.Text); msg != "" {
+			s.seq++
+			s.snap.Entries = append(s.snap.Entries, Entry{
+				ID:        fmt.Sprintf("sys-resume-fallback-%d", s.seq),
+				Kind:      EntrySystem,
+				Timestamp: time.Now(),
+				Text:      msg,
+			})
+		}
 	case "cwd":
 		if c := strings.TrimSpace(ev.Cwd); c != "" {
 			s.setCwdLocked(c)
