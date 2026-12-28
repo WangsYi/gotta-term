@@ -501,6 +501,7 @@ func (a *AgentsPane) renderEmbedded(c *ui.Context, u *ui.Theme) {
 		})
 
 		a.envSummaryCard(c, u, sel)
+		a.envModelConfigCard(c, u, sel, agentID)
 		a.envAgentsSection(c, u, sel, agentID, avail)
 	})
 }
@@ -730,7 +731,7 @@ func pickInstalledAgent(agents []agentcli.DetectedAgent, current string) string 
 			return current
 		}
 	}
-	for _, ag := range agents {
+	for _, ag := range sortDetectedAgents(agents) {
 		if ag.Installed {
 			return ag.Preset.ID
 		}
@@ -869,6 +870,23 @@ func (a *AgentsPane) envSummaryCard(c *ui.Context, u *ui.Theme, sel envTarget) {
 	})
 }
 
+func sortDetectedAgents(agents []agentcli.DetectedAgent) []agentcli.DetectedAgent {
+	sorted := make([]agentcli.DetectedAgent, len(agents))
+	copy(sorted, agents)
+	sort.SliceStable(sorted, func(i, j int) bool {
+		if sorted[i].Installed != sorted[j].Installed {
+			return sorted[i].Installed
+		}
+		ni := strings.ToLower(strings.TrimSpace(sorted[i].Preset.Name))
+		nj := strings.ToLower(strings.TrimSpace(sorted[j].Preset.Name))
+		if ni != nj {
+			return ni < nj
+		}
+		return sorted[i].Preset.ID < sorted[j].Preset.ID
+	})
+	return sorted
+}
+
 func (a *AgentsPane) envAgentsSection(c *ui.Context, u *ui.Theme, sel envTarget, agentID string, availW float32) {
 	agents := sel.Probe.Agents
 	if len(agents) == 0 {
@@ -876,14 +894,7 @@ func (a *AgentsPane) envAgentsSection(c *ui.Context, u *ui.Theme, sel envTarget,
 			agents = append(agents, agentcli.DetectedAgent{Preset: p})
 		}
 	}
-	sorted := make([]agentcli.DetectedAgent, len(agents))
-	copy(sorted, agents)
-	sort.SliceStable(sorted, func(i, j int) bool {
-		if sorted[i].Installed != sorted[j].Installed {
-			return sorted[i].Installed
-		}
-		return false
-	})
+	sorted := sortDetectedAgents(agents)
 
 	installedCnt := 0
 	upgradableCnt := 0

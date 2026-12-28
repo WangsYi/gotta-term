@@ -14,6 +14,7 @@ import (
 
 	"gotta/internal/agentcfg"
 	"gotta/internal/agentcli"
+	"gotta/internal/i18n"
 	"gotta/internal/vfs"
 )
 
@@ -155,5 +156,68 @@ func TestAgentCfgUI_MultiProviderAuthRemoveSaveAndFetch(t *testing.T) {
 	}
 	if reloaded.DefaultModel != "litellm/qwen-3.5-coder" || len(reloaded.AuthEntries) != 2 {
 		t.Fatalf("reloaded doc mismatch: %+v", reloaded)
+	}
+}
+
+func TestSettingsMachinesPageRendersModelConfigCard(t *testing.T) {
+	testStore(t)
+	home := t.TempDir()
+	piDir := filepath.Join(home, ".pi", "agent")
+	if err := os.MkdirAll(piDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(piDir, "models.json"), []byte(`{"providers":{}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	w := newWS(t)
+	defer w.CloseSources()
+	dm := w.daemonMgrFor()
+	dm.envProbes["local"] = agentcli.EnvProbeResult{
+		TargetID: "local",
+		HomeDir:  home,
+		Agents: []agentcli.DetectedAgent{
+			{Preset: agentcli.Preset{ID: "pi", Name: "Pi", Binaries: []string{"pi"}}, Installed: true, Path: "pi"},
+		},
+	}
+
+	w.OpenSettingsPage("Machines")
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 960)
+	waitFor(t, tt, func() bool {
+		return w.settingsPane != nil && w.settingsPane.agentsPane != nil &&
+			w.settingsPane.agentsPane.cfg.doc != nil && !w.settingsPane.agentsPane.cfg.loading
+	}, "embedded Settings Machines model config loaded")
+	tt.Frame()
+
+	texts := strings.Join(tt.Texts(), " | ")
+	for _, want := range []string{
+		i18n.T("gotta.agentcfg.title", "Pi"),
+		i18n.T("gotta.agentcfg.providers"),
+		i18n.T("gotta.agentcfg.add_provider"),
+	} {
+		if !strings.Contains(texts, want) {
+			t.Fatalf("Settings -> Machines missing %q in UI: %s", want, texts)
+		}
+	}
+}
+
+func TestSortDetectedAgentsInstalledFirstThenAlphabetical(t *testing.T) {
+	in := []agentcli.DetectedAgent{
+		{Preset: agentcli.Preset{ID: "zed", Name: "Zed ACP"}, Installed: false},
+		{Preset: agentcli.Preset{ID: "pi", Name: "Pi"}, Installed: true},
+		{Preset: agentcli.Preset{ID: "aider", Name: "Aider"}, Installed: false},
+		{Preset: agentcli.Preset{ID: "codex", Name: "Codex CLI"}, Installed: true},
+		{Preset: agentcli.Preset{ID: "agy", Name: "Antigravity (agy)"}, Installed: true},
+		{Preset: agentcli.Preset{ID: "claude", Name: "Claude Code"}, Installed: false},
+	}
+	got := sortDetectedAgents(in)
+	want := []string{"agy", "codex", "pi", "aider", "claude", "zed"}
+	if len(got) != len(want) {
+		t.Fatalf("len = %d, want %d", len(got), len(want))
+	}
+	for i, w := range want {
+		if got[i].Preset.ID != w {
+			t.Fatalf("index %d = %s (%s), want %s (full=%+v)", i, got[i].Preset.ID, got[i].Preset.Name, w, got)
+		}
 	}
 }
