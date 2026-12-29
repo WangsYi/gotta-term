@@ -257,3 +257,51 @@ func TestDotNetAnalyzer_DoesNotHijackGoRepoWithSubfolderCSProj(t *testing.T) {
 		t.Fatalf("expected Go repo not to be hijacked by nested .csproj, got %q", a.Kind)
 	}
 }
+
+func TestDotNetAnalyzer_MultipleNestedSolutionsAndSwitch(t *testing.T) {
+	dir := t.TempDir()
+	mk := func(rel, body string) {
+		p := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("Root.sln", `Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "RootApp", "src\RootApp\RootApp.csproj", "{11111111-1111-1111-1111-111111111111}"
+EndProject
+`)
+	mk("nested/Sub.slnx", `<Solution>
+  <Project Path="SubApp/SubApp.csproj" />
+</Solution>`)
+	mk("src/RootApp/RootApp.csproj", `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net9.0</TargetFramework></PropertyGroup></Project>`)
+	mk("nested/SubApp/SubApp.csproj", `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>`)
+	mk("bin/Fake.sln", "")
+
+	mgr := NewInMemoryManager(nil)
+	proj, err := mgr.Open(context.Background(), TargetLocal, dir, vfs.Local)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	if len(proj.Solutions) != 2 || proj.Solutions[0] != "Root.sln" || proj.Solutions[1] != "nested/Sub.slnx" {
+		t.Fatalf("Solutions = %v, want [Root.sln nested/Sub.slnx]", proj.Solutions)
+	}
+	if proj.SolutionFile != "Root.sln" {
+		t.Fatalf("default SolutionFile = %q, want Root.sln", proj.SolutionFile)
+	}
+
+	updated, err := mgr.SetActiveSolution(context.Background(), proj.ID, "nested/Sub.slnx", vfs.Local)
+	if err != nil {
+		t.Fatalf("SetActiveSolution: %v", err)
+	}
+	if updated.SolutionFile != "nested/Sub.slnx" {
+		t.Fatalf("updated SolutionFile = %q, want nested/Sub.slnx", updated.SolutionFile)
+	}
+	if len(updated.SubProjects) < 1 || updated.SubProjects[0].Path != "nested/SubApp/SubApp.csproj" {
+		t.Fatalf("expected nested/SubApp first after switching to nested/Sub.slnx, got %+v", updated.SubProjects)
+	}
+	if len(updated.Solutions) != 2 {
+		t.Fatalf("expected full Solutions list preserved, got %v", updated.Solutions)
+	}
+}

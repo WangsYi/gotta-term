@@ -283,6 +283,60 @@ func TestDetectServer(t *testing.T) {
 	}
 }
 
+func TestCSharpPrepareLaunch_CSharpLSAndOmniSharpAndNestedSlnx(t *testing.T) {
+	root := t.TempDir()
+	nestedDir := filepath.Join(root, "tools")
+	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	rootSln := filepath.Join(root, "Main.sln")
+	nestedSlnx := filepath.Join(nestedDir, "Tool.slnx")
+	csproj := filepath.Join(nestedDir, "Tool.csproj")
+	mustWriteFile(t, rootSln, "")
+	mustWriteFile(t, nestedSlnx, "<Solution/>")
+	mustWriteFile(t, csproj, "<Project/>")
+
+	sols, projs := DiscoverCSharpTargets(root)
+	if len(sols) != 2 || len(projs) != 1 {
+		t.Fatalf("DiscoverCSharpTargets = sols:%v projs:%v, want 2 sols and 1 proj", sols, projs)
+	}
+
+	spec := CSharpServerSpec()
+	// csharp-ls with explicit nested .slnx passes relative -s tools/Tool.slnx.
+	adj := spec.PrepareLaunch(root, CommandCandidate{Command: "csharp-ls"}, LaunchAdjustment{
+		Command:         CommandCandidate{Command: "csharp-ls"},
+		WorkspaceTarget: nestedSlnx,
+	})
+	wantArgs := []string{"-s", "tools/Tool.slnx"}
+	if len(adj.Command.Args) != 2 || adj.Command.Args[0] != wantArgs[0] || adj.Command.Args[1] != wantArgs[1] {
+		t.Fatalf("csharp-ls args = %v, want %v", adj.Command.Args, wantArgs)
+	}
+	if adj.WorkspaceTarget != nestedSlnx {
+		t.Fatalf("WorkspaceTarget = %q, want %q", adj.WorkspaceTarget, nestedSlnx)
+	}
+
+	// csharp-ls with explicit .csproj sets Dir instead of -s.
+	adjProj := spec.PrepareLaunch(root, CommandCandidate{Command: "csharp-ls"}, LaunchAdjustment{
+		Command:         CommandCandidate{Command: "csharp-ls"},
+		WorkspaceTarget: csproj,
+	})
+	if len(adjProj.Command.Args) != 0 {
+		t.Fatalf("csharp-ls csproj should not pass -s, got %v", adjProj.Command.Args)
+	}
+	if NormalizePath(adjProj.Dir) != NormalizePath(nestedDir) {
+		t.Fatalf("csharp-ls csproj Dir = %q, want %q", adjProj.Dir, nestedDir)
+	}
+
+	// OmniSharp with explicit .slnx passes -s <path>.
+	adjOmni := spec.PrepareLaunch(root, CommandCandidate{Command: "OmniSharp", Args: []string{"-lsp"}}, LaunchAdjustment{
+		Command:         CommandCandidate{Command: "OmniSharp", Args: []string{"-lsp"}},
+		WorkspaceTarget: nestedSlnx,
+	})
+	if len(adjOmni.Command.Args) != 3 || adjOmni.Command.Args[1] != "-s" || adjOmni.Command.Args[2] != nestedSlnx {
+		t.Fatalf("OmniSharp args = %v, want [-lsp -s %s]", adjOmni.Command.Args, nestedSlnx)
+	}
+}
+
 func TestUserConfigTOML_ExtensibilityAndOverrides(t *testing.T) {
 	tomlDoc := `
 # Disable built-in python server

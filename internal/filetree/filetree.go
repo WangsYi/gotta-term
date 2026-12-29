@@ -38,6 +38,7 @@ type Tree struct {
 
 	mu      sync.Mutex
 	nodes   map[string]*Entry
+	epochs  map[string]int
 	results chan loadResult
 	ver     int // bumped on reload; stale results are dropped
 
@@ -48,9 +49,10 @@ type Tree struct {
 }
 
 type loadResult struct {
-	ver  int
-	path string
-	kids []*Entry
+	ver   int
+	epoch int
+	path  string
+	kids  []*Entry
 }
 
 // New roots a tree at root on the local filesystem.
@@ -65,6 +67,7 @@ func NewFS(fsys vfs.FS, root string) *Tree {
 		Root:    fsys.Clean(root),
 		FS:      fsys,
 		nodes:   map[string]*Entry{},
+		epochs:  map[string]int{},
 		results: make(chan loadResult, 64),
 	}
 	t.Ignore = LoadIgnoresFS(fsys, root)
@@ -90,26 +93,49 @@ func (t *Tree) Expand(path string) {
 		t.mu.Unlock()
 		return
 	}
-	ver, ig, hidden, fsys, on := t.ver, t.Ignore, t.ShowHidden, t.FS, t.OnLoad
+	ver, epoch, ig, hidden, fsys, on := t.ver, t.epochs[p], t.Ignore, t.ShowHidden, t.FS, t.OnLoad
 	t.mu.Unlock()
 	go func() {
 		kids := readDir(fsys, p, ig, hidden)
-		t.results <- loadResult{ver: ver, path: p, kids: kids}
+		t.results <- loadResult{ver: ver, epoch: epoch, path: p, kids: kids}
 		if on != nil {
 			on()
 		}
 	}()
 }
 
-// Collapse unloads a directory's visible children.
+// Collapse unloads a directory's visible children and cancels any in-flight
+// Expand load for that directory or its descendants.
 func (t *Tree) Collapse(path string) {
 	p := t.FS.Clean(path)
 	t.mu.Lock()
+	t.epochs[p]++
 	if e := t.nodes[p]; e != nil {
 		for _, k := range collect(e) {
+			t.epochs[k]++
 			delete(t.nodes, k)
 		}
 		e.Loaded, e.Children = false, nil
+	}
+	t.mu.Unlock()
+}
+
+// CollapseAll collapses all expanded directories below Root while keeping
+// Root itself loaded so top-level entries remain visible.
+func (t *Tree) CollapseAll() {
+	t.mu.Lock()
+	root := t.nodes[t.Root]
+	if root != nil && root.Loaded {
+		for _, k := range root.Children {
+			if k.Dir && k.Loaded {
+				t.epochs[k.Path]++
+				for _, desc := range collect(k) {
+					t.epochs[desc]++
+					delete(t.nodes, desc)
+				}
+				k.Loaded, k.Children = false, nil
+			}
+		}
 	}
 	t.mu.Unlock()
 }
@@ -129,7 +155,7 @@ func (t *Tree) Drain() {
 		select {
 		case r := <-t.results:
 			t.mu.Lock()
-			if r.ver == t.ver {
+			if r.ver == t.ver && r.epoch == t.epochs[r.path] {
 				if e := t.nodes[r.path]; e != nil {
 					e.Children = r.kids
 					e.Loaded = true
@@ -149,9 +175,11 @@ func (t *Tree) Drain() {
 func (t *Tree) ReloadPath(path string) {
 	p := t.FS.Clean(path)
 	t.mu.Lock()
+	t.epochs[p]++
 	e := t.nodes[p]
 	if e != nil && e.Loaded {
 		for _, k := range collect(e) {
+			t.epochs[k]++
 			delete(t.nodes, k)
 		}
 		e.Loaded, e.Children = false, nil
@@ -164,6 +192,7 @@ func (t *Tree) ReloadPath(path string) {
 func (t *Tree) Reload() {
 	t.mu.Lock()
 	t.ver++
+	t.epochs = map[string]int{}
 	t.nodes = map[string]*Entry{
 		t.Root: {Path: t.Root, Name: t.FS.Base(t.Root), Dir: true},
 	}

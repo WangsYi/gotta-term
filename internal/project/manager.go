@@ -350,6 +350,62 @@ func (m *Manager) SetActiveSubProject(id, sub string) error {
 	return nil
 }
 
+// SetActiveSolution updates the active solution file for a project and, when
+// fsys is provided for a C# project, re-analyzes sub-projects and tasks scoped
+// to that solution while preserving the full discovered Solutions list.
+func (m *Manager) SetActiveSolution(ctx context.Context, id, solutionRel string, fsys vfs.FS) (*Project, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	m.mu.RLock()
+	existing, ok := m.projects[id]
+	if !ok {
+		m.mu.RUnlock()
+		return nil, ErrProjectNotFound
+	}
+	kind := existing.Kind
+	rootPath := existing.RootPath
+	target := existing.TargetID
+	m.mu.RUnlock()
+
+	if fsys == nil && target == TargetLocal {
+		fsys = vfs.Local
+	}
+	solClean := cleanRelSlash(solutionRel)
+	var reanalyzed *Analysis
+	if fsys != nil && kind == KindCSharp {
+		if a, ok := AnalyzeDotNetForSolution(ctx, fsys, rootPath, solClean); ok {
+			reanalyzed = a
+		}
+	}
+
+	m.mu.Lock()
+	p, ok := m.projects[id]
+	if !ok {
+		m.mu.Unlock()
+		return nil, ErrProjectNotFound
+	}
+	updated := p.Clone()
+	if reanalyzed != nil {
+		updated.SolutionFile = solClean
+		applyAnalysis(updated, reanalyzed)
+		if solClean != "" {
+			updated.SolutionFile = solClean
+		}
+	} else {
+		updated.SolutionFile = solClean
+	}
+	m.projects[id] = updated
+	err := m.saveLocked()
+	result := updated.Clone()
+	m.mu.Unlock()
+	if err != nil {
+		return nil, err
+	}
+	m.notify()
+	return result, nil
+}
+
 // SetActiveEnv selects the active environment (by ID or Name, or "" to clear).
 func (m *Manager) SetActiveEnv(id, env string) error {
 	m.mu.Lock()
@@ -505,7 +561,24 @@ func applyAnalysis(proj *Project, a *Analysis) {
 	if proj.KindLabel == "" {
 		proj.KindLabel = proj.Kind.Label()
 	}
-	proj.SolutionFile = a.SolutionFile
+	proj.Solutions = append([]string(nil), a.Solutions...)
+	prevSol := strings.TrimSpace(proj.SolutionFile)
+	if prevSol != "" && len(a.Solutions) > 0 {
+		matched := ""
+		for _, s := range a.Solutions {
+			if strings.EqualFold(s, prevSol) {
+				matched = s
+				break
+			}
+		}
+		if matched != "" {
+			proj.SolutionFile = matched
+		} else {
+			proj.SolutionFile = a.SolutionFile
+		}
+	} else {
+		proj.SolutionFile = a.SolutionFile
+	}
 	proj.SubProjects = nil
 	if len(a.SubProjects) > 0 {
 		proj.SubProjects = make([]SubProject, len(a.SubProjects))

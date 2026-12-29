@@ -191,6 +191,8 @@ type Pane struct {
 	onOpenWorkspaceSymbols func()
 	onOpenConfig           func(path string)
 	onCopyText             func(text string)
+	projectTargetsFn       func(filePath string) []ProjectTargetOption
+	onSelectProjectTarget  func(targetPath string)
 	lspInstallCap          map[string]lspInstallCapability
 	lspInstallProbing      map[string]bool
 	lspInstallProgress     map[string]lsp.InstallProgress
@@ -204,16 +206,30 @@ type Pane struct {
 	dockOpen          bool
 	dockTab           dockTabKind
 	dockH             float32
+	dockDragging      bool
+	dockDragStartY    float32
+	dockDragStartH    float32
 	dockProblemFilter int // 0 = all, 1 = errors only
 	dockProblemQuery  string
 	dockOutlineQuery  string
 	refs              []refItem
 	refsSymbol        string
+	refsQuery         string
+	refsCollapsed     map[string]bool
 	refsSelected      int
+	refsLoading       bool
+	refsErr           string
+	refsSeq           uint64
+	refsCancel        context.CancelFunc
+	refsLastPath      string
+	refsLastPos       lsp.Position
+	refsLastWord      string
 	refsPreviewSt     *editor.State
 	refsPreviewPath   string
 	refsPreviewLine   int
 	refsPreviewSeq    uint64
+	navBusy           bool
+	navBusyLabel      string
 
 	// Call / Type Hierarchy state.
 	hierMode    hierModeKind

@@ -76,6 +76,11 @@ type codeBrowseCapableEditor interface {
 	ToggleWordWrap()
 }
 
+type projectTargetsCapableEditor interface {
+	SetProjectTargetsProvider(fn func(filePath string) []editorpane.ProjectTargetOption)
+	SetOnSelectProjectTarget(fn func(targetPath string))
+}
+
 const defaultLSPTOMLTemplate = `# Gotta Language Server (LSP) Configuration
 #
 # Built-in language servers (C#, Python, Go, Rust) work out of the box once
@@ -255,6 +260,108 @@ func (w *Workspace) wireEditorLSP(target any, fsysFn func() vfs.FS) {
 			w.OpenWorkspaceSymbolsPalette()
 		})
 	}
+	if pt, ok := target.(projectTargetsCapableEditor); ok && pt != nil {
+		pt.SetProjectTargetsProvider(func(filePath string) []editorpane.ProjectTargetOption {
+			return w.projectTargetOptionsForFile(filePath)
+		})
+		pt.SetOnSelectProjectTarget(func(targetPath string) {
+			w.selectProjectTargetByAbsPath(targetPath)
+		})
+	}
+}
+
+func (w *Workspace) projectTargetOptionsForFile(filePath string) []editorpane.ProjectTargetOption {
+	if filePath == "" {
+		return nil
+	}
+	proj, ok := w.projectManager().FindByPath(project.TargetLocal, filePath)
+	if !ok || proj == nil {
+		proj = w.ActiveProject()
+	}
+	if proj == nil || proj.TargetID != project.TargetLocal || proj.Kind != project.KindCSharp {
+		return nil
+	}
+	activeNorm := ""
+	if lspSt, has := w.projectTargetLSPState(proj); has && lspSt.ActiveTarget != "" {
+		activeNorm = lsp.NormalizePath(lspSt.ActiveTarget)
+	} else if proj.SolutionFile != "" {
+		activeNorm = lsp.NormalizePath(joinProjectPath(vfs.Local, proj.RootPath, proj.SolutionFile))
+	}
+	var out []editorpane.ProjectTargetOption
+	for _, solRel := range proj.Solutions {
+		abs := joinProjectPath(vfs.Local, proj.RootPath, solRel)
+		out = append(out, editorpane.ProjectTargetOption{
+			Path:    abs,
+			RelPath: solRel,
+			Label:   filepath.Base(solRel),
+			Kind:    "solution",
+			Active:  activeNorm != "" && lsp.NormalizePath(abs) == activeNorm,
+		})
+	}
+	for _, sp := range proj.SubProjects {
+		if sp.Kind != project.SubProjectCSProj {
+			continue
+		}
+		abs := joinProjectPath(vfs.Local, proj.RootPath, sp.Path)
+		lbl := sp.Name
+		if sp.TargetFramework != "" {
+			lbl += " · " + sp.TargetFramework
+		}
+		out = append(out, editorpane.ProjectTargetOption{
+			Path:    abs,
+			RelPath: sp.Path,
+			Label:   lbl,
+			Kind:    "project",
+			Active:  activeNorm != "" && lsp.NormalizePath(abs) == activeNorm,
+		})
+	}
+	return out
+}
+
+func (w *Workspace) selectProjectTargetByAbsPath(absTarget string) {
+	absTarget = strings.TrimSpace(absTarget)
+	if absTarget == "" {
+		return
+	}
+	if proj, ok := w.projectManager().FindByPath(project.TargetLocal, absTarget); ok && proj != nil {
+		rel := strings.ReplaceAll(relPathFS(vfs.Local, proj.RootPath, absTarget), `\`, "/")
+		w.LoadProjectTarget(w.explorer, proj, rel)
+		return
+	}
+	root := filepath.Dir(absTarget)
+	if w.explorer != nil && w.explorer.root != "" {
+		if rel, err := filepath.Rel(w.explorer.root, absTarget); err == nil && !strings.HasPrefix(rel, "..") {
+			root = w.explorer.root
+		}
+	}
+	w.LoadLocalCSharpTarget(root, absTarget)
+}
+
+// LoadLocalCSharpTarget binds an arbitrary local .sln/.slnx/.csproj directly
+// into the workspace's C# LSP manager without requiring a prior project entry.
+func (w *Workspace) LoadLocalCSharpTarget(rootPath, absTarget string) {
+	if absTarget == "" {
+		return
+	}
+	if rootPath == "" {
+		rootPath = filepath.Dir(absTarget)
+	}
+	base := filepath.Base(absTarget)
+	w.say(i18n.T("gotta.project.loading_target", base))
+	lspMgr := w.lspManager()
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+		err := lspMgr.SetWorkspaceTarget(ctx, rootPath, "csharp", absTarget)
+		w.post(func() {
+			if err != nil {
+				w.say(i18n.T("gotta.project.load_target_failed", base, err.Error()))
+			} else {
+				w.say(i18n.T("gotta.project.loaded_target", base))
+			}
+			w.changed()
+		})
+	}()
 }
 
 // syncEditorLSPConfig pushes current LSP settings to target each frame.

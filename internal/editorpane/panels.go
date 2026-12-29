@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
@@ -15,8 +16,10 @@ import (
 )
 
 const (
-	dockHeightCompact float32 = 184
-	dockHeightTall    float32 = 320
+	dockHeightMin     float32 = 120
+	dockHeightCompact float32 = 188
+	dockHeightTall    float32 = 340
+	dockHeightMax     float32 = 520
 )
 
 // bottomDock renders the collapsible bottom editor dock (Problems, References
@@ -27,9 +30,12 @@ func (p *Pane) bottomDock(c *ui.Context, u *ui.Theme, f *File) {
 		ui.Box(c).Size(0, 0)
 		return
 	}
-	h := p.dockH
-	if h < 120 {
-		h = dockHeightCompact
+	targetH := p.dockH
+	if targetH < dockHeightMin {
+		targetH = dockHeightCompact
+	}
+	if targetH > dockHeightMax {
+		targetH = dockHeightMax
 	}
 	problems := p.allProblems()
 	errCnt, warnCnt := 0, 0
@@ -46,8 +52,50 @@ func (p *Pane) bottomDock(c *ui.Context, u *ui.Theme, f *File) {
 		outlineFlat = flattenDocumentSymbols(f.symbols, 0, "")
 	}
 
-	ui.Column(c).Key("editor-bottom-dock").FillWidth().Height(h).Background(theme.DrawerBg(u)).Children(func() {
-		ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
+	dock := ui.Column(c).Key("editor-bottom-dock").FillWidth().Background(theme.DrawerBg(u))
+	drawH := targetH
+	if !p.dockDragging {
+		drawH = dock.Animate("dockH", targetH, 140*time.Millisecond)
+	}
+	dock.Height(drawH).Children(func() {
+		// Draggable top resize sash (120..520px).
+		sash := ui.Box(c).Key("editor-dock-resize").FillWidth().Height(4).Cursor(ui.CursorResizeNS)
+		sashCol := theme.ChromeDivider(u)
+		if p.dockDragging || sash.Hovered() {
+			sashCol = u.Accent.Alpha(0.75)
+		}
+		sash.Background(sash.AnimateColor("sash", sashCol, ui.Animation{Duration: 90 * time.Millisecond})).
+			HandleInput(func(ev ui.InputEvent) bool {
+				switch ev.Kind {
+				case ui.InputPointerDown:
+					if ev.Button == 0 {
+						p.dockDragging = true
+						p.dockDragStartY = ev.Y
+						p.dockDragStartH = targetH
+						return true
+					}
+				case ui.InputPointerMove:
+					if p.dockDragging {
+						next := p.dockDragStartH + (p.dockDragStartY - ev.Y)
+						if next < dockHeightMin {
+							next = dockHeightMin
+						}
+						if next > dockHeightMax {
+							next = dockHeightMax
+						}
+						p.dockH = next
+						p.invalidate()
+						return true
+					}
+				case ui.InputPointerUp:
+					if p.dockDragging {
+						p.dockDragging = false
+						p.invalidate()
+						return true
+					}
+				}
+				return false
+			})
 		// Header bar with tabs + context-specific controls + height/close icons.
 		ui.Row(c).FillWidth().Height(28).Padding(0, 6).Gap(3).Background(theme.ChromeBg(u)).AlignItems(ui.Center).Children(func() {
 			p.dockTabBtn(c, u, dockProblems,
@@ -94,9 +142,18 @@ func (p *Pane) bottomDock(c *ui.Context, u *ui.Theme, f *File) {
 						p.invalidate()
 					})
 				case dockReferences:
+					if len(p.refs) > 0 || p.refsQuery != "" {
+						ui.TextInput(c, &p.refsQuery).Grow(1).Shrink(1).MinWidth(52).MaxWidth(140).Height(22).
+							Padding(2, 7).Radius(5).
+							FontSize(fonts.Scale(fonts.SizeBadge)).
+							Placeholder(tr("Filter refs…", "筛选引用…")).
+							Background(theme.InputBg(u)).Border(1, theme.ChromeDivider(u))
+					} else {
+						ui.Box(c).Size(0, 0)
+					}
 					if p.refsSymbol != "" {
 						ui.Text(c, p.refsSymbol).TextColor(u.TextMuted).Font(p.monoFamily()).
-							FontSize(fonts.Scale(fonts.SizeBadge)).SingleLine().Shrink(1).MinWidth(0).Ellipsis("…").MaxWidth(150)
+							FontSize(fonts.Scale(fonts.SizeBadge)).SingleLine().Shrink(1).MinWidth(0).Ellipsis("…").MaxWidth(130)
 					} else {
 						ui.Box(c).Size(0, 0)
 					}
@@ -126,7 +183,7 @@ func (p *Pane) bottomDock(c *ui.Context, u *ui.Theme, f *File) {
 			})
 
 			// Toggle compact / tall dock height.
-			isTall := h >= dockHeightTall
+			isTall := targetH >= dockHeightTall
 			sizeIcon := icons.ArrowUp
 			sizeTip := tr("Expand panel height", "放大面板高度")
 			if isTall {
@@ -214,11 +271,13 @@ func (p *Pane) dockTabBtn(c *ui.Context, u *ui.Theme, tab dockTabKind, title, ba
 			}
 			p.invalidate()
 		})
+	btnBg := ui.Transparent
 	if active {
-		btn = btn.Background(theme.PillActive(u))
+		btnBg = theme.PillActive(u)
 	} else if btn.Hovered() {
-		btn = btn.Background(theme.PillHover(u))
+		btnBg = theme.PillHover(u)
 	}
+	btn = btn.Background(btn.AnimateColor("bg", btnBg, ui.Animation{Duration: 90 * time.Millisecond}))
 	lblCol := u.TextMuted
 	if active {
 		lblCol = u.Text
@@ -339,6 +398,74 @@ func formatDiagnosticCopy(it problemItem) string {
 }
 
 func (p *Pane) dockReferencesBody(c *ui.Context, u *ui.Theme) {
+	if p.refsLoading {
+		msg := tr("Searching references…", "正在查找引用…")
+		if p.refsSymbol != "" {
+			msg = tr(fmt.Sprintf("Searching references for %s…", p.refsSymbol), fmt.Sprintf("正在查找 %s 的引用…", p.refsSymbol))
+		}
+		subMsg := ""
+		if st, ok := p.activeServerStatus(); ok && (st.State == lsp.StateStarting || st.State == lsp.StateIndexing) {
+			if st.Message != "" {
+				subMsg = st.Message
+			} else {
+				subMsg = tr("Language server is indexing the solution…", "语言服务正在索引解决方案…")
+			}
+		}
+		ui.Column(c).Key("editor-refs-loading").Grow(1).FillWidth().Center().Gap(8).Padding(14).Children(func() {
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				ui.Spinner(c).Size(12, 12).TextColor(u.Accent)
+				ui.Text(c, msg).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeCaption))
+			})
+			if subMsg != "" {
+				ui.Text(c, subMsg).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge)).SingleLine().Ellipsis("…")
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
+			cBtn := ui.Row(c).Height(22).Padding(0, 10).Radius(4).Background(theme.PillHover(u)).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).OnClick(func() { p.cancelFindReferences() })
+			cBtn.Children(func() {
+				ui.Text(c, tr("Cancel", "取消")).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeBadge))
+			})
+		})
+		return
+	}
+	if p.refsErr != "" {
+		var targets []ProjectTargetOption
+		if f := p.Active(); f != nil {
+			targets = p.projectTargetsFor(f.Path)
+		}
+		ui.Column(c).Key("editor-refs-error").Grow(1).FillWidth().Center().Gap(8).Padding(14).Children(func() {
+			ui.Text(c, p.refsErr).TextColor(theme.StatusBlocked(u)).FontSize(fonts.Scale(fonts.SizeCaption)).Wrap()
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Children(func() {
+				if p.refsLastPath != "" {
+					rBtn := ui.Row(c).Height(22).Padding(0, 10).Radius(4).Background(u.Accent).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer).OnClick(func() { p.retryFindReferences() })
+					rBtn.Children(func() {
+						ui.Text(c, tr("Retry", "重试")).TextColor(u.AccentText).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600)
+					})
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
+				if len(targets) > 1 && p.onSelectProjectTarget != nil {
+					sBtn := ui.Row(c).Height(22).Padding(0, 10).Radius(4).Background(theme.PillHover(u)).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					sBtn.PopoverMenuButton(func(m *ui.Menu) {
+						for _, tgt := range targets {
+							tgt := tgt
+							if m.Item(tgt.Label).Checked(tgt.Active).Chosen() {
+								p.onSelectProjectTarget(tgt.Path)
+							}
+						}
+					}).Children(func() {
+						ui.Text(c, tr("Switch Solution", "切换解决方案")).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeBadge))
+					})
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
+			})
+		})
+		return
+	}
 	if len(p.refs) == 0 {
 		ui.Box(c).Grow(1).FillWidth().Padding(14, 12).Children(func() {
 			ui.Text(c, tr("No references found", "未找到引用")).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
@@ -351,56 +478,121 @@ func (p *Pane) dockReferencesBody(c *ui.Context, u *ui.Theme) {
 		item refItem
 	}
 	type refGroup struct {
+		norm  string
 		path  string
 		items []indexedRef
 	}
+	q := strings.ToLower(strings.TrimSpace(p.refsQuery))
 	var groups []refGroup
 	idxByPath := make(map[string]int)
 	for i, item := range p.refs {
+		if q != "" {
+			hay := strings.ToLower(item.Path + " " + item.Preview)
+			if !strings.Contains(hay, q) {
+				continue
+			}
+		}
 		k := lsp.NormalizePath(item.Path)
 		if gi, ok := idxByPath[k]; ok {
 			groups[gi].items = append(groups[gi].items, indexedRef{idx: i, item: item})
 		} else {
 			idxByPath[k] = len(groups)
-			groups = append(groups, refGroup{path: item.Path, items: []indexedRef{{idx: i, item: item}}})
+			groups = append(groups, refGroup{norm: k, path: item.Path, items: []indexedRef{{idx: i, item: item}}})
 		}
 	}
 
-	ui.Row(c).Grow(1).FillWidth().AlignItems(ui.Stretch).Children(func() {
-		// Left: grouped reference list.
+	ui.Row(c).Grow(1).FillWidth().AlignItems(ui.Stretch).
+		HandleInput(func(ev ui.InputEvent) bool {
+			if ev.Kind != ui.InputKeyDown {
+				return false
+			}
+			switch ev.Key {
+			case ui.KeyUp:
+				if len(p.refs) > 0 {
+					next := (p.refsSelected - 1 + len(p.refs)) % len(p.refs)
+					p.selectReferenceRow(next)
+				}
+				return true
+			case ui.KeyDown:
+				if len(p.refs) > 0 {
+					next := (p.refsSelected + 1) % len(p.refs)
+					p.selectReferenceRow(next)
+				}
+				return true
+			case ui.KeyEnter:
+				if p.refsSelected >= 0 && p.refsSelected < len(p.refs) {
+					p.openLSPLocation(p.refs[p.refsSelected].Loc)
+				}
+				return true
+			}
+			return false
+		}).Children(func() {
+		// Left: collapsible grouped reference list.
 		ui.Scroll(c).Key("editor-refs-list").Grow(1).FillHeight().Children(func() {
 			ui.Column(c).FillWidth().Padding(4, 6).Gap(2).Children(func() {
+				if len(groups) == 0 {
+					ui.Text(c, tr("No matching references", "无匹配引用")).TextColor(u.TextMuted).
+						FontSize(fonts.Scale(fonts.SizeCaption)).Padding(8, 8)
+					return
+				}
 				for _, g := range groups {
 					g := g
-					ui.Row(c).FillWidth().Padding(2, 6).Gap(5).AlignItems(ui.Center).Children(func() {
+					folded := p.refsCollapsed[g.norm]
+					hdr := ui.Row(c).Key("ref-grp:"+g.norm).FillWidth().Padding(2, 6).Gap(5).Radius(4).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					hdrBg := ui.Transparent
+					if hdr.Hovered() {
+						hdrBg = theme.PillHover(u)
+					}
+					hdr.Background(hdr.AnimateColor("bg", hdrBg, ui.Animation{Duration: 90 * time.Millisecond})).
+						OnClick(func() {
+							if p.refsCollapsed == nil {
+								p.refsCollapsed = make(map[string]bool)
+							}
+							p.refsCollapsed[g.norm] = !folded
+							p.invalidate()
+						}).Children(func() {
+						chev := icons.ChevDown
+						if folded {
+							chev = icons.ChevEnd
+						}
+						ui.Icon(c, chev).Size(9, 9).TextColor(u.TextMuted.Alpha(0.75)).Shrink(0)
 						if svg, colored := icons.ForFile(g.path, false, false); svg != nil {
 							if colored {
 								ui.Image(c, svg).Width(12).Height(12).Shrink(0)
 							} else {
 								ui.Icon(c, svg).Width(12).Shrink(0).TextColor(u.TextMuted)
 							}
+						} else {
+							ui.Box(c).Size(0, 0)
 						}
 						ui.Text(c, filepath.Base(g.path)).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).SingleLine()
 						ui.Text(c, filepath.Dir(g.path)).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
 							Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
-						ui.Text(c, fmt.Sprintf("%d", len(g.items))).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge - 1)).Shrink(0)
+						ui.Row(c).Padding(0, 5).Radius(7).Background(theme.PillHover(u)).Shrink(0).Children(func() {
+							ui.Text(c, fmt.Sprintf("%d", len(g.items))).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge - 1)).SingleLine()
+						})
 					})
+					if folded {
+						continue
+					}
 					for _, ir := range g.items {
 						ir := ir
 						it := ir.item
 						sel := ir.idx == p.refsSelected
-						row := ui.Row(c).FillWidth().Padding(2, 6, 2, 22).Gap(6).Radius(4).AlignItems(ui.Center).
+						row := ui.Row(c).Key(fmt.Sprintf("ref-item:%d", ir.idx)).FillWidth().Padding(2, 6, 2, 22).Gap(6).Radius(4).AlignItems(ui.Center).
 							Cursor(ui.CursorPointer).
 							OnClick(func() {
 								p.selectReferenceRow(ir.idx)
 								p.openLSPLocation(it.Loc)
 							})
+						rowBg := ui.Transparent
 						if sel {
-							row = row.Background(theme.PillActive(u))
+							rowBg = theme.PillActive(u)
 						} else if row.Hovered() {
-							row = row.Background(theme.PillHover(u))
+							rowBg = theme.PillHover(u)
 						}
-						row.Children(func() {
+						row.Background(row.AnimateColor("bg", rowBg, ui.Animation{Duration: 90 * time.Millisecond})).Children(func() {
 							ui.Text(c, fmt.Sprintf("%d:%d", it.Line, it.Col)).TextColor(u.TextMuted).
 								Font(p.monoFamily()).FontSize(fonts.Scale(fonts.SizeBadge - 1)).Width(44).Shrink(0)
 							preview := it.Preview

@@ -2443,15 +2443,13 @@ func (s *Session) applyEvent(ev Event) {
 				}
 			}
 		}
-		if cacheTouched {
-			s.snap.LastCacheWriteAt = time.Now()
-			if ev.CacheTTLSeconds > 0 {
-				s.snap.CacheTTLSeconds = ev.CacheTTLSeconds
-			} else if s.snap.CacheTTLSeconds <= 0 {
-				s.snap.CacheTTLSeconds = 300
-			}
-		} else if ev.CacheTTLSeconds > 0 {
+		if ev.CacheTTLSeconds > 0 {
 			s.snap.CacheTTLSeconds = ev.CacheTTLSeconds
+			if cacheTouched {
+				s.snap.LastCacheWriteAt = time.Now()
+			}
+		} else if cacheTouched && s.snap.CacheTTLSeconds > 0 {
+			s.snap.LastCacheWriteAt = time.Now()
 		}
 		if s.metrics.onUsage(ev, s.snap.Metrics) {
 			s.snap.Metrics = s.metrics.upgradeCompleted(s.snap.Metrics)

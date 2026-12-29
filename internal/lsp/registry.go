@@ -18,11 +18,13 @@ type CommandCandidate struct {
 // PrepareLaunch hook may enrich per workspace (e.g. Python virtualenv path or
 // Roslyn solution/open PostInit hook).
 type LaunchAdjustment struct {
-	Command     CommandCandidate
-	Env         map[string]string
-	InitOptions map[string]any
-	Settings    map[string]any
-	PostInit    PostInitFunc
+	Command         CommandCandidate
+	Dir             string
+	WorkspaceTarget string
+	Env             map[string]string
+	InitOptions     map[string]any
+	Settings        map[string]any
+	PostInit        PostInitFunc
 }
 
 // ServerSpec declaratively describes a language server integration.

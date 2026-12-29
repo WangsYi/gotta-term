@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
@@ -336,6 +337,69 @@ func (p *Pane) iconBtn(c *ui.Context, u *ui.Theme, svg *ui.SVG, tip string, acti
 }
 
 // ---------------------------------------------------------------------------
+// Solution / Project File Banner (.sln / .slnx / .csproj)
+// ---------------------------------------------------------------------------
+
+func isCSharpTargetFile(name string) bool {
+	switch strings.ToLower(filepath.Ext(name)) {
+	case ".sln", ".slnx", ".slnf", ".csproj":
+		return true
+	}
+	return false
+}
+
+func (p *Pane) solutionFileBanner(c *ui.Context, u *ui.Theme, f *File) {
+	if f == nil || f.Kind != fileText || f.DiffTitle != "" || !f.fs().Local() || !isCSharpTargetFile(f.Name()) || p.onSelectProjectTarget == nil {
+		ui.Box(c).Size(0, 0)
+		return
+	}
+	targets := p.projectTargetsFor(f.Path)
+	isActive := false
+	fileNorm := lsp.NormalizePath(f.Path)
+	for _, t := range targets {
+		if t.Active && lsp.NormalizePath(t.Path) == fileNorm {
+			isActive = true
+			break
+		}
+	}
+	if !isActive && p.lspMgr != nil {
+		for _, st := range p.lspMgr.Statuses() {
+			if st.ServerID == "csharp" && st.ActiveTarget != "" && lsp.NormalizePath(st.ActiveTarget) == fileNorm {
+				isActive = true
+				break
+			}
+		}
+	}
+	bannerBg := u.Accent.Alpha(0.10)
+	if isActive {
+		bannerBg = theme.StatusDone(u).Alpha(0.10)
+	}
+	ui.Column(c).Key("editor-solution-banner").FillWidth().Children(func() {
+		ui.Row(c).FillWidth().Height(28).Padding(0, 10).Gap(8).Background(bannerBg).AlignItems(ui.Center).Children(func() {
+			if isActive {
+				ui.Box(c).Size(7, 7).Radius(3.5).Background(theme.StatusDone(u)).Shrink(0)
+				ui.Text(c, tr("Loaded in C# LSP for code navigation", "已加载到 C# LSP，可直接进行代码跳转与引用查找")).
+					TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeCaption)).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				ui.Box(c).Size(0, 0)
+			} else {
+				ui.Icon(c, icons.ListTree).Size(12, 12).TextColor(u.Accent).Shrink(0)
+				ui.Text(c, tr("C# solution / project file — load it in LSP to enable Go to Definition & Find References", "C# 解决方案 / 项目文件 — 加载到 LSP 后即可启用代码跳转与引用查找")).
+					TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeCaption)).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
+				btn := ui.Row(c).Height(20).Padding(0, 10).Radius(4).Background(u.Accent).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Shrink(0).OnClick(func() {
+					p.onSelectProjectTarget(f.Path)
+				})
+				btn.Children(func() {
+					ui.Text(c, tr("Load in C# LSP", "加载到 C# LSP")).TextColor(u.AccentText).
+						FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).SingleLine()
+				})
+			}
+		})
+		ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
+	})
+}
+
+// ---------------------------------------------------------------------------
 // Inline Rename Bar
 // ---------------------------------------------------------------------------
 
@@ -569,7 +633,7 @@ func (p *Pane) codeActionsOverlay(c *ui.Context, u *ui.Theme) {
 				}
 				return false
 			})
-		card.Children(func() {
+		card.Opacity(card.Animate("fadeIn", 1, 120*time.Millisecond)).Children(func() {
 			ui.Row(c).FillWidth().Padding(2, 6).Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.Icon(c, icons.Sparkles).Size(12, 12).TextColor(u.Accent).Shrink(0)
 				ui.Text(c, tr("Code Actions", "代码操作")).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).TextColor(u.Text).Grow(1)
@@ -716,11 +780,12 @@ func (p *Pane) docSymbolsOverlay(c *ui.Context, u *ui.Theme, f *File) {
 				}
 				return false
 			})
-		ui.Column(c).Key("doc-symbols-popover").
-			Absolute().Top(60).Left(24).Width(400).MaxHeight(300).
-			Background(theme.ComposerBg(u)).Border(1, theme.CardBorder(u)).
-			Radius(8).Shadow(0, 6, 20, 0, ui.RGBA(0, 0, 0, 0.28)).
-			Padding(6).Gap(4).Children(func() {
+	symCard := ui.Column(c).Key("doc-symbols-popover").
+		Absolute().Top(60).Left(24).Width(400).MaxHeight(300).
+		Background(theme.ComposerBg(u)).Border(1, theme.CardBorder(u)).
+		Radius(8).Shadow(0, 6, 20, 0, ui.RGBA(0, 0, 0, 0.28)).
+		Padding(6).Gap(4)
+	symCard.Opacity(symCard.Animate("fadeIn", 1, 120*time.Millisecond)).Children(func() {
 			ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.Icon(c, icons.Search).Size(12, 12).TextColor(u.TextMuted).Shrink(0)
 				inp := ui.TextInput(c, &p.symJumpQuery).Grow(1).MinWidth(140).Height(24).
@@ -900,13 +965,23 @@ func (p *Pane) footerLSPStatusPill(c *ui.Context, u *ui.Theme, f *File) {
 		tip += " — " + st.Error
 	}
 
+	if st.Message != "" {
+		tip += " — " + st.Message
+	}
+	if st.ActiveTarget != "" {
+		tip += "\n" + tr("Target: ", "目标: ") + st.ActiveTarget
+	}
+
 	pill := ui.Row(c).Key("footer-lsp-pill").Gap(5).Padding(1, 7).Radius(4).AlignItems(ui.Center).
 		Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip)
-	if pillTint.A > 0 {
-		pill = pill.Background(pillTint)
-	} else if pill.Hovered() {
-		pill = pill.Background(theme.PillHover(u))
+	targetBg := pillTint
+	if targetBg.A == 0 && pill.Hovered() {
+		targetBg = theme.PillHover(u)
 	}
+	pill = pill.Background(pill.AnimateColor("bg", targetBg, ui.Animation{Duration: 90 * time.Millisecond}))
+
+	targets := p.projectTargetsFor(f.Path)
+	busy := installing || st.State == lsp.StateStarting || st.State == lsp.StateIndexing
 
 	pill.PopoverMenuButton(func(m *ui.Menu) {
 		if installing {
@@ -944,6 +1019,9 @@ func (p *Pane) footerLSPStatusPill(c *ui.Context, u *ui.Theme, f *File) {
 			hdr += " — " + st.Message
 		}
 		m.Item(hdr).Disabled(true)
+		if st.ActiveTarget != "" {
+			m.Item(tr("Target: ", "目标: ") + filepath.Base(st.ActiveTarget)).Disabled(true)
+		}
 		if st.RootPath != "" {
 			m.Item(tr("Root: ", "根目录: ") + st.RootPath).Disabled(true)
 		}
@@ -951,6 +1029,21 @@ func (p *Pane) footerLSPStatusPill(c *ui.Context, u *ui.Theme, f *File) {
 			m.Item(truncateSingleLine(prog.Err, 72)).Disabled(true)
 		} else if st.Error != "" {
 			m.Item(st.Error).Disabled(true)
+		}
+		if len(targets) > 0 && p.onSelectProjectTarget != nil {
+			m.Separator()
+			m.Submenu(tr("Switch Solution / Project", "切换解决方案 / 项目"), func(sm *ui.Menu) {
+				for _, tgt := range targets {
+					tgt := tgt
+					lbl := tgt.Label
+					if tgt.RelPath != "" && strings.Contains(tgt.RelPath, "/") {
+						lbl += "  (" + filepath.Dir(filepath.FromSlash(tgt.RelPath)) + ")"
+					}
+					if sm.Item(lbl).Checked(tgt.Active).Chosen() {
+						p.onSelectProjectTarget(tgt.Path)
+					}
+				}
+			})
 		}
 		m.Separator()
 		restartLbl := tr("Restart LSP", "重启语言服务")
@@ -977,14 +1070,14 @@ func (p *Pane) footerLSPStatusPill(c *ui.Context, u *ui.Theme, f *File) {
 		At:   ui.AnchorTopStart,
 		Self: ui.AnchorBottomStart,
 	}).Children(func() {
-		// Slot 0: spinner while installing, status dot otherwise.
-		if installing {
+		// Slot 0: animated spinner while installing/starting/indexing, status dot otherwise.
+		if busy {
 			ui.Spinner(c).Size(10, 10).TextColor(dotCol).Shrink(0)
 		} else {
 			ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
 		}
 
-		// Slot 1: server label or compact install progress text.
+		// Slot 1: server label + active solution/project basename when available.
 		pillText := label
 		if installing {
 			if prog.Percent >= 0 {
@@ -992,6 +1085,8 @@ func (p *Pane) footerLSPStatusPill(c *ui.Context, u *ui.Theme, f *File) {
 			} else {
 				pillText = i18n.T("gotta.lsp.installing_name", label)
 			}
+		} else if st.ActiveTarget != "" {
+			pillText = fmt.Sprintf("%s · %s", label, truncateSingleLine(filepath.Base(st.ActiveTarget), 24))
 		}
 		ui.Text(c, pillText).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine()
 

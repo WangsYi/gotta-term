@@ -227,8 +227,8 @@ func (w *Workspace) quickLaunchTarget(targetID string) envTarget {
 func (w *Workspace) quickLaunchProjects(ql *quickLaunchState) []quickLaunchProject {
 	_, allProjs := w.sidebarProjects("")
 	var activeTarget, activeDir string
-	if at := w.ActiveTab(); at != nil && !isUtilityTab(at) && at.Focused != nil {
-		activeTarget, activeDir = w.leafTargetAndDir(at.Focused)
+	if at := w.ActiveTab(); at != nil && !isUtilityTab(at) && tabPrimaryLeaf(at) != nil {
+		activeTarget, activeDir = w.leafTargetAndDir(tabPrimaryLeaf(at))
 	}
 	seen := map[string]bool{}
 	normKey := func(tID, dir string) string {

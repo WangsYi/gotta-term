@@ -733,6 +733,51 @@ func TestKettuUI_CacheExpiryRingCompactionMetricsAndAllowAlwaysInspector(t *test
 	}
 }
 
+func TestPromptCacheHiddenWhenTTLUnreported(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	defer w.CloseSources()
+
+	now := time.Now()
+	// Even with a non-zero LastCacheWriteAt, TTL == 0 must hide the indicator.
+	if rem, frac, ok := promptCacheRemaining(agentproto.Snapshot{
+		LastCacheWriteAt: now.Add(-10 * time.Second),
+		CacheTTLSeconds:  0,
+	}, now); ok || rem != 0 || frac != 0 {
+		t.Fatalf("expected promptCacheRemaining ok=false when TTL=0, got (%v, %v, %v)", rem, frac, ok)
+	}
+
+	sess := agentproto.NewDemoSession(agentproto.Snapshot{
+		AgentID:          "codex",
+		AgentName:        "Codex",
+		Protocol:         "codex-jsonrpc",
+		TargetID:         "local",
+		Cwd:              t.TempDir(),
+		State:            agentproto.StateDone,
+		ContextWindow:    200000,
+		LastCacheWriteAt: now.Add(-10 * time.Second),
+		CacheTTLSeconds:  0,
+		Usage: agentproto.Usage{
+			Model:           "gpt-5",
+			InputTokens:     1000,
+			OutputTokens:    200,
+			ContextTokens:   1200,
+			CacheReadTokens: 800,
+		},
+	})
+	pane := NewAgentSessionPane(w, sess, LaunchAgentRequest{TargetID: "local", AgentID: "codex", Cwd: sess.Snapshot().Cwd})
+	w.pushTabIn(pane, "CodexNoCacheTTL", w.curSpaceKey())
+	w.OpenInfoDrawer()
+
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 860)
+	tt.Frame()
+	tt.Advance(200 * time.Millisecond)
+	joined := strings.Join(tt.Texts(), " | ")
+	if strings.Contains(joined, "Prompt cache:") {
+		t.Fatalf("expected Prompt cache indicator hidden when TTL=0, got texts:\n%s", joined)
+	}
+}
+
 func TestKettuUI_QueueReorderDrainAndStopSession(t *testing.T) {
 	testStore(t)
 	w := newWS(t)

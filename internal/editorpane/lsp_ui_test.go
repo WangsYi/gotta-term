@@ -257,6 +257,53 @@ func TestLSPUI_DemoStateBreadcrumbsDockAndFooter(t *testing.T) {
 	tt.Frame()
 }
 
+func TestLSPUI_SolutionBannerAndReferencesErrorRetry(t *testing.T) {
+	dir := t.TempDir()
+	slnx := filepath.Join(dir, "App.slnx")
+	if err := os.WriteFile(slnx, []byte("<Solution/>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ep := New(theme.Dark)
+	var selected string
+	ep.SetProjectTargetsProvider(func(filePath string) []ProjectTargetOption {
+		return []ProjectTargetOption{
+			{Path: slnx, RelPath: "App.slnx", Label: "App.slnx", Kind: "solution", Active: selected == slnx},
+		}
+	})
+	ep.SetOnSelectProjectTarget(func(targetPath string) {
+		selected = targetPath
+	})
+	if err := ep.OpenFile(slnx, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	tt := ui.NewTester(func(c *ui.Context) { ep.View(c) }, 1000, 700)
+	tt.Frame()
+	if !tt.HasText("Load in C# LSP") {
+		t.Fatalf("expected solution banner button, texts=%v", tt.Texts())
+	}
+	if err := tt.Click("Load in C# LSP"); err != nil {
+		t.Fatalf("click Load in C# LSP: %v", err)
+	}
+	tt.Frame()
+	if selected != slnx {
+		t.Fatalf("selected = %q, want %q", selected, slnx)
+	}
+	if !tt.HasText("Loaded in C# LSP for code navigation") {
+		t.Fatalf("expected active loaded banner text, texts=%v", tt.Texts())
+	}
+
+	// Verify friendly timeout error renders inside References dock with Retry button.
+	ep.refsErr = friendlyLSPError(context.DeadlineExceeded, "C#")
+	ep.dockOpen = true
+	ep.dockTab = dockReferences
+	ep.refsLastPath = slnx
+	tt.Frame()
+	if !tt.HasText("Retry") || !strings.Contains(strings.Join(tt.Texts(), " "), "timed out") {
+		t.Fatalf("expected friendly timeout & Retry in References dock, texts=%v", tt.Texts())
+	}
+}
+
 func TestLSPUI_CodeActionsPopoverOutlineClickAndZHLocalization(t *testing.T) {
 	prevLang := i18n.Current()
 	i18n.Set(i18n.LangEN)

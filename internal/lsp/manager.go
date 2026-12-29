@@ -35,15 +35,16 @@ func (e *ServerMissingError) Error() string {
 
 // ServerStatus reports the live status of one (RootPath, ServerID) pool entry.
 type ServerStatus struct {
-	RootPath    string
-	ServerID    string
-	ServerName  string
-	State       ServerState
-	Message     string
-	Percent     *int
-	Error       string
-	InstallHint string
-	Restarts    int
+	RootPath     string
+	ServerID     string
+	ServerName   string
+	ActiveTarget string
+	State        ServerState
+	Message      string
+	Percent      *int
+	Error        string
+	InstallHint  string
+	Restarts     int
 }
 
 // ManagerOptions configures a multi-workspace LSP Manager.
@@ -112,15 +113,17 @@ type Manager struct {
 	opts ManagerOptions
 	reg  *Registry
 
-	mu        sync.RWMutex
-	entries   map[clientKey]*managedEntry
-	docs      map[string]*trackedDoc // key: NormalizePath(filePath)
-	docKey    map[string]clientKey   // key: NormalizePath(filePath) -> owner clientKey
-	subs      map[uint64]func()
-	nextSubID uint64
-	stopped   bool
-	stopCh    chan struct{}
-	restartWg sync.WaitGroup
+	mu              sync.RWMutex
+	entries         map[clientKey]*managedEntry
+	targetOverrides map[clientKey]string // (rootNorm, serverID) -> explicit .sln/.slnx/.csproj path
+	targetRootPaths map[clientKey]string // (rootNorm, serverID) -> original rootPath spelling
+	docs            map[string]*trackedDoc // key: NormalizePath(filePath)
+	docKey          map[string]clientKey   // key: NormalizePath(filePath) -> owner clientKey
+	subs            map[uint64]func()
+	nextSubID       uint64
+	stopped         bool
+	stopCh          chan struct{}
+	restartWg       sync.WaitGroup
 
 	installMu      sync.Mutex
 	installs       map[string]InstallProgress
@@ -158,18 +161,20 @@ func NewManager(opts ManagerOptions) *Manager {
 		opts.StabilityWindow = 60 * time.Second
 	}
 	if opts.InitTimeout <= 0 {
-		opts.InitTimeout = 30 * time.Second
+		opts.InitTimeout = 60 * time.Second
 	}
 	return &Manager{
-		opts:           opts,
-		reg:            opts.Registry,
-		entries:        make(map[clientKey]*managedEntry),
-		docs:           make(map[string]*trackedDoc),
-		docKey:         make(map[string]clientKey),
-		subs:           make(map[uint64]func()),
-		stopCh:         make(chan struct{}),
-		installs:       make(map[string]InstallProgress),
-		activeInstalls: make(map[string]*activeInstall),
+		opts:            opts,
+		reg:             opts.Registry,
+		entries:         make(map[clientKey]*managedEntry),
+		targetOverrides: make(map[clientKey]string),
+		targetRootPaths: make(map[clientKey]string),
+		docs:            make(map[string]*trackedDoc),
+		docKey:          make(map[string]clientKey),
+		subs:            make(map[uint64]func()),
+		stopCh:          make(chan struct{}),
+		installs:        make(map[string]InstallProgress),
+		activeInstalls:  make(map[string]*activeInstall),
 	}
 }
 
@@ -528,7 +533,7 @@ func (m *Manager) RestartServersByID(ctx context.Context, serverID string) error
 			continue
 		}
 		if doc, hasDoc := m.docs[docNorm]; hasDoc && doc != nil {
-			root := m.reg.FindRoot(spec, doc.filePath)
+			root := m.ResolveRootForFile(spec, doc.filePath)
 			rootsByNorm[NormalizePath(root)] = root
 		}
 	}
@@ -583,6 +588,143 @@ func (m *Manager) detectInstalledServer(spec ServerSpec) DetectedServer {
 	return det
 }
 
+// ResolveRootForFile resolves the workspace root for filePath under spec,
+// preferring the deepest explicitly overridden root (from SetWorkspaceTarget)
+// that encloses filePath before falling back to Registry.FindRoot.
+func (m *Manager) ResolveRootForFile(spec ServerSpec, filePath string) string {
+	normFile := NormalizePath(filePath)
+	m.mu.RLock()
+	bestRoot := ""
+	bestNormLen := -1
+	for k, origRoot := range m.targetRootPaths {
+		if k.serverID != spec.ID {
+			continue
+		}
+		if pathWithinNormRoot(normFile, k.rootNorm) && len(k.rootNorm) > bestNormLen {
+			bestRoot = origRoot
+			bestNormLen = len(k.rootNorm)
+		}
+	}
+	m.mu.RUnlock()
+	if bestRoot != "" {
+		return bestRoot
+	}
+	return m.reg.FindRoot(spec, filePath)
+}
+
+func pathWithinNormRoot(normFile, normRoot string) bool {
+	if normFile == "" || normRoot == "" {
+		return false
+	}
+	if normFile == normRoot {
+		return true
+	}
+	if strings.HasSuffix(normRoot, "/") || strings.HasSuffix(normRoot, `\`) {
+		return strings.HasPrefix(normFile, normRoot)
+	}
+	if strings.HasPrefix(normFile, normRoot) && len(normFile) > len(normRoot) {
+		next := normFile[len(normRoot)]
+		return next == '/' || next == '\\'
+	}
+	return false
+}
+
+// WorkspaceTarget returns the explicitly configured target path (e.g. a
+// .sln/.slnx/.csproj file) for (rootPath, serverID), if any.
+func (m *Manager) WorkspaceTarget(rootPath, serverID string) string {
+	key := clientKey{rootNorm: NormalizePath(rootPath), serverID: serverID}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.targetOverrides[key]
+}
+
+// SetWorkspaceTarget binds an explicit workspace target (e.g. a .sln, .slnx,
+// or .csproj path) to (rootPath, serverID), stops any existing servers for
+// serverID at or nested inside rootPath, remaps tracked open documents under
+// rootPath, starts the server with the new target, and re-opens those docs.
+func (m *Manager) SetWorkspaceTarget(ctx context.Context, rootPath, serverID, targetPath string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	spec, ok := m.reg.Get(serverID)
+	if !ok {
+		return fmt.Errorf("lsp: unknown server id %q", serverID)
+	}
+	rootNorm := NormalizePath(rootPath)
+	key := clientKey{rootNorm: rootNorm, serverID: serverID}
+	targetPath = strings.TrimSpace(targetPath)
+
+	var nestedRoots []string
+	m.mu.Lock()
+	if m.stopped {
+		m.mu.Unlock()
+		return ErrManagerStopped
+	}
+	if targetPath == "" {
+		delete(m.targetOverrides, key)
+		delete(m.targetRootPaths, key)
+	} else {
+		m.targetOverrides[key] = targetPath
+		m.targetRootPaths[key] = rootPath
+	}
+	for ek, entry := range m.entries {
+		if ek.serverID == serverID && pathWithinNormRoot(ek.rootNorm, rootNorm) {
+			nestedRoots = append(nestedRoots, entry.rootPath)
+		}
+	}
+	for docNorm, doc := range m.docs {
+		if doc == nil || !pathWithinNormRoot(docNorm, rootNorm) {
+			continue
+		}
+		if matched, ok := m.reg.MatchFile(doc.filePath); ok && matched.ID == serverID {
+			m.docKey[docNorm] = key
+		}
+	}
+	m.mu.Unlock()
+
+	for _, nr := range nestedRoots {
+		_ = m.StopServer(ctx, nr, serverID)
+	}
+
+	m.mu.Lock()
+	if e, exists := m.entries[key]; exists {
+		e.restarts = 0
+		e.stopping = false
+		e.status.ActiveTarget = targetPath
+	}
+	m.mu.Unlock()
+
+	client, err := m.ensureClient(ctx, rootPath, spec)
+	if err != nil {
+		return err
+	}
+	m.reopenTrackedDocs(key, client)
+	return nil
+}
+
+// EnsureDocumentOpen guarantees the matching language server is running and
+// has received textDocument/didOpen for filePath before semantic queries run.
+func (m *Manager) EnsureDocumentOpen(ctx context.Context, filePath, text string, version int) (*Client, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	spec, ok := m.reg.MatchFile(filePath)
+	if !ok {
+		return nil, ErrNoServerForFile
+	}
+	root := m.ResolveRootForFile(spec, filePath)
+	uri := PathToURI(filePath)
+	if cl, running := m.Client(root, spec.ID); running && cl != nil {
+		st := cl.State()
+		if st == StateReady || st == StateIndexing || st == StateStarting {
+			if cl.HasOpenDoc(uri) {
+				return cl, nil
+			}
+		}
+	}
+	return m.OpenDocument(ctx, filePath, text, version)
+}
+
 // OpenDocument tracks an open editor document, lazily starts the matching
 // language server for its workspace root, and sends textDocument/didOpen.
 func (m *Manager) OpenDocument(ctx context.Context, filePath, text string, version int) (*Client, error) {
@@ -590,7 +732,7 @@ func (m *Manager) OpenDocument(ctx context.Context, filePath, text string, versi
 	if !ok {
 		return nil, ErrNoServerForFile
 	}
-	root := m.reg.FindRoot(spec, filePath)
+	root := m.ResolveRootForFile(spec, filePath)
 	key := clientKey{rootNorm: NormalizePath(root), serverID: spec.ID}
 	docNorm := NormalizePath(filePath)
 	uri := PathToURI(filePath)
@@ -722,7 +864,7 @@ func (m *Manager) ClientForFile(filePath string) (*Client, bool) {
 	if !ok {
 		return nil, false
 	}
-	root := m.reg.FindRoot(spec, filePath)
+	root := m.ResolveRootForFile(spec, filePath)
 	return m.Client(root, spec.ID)
 }
 
@@ -733,7 +875,7 @@ func (m *Manager) EnsureClientForFile(ctx context.Context, filePath string) (*Cl
 	if !ok {
 		return nil, ErrNoServerForFile
 	}
-	root := m.reg.FindRoot(spec, filePath)
+	root := m.ResolveRootForFile(spec, filePath)
 	return m.ensureClient(ctx, root, spec)
 }
 
@@ -804,12 +946,13 @@ func (m *Manager) ensureClient(ctx context.Context, rootPath string, spec Server
 		entry.starting = startCh
 		entry.startErr = nil
 		entry.status = ServerStatus{
-			RootPath:    rootPath,
-			ServerID:    spec.ID,
-			ServerName:  spec.Name,
-			State:       StateStarting,
-			InstallHint: spec.InstallHint,
-			Restarts:    entry.restarts,
+			RootPath:     rootPath,
+			ServerID:     spec.ID,
+			ServerName:   spec.Name,
+			ActiveTarget: m.targetOverrides[key],
+			State:        StateStarting,
+			InstallHint:  spec.InstallHint,
+			Restarts:     entry.restarts,
 		}
 		m.mu.Unlock()
 		m.notifySubscribers()
@@ -834,13 +977,14 @@ func (m *Manager) startEntryClient(ctx context.Context, entry *managedEntry, gen
 		if entry.generation == gen {
 			entry.client = nil
 			entry.status = ServerStatus{
-				RootPath:    entry.rootPath,
-				ServerID:    entry.spec.ID,
-				ServerName:  entry.spec.Name,
-				State:       StateMissing,
-				Error:       "server binary not found",
-				InstallHint: entry.spec.InstallHint,
-				Restarts:    entry.restarts,
+				RootPath:     entry.rootPath,
+				ServerID:     entry.spec.ID,
+				ServerName:   entry.spec.Name,
+				ActiveTarget: m.targetOverrides[entry.key],
+				State:        StateMissing,
+				Error:        "server binary not found",
+				InstallHint:  entry.spec.InstallHint,
+				Restarts:     entry.restarts,
 			}
 		}
 		m.mu.Unlock()
@@ -851,18 +995,37 @@ func (m *Manager) startEntryClient(ctx context.Context, entry *managedEntry, gen
 		}
 	}
 
+	m.mu.RLock()
+	overrideTarget := m.targetOverrides[entry.key]
+	m.mu.RUnlock()
+
 	adj := LaunchAdjustment{
 		Command: CommandCandidate{
 			Command: detected.Command,
 			Args:    append([]string(nil), detected.Args...),
 		},
-		Env:         cloneStringMap(entry.spec.Env),
-		InitOptions: cloneMapAny(entry.spec.InitOptions),
-		Settings:    cloneMapAny(entry.spec.Settings),
+		Dir:             entry.rootPath,
+		WorkspaceTarget: overrideTarget,
+		Env:             cloneStringMap(entry.spec.Env),
+		InitOptions:     cloneMapAny(entry.spec.InitOptions),
+		Settings:        cloneMapAny(entry.spec.Settings),
 	}
 	if entry.spec.PrepareLaunch != nil {
 		adj = entry.spec.PrepareLaunch(entry.rootPath, adj.Command, adj)
 	}
+	launchDir := adj.Dir
+	if launchDir == "" {
+		launchDir = entry.rootPath
+	}
+	activeTarget := adj.WorkspaceTarget
+	if activeTarget == "" {
+		activeTarget = overrideTarget
+	}
+	m.mu.Lock()
+	if entry.generation == gen {
+		entry.status.ActiveTarget = activeTarget
+	}
+	m.mu.Unlock()
 
 	rootPath := entry.rootPath
 	serverID := entry.spec.ID
@@ -876,7 +1039,7 @@ func (m *Manager) startEntryClient(ctx context.Context, entry *managedEntry, gen
 		Launch: LaunchConfig{
 			Command: adj.Command.Command,
 			Args:    adj.Command.Args,
-			Dir:     rootPath,
+			Dir:     launchDir,
 			Env:     adj.Env,
 		},
 		InitOptions: adj.InitOptions,
@@ -892,15 +1055,16 @@ func (m *Manager) startEntryClient(ctx context.Context, entry *managedEntry, gen
 			m.mu.Lock()
 			if entry.generation == gen {
 				entry.status = ServerStatus{
-					RootPath:    cs.RootPath,
-					ServerID:    cs.ServerID,
-					ServerName:  cs.ServerName,
-					State:       cs.State,
-					Message:     cs.Message,
-					Percent:     cs.Percent,
-					Error:       cs.Error,
-					InstallHint: cs.InstallHint,
-					Restarts:    entry.restarts,
+					RootPath:     cs.RootPath,
+					ServerID:     cs.ServerID,
+					ServerName:   cs.ServerName,
+					ActiveTarget: activeTarget,
+					State:        cs.State,
+					Message:      cs.Message,
+					Percent:      cs.Percent,
+					Error:        cs.Error,
+					InstallHint:  cs.InstallHint,
+					Restarts:     entry.restarts,
 				}
 			}
 			m.mu.Unlock()
@@ -958,15 +1122,16 @@ func (m *Manager) startEntryClient(ctx context.Context, entry *managedEntry, gen
 	entry.startedAt = time.Now()
 	cs := client.Status()
 	entry.status = ServerStatus{
-		RootPath:    cs.RootPath,
-		ServerID:    cs.ServerID,
-		ServerName:  cs.ServerName,
-		State:       cs.State,
-		Message:     cs.Message,
-		Percent:     cs.Percent,
-		Error:       cs.Error,
-		InstallHint: cs.InstallHint,
-		Restarts:    entry.restarts,
+		RootPath:     cs.RootPath,
+		ServerID:     cs.ServerID,
+		ServerName:   cs.ServerName,
+		ActiveTarget: entry.status.ActiveTarget,
+		State:        cs.State,
+		Message:      cs.Message,
+		Percent:      cs.Percent,
+		Error:        cs.Error,
+		InstallHint:  cs.InstallHint,
+		Restarts:     entry.restarts,
 	}
 	m.mu.Unlock()
 	return client, nil
@@ -1292,7 +1457,7 @@ func (m *Manager) WorkspaceSymbols(ctx context.Context, query string) []SymbolIn
 	for _, c := range clients {
 		c := c
 		go func() {
-			qCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+			qCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 			defer cancel()
 			syms, err := c.WorkspaceSymbols(qCtx, query)
 			if err != nil {

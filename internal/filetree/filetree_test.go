@@ -156,3 +156,41 @@ func TestMatcherAnchored(t *testing.T) {
 		t.Fatal("unanchored 'sub' should ignore deep/sub")
 	}
 }
+
+func TestTreeCollapseCancelsInFlightExpand(t *testing.T) {
+	dir := fixture(t)
+	tr := New(dir)
+	tr.ShowHidden = true
+	tr.Expand(dir)
+	waitLoaded(t, tr, dir)
+	src := tr.Entry(filepath.Join(dir, "src"))
+	// Enqueue Expand and immediately Collapse before Drain runs.
+	tr.Expand(src.Path)
+	tr.Collapse(src.Path)
+	time.Sleep(50 * time.Millisecond)
+	tr.Drain()
+	if e := tr.Entry(src.Path); e == nil || e.Loaded {
+		t.Fatalf("stale in-flight Expand re-expanded collapsed folder: %+v", e)
+	}
+}
+
+func TestTreeCollapseAll(t *testing.T) {
+	dir := fixture(t)
+	tr := New(dir)
+	tr.ShowHidden = true
+	tr.Expand(dir)
+	waitLoaded(t, tr, dir)
+	src := tr.Entry(filepath.Join(dir, "src"))
+	nm := tr.Entry(filepath.Join(dir, "node_modules"))
+	tr.Expand(src.Path)
+	tr.Expand(nm.Path)
+	waitLoaded(t, tr, src.Path)
+	waitLoaded(t, tr, nm.Path)
+	tr.CollapseAll()
+	if !tr.Entry(dir).Loaded {
+		t.Fatal("CollapseAll should keep Root loaded")
+	}
+	if tr.Entry(src.Path).Loaded || tr.Entry(nm.Path).Loaded {
+		t.Fatal("CollapseAll left child directories expanded")
+	}
+}

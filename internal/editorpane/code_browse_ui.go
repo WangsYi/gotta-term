@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 	"github.com/egoist/mygo/ui/editor"
@@ -118,7 +119,7 @@ func (p *Pane) codePeekOverlay(c *ui.Context, u *ui.Theme) {
 				}
 				return false
 			})
-		card.Children(func() {
+		card.Opacity(card.Animate("fadeIn", 1, 120*time.Millisecond)).Children(func() {
 			// Header bar: title + current location + target pager + Open / Split / Close icons.
 			ui.Row(c).FillWidth().Height(28).Padding(0, 10).Gap(6).Background(theme.ChromeBg(u)).AlignItems(ui.Center).Children(func() {
 				ui.Icon(c, icons.Locate).Size(12, 12).TextColor(u.Accent).Shrink(0)
@@ -366,7 +367,7 @@ func (p *Pane) breadcrumbDirOverlay(c *ui.Context, u *ui.Theme) {
 				}
 				return false
 			})
-		ui.Column(c).Key("bc-dir-popover").
+		bcPop := ui.Column(c).Key("bc-dir-popover").
 			Absolute().Top(54).Left(20).Width(280).MaxHeight(300).
 			Background(theme.ComposerBg(u)).Border(1, theme.CardBorder(u)).
 			Radius(8).Shadow(0, 6, 20, 0, ui.RGBA(0, 0, 0, 0.28)).
@@ -377,7 +378,8 @@ func (p *Pane) breadcrumbDirOverlay(c *ui.Context, u *ui.Theme) {
 					return true
 				}
 				return ev.Kind == ui.InputPointerDown
-			}).Children(func() {
+			})
+		bcPop.Opacity(bcPop.Animate("fadeIn", 1, 110*time.Millisecond)).Children(func() {
 			ui.Row(c).FillWidth().Padding(2, 6).Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.Icon(c, icons.Folder).Size(12, 12).TextColor(u.Accent).Shrink(0)
 				ui.Text(c, filepath.Base(p.bcDirPath)).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).

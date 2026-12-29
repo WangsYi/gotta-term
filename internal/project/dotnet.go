@@ -42,66 +42,172 @@ type csprojMeta struct {
 	ProjectRefs      []string
 }
 
-func (DotNetAnalyzer) Analyze(ctx context.Context, fsys vfs.FS, root string) (*Analysis, bool) {
-	if ctx.Err() != nil {
-		return nil, false
+const (
+	dotnetMaxWalkDepth = 4
+	dotnetMaxWalkDirs  = 256
+)
+
+func shouldSkipDotNetDir(name string) bool {
+	if isDefaultSkipDir(name) || strings.HasPrefix(name, ".") {
+		return true
 	}
+	switch strings.ToLower(name) {
+	case "bin", "obj", "packages", "testresults", "node_modules", "dist", "build", ".vs", ".git":
+		return true
+	}
+	return false
+}
+
+// DiscoverDotNetFiles performs a bounded recursive BFS walk under root to find
+// all .slnx, .sln, and .csproj files as clean forward-slash relative paths.
+func DiscoverDotNetFiles(ctx context.Context, fsys vfs.FS, root string) (solutions []string, csprojs []string, ok bool) {
 	entries, err := fsys.ReadDir(root)
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 
-	var slnFiles, slnxFiles, rootCSProjs []string
-	var subDirs []string
-	for _, e := range entries {
-		if e.Dir {
-			if !isDefaultSkipDir(e.Name) && !strings.HasPrefix(e.Name, ".") {
-				subDirs = append(subDirs, e.Name)
-			}
-			continue
-		}
-		lower := strings.ToLower(e.Name)
-		switch {
-		case strings.HasSuffix(lower, ".slnx"):
-			slnxFiles = append(slnxFiles, e.Name)
-		case strings.HasSuffix(lower, ".sln"):
-			slnFiles = append(slnFiles, e.Name)
-		case strings.HasSuffix(lower, ".csproj"):
-			rootCSProjs = append(rootCSProjs, e.Name)
-		}
+	type walkItem struct {
+		rel   string
+		depth int
+		ents  []vfs.Entry
 	}
-	sort.Strings(slnxFiles)
-	sort.Strings(slnFiles)
-	sort.Strings(rootCSProjs)
-	sort.Strings(subDirs)
 
-	// Walk 1 level deep for .csproj files if we have a solution at root, OR if
-	// no competing root ecosystem marker exists (e.g. multi-folder .NET repo without .sln).
-	var oneLevelCSProjs []string
-	hasRootDotNet := len(slnxFiles) > 0 || len(slnFiles) > 0 || len(rootCSProjs) > 0
-	if hasRootDotNet || !hasCompetingRootMarker(entries) {
-		for _, d := range subDirs {
-			if ctx.Err() != nil {
-				break
-			}
-			subEntries, err := fsys.ReadDir(fsys.Join(root, d))
-			if err != nil {
+	var queue []walkItem
+	queue = append(queue, walkItem{rel: "", depth: 0, ents: entries})
+	visitedDirs := 0
+
+	var slnxFiles, slnFiles []string
+	var rootCSProjs, nestedCSProjs []string
+	hasRootMarker := false
+
+	for len(queue) > 0 && visitedDirs < dotnetMaxWalkDirs {
+		if ctx.Err() != nil {
+			break
+		}
+		item := queue[0]
+		queue = queue[1:]
+		visitedDirs++
+
+		ents := item.ents
+		if ents == nil {
+			var rerr error
+			ents, rerr = fsys.ReadDir(joinRel(fsys, root, item.rel))
+			if rerr != nil {
 				continue
 			}
-			for _, se := range subEntries {
-				if !se.Dir && strings.HasSuffix(strings.ToLower(se.Name), ".csproj") {
-					oneLevelCSProjs = append(oneLevelCSProjs, cleanRelSlash(d+"/"+se.Name))
+		}
+
+		var subDirs []string
+		for _, e := range ents {
+			if e.Dir {
+				if item.depth < dotnetMaxWalkDepth && !shouldSkipDotNetDir(e.Name) {
+					subDirs = append(subDirs, e.Name)
+				}
+				continue
+			}
+			rel := e.Name
+			if item.rel != "" {
+				rel = cleanRelSlash(item.rel + "/" + e.Name)
+			} else {
+				rel = cleanRelSlash(rel)
+			}
+			lower := strings.ToLower(e.Name)
+			switch {
+			case strings.HasSuffix(lower, ".slnx"):
+				slnxFiles = append(slnxFiles, rel)
+				if item.depth == 0 {
+					hasRootMarker = true
+				}
+			case strings.HasSuffix(lower, ".sln"):
+				slnFiles = append(slnFiles, rel)
+				if item.depth == 0 {
+					hasRootMarker = true
+				}
+			case strings.HasSuffix(lower, ".csproj"):
+				if item.depth == 0 {
+					hasRootMarker = true
+					rootCSProjs = append(rootCSProjs, rel)
+				} else {
+					nestedCSProjs = append(nestedCSProjs, rel)
 				}
 			}
 		}
-		sort.Strings(oneLevelCSProjs)
+		sort.Strings(subDirs)
+		for _, d := range subDirs {
+			subRel := d
+			if item.rel != "" {
+				subRel = cleanRelSlash(item.rel + "/" + d)
+			}
+			queue = append(queue, walkItem{rel: subRel, depth: item.depth + 1})
+		}
 	}
 
-	if !hasRootDotNet && len(oneLevelCSProjs) == 0 {
+	if !hasRootMarker && len(slnxFiles) == 0 && len(slnFiles) == 0 && len(nestedCSProjs) == 0 {
+		return nil, nil, false
+	}
+	// Avoid misclassifying a non-.NET monorepo whose root clearly belongs to
+	// another ecosystem unless there's a .sln/.slnx or root .csproj.
+	if !hasRootMarker && len(slnxFiles) == 0 && len(slnFiles) == 0 && hasCompetingRootMarker(entries) {
+		return nil, nil, false
+	}
+
+	dirLower := strings.ToLower(fsys.Base(root))
+	solutions = append(append([]string(nil), slnxFiles...), slnFiles...)
+	sort.Slice(solutions, func(i, j int) bool {
+		di := strings.Count(solutions[i], "/")
+		dj := strings.Count(solutions[j], "/")
+		if di != dj {
+			return di < dj
+		}
+		bi := strings.ToLower(strings.TrimSuffix(path.Base(solutions[i]), path.Ext(solutions[i])))
+		bj := strings.ToLower(strings.TrimSuffix(path.Base(solutions[j]), path.Ext(solutions[j])))
+		mi := bi == dirLower
+		mj := bj == dirLower
+		if mi != mj {
+			return mi
+		}
+		xi := strings.HasSuffix(strings.ToLower(solutions[i]), ".slnx")
+		xj := strings.HasSuffix(strings.ToLower(solutions[j]), ".slnx")
+		if xi != xj {
+			return xi
+		}
+		return strings.ToLower(solutions[i]) < strings.ToLower(solutions[j])
+	})
+
+	sort.Strings(rootCSProjs)
+	sort.Strings(nestedCSProjs)
+	csprojs = append(rootCSProjs, nestedCSProjs...)
+	return solutions, csprojs, len(solutions) > 0 || len(csprojs) > 0
+}
+
+func (DotNetAnalyzer) Analyze(ctx context.Context, fsys vfs.FS, root string) (*Analysis, bool) {
+	return AnalyzeDotNetForSolution(ctx, fsys, root, "")
+}
+
+// AnalyzeDotNetForSolution analyzes a .NET workspace rooted at root using
+// preferredSolution (relative path from root) when non-empty and present.
+func AnalyzeDotNetForSolution(ctx context.Context, fsys vfs.FS, root, preferredSolution string) (*Analysis, bool) {
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	solutions, allCSProjs, ok := DiscoverDotNetFiles(ctx, fsys, root)
+	if !ok {
 		return nil, false
 	}
 
-	solutionFile := pickPrimarySolution(fsys.Base(root), slnxFiles, slnFiles)
+	solutionFile := ""
+	prefClean := cleanRelSlash(preferredSolution)
+	if prefClean != "" {
+		for _, s := range solutions {
+			if strings.EqualFold(s, prefClean) {
+				solutionFile = s
+				break
+			}
+		}
+	}
+	if solutionFile == "" && len(solutions) > 0 {
+		solutionFile = solutions[0]
+	}
 
 	// Ordered deduplicated map of relative .csproj path -> optional display name from solution.
 	seenProj := map[string]int{}
@@ -124,23 +230,27 @@ func (DotNetAnalyzer) Analyze(ctx context.Context, fsys vfs.FS, root string) (*A
 	}
 
 	if solutionFile != "" {
+		solDir := path.Dir(solutionFile)
 		if content, ok := readTextFile(fsys, joinRel(fsys, root, solutionFile)); ok {
+			var parsed []slnEntry
 			if strings.HasSuffix(strings.ToLower(solutionFile), ".slnx") {
-				for _, pe := range parseSlnx(content) {
-					addProj(pe.Name, pe.RelPath)
-				}
+				parsed = parseSlnx(content)
 			} else {
-				for _, pe := range parseSln(content) {
-					addProj(pe.Name, pe.RelPath)
+				parsed = parseSln(content)
+			}
+			for _, pe := range parsed {
+				rel := pe.RelPath
+				if solDir != "" && solDir != "." {
+					rel = path.Clean(solDir + "/" + rel)
+				} else {
+					rel = path.Clean(rel)
 				}
+				addProj(pe.Name, rel)
 			}
 		}
 	}
 
-	for _, cs := range rootCSProjs {
-		addProj("", cs)
-	}
-	for _, cs := range oneLevelCSProjs {
+	for _, cs := range allCSProjs {
 		addProj("", cs)
 	}
 
@@ -204,9 +314,11 @@ func (DotNetAnalyzer) Analyze(ctx context.Context, fsys vfs.FS, root string) (*A
 
 	projName := ""
 	if solutionFile != "" {
-		projName = strings.TrimSuffix(solutionFile, path.Ext(solutionFile))
-	} else if len(rootCSProjs) == 1 {
-		projName = strings.TrimSuffix(rootCSProjs[0], path.Ext(rootCSProjs[0]))
+		base := path.Base(solutionFile)
+		projName = strings.TrimSuffix(base, path.Ext(base))
+	} else if len(allCSProjs) == 1 {
+		base := path.Base(allCSProjs[0])
+		projName = strings.TrimSuffix(base, path.Ext(base))
 	} else {
 		projName = fallbackProjectName(fsys, root)
 	}
@@ -224,6 +336,7 @@ func (DotNetAnalyzer) Analyze(ctx context.Context, fsys vfs.FS, root string) (*A
 		KindLabel:    KindCSharp.Label(),
 		Name:         projName,
 		SolutionFile: solutionFile,
+		Solutions:    solutions,
 		SubProjects:  subProjects,
 		Tasks:        tasks,
 		Environments: envs,

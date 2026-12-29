@@ -86,6 +86,7 @@ type Project struct {
 	Kind             Kind              `json:"kind"`
 	KindLabel        string            `json:"kind_label,omitempty"`
 	SolutionFile     string            `json:"solution_file,omitempty"`
+	Solutions        []string          `json:"solutions,omitempty"`
 	SubProjects      []SubProject      `json:"sub_projects,omitempty"`
 	Tasks            []Task            `json:"tasks,omitempty"`
 	Environments     []Environment     `json:"environments,omitempty"`
@@ -162,6 +163,7 @@ type Analysis struct {
 	KindLabel    string
 	Name         string
 	SolutionFile string
+	Solutions    []string
 	SubProjects  []SubProject
 	Tasks        []Task
 	Environments []Environment
@@ -174,6 +176,9 @@ func (p *Project) Clone() *Project {
 		return nil
 	}
 	cp := *p
+	if p.Solutions != nil {
+		cp.Solutions = append([]string(nil), p.Solutions...)
+	}
 	if p.SubProjects != nil {
 		cp.SubProjects = make([]SubProject, len(p.SubProjects))
 		for i, sp := range p.SubProjects {

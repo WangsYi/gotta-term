@@ -479,11 +479,8 @@ func (w *Workspace) renderAgentInfoCard(c *ui.Context, u *ui.Theme, mono string,
 		} else {
 			ui.Box(c).Size(0, 0)
 		}
-		if !snap.LastCacheWriteAt.IsZero() {
+		if !snap.LastCacheWriteAt.IsZero() && snap.CacheTTLSeconds > 0 {
 			ttlSec := snap.CacheTTLSeconds
-			if ttlSec <= 0 {
-				ttlSec = 300
-			}
 			rem := time.Duration(ttlSec)*time.Second - time.Since(snap.LastCacheWriteAt)
 			cacheTxt := "Prompt cache: expired"
 			cacheCol := u.TextMuted

@@ -15,6 +15,7 @@ import (
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
+	"gotta/internal/lsp"
 	"gotta/internal/project"
 	"gotta/internal/termview"
 	"gotta/internal/theme"
@@ -31,6 +32,10 @@ type explorerProjectState struct {
 	analyzing   bool
 	analyzeSeq  uint64
 	current     *project.Project
+
+	targetsOpen     bool
+	targetsAutoSet  string // project ID for which initial auto-expand ran
+	loadingTarget   string // relative path currently being loaded into LSP
 
 	searchOpen    bool
 	searchQuery   string
@@ -293,7 +298,49 @@ func (w *Workspace) explorerProjectStrip(c *ui.Context, u *ui.Theme, e *explorer
 			ui.Icon(c, icons.ChevDown).Size(10, 10).TextColor(u.TextMuted.Alpha(0.7)).Shrink(0)
 		})
 
-		// Right-1: Quick Task Runner icon button (Play + popover)
+		// Right-1: Project/Solution list toggle (shown when project has solutions or multiple sub-projects)
+		targetCount := 0
+		if proj != nil {
+			targetCount = len(proj.Solutions)
+			if len(proj.SubProjects) > 1 {
+				targetCount += len(proj.SubProjects)
+			}
+		}
+		if proj != nil && (len(proj.Solutions) > 0 || len(proj.SubProjects) > 1) {
+			if ps.targetsAutoSet != proj.ID {
+				ps.targetsAutoSet = proj.ID
+				if proj.Kind == project.KindCSharp && (len(proj.Solutions) > 0 || len(proj.SubProjects) > 1) {
+					ps.targetsOpen = true
+				}
+			}
+			tBtn := ui.Row(c).Height(20).Padding(0, 4).Gap(3).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
+				Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.project.targets_tip")).
+				Label(i18n.T("gotta.project.targets_title"))
+			tBg := ui.Transparent
+			tFg := u.TextMuted
+			if ps.targetsOpen {
+				tBg = theme.PillActive(u)
+				tFg = u.Accent
+			} else if tBtn.Hovered() {
+				tBg = theme.PillHover(u)
+				tFg = u.Text
+			}
+			animHoverBg(tBtn, "bg", tBg).OnClick(func() {
+				ps.targetsOpen = !ps.targetsOpen
+				w.changed()
+			}).Children(func() {
+				ui.Icon(c, icons.ListTree).Size(11, 11).TextColor(tFg)
+				if targetCount > 0 {
+					ui.Text(c, fmt.Sprintf("%d", targetCount)).FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(tFg).SingleLine()
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
+			})
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
+
+		// Right-2: Quick Task Runner icon button (Play + popover)
 		taskBtn := ui.Row(c).Size(20, 20).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
 			Cursor(ui.CursorPointer).Shrink(0).Tooltip(i18n.T("gotta.project.tasks_tip")).
 			Label(i18n.T("gotta.project.tasks"))
@@ -371,6 +418,274 @@ func projectStripSummary(proj *project.Project) string {
 	return proj.Name
 }
 
+// LoadProjectTarget activates a .sln, .slnx, or .csproj target in both the
+// project manager and (for local C# workspaces) the LSP manager so code
+// navigation immediately switches to that solution or project.
+func (w *Workspace) LoadProjectTarget(e *explorer, proj *project.Project, targetRel string) {
+	if proj == nil {
+		return
+	}
+	targetRel = strings.TrimSpace(strings.ReplaceAll(targetRel, `\`, "/"))
+	if targetRel == "" {
+		return
+	}
+	var fsys vfs.FS = vfs.Local
+	if e != nil {
+		fsys = e.fs()
+	}
+	absTarget := joinProjectPath(fsys, proj.RootPath, targetRel)
+	lower := strings.ToLower(targetRel)
+	isSol := strings.HasSuffix(lower, ".sln") || strings.HasSuffix(lower, ".slnx") || strings.HasSuffix(lower, ".slnf")
+	isCSProj := strings.HasSuffix(lower, ".csproj")
+	base := path.Base(targetRel)
+
+	var ps *explorerProjectState
+	if e != nil {
+		ps = e.projState()
+		ps.loadingTarget = targetRel
+	}
+	w.say(i18n.T("gotta.project.loading_target", base))
+	w.changed()
+
+	projMgr := w.projectManager()
+	lspMgr := w.lspManager()
+	isLocal := fsys.Local() && proj.TargetID == project.TargetLocal
+	projID := proj.ID
+	rootPath := proj.RootPath
+	isCSharp := proj.Kind == project.KindCSharp || isSol || isCSProj
+
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		defer cancel()
+
+		var updated *project.Project
+		var projErr error
+		if isSol {
+			updated, projErr = projMgr.SetActiveSolution(ctx, projID, targetRel, fsys)
+		} else if isCSProj {
+			projErr = projMgr.SetActiveSubProject(projID, "csproj:"+targetRel)
+			if projErr == nil {
+				updated, _ = projMgr.Get(projID)
+			}
+		}
+
+		var lspErr error
+		if projErr == nil && isLocal && isCSharp && (isSol || isCSProj) {
+			lspErr = lspMgr.SetWorkspaceTarget(ctx, rootPath, "csharp", absTarget)
+		}
+
+		w.post(func() {
+			if ps != nil && ps.loadingTarget == targetRel {
+				ps.loadingTarget = ""
+			}
+			if updated != nil && ps != nil {
+				ps.current = updated
+			}
+			switch {
+			case projErr != nil:
+				w.say(i18n.T("gotta.project.load_target_failed", base, projErr.Error()))
+			case lspErr != nil:
+				w.say(i18n.T("gotta.project.load_target_failed", base, lspErr.Error()))
+			default:
+				w.say(i18n.T("gotta.project.loaded_target", base))
+			}
+			w.changed()
+		})
+	}()
+}
+
+// projectTargetLSPState returns the live LSP ServerState and ActiveTarget for
+// proj's C# language server (if any).
+func (w *Workspace) projectTargetLSPState(proj *project.Project) (lsp.ServerStatus, bool) {
+	if proj == nil || proj.TargetID != project.TargetLocal {
+		return lsp.ServerStatus{}, false
+	}
+	wantNorm := lsp.NormalizePath(proj.RootPath)
+	for _, st := range w.lspManager().Statuses() {
+		if st.ServerID == "csharp" && lsp.NormalizePath(st.RootPath) == wantNorm {
+			return st, true
+		}
+	}
+	return lsp.ServerStatus{}, false
+}
+
+// explorerProjectTargetsSection renders a compact collapsible list of all
+// discovered solutions (.sln/.slnx) and projects (.csproj) so users can choose
+// which target to load into LSP for code navigation (clicking opens in LSP,
+// trailing file icon opens the raw file in the editor).
+func (w *Workspace) explorerProjectTargetsSection(c *ui.Context, u *ui.Theme, e *explorer) {
+	if e == nil || e.tree == nil || e.root == "" {
+		ui.Box(c).Size(0, 0)
+		return
+	}
+	ps := e.projState()
+	proj := ps.current
+	if proj == nil || !ps.targetsOpen || (len(proj.Solutions) == 0 && len(proj.SubProjects) <= 1) {
+		ui.Box(c).Size(0, 0)
+		return
+	}
+
+	fsys := e.fs()
+	lspSt, hasLSP := w.projectTargetLSPState(proj)
+	activeTargetNorm := ""
+	if hasLSP && lspSt.ActiveTarget != "" {
+		activeTargetNorm = lsp.NormalizePath(lspSt.ActiveTarget)
+	}
+
+	ui.Column(c).Key("exp-project-targets").FillWidth().Margin(2, 8, 4, 8).Padding(5, 5).Gap(2).
+		Radius(7).Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).Clip().Children(func() {
+		ui.Row(c).FillWidth().Padding(1, 4, 2, 4).Gap(4).AlignItems(ui.Center).Children(func() {
+			ui.Icon(c, icons.ListTree).Size(10, 10).TextColor(u.Accent).Shrink(0)
+			ui.Text(c, i18n.T("gotta.project.targets_title")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+				FontWeight(600).TextColor(u.TextMuted).SingleLine().Grow(1).MinWidth(0).Ellipsis("…")
+			ui.Box(c).Size(16, 16).Radius(4).Center().Cursor(ui.CursorPointer).Shrink(0).
+				Tooltip(i18n.T("gotta.project.refresh")).
+				OnClick(func() { w.RefreshActiveProject() }).Children(func() {
+				ui.Icon(c, icons.Refresh).Size(10, 10).TextColor(u.TextMuted)
+			})
+		})
+
+		ui.Scroll(c).Key("exp-targets-scroll").MaxHeight(168).FillWidth().Children(func() {
+			ui.Column(c).FillWidth().Padding(0, 6, 0, 0).Gap(1).Children(func() {
+				for _, solRel := range proj.Solutions {
+					solRel := solRel
+					solAbs := joinProjectPath(fsys, proj.RootPath, solRel)
+					solNorm := lsp.NormalizePath(solAbs)
+					isSelected := strings.EqualFold(solRel, proj.SolutionFile)
+					isLoaded := activeTargetNorm != "" && activeTargetNorm == solNorm
+					isLoading := ps.loadingTarget == solRel || (isLoaded && hasLSP && (lspSt.State == lsp.StateStarting || lspSt.State == lsp.StateIndexing))
+					dotCol := u.TextMuted.Alpha(0.35)
+					switch {
+					case isLoading:
+						dotCol = theme.StatusWorking(u)
+					case isLoaded && hasLSP && lspSt.State == lsp.StateReady:
+						dotCol = theme.StatusDone(u)
+					case isSelected:
+						dotCol = u.Accent
+					}
+					row := ui.Row(c).Key("exp-sol:" + solRel).FillWidth().Height(22).Padding(0, 6, 0, 4).Gap(5).Radius(4).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer).
+						Tooltip(i18n.T("gotta.project.load_for_lsp") + "\n" + solRel)
+					bg := ui.Transparent
+					if isSelected || isLoaded {
+						bg = theme.PillActive(u)
+					} else if row.Hovered() {
+						bg = theme.PillHover(u)
+					}
+					animHoverBg(row, "bg", bg).OnClick(func() {
+						w.LoadProjectTarget(e, proj, solRel)
+					}).Children(func() {
+						if isLoading {
+							ui.Spinner(c).Size(9, 9).TextColor(dotCol).Shrink(0)
+						} else {
+							ui.Box(c).Size(6, 6).Radius(3).Background(dotCol).Shrink(0)
+						}
+						base := path.Base(solRel)
+						dir := path.Dir(solRel)
+						ui.Text(c, base).FontSize(fonts.Scale(fonts.SizeCaption)).
+							FontWeight(boolWeightLocal(isSelected || isLoaded)).
+							TextColor(u.Text).SingleLine().Shrink(1).MinWidth(0).Ellipsis("…")
+						if dir != "" && dir != "." {
+							ui.Text(c, dir).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+								TextColor(u.TextMuted.Alpha(0.75)).SingleLine().Shrink(2).MinWidth(0).Ellipsis("…")
+						} else {
+							ui.Box(c).Size(0, 0)
+						}
+						ui.Spacer(c)
+						openBtn := ui.Box(c).Size(17, 17).Radius(3).Center().Cursor(ui.CursorPointer).Shrink(0).
+							Tooltip(i18n.T("gotta.project.open_sol_file")).
+							OnClick(func() { _ = w.OpenPathFS(fsys, solAbs, 1, 1) })
+						if openBtn.Hovered() {
+							openBtn = openBtn.Background(theme.PillHover(u))
+						}
+						openBtn.Children(func() {
+							ui.Icon(c, icons.File).Size(10, 10).TextColor(u.TextMuted)
+						})
+					})
+				}
+
+				if len(proj.Solutions) > 0 && len(proj.SubProjects) > 0 {
+					ui.Box(c).FillWidth().Height(1).Margin(2, 4).Background(theme.ChromeDivider(u))
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
+
+				for _, sp := range proj.SubProjects {
+					sp := sp
+					manifestRel := subProjectManifestPath(sp)
+					isCSProj := strings.HasSuffix(strings.ToLower(manifestRel), ".csproj")
+					projAbs := ""
+					if manifestRel != "" {
+						projAbs = joinProjectPath(fsys, proj.RootPath, manifestRel)
+					}
+					isLoaded := isCSProj && activeTargetNorm != "" && activeTargetNorm == lsp.NormalizePath(projAbs)
+					isSelected := sp.ID == proj.ActiveSubProject
+					isLoading := manifestRel != "" && (ps.loadingTarget == manifestRel || (isLoaded && hasLSP && (lspSt.State == lsp.StateStarting || lspSt.State == lsp.StateIndexing)))
+					row := ui.Row(c).Key("exp-sp:" + sp.ID).FillWidth().Height(20).Padding(0, 6, 0, 8).Gap(5).Radius(4).
+						AlignItems(ui.Center).Cursor(ui.CursorPointer)
+					bg := ui.Transparent
+					if isLoaded {
+						bg = theme.PillActive(u)
+					} else if row.Hovered() {
+						bg = theme.PillHover(u)
+					}
+					animHoverBg(row, "bg", bg).OnClick(func() {
+						if isCSProj {
+							w.LoadProjectTarget(e, proj, manifestRel)
+						} else if err := w.projectManager().SetActiveSubProject(proj.ID, sp.ID); err == nil {
+							if updated, ok := w.projectManager().Get(proj.ID); ok {
+								e.projState().current = updated
+							}
+							w.changed()
+						}
+					}).Children(func() {
+						if isLoading {
+							ui.Spinner(c).Size(8, 8).TextColor(theme.StatusWorking(u)).Shrink(0)
+						} else {
+							dotCol := u.TextMuted.Alpha(0.32)
+							if isLoaded && hasLSP && lspSt.State == lsp.StateReady {
+								dotCol = theme.StatusDone(u)
+							} else if isSelected {
+								dotCol = u.Accent.Alpha(0.85)
+							}
+							ui.Box(c).Size(5, 5).Radius(2.5).Background(dotCol).Shrink(0)
+						}
+						ui.Text(c, sp.Name).FontSize(fonts.Scale(fonts.SizeBadge)).
+							TextColor(u.Text.Alpha(0.9)).SingleLine().Shrink(1).MinWidth(0).Ellipsis("…")
+						if sp.TargetFramework != "" {
+							ui.Text(c, sp.TargetFramework).FontSize(fonts.Scale(fonts.SizeBadge - 2)).
+								TextColor(u.TextMuted).SingleLine().Shrink(2).MinWidth(0).Ellipsis("…")
+						} else {
+							ui.Box(c).Size(0, 0)
+						}
+						ui.Spacer(c)
+						if manifestRel != "" {
+							openBtn := ui.Box(c).Size(16, 16).Radius(3).Center().Cursor(ui.CursorPointer).Shrink(0).
+								Tooltip(i18n.T("gotta.project.open_sol_file")).
+								OnClick(func() { _ = w.OpenPathFS(fsys, projAbs, 1, 1) })
+							if openBtn.Hovered() {
+								openBtn = openBtn.Background(theme.PillHover(u))
+							}
+							openBtn.Children(func() {
+								ui.Icon(c, icons.File).Size(9, 9).TextColor(u.TextMuted)
+							})
+						} else {
+							ui.Box(c).Size(0, 0)
+						}
+					})
+				}
+			})
+		})
+	})
+}
+
+func boolWeightLocal(active bool) int {
+	if active {
+		return 600
+	}
+	return 400
+}
+
 // explorerProjectMenu builds the Solution / Sub-project / Environment switcher
 // popover menu for the current project.
 func (w *Workspace) explorerProjectMenu(m *ui.Menu, e *explorer, proj *project.Project) {
@@ -383,17 +698,28 @@ func (w *Workspace) explorerProjectMenu(m *ui.Menu, e *explorer, proj *project.P
 	mgr := w.projectManager()
 	fsys := e.fs()
 
-	// Solution file quick-open (C# .sln / .slnx)
-	if proj.SolutionFile != "" {
-		solPath := joinProjectPath(fsys, proj.RootPath, proj.SolutionFile)
-		if m.Item(i18n.T("gotta.project.open_solution", proj.SolutionFile)).Chosen() {
-			_ = w.OpenPathFS(fsys, solPath, 1, 1)
+	// All detected solutions (.sln / .slnx): clicking loads into LSP!
+	if len(proj.Solutions) > 0 {
+		m.Item(i18n.T("gotta.project.solutions_section")).Disabled(true)
+		for _, solRel := range proj.Solutions {
+			solRel := solRel
+			lbl := solRel
+			if strings.EqualFold(solRel, proj.SolutionFile) {
+				lbl = "✓ " + lbl
+			}
+			if m.Item(lbl).Chosen() {
+				w.LoadProjectTarget(e, proj, solRel)
+			}
+		}
+	} else if proj.SolutionFile != "" {
+		if m.Item("✓ " + proj.SolutionFile).Chosen() {
+			w.LoadProjectTarget(e, proj, proj.SolutionFile)
 		}
 	}
 
 	// Sub-projects (C# .csproj, Go modules/cmds, Rust workspace crates, Python pkgs)
 	if len(proj.SubProjects) > 0 {
-		if proj.SolutionFile != "" {
+		if len(proj.Solutions) > 0 || proj.SolutionFile != "" {
 			m.Separator()
 		}
 		for _, sp := range proj.SubProjects {
@@ -415,16 +741,32 @@ func (w *Workspace) explorerProjectMenu(m *ui.Menu, e *explorer, proj *project.P
 				lbl = "✓ " + lbl
 			}
 			if m.Item(lbl).Chosen() {
-				if err := mgr.SetActiveSubProject(proj.ID, sp.ID); err == nil {
+				manifestRel := subProjectManifestPath(sp)
+				if strings.HasSuffix(strings.ToLower(manifestRel), ".csproj") {
+					w.LoadProjectTarget(e, proj, manifestRel)
+				} else if err := mgr.SetActiveSubProject(proj.ID, sp.ID); err == nil {
 					if updated, ok := mgr.Get(proj.ID); ok {
 						e.projState().current = updated
 					}
+					w.changed()
 				}
-				w.changed()
 			}
 		}
-		// Submenu to open any sub-project manifest directly in the editor (.csproj, Cargo.toml, go.mod)
+	}
+
+	// Submenu to open raw solution/project files directly in the editor
+	if len(proj.Solutions) > 0 || len(proj.SubProjects) > 0 {
+		m.Separator()
 		m.Submenu(i18n.T("gotta.project.open_manifest"), func(sm *ui.Menu) {
+			for _, solRel := range proj.Solutions {
+				solRel := solRel
+				if sm.Item(solRel).Chosen() {
+					_ = w.OpenPathFS(fsys, joinProjectPath(fsys, proj.RootPath, solRel), 1, 1)
+				}
+			}
+			if len(proj.Solutions) > 0 && len(proj.SubProjects) > 0 {
+				sm.Separator()
+			}
 			for _, sp := range proj.SubProjects {
 				sp := sp
 				manifestRel := subProjectManifestPath(sp)

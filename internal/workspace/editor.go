@@ -30,17 +30,23 @@ func (t *Tab) SplitContent(w *Workspace, dir int, pane PaneContent, second bool)
 			return
 		}
 	}
-	old := *t.Focused
-	*t.Focused = PaneNode{Dir: dir, Percent: 50}
+	target := t.Focused
+	old := *target
+	old.hnd = ui.Handle{}
+	old.dragH = ui.Handle{}
+	old.confKey = ""
+	*target = PaneNode{Dir: dir, Percent: 50}
 	if second {
-		t.Focused.Ch[0] = &PaneNode{Leaf: old.Leaf}
-		t.Focused.Ch[1] = newLeaf
+		target.Ch[0] = &old
+		target.Ch[1] = newLeaf
 	} else {
-		t.Focused.Ch[0] = newLeaf
-		t.Focused.Ch[1] = &PaneNode{Leaf: old.Leaf}
+		target.Ch[0] = newLeaf
+		target.Ch[1] = &old
 	}
+	w.swapNodeMeta(target, &old)
 	pane.OnExit(func() { w.post(func() { w.paneExited(t, pane) }) })
 	t.Focused = newLeaf
+	t.Maxed = false
 	w.changed()
 }
 

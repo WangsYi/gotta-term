@@ -1052,3 +1052,66 @@ func TestEditorLSPSettingsOneClickInstallProgressCancelAndRetry(t *testing.T) {
 		t.Fatalf("ZH Settings table missing 已安装 badge; texts=%v", tt.Texts())
 	}
 }
+
+func TestProjectExplorerMultiSolutionLoadsLSPTarget(t *testing.T) {
+	testStore(t)
+	i18n.Set(i18n.LangEN)
+	w := newWS(t)
+	w.SetProjectManager(project.NewInMemoryManager(nil))
+
+	// Use an offline LSP manager whose DetectFunc returns not found so we can
+	// assert WorkspaceTarget gets recorded cleanly without spawning a real binary.
+	lspMgr := lsp.NewManager(lsp.ManagerOptions{
+		DetectFunc: func(spec lsp.ServerSpec, rootPath string) lsp.DetectedServer {
+			return lsp.DetectedServer{Spec: spec, Found: false}
+		},
+	})
+	w.SetLSPManager(lspMgr)
+
+	dir := t.TempDir()
+	mk := func(rel, body string) {
+		p := filepath.Join(dir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mk("Main.sln", `Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "MainApp", "src\MainApp\MainApp.csproj", "{11111111-1111-1111-1111-111111111111}"
+EndProject
+`)
+	mk("nested/Tools.slnx", `<Solution><Project Path="Tools/Tools.csproj" /></Solution>`)
+	mk("src/MainApp/MainApp.csproj", `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net9.0</TargetFramework></PropertyGroup></Project>`)
+	mk("nested/Tools/Tools.csproj", `<Project Sdk="Microsoft.NET.Sdk"><PropertyGroup><OutputType>Exe</OutputType><TargetFramework>net8.0</TargetFramework></PropertyGroup></Project>`)
+
+	w.OpenFilesDrawer()
+	w.ExplorerMount(vfs.Local, dir, "")
+	e := w.Explorer()
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
+	pumpUntil(t, tt, 3*time.Second, func() bool {
+		return e.Project() != nil && len(e.Project().Solutions) == 2
+	})
+	tt.Frame()
+
+	// Projects & Solutions section should auto-expand and display both solutions.
+	if !tt.HasText(i18n.T("gotta.project.targets_title")) || !tt.HasText("Main.sln") || !tt.HasText("Tools.slnx") {
+		t.Fatalf("expected Projects & Solutions section with Main.sln and Tools.slnx, texts=%v", tt.Texts())
+	}
+
+	// Clicking Tools.slnx loads it into projectManager & LSPManager instead of opening XML text!
+	if err := tt.Click("Tools.slnx"); err != nil {
+		t.Fatalf("click Tools.slnx: %v", err)
+	}
+	wantAbs := filepath.Join(dir, "nested", "Tools.slnx")
+	pumpUntil(t, tt, 3*time.Second, func() bool {
+		p := e.Project()
+		return p != nil && p.SolutionFile == "nested/Tools.slnx" &&
+			lsp.NormalizePath(lspMgr.WorkspaceTarget(dir, "csharp")) == lsp.NormalizePath(wantAbs)
+	})
+	if tb := w.ActiveTab(); tb != nil {
+		if _, ep := tb.editorLeaf(); ep != nil && strings.HasSuffix(strings.ToLower(ep.ActivePath()), ".slnx") {
+			t.Fatalf("clicking Tools.slnx in Projects & Solutions should load into LSP, not open XML editor: %s", ep.ActivePath())
+		}
+	}
+}

@@ -384,6 +384,15 @@ func (c *Client) ServerInfo() *ServerInfo {
 	return &cp
 }
 
+// HasOpenDoc reports whether uri has been sent to the server via didOpen.
+func (c *Client) HasOpenDoc(uri string) bool {
+	key := NormalizeURI(uri)
+	c.mu.RLock()
+	_, ok := c.openDocs[key]
+	c.mu.RUnlock()
+	return ok
+}
+
 // State returns the current ServerState.
 func (c *Client) State() ServerState {
 	c.mu.RLock()
@@ -1209,6 +1218,9 @@ func (c *Client) handleServerRequest(ctx context.Context, method string, params 
 	case "workspace/inlayHint/refresh", "workspace/diagnostic/refresh", "workspace/semanticTokens/refresh", "workspace/codeLens/refresh":
 		return nil, nil
 
+	case "window/showMessageRequest":
+		return nil, nil
+
 	default:
 		return nil, &RPCError{Code: ErrCodeMethodNotFound, Message: "method not found: " + method}
 	}
@@ -1240,8 +1252,30 @@ func (c *Client) registerCapabilities(regs []Registration) {
 			c.caps.HoverProvider = CapabilityFlag{Enabled: true, Raw: r.RegisterOptions}
 		case "textDocument/definition":
 			c.caps.DefinitionProvider = CapabilityFlag{Enabled: true, Raw: r.RegisterOptions}
+		case "textDocument/typeDefinition":
+			c.caps.TypeDefinitionProvider = CapabilityFlag{Enabled: true, Raw: r.RegisterOptions}
+		case "textDocument/implementation":
+			c.caps.ImplementationProvider = CapabilityFlag{Enabled: true, Raw: r.RegisterOptions}
 		case "textDocument/references":
 			c.caps.ReferencesProvider = CapabilityFlag{Enabled: true, Raw: r.RegisterOptions}
+		case "textDocument/rename":
+			c.caps.RenameProvider.Enabled = true
+			if len(r.RegisterOptions) > 0 {
+				var opts struct {
+					PrepareProvider bool `json:"prepareProvider"`
+				}
+				if json.Unmarshal(r.RegisterOptions, &opts) == nil {
+					c.caps.RenameProvider.PrepareProvider = opts.PrepareProvider
+				}
+			}
+		case "textDocument/signatureHelp":
+			var opts SignatureHelpOptions
+			if len(r.RegisterOptions) > 0 {
+				_ = json.Unmarshal(r.RegisterOptions, &opts)
+			}
+			c.caps.SignatureHelpProvider = &opts
+		case "workspace/symbol":
+			c.caps.WorkspaceSymbolProvider = CapabilityFlag{Enabled: true, Raw: r.RegisterOptions}
 		case "textDocument/documentHighlight":
 			c.caps.DocumentHighlightProvider = CapabilityFlag{Enabled: true, Raw: r.RegisterOptions}
 		case "textDocument/documentSymbol":
@@ -1296,6 +1330,17 @@ func (c *Client) handleServerNotification(method string, params json.RawMessage)
 		if c.opts.OnLog != nil {
 			c.opts.OnLog(p.Type, p.Message)
 		}
+
+	case "workspace/projectInitializationComplete":
+		c.mu.Lock()
+		if c.state == StateIndexing || c.state == StateStarting {
+			if len(c.progress) == 0 {
+				c.state = StateReady
+			}
+		}
+		status := c.statusLocked()
+		c.mu.Unlock()
+		c.emitStatus(status)
 	}
 }
 

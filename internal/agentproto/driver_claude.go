@@ -637,11 +637,12 @@ func (d *claudeDriver) readLoop() {
 						cacheTTL = 300
 					}
 				}
-				if cacheTTL == 0 && intVal(u, "ephemeral_1h_input_tokens") > 0 {
-					cacheTTL = 3600
-				}
-				if cacheTTL == 0 && (cacheRead > 0 || cacheCreate > 0) {
-					cacheTTL = 300
+				if cacheTTL == 0 {
+					if intVal(u, "ephemeral_1h_input_tokens") > 0 {
+						cacheTTL = 3600
+					} else if intVal(u, "ephemeral_5m_input_tokens") > 0 {
+						cacheTTL = 300
+					}
 				}
 				d.emit(Event{
 					Kind:            "usage",

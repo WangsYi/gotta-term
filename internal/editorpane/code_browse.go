@@ -533,8 +533,9 @@ var (
 	reGoType      = regexp.MustCompile(`^type\s+([A-Za-z_]\w*)\s+(struct|interface|\S+)`)
 	reRustItem    = regexp.MustCompile(`^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(fn|struct|enum|trait|impl|mod)\s+([A-Za-z_]\w*(?:<[^>]+>)?)`)
 	rePyItem      = regexp.MustCompile(`^(\s*)(?:async\s+)?(class|def)\s+([A-Za-z_]\w*)`)
-	reCSDecl      = regexp.MustCompile(`^\s*(?:(?:public|private|protected|internal|static|sealed|abstract|partial|readonly|virtual|override|async|extern)\s+)*(namespace|class|struct|interface|record|enum)\s+([A-Za-z_]\w*)`)
-	reCSMethod    = regexp.MustCompile(`^\s*(?:(?:public|private|protected|internal|static|virtual|override|abstract|async|sealed|new)\s+)+[\w<>\[\]?.,\s]+\s+([A-Za-z_]\w*)\s*\([^;]*$`)
+	reCSDecl      = regexp.MustCompile(`^\s*(?:(?:public|private|protected|internal|static|sealed|abstract|partial|readonly|virtual|override|async|extern|file|ref)\s+)*(namespace|class|struct|interface|record\s+class|record\s+struct|record|enum)\s+([A-Za-z_]\w*(?:<[^>]+>)?)`)
+	reCSMethod    = regexp.MustCompile(`^\s*(?:(?:public|private|protected|internal|static|virtual|override|abstract|async|sealed|new|partial)\s+)+[\w<>\[\]?.,\s()]+\s+([A-Za-z_]\w*(?:<[^>]+>)?)\s*\([^;]*$`)
+	reCSProp      = regexp.MustCompile(`^\s*(?:(?:public|private|protected|internal|static|virtual|override|abstract|sealed|new|required|readonly)\s+)+[\w<>\[\]?.,\s]+\s+([A-Za-z_]\w*)\s*\{\s*(?:get|set|init)\b`)
 	reTSClass     = regexp.MustCompile(`^\s*(?:export\s+(?:default\s+)?)?(?:abstract\s+)?(class|interface|type|enum)\s+([A-Za-z_]\w*)`)
 	reTSFunc      = regexp.MustCompile(`^\s*(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s+([A-Za-z_]\w*)\s*\(`)
 	reTSArrowFunc = regexp.MustCompile(`^\s*(?:export\s+)?const\s+([A-Za-z_]\w*)\s*=\s*(?:async\s*)?\([^)]*\)\s*(?::[^=]+)?=>`)
@@ -640,7 +641,7 @@ func extractFallbackSymbols(filename, text string) []lsp.DocumentSymbol {
 				switch m[1] {
 				case "namespace":
 					kind = lsp.SymbolNamespace
-				case "struct", "record":
+				case "struct", "record", "record struct", "record class":
 					kind = lsp.SymbolStruct
 				case "interface":
 					kind = lsp.SymbolInterface
@@ -654,6 +655,13 @@ func extractFallbackSymbols(filename, text string) []lsp.DocumentSymbol {
 				}
 			} else if m := reCSMethod.FindStringSubmatch(ln); m != nil && !isControlKeyword(m[1]) {
 				sym := makeSym(m[1], "", lsp.SymbolMethod, i)
+				if lastType != nil {
+					lastType.Children = append(lastType.Children, sym)
+				} else {
+					out = append(out, sym)
+				}
+			} else if m := reCSProp.FindStringSubmatch(ln); m != nil && !isControlKeyword(m[1]) {
+				sym := makeSym(m[1], "", lsp.SymbolProperty, i)
 				if lastType != nil {
 					lastType.Children = append(lastType.Children, sym)
 				} else {
@@ -842,23 +850,25 @@ func (p *Pane) PeekReferences() {
 	p.invalidate()
 
 	go func() {
-		client, ok := mgr.ClientForFile(path)
-		if !ok {
-			var err error
-			client, err = mgr.EnsureClientForFile(ctx, path)
-			if err != nil || client == nil {
-				p.post(func() {
-					if p.peekSeq != seq {
-						return
-					}
-					p.peekLoading = false
-					p.peekErr = tr("Language server not ready", "语言服务未就绪")
-					p.invalidate()
-				})
-				return
+		serverName := p.serverDisplayNameForFile(path)
+		client, err := mgr.EnsureDocumentOpen(ctx, path, text, 1)
+		if err != nil || client == nil {
+			msg := friendlyLSPError(err, serverName)
+			if msg == "" {
+				msg = tr("Language server not ready", "语言服务未就绪")
 			}
+			p.post(func() {
+				if p.peekSeq != seq {
+					return
+				}
+				p.peekLoading = false
+				p.peekErr = msg
+				p.invalidate()
+			})
+			return
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		timeout := p.lspQueryTimeout(client, 30*time.Second, 60*time.Second)
+		reqCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		locs, err := client.References(reqCtx, uri, pos, true)
 		items := buildRefItems(locs, openBufs)
@@ -868,7 +878,7 @@ func (p *Pane) PeekReferences() {
 			}
 			p.peekLoading = false
 			if err != nil {
-				p.peekErr = err.Error()
+				p.peekErr = friendlyLSPError(err, serverName)
 				p.invalidate()
 				return
 			}
@@ -925,28 +935,27 @@ func (p *Pane) peekAt(f *File, offset int, kind locKind) {
 	p.invalidate()
 
 	go func() {
-		client, ok := mgr.ClientForFile(path)
-		if !ok {
-			var err error
-			client, err = mgr.EnsureClientForFile(ctx, path)
-			if err != nil || client == nil {
-				p.post(func() {
-					if p.peekSeq != seq {
-						return
-					}
-					p.peekLoading = false
-					p.peekErr = tr("Language server not ready", "语言服务未就绪")
-					p.invalidate()
-				})
-				return
+		serverName := p.serverDisplayNameForFile(path)
+		client, err := mgr.EnsureDocumentOpen(ctx, path, text, 1)
+		if err != nil || client == nil {
+			msg := friendlyLSPError(err, serverName)
+			if msg == "" {
+				msg = tr("Language server not ready", "语言服务未就绪")
 			}
+			p.post(func() {
+				if p.peekSeq != seq {
+					return
+				}
+				p.peekLoading = false
+				p.peekErr = msg
+				p.invalidate()
+			})
+			return
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		timeout := p.lspQueryTimeout(client, 20*time.Second, 45*time.Second)
+		reqCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		var (
-			locs []lsp.Location
-			err  error
-		)
+		var locs []lsp.Location
 		switch kind {
 		case locTypeDefinition:
 			locs, err = client.TypeDefinition(reqCtx, uri, pos)
@@ -962,7 +971,7 @@ func (p *Pane) peekAt(f *File, offset int, kind locKind) {
 			}
 			p.peekLoading = false
 			if err != nil {
-				p.peekErr = err.Error()
+				p.peekErr = friendlyLSPError(err, serverName)
 				p.invalidate()
 				return
 			}
@@ -1168,27 +1177,28 @@ func (p *Pane) openHierarchyAt(mode hierModeKind) {
 	p.invalidate()
 
 	go func() {
-		client, ok := mgr.ClientForFile(path)
-		if !ok {
-			var err error
-			client, err = mgr.EnsureClientForFile(ctx, path)
-			if err != nil || client == nil {
-				p.post(func() {
-					if p.hierSeq != seq {
-						return
-					}
-					p.hierLoading = false
-					p.hierErr = tr("Language server not ready", "语言服务未就绪")
-					p.invalidate()
-				})
-				return
+		serverName := p.serverDisplayNameForFile(path)
+		client, err := mgr.EnsureDocumentOpen(ctx, path, text, 1)
+		if err != nil || client == nil {
+			msg := friendlyLSPError(err, serverName)
+			if msg == "" {
+				msg = tr("Language server not ready", "语言服务未就绪")
 			}
+			p.post(func() {
+				if p.hierSeq != seq {
+					return
+				}
+				p.hierLoading = false
+				p.hierErr = msg
+				p.invalidate()
+			})
+			return
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		timeout := p.lspQueryTimeout(client, 30*time.Second, 60*time.Second)
+		reqCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 
 		var nodes []*hierNode
-		var err error
 		if mode == hierIncoming || mode == hierOutgoing {
 			items, perr := client.PrepareCallHierarchy(reqCtx, uri, pos)
 			if perr != nil {

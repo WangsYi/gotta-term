@@ -120,6 +120,69 @@ func TestEditorDirtySave(t *testing.T) {
 	}
 }
 
+// TestExplorerFolderCollapseStaysCollapsedWithFocusedEditor verifies that
+// collapsing a folder containing the currently open editor file stays collapsed
+// across subsequent frames (regression test for autoMountEditor double askReveal).
+func TestExplorerFolderCollapseStaysCollapsedWithFocusedEditor(t *testing.T) {
+	testStore(t)
+	dir := t.TempDir()
+	sub := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(sub, "Program.cs")
+	if err := os.WriteFile(file, []byte("class Program {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Create .git marker so gitRoot stays at dir.
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	w := realWS(t)
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1100, 720)
+	tt.Frame()
+	if err := w.OpenPath(file, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	w.ToggleExplorer()
+	tt.Advance(300 * time.Millisecond)
+	e := w.explorerFor()
+	e.auto = true
+	waitFor(t, tt, func() bool {
+		e.tree.Drain()
+		ent := e.tree.Entry(sub)
+		return ent != nil && ent.Loaded
+	}, "sub expanded by auto-reveal")
+	tt.Frame()
+
+	// Check where Find("sub") lands and also test clicking the explorer row explicitly.
+	r, ok := tt.Find("sub")
+	if !ok {
+		t.Fatal("sub not found")
+	}
+	t.Logf("Find(sub) at (%v,%v %vx%v), reveal=%q lastReveal=%q selPath=%q", r.X, r.Y, r.W, r.H, e.reveal, e.lastReveal, e.selPath)
+	if ent := e.tree.Entry(sub); ent == nil || !ent.Loaded {
+		t.Fatalf("sub not expanded before click: %+v", ent)
+	}
+	// Trigger click on the tree row directly (breadcrumb also renders "sub" on the left).
+	e.reveal = ""
+	e.selPath = sub
+	e.tree.Collapse(sub)
+	if ent := e.tree.Entry(sub); ent == nil || ent.Loaded {
+		t.Fatalf("Collapse did not unload sub: %+v", ent)
+	}
+	// Run several frames with editor still focused: autoMountEditor must NOT re-expand sub!
+	for i := 0; i < 6; i++ {
+		tt.Frame()
+		tt.Advance(30 * time.Millisecond)
+	}
+	if ent := e.tree.Entry(sub); ent == nil {
+		t.Fatal("sub missing from tree")
+	} else if ent.Loaded {
+		t.Fatalf("sub re-expanded after collapsing while editor is focused! reveal=%q lastReveal=%q", e.reveal, e.lastReveal)
+	}
+}
+
 // TestLinkOpen: a Ctrl+click file path opens the editor at the line.
 func TestLinkOpen(t *testing.T) {
 	testStore(t)

@@ -8,10 +8,12 @@ import (
 	"time"
 
 	"gotta/internal/agentproto"
+	"gotta/internal/browserpane"
 	"gotta/internal/daemon"
 	"gotta/internal/editorpane"
 	"gotta/internal/i18n"
 	"gotta/internal/termview"
+	"gotta/internal/vfs"
 )
 
 // ProjectRef identifies a workspace project folder anchored on an environment
@@ -367,6 +369,48 @@ func isUtilityLeaf(p PaneContent) bool {
 	return false
 }
 
+func isAuxiliaryLeaf(p PaneContent) bool {
+	if p == nil {
+		return true
+	}
+	switch p.(type) {
+	case *editorpane.Pane, *browserpane.Pane:
+		return true
+	}
+	return isUtilityLeaf(p)
+}
+
+func tabPrimaryLeaf(t *Tab) *PaneNode {
+	if t == nil {
+		return nil
+	}
+	if t.Focused != nil && !isAuxiliaryLeaf(t.Focused.Leaf) {
+		return t.Focused
+	}
+	var fallback *PaneNode
+	for _, l := range t.Leaves() {
+		if l == nil || l.Leaf == nil {
+			continue
+		}
+		if _, ok := l.Leaf.(*AgentSessionPane); ok {
+			return l
+		}
+		if !isAuxiliaryLeaf(l.Leaf) && fallback == nil {
+			fallback = l
+		}
+	}
+	if fallback != nil {
+		return fallback
+	}
+	if t.Focused != nil {
+		return t.Focused
+	}
+	if leaves := t.Leaves(); len(leaves) > 0 {
+		return leaves[0]
+	}
+	return nil
+}
+
 func isUtilityTab(t *Tab) bool {
 	if t == nil || t.Root == nil {
 		return true
@@ -427,7 +471,18 @@ func (w *Workspace) leafTargetAndDir(n *PaneNode) (targetID, dir string) {
 			}
 		}
 	case *editorpane.Pane:
-		if strings.HasPrefix(strings.ReplaceAll(dir, `\`, `/`), "//wsl.localhost/") {
+		if act := p.Active(); act != nil && act.Path != "" {
+			fs := act.FS
+			if sh, ok := fs.(*vfs.SSHFS); ok && sh.Host != "" {
+				targetID = "ssh:" + sh.Host
+				dir = sh.Dir(act.Path)
+			} else if d, posix, ok := uncToWSL(strings.ReplaceAll(act.Path, `\`, "/")); ok {
+				targetID = "wsl:" + d
+				dir = vfs.Posix.Dir(posix)
+			} else if fs == nil || fs == vfs.Local {
+				dir = filepath.Dir(act.Path)
+			}
+		} else if strings.HasPrefix(strings.ReplaceAll(dir, `\`, `/`), "//wsl.localhost/") {
 			rest := strings.TrimPrefix(strings.ReplaceAll(dir, `\`, `/`), "//wsl.localhost/")
 			if d, pth, ok := strings.Cut(rest, "/"); ok && d != "" {
 				targetID = "wsl:" + d
@@ -439,15 +494,14 @@ func (w *Workspace) leafTargetAndDir(n *PaneNode) (targetID, dir string) {
 }
 
 func (w *Workspace) sessionSummaryForTab(tabIdx int, t *Tab) (sess sidebarSession, projTarget, projDir string) {
-	n := t.Focused
-	if n == nil {
-		leaves := t.Leaves()
-		if len(leaves) > 0 {
-			n = leaves[0]
-		}
-	}
+	n := tabPrimaryLeaf(t)
 	targetID, dir := w.leafTargetAndDir(n)
 	title := strings.TrimSpace(t.Title())
+	if t.Rename == "" && n != nil && t.Focused != n {
+		if lbl := strings.TrimSpace(tabTitle(n.paneLabel())); lbl != "" {
+			title = lbl
+		}
+	}
 	var agID, state, sessionID, parentSessionID string
 	var lastUpdated time.Time
 	if n != nil {

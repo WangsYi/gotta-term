@@ -9,6 +9,9 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"gotta/internal/agentproto"
+	"gotta/internal/agentrules"
+	"gotta/internal/daemon"
 	"gotta/internal/editorpane"
 	"gotta/internal/i18n"
 	"gotta/internal/settings"
@@ -468,5 +471,166 @@ func TestOpenFileAcrossEmptyAndNonEmptySpacesKeepsOneEditorPane(t *testing.T) {
 	}
 	if count != 0 || len(dets[0].pane.Paths()) != 4 {
 		t.Fatalf("docked editors = %d, detached files = %v, want 0 and 4", count, dets[0].pane.Paths())
+	}
+}
+
+func TestOpenEditorBesideCodexKeepsWorkspaceAndDaemonIdentity(t *testing.T) {
+	testStore(t)
+	repoDir := t.TempDir()
+	subDir := filepath.Join(repoDir, "internal", "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	subFile := filepath.Join(subDir, "main.go")
+	if err := os.WriteFile(subFile, []byte("package sub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	w := newWS(t)
+	defer w.CloseSources()
+	// Start with a single Codex AgentSessionPane tab in repoDir (no extra default shell).
+	ap := &AgentSessionPane{
+		W:        w,
+		AgentID:  "codex",
+		TargetID: "local",
+		Sess: agentproto.NewDemoSession(agentproto.Snapshot{
+			AgentID:   "codex",
+			AgentName: "Codex",
+			Protocol:  "app-server",
+			TargetID:  "local",
+			SessionID: "cx-1",
+			Cwd:       repoDir,
+			State:     agentproto.StateIdle,
+		}),
+	}
+	tb := w.Tabs[0]
+	tb.Root = &PaneNode{
+		Leaf:          ap,
+		DaemonHost:    "local",
+		DaemonAgentID: "ag-codex-1",
+		DaemonLabel:   "Codex",
+		DaemonCwd:     repoDir,
+		TargetID:      "local",
+	}
+	tb.Focused = tb.Root
+	tb.Rename = ""
+	if w.paneRule == nil {
+		w.paneRule = map[*PaneNode]agentrules.Hit{}
+	}
+	w.paneRule[tb.Root] = agentrules.Hit{Agent: "codex", State: "idle"}
+	dm := w.daemonMgrFor()
+	dm.snaps["local"] = daemonHostSnap{
+		Connected: true,
+		Agents: []daemon.AgentInfo{
+			{
+				ID:        "ag-codex-1",
+				AgentID:   "codex",
+				AgentName: "Codex",
+				TargetID:  "local",
+				SessionID: "cx-1",
+				Cwd:       repoDir,
+				State:     agentproto.StateIdle,
+			},
+		},
+	}
+
+	// Open a file in a nested subdirectory -> splits [Codex | Editor] and focuses Editor.
+	if err := w.OpenPath(subFile, 1, 1); err != nil {
+		t.Fatalf("OpenPath: %v", err)
+	}
+	if len(w.Tabs) != 1 {
+		t.Fatalf("expected 1 tab, got %d", len(w.Tabs))
+	}
+	if tb.LeafCount() != 2 || tb.Root.Leaf != nil {
+		t.Fatalf("expected split tab with 2 leaves, got %d", tb.LeafCount())
+	}
+	left := tb.Root.Ch[0]
+	if left == nil || left.Leaf != ap {
+		t.Fatalf("expected Codex leaf on the left (Ch[0]), got %+v", left)
+	}
+	if left.DaemonAgentID != "ag-codex-1" || left.DaemonHost != "local" || left.DaemonCwd != repoDir || left.TargetID != "local" {
+		t.Fatalf("SplitContent dropped Codex node metadata: %+v", left)
+	}
+	if _, ok := w.paneRule[left]; !ok {
+		t.Fatalf("expected paneRule moved to Ch[0], map=%+v", w.paneRule)
+	}
+
+	// Sidebar must keep 1 workspace (repoDir), 1 live Codex session (leafCount=2, not titled main.go), and 0 background duplicates.
+	_, projs := w.sidebarProjects("")
+	if len(projs) != 1 {
+		t.Fatalf("expected 1 workspace (%s), got %d: %+v", repoDir, len(projs), projs)
+	}
+	if len(projs[0].sessions) != 1 || len(projs[0].background) != 0 {
+		t.Fatalf("expected 1 live and 0 background sessions, got live=%d bg=%d (%+v)", len(projs[0].sessions), len(projs[0].background), projs[0])
+	}
+	if got := projs[0].sessions[0]; got.leafCount != 2 || strings.EqualFold(got.title, "main.go") {
+		t.Fatalf("unexpected primary session summary while editor focused: %+v", got)
+	}
+	groups := w.groupProjectsByMachine(projs)
+	if len(groups) != 1 || !groups[0].active {
+		t.Fatalf("expected local machine group active while editor focused, got %+v", groups)
+	}
+
+	// Close the editor leaf -> Codex collapses back to tb.Root with metadata and paneRule preserved.
+	tb.ClosePane(w, tb.Focused)
+	if tb.Root.Leaf != ap || tb.Root.DaemonAgentID != "ag-codex-1" || tb.Root.DaemonCwd != repoDir || tb.Root.TargetID != "local" {
+		t.Fatalf("ClosePane dropped Codex metadata on collapse: %+v", tb.Root)
+	}
+	if _, ok := w.paneRule[tb.Root]; !ok {
+		t.Fatalf("expected paneRule restored to tb.Root after ClosePane, map=%+v", w.paneRule)
+	}
+
+	// Remote SSH Codex + editor pane with empty/local file keeps tab anchored on ssh:ubuntu-vm.
+	remoteDir := "/home/wangs/code/demo"
+	remoteAP := &AgentSessionPane{
+		W:        w,
+		AgentID:  "codex",
+		TargetID: "ssh:ubuntu-vm",
+		Sess: agentproto.NewDemoSession(agentproto.Snapshot{
+			AgentID:   "codex",
+			AgentName: "Codex",
+			Protocol:  "app-server",
+			TargetID:  "ssh:ubuntu-vm",
+			SessionID: "cx-remote-1",
+			Cwd:       remoteDir,
+			State:     agentproto.StateIdle,
+		}),
+	}
+	remoteTab := w.pushTabIn(remoteAP, "", w.curSpaceKey())
+	remoteTab.Root.DaemonHost = "ubuntu-vm"
+	remoteTab.Root.DaemonAgentID = "ag-remote-1"
+	remoteTab.Root.DaemonCwd = remoteDir
+	remoteTab.Root.TargetID = "ssh:ubuntu-vm"
+	dm.snaps["ubuntu-vm"] = daemonHostSnap{
+		Connected: true,
+		Agents: []daemon.AgentInfo{
+			{
+				ID:        "ag-remote-1",
+				AgentID:   "codex",
+				AgentName: "Codex",
+				TargetID:  "ssh:ubuntu-vm",
+				SessionID: "cx-remote-1",
+				Cwd:       remoteDir,
+				State:     agentproto.StateIdle,
+			},
+		},
+	}
+	emptyEd := w.newEditorPane()
+	remoteTab.SplitContent(w, DirH, emptyEd, true)
+	if remoteTab.Root.Ch[0].DaemonAgentID != "ag-remote-1" {
+		t.Fatalf("remote SplitContent dropped DaemonAgentID: %+v", remoteTab.Root.Ch[0])
+	}
+	_, projs = w.sidebarProjects("")
+	var foundRemote *sidebarProject
+	for i := range projs {
+		if projs[i].targetID == "ssh:ubuntu-vm" {
+			foundRemote = &projs[i]
+		}
+	}
+	if foundRemote == nil {
+		t.Fatalf("expected ssh:ubuntu-vm workspace to stay intact, got %+v", projs)
+	}
+	if len(foundRemote.sessions) != 1 || len(foundRemote.background) != 0 {
+		t.Fatalf("remote workspace expected 1 live and 0 bg sessions, got live=%d bg=%d", len(foundRemote.sessions), len(foundRemote.background))
 	}
 }

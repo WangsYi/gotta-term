@@ -427,7 +427,7 @@ func (w *Workspace) activeProjectTargetAndDir(n *PaneNode) (targetID, dir string
 		d = strings.TrimSpace(d)
 		return d != "" && d != "." && d != "~"
 	}
-	if n != nil && n.Leaf != nil && !isUtilityLeaf(n.Leaf) {
+	if n != nil && n.Leaf != nil && !isAuxiliaryLeaf(n.Leaf) {
 		tID, d := w.leafTargetAndDir(n)
 		if isConcrete(d) {
 			return tID, d
@@ -435,13 +435,19 @@ func (w *Workspace) activeProjectTargetAndDir(n *PaneNode) (targetID, dir string
 	}
 	if at := w.ActiveTab(); at != nil {
 		for _, l := range at.Leaves() {
-			if l == nil || l.Leaf == nil || isUtilityLeaf(l.Leaf) {
+			if l == nil || l.Leaf == nil || isAuxiliaryLeaf(l.Leaf) {
 				continue
 			}
 			tID, d := w.leafTargetAndDir(l)
 			if isConcrete(d) {
 				return tID, d
 			}
+		}
+	}
+	if n != nil && n.Leaf != nil && !isUtilityLeaf(n.Leaf) {
+		tID, d := w.leafTargetAndDir(n)
+		if isConcrete(d) {
+			return tID, d
 		}
 	}
 	return w.focusedEnvAndCwd()
@@ -2144,6 +2150,7 @@ func (t *Tab) ClosePane(w *Workspace, n *PaneNode) {
 	if parent != nil {
 		sib := parent.Ch[1-which]
 		*parent = *sib
+		w.swapNodeMeta(parent, sib)
 		if t.Focused == n {
 			t.Focused = firstLeaf(parent)
 		} else if t.Focused == sib {
@@ -2167,6 +2174,7 @@ func (t *Tab) MovePaneTo(w *Workspace, src, target *PaneNode, dir int, second bo
 	parent, which := t.parentOf(src)
 	sib := parent.Ch[1-which]
 	*parent = *sib
+	w.swapNodeMeta(parent, sib)
 	if t.Focused == sib {
 		// The sibling's node object is orphaned by the collapse; its
 		// content lives in the parent now, as in ClosePane.
@@ -2188,6 +2196,7 @@ func (t *Tab) MovePaneTo(w *Workspace, src, target *PaneNode, dir int, second bo
 	} else {
 		target.Ch[0], target.Ch[1] = src, &mine
 	}
+	w.swapNodeMeta(target, &mine)
 	t.Focused = src
 	t.Maxed = false
 	w.markStateDirty()

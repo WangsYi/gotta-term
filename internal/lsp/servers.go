@@ -40,62 +40,111 @@ func CSharpServerSpec() ServerSpec {
 	}
 }
 
-// FindCSharpTargets discovers .sln/.slnx solutions and .csproj project files
-// inside rootPath (checking rootPath and 1 subdirectory level for projects).
-func FindCSharpTargets(rootPath string) (solution string, projects []string) {
-	if rootPath == "" {
-		return "", nil
+const (
+	csharpMaxWalkDepth = 4
+	csharpMaxWalkDirs  = 256
+)
+
+func shouldSkipCSharpDir(name string) bool {
+	if strings.HasPrefix(name, ".") {
+		return true
 	}
-	entries, err := os.ReadDir(rootPath)
-	if err != nil {
-		return "", nil
+	switch strings.ToLower(name) {
+	case "bin", "obj", "packages", "testresults", "node_modules", "dist", "build", ".vs", ".git":
+		return true
+	}
+	return false
+}
+
+// DiscoverCSharpTargets recursively discovers .slnx/.sln solutions and .csproj
+// project files inside rootPath using a bounded BFS walk (depth <= 4).
+func DiscoverCSharpTargets(rootPath string) (solutions []string, projects []string) {
+	if rootPath == "" {
+		return nil, nil
+	}
+	rootAbs := rootPath
+	if abs, err := filepath.Abs(rootPath); err == nil {
+		rootAbs = abs
 	}
 
-	var slns, slnxs, csprojs []string
-	var subdirs []string
-	for _, e := range entries {
-		name := e.Name()
-		full := filepath.Join(rootPath, name)
-		if e.IsDir() {
-			if name != ".git" && name != "bin" && name != "obj" && !strings.HasPrefix(name, ".") {
-				subdirs = append(subdirs, full)
-			}
+	type walkItem struct {
+		dir   string
+		depth int
+	}
+	queue := []walkItem{{dir: rootAbs, depth: 0}}
+	visited := 0
+	var slnxs, slns, csprojs []string
+
+	for len(queue) > 0 && visited < csharpMaxWalkDirs {
+		item := queue[0]
+		queue = queue[1:]
+		visited++
+
+		entries, err := os.ReadDir(item.dir)
+		if err != nil {
 			continue
 		}
-		switch strings.ToLower(filepath.Ext(name)) {
-		case ".sln":
-			slns = append(slns, full)
-		case ".slnx":
-			slnxs = append(slnxs, full)
-		case ".csproj":
-			csprojs = append(csprojs, full)
-		}
-	}
-	sort.Strings(slns)
-	sort.Strings(slnxs)
-	sort.Strings(csprojs)
-
-	if len(slns) > 0 {
-		solution = slns[0]
-	} else if len(slnxs) > 0 {
-		solution = slnxs[0]
-	}
-
-	// If no solution and no root csproj, inspect immediate subdirectories.
-	if solution == "" && len(csprojs) == 0 {
-		sort.Strings(subdirs)
-		for _, sub := range subdirs {
-			subEntries, err := os.ReadDir(sub)
-			if err != nil {
+		var subdirs []string
+		for _, e := range entries {
+			name := e.Name()
+			full := filepath.Join(item.dir, name)
+			if e.IsDir() {
+				if item.depth < csharpMaxWalkDepth && !shouldSkipCSharpDir(name) {
+					subdirs = append(subdirs, full)
+				}
 				continue
 			}
-			for _, se := range subEntries {
-				if !se.IsDir() && strings.EqualFold(filepath.Ext(se.Name()), ".csproj") {
-					csprojs = append(csprojs, filepath.Join(sub, se.Name()))
-				}
+			switch strings.ToLower(filepath.Ext(name)) {
+			case ".slnx":
+				slnxs = append(slnxs, full)
+			case ".sln":
+				slns = append(slns, full)
+			case ".csproj":
+				csprojs = append(csprojs, full)
 			}
 		}
-		sort.Strings(csprojs)
+		sort.Strings(subdirs)
+		for _, sub := range subdirs {
+			queue = append(queue, walkItem{dir: sub, depth: item.depth + 1})
+		}
+	}
+
+	rootBaseLower := strings.ToLower(filepath.Base(rootAbs))
+	solutions = append(append([]string(nil), slnxs...), slns...)
+	depthOf := func(p string) int {
+		if rel, err := filepath.Rel(rootAbs, p); err == nil {
+			return strings.Count(filepath.ToSlash(rel), "/")
+		}
+		return 0
+	}
+	sort.Slice(solutions, func(i, j int) bool {
+		di, dj := depthOf(solutions[i]), depthOf(solutions[j])
+		if di != dj {
+			return di < dj
+		}
+		bi := strings.ToLower(strings.TrimSuffix(filepath.Base(solutions[i]), filepath.Ext(solutions[i])))
+		bj := strings.ToLower(strings.TrimSuffix(filepath.Base(solutions[j]), filepath.Ext(solutions[j])))
+		mi, mj := bi == rootBaseLower, bj == rootBaseLower
+		if mi != mj {
+			return mi
+		}
+		xi := strings.EqualFold(filepath.Ext(solutions[i]), ".slnx")
+		xj := strings.EqualFold(filepath.Ext(solutions[j]), ".slnx")
+		if xi != xj {
+			return xi
+		}
+		return strings.ToLower(solutions[i]) < strings.ToLower(solutions[j])
+	})
+	sort.Strings(csprojs)
+	return solutions, csprojs
+}
+
+// FindCSharpTargets discovers the primary .sln/.slnx solution and all .csproj
+// project files inside rootPath (bounded recursive walk, depth <= 4).
+func FindCSharpTargets(rootPath string) (solution string, projects []string) {
+	solutions, csprojs := DiscoverCSharpTargets(rootPath)
+	if len(solutions) > 0 {
+		solution = solutions[0]
 	}
 	return solution, csprojs
 }
@@ -108,6 +157,45 @@ func isRoslynCommand(cmd string) bool {
 	return base == "microsoft.codeanalysis.languageserver"
 }
 
+func isCSharpLSCommand(cmd string) bool {
+	base := strings.ToLower(filepath.Base(cmd))
+	base = strings.TrimSuffix(base, ".exe")
+	base = strings.TrimSuffix(base, ".cmd")
+	base = strings.TrimSuffix(base, ".bat")
+	return base == "csharp-ls"
+}
+
+func isOmniSharpCommand(cmd string) bool {
+	base := strings.ToLower(filepath.Base(cmd))
+	base = strings.TrimSuffix(base, ".exe")
+	base = strings.TrimSuffix(base, ".cmd")
+	base = strings.TrimSuffix(base, ".bat")
+	return base == "omnisharp"
+}
+
+func hasArgFlag(args []string, flags ...string) bool {
+	for _, a := range args {
+		for _, f := range flags {
+			if a == f || strings.HasPrefix(a, f+"=") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func isSolutionFilePath(p string) bool {
+	switch strings.ToLower(filepath.Ext(p)) {
+	case ".sln", ".slnx", ".slnf":
+		return true
+	}
+	return false
+}
+
+func isCSProjFilePath(p string) bool {
+	return strings.EqualFold(filepath.Ext(p), ".csproj")
+}
+
 func prepareCSharpLaunch(rootPath string, resolved CommandCandidate, base LaunchAdjustment) LaunchAdjustment {
 	if base.InitOptions == nil {
 		base.InitOptions = map[string]any{}
@@ -116,7 +204,59 @@ func prepareCSharpLaunch(rootPath string, resolved CommandCandidate, base Launch
 		base.InitOptions["AutomaticWorkspaceInit"] = true
 	}
 
-	if isRoslynCommand(resolved.Command) {
+	target := strings.TrimSpace(base.WorkspaceTarget)
+	var projects []string
+	var sln string
+	if target != "" {
+		if isSolutionFilePath(target) {
+			sln = target
+		} else if isCSProjFilePath(target) {
+			projects = []string{target}
+		}
+		base.WorkspaceTarget = target
+	} else {
+		sln, projects = FindCSharpTargets(rootPath)
+		if sln != "" {
+			base.WorkspaceTarget = sln
+		} else if len(projects) == 1 {
+			base.WorkspaceTarget = projects[0]
+		}
+	}
+
+	switch {
+	case isCSharpLSCommand(resolved.Command):
+		if sln != "" {
+			argTarget := sln
+			if rootPath != "" {
+				if rel, err := filepath.Rel(rootPath, sln); err == nil && !strings.HasPrefix(rel, "..") {
+					argTarget = filepath.ToSlash(rel)
+				}
+			}
+			if !hasArgFlag(base.Command.Args, "-s", "--solution") {
+				base.Command.Args = append(base.Command.Args, "-s", argTarget)
+			}
+			base.Settings = deepMergeMap(base.Settings, map[string]any{
+				"csharp": map[string]any{
+					"solution":             argTarget,
+					"solutionPathOverride": argTarget,
+				},
+			})
+		} else if len(projects) == 1 && isCSProjFilePath(projects[0]) && strings.TrimSpace(base.WorkspaceTarget) != "" {
+			// csharp-ls -s expects a solution file; pointing Dir at the .csproj
+			// directory lets it load that single project cleanly.
+			base.Dir = filepath.Dir(projects[0])
+		}
+
+	case isOmniSharpCommand(resolved.Command):
+		omnisharpTarget := sln
+		if omnisharpTarget == "" && len(projects) == 1 {
+			omnisharpTarget = projects[0]
+		}
+		if omnisharpTarget != "" && !hasArgFlag(base.Command.Args, "-s", "--source") {
+			base.Command.Args = append(base.Command.Args, "-s", omnisharpTarget)
+		}
+
+	case isRoslynCommand(resolved.Command):
 		hasStdio := false
 		hasExtLogDir := false
 		for _, a := range base.Command.Args {
@@ -138,7 +278,6 @@ func prepareCSharpLaunch(rootPath string, resolved CommandCandidate, base Launch
 
 		// Roslyn LS requires explicit solution/open or project/open notifications
 		// after initialize/initialized.
-		sln, projects := FindCSharpTargets(rootPath)
 		prevPostInit := base.PostInit
 		base.PostInit = func(ctx context.Context, c *Client) error {
 			if prevPostInit != nil {

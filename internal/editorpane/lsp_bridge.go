@@ -21,6 +21,16 @@ import (
 	"gotta/internal/lsp"
 )
 
+// ProjectTargetOption describes one selectable solution (.sln/.slnx) or
+// project (.csproj) target that can be loaded into the C# LSP server.
+type ProjectTargetOption struct {
+	Path    string
+	RelPath string
+	Label   string
+	Kind    string // "solution" or "project"
+	Active  bool
+}
+
 type lspInstallCapability struct {
 	canInstall bool
 	method     string
@@ -327,6 +337,63 @@ func (p *Pane) GotoImplementation() {
 	p.gotoLocationAt(f, f.St.Cursor(), locImplementation)
 }
 
+// SetProjectTargetsProvider registers a callback returning selectable solution
+// and project targets (e.g. .sln, .slnx, .csproj) for the given file.
+func (p *Pane) SetProjectTargetsProvider(fn func(filePath string) []ProjectTargetOption) {
+	p.projectTargetsFn = fn
+}
+
+// SetOnSelectProjectTarget registers a callback invoked when the user chooses
+// a solution/project target to load into LSP from the editor banner or footer.
+func (p *Pane) SetOnSelectProjectTarget(fn func(targetPath string)) {
+	p.onSelectProjectTarget = fn
+}
+
+func (p *Pane) projectTargetsFor(filePath string) []ProjectTargetOption {
+	if p.projectTargetsFn == nil || filePath == "" {
+		return nil
+	}
+	return p.projectTargetsFn(filePath)
+}
+
+func (p *Pane) lspQueryTimeout(client *lsp.Client, base, indexing time.Duration) time.Duration {
+	if client != nil {
+		switch client.State() {
+		case lsp.StateStarting, lsp.StateIndexing:
+			return indexing
+		}
+	}
+	return base
+}
+
+func friendlyLSPError(err error, serverName string) string {
+	if err == nil {
+		return ""
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		if serverName != "" {
+			return tr(
+				fmt.Sprintf("Request timed out — %s may still be indexing the solution.", serverName),
+				fmt.Sprintf("请求超时 — %s 可能仍在索引解决方案，请稍后重试。", serverName),
+			)
+		}
+		return tr(
+			"Request timed out — language server may still be indexing the solution.",
+			"请求超时 — 语言服务可能仍在索引解决方案，请稍后重试。",
+		)
+	}
+	return err.Error()
+}
+
+func (p *Pane) serverDisplayNameForFile(path string) string {
+	if p.lspMgr != nil && p.lspMgr.Registry() != nil {
+		if spec, ok := p.lspMgr.Registry().MatchFile(path); ok && spec.Name != "" {
+			return spec.Name
+		}
+	}
+	return ""
+}
+
 // FindReferences queries LSP references at the caret and opens the References dock.
 func (p *Pane) FindReferences() {
 	f := p.Active()
@@ -347,37 +414,134 @@ func (p *Pane) FindReferences() {
 	off := f.St.Cursor()
 	pos := lsp.UTF8OffsetToPosition(text, off)
 	word := wordAtOffset(text, off)
-	path := f.Path
+	p.runFindReferences(f.Path, text, max(1, f.lspDocVersion), pos, word)
+}
+
+func (p *Pane) retryFindReferences() {
+	if p.refsLastPath == "" {
+		return
+	}
+	text := ""
+	docVer := 1
+	for _, f := range p.files {
+		if f.Buf != nil && f.fs().Local() && lsp.NormalizePath(f.Path) == lsp.NormalizePath(p.refsLastPath) {
+			text = f.Buf.Snapshot().String()
+			docVer = max(1, f.lspDocVersion)
+			break
+		}
+	}
+	if text == "" {
+		if data, err := os.ReadFile(p.refsLastPath); err == nil {
+			text = string(data)
+		}
+	}
+	p.runFindReferences(p.refsLastPath, text, docVer, p.refsLastPos, p.refsLastWord)
+}
+
+func (p *Pane) cancelFindReferences() {
+	if p.refsCancel != nil {
+		p.refsCancel()
+		p.refsCancel = nil
+	}
+	if p.refsLoading {
+		p.refsLoading = false
+		p.invalidate()
+	}
+}
+
+func (p *Pane) runFindReferences(path, text string, docVer int, pos lsp.Position, word string) {
+	if p.lspMgr == nil {
+		return
+	}
+	if p.refsCancel != nil {
+		p.refsCancel()
+		p.refsCancel = nil
+	}
+	reqCtx, cancel := context.WithCancel(p.baseCtx())
+	p.refsSeq++
+	seq := p.refsSeq
+	p.refsCancel = cancel
+	p.refsLoading = true
+	p.refsErr = ""
+	p.refsSymbol = word
+	p.refs = nil
+	p.refsPreviewSt = nil
+	p.refsPreviewPath = ""
+	p.refsPreviewLine = 0
+	p.refsLastPath = path
+	p.refsLastPos = pos
+	p.refsLastWord = word
+	p.dockOpen = true
+	p.dockTab = dockReferences
+	p.invalidate()
+
 	uri := lsp.PathToURI(path)
 	mgr := p.lspMgr
-	ctx := p.baseCtx()
 	openBufs := p.snapshotOpenBuffers()
+	serverName := p.serverDisplayNameForFile(path)
 
 	go func() {
-		client, ok := mgr.ClientForFile(path)
-		if !ok {
-			var err error
-			client, err = mgr.EnsureClientForFile(ctx, path)
-			if err != nil || client == nil {
+		defer cancel()
+		client, err := mgr.EnsureDocumentOpen(reqCtx, path, text, docVer)
+		if err != nil || client == nil {
+			if errors.Is(err, context.Canceled) {
+				p.post(func() {
+					if p.refsSeq == seq {
+						p.refsLoading = false
+						p.refsCancel = nil
+					}
+				})
 				return
 			}
-		}
-		reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
-		defer cancel()
-		locs, err := client.References(reqCtx, uri, pos, true)
-		if err != nil {
+			msg := friendlyLSPError(err, serverName)
+			if msg == "" {
+				msg = tr("Language server not ready", "语言服务未就绪")
+			}
 			p.post(func() {
-				p.errMsg = err.Error()
+				if p.refsSeq == seq {
+					p.refsLoading = false
+					p.refsCancel = nil
+					p.refsErr = msg
+				}
+			})
+			return
+		}
+		timeout := p.lspQueryTimeout(client, 30*time.Second, 60*time.Second)
+		qCtx, qCancel := context.WithTimeout(reqCtx, timeout)
+		defer qCancel()
+		locs, err := client.References(qCtx, uri, pos, true)
+		if err != nil {
+			if errors.Is(err, context.Canceled) && reqCtx.Err() != nil {
+				p.post(func() {
+					if p.refsSeq == seq {
+						p.refsLoading = false
+						p.refsCancel = nil
+					}
+				})
+				return
+			}
+			msg := friendlyLSPError(err, serverName)
+			p.post(func() {
+				if p.refsSeq == seq {
+					p.refsLoading = false
+					p.refsCancel = nil
+					p.refsErr = msg
+				}
 			})
 			return
 		}
 		items := buildRefItems(locs, openBufs)
 		p.post(func() {
+			if p.refsSeq != seq {
+				return
+			}
+			p.refsLoading = false
+			p.refsCancel = nil
+			p.refsErr = ""
 			p.refs = items
-			p.refsSymbol = word
-			p.dockOpen = true
-			p.dockTab = dockReferences
-			p.applyReferenceHighlights(f, locs)
+			if f := p.Active(); f != nil && f.fs().Local() && lsp.NormalizePath(f.Path) == lsp.NormalizePath(path) {
+				p.applyReferenceHighlights(f, locs)
+			}
 			if len(items) > 0 {
 				p.selectReferenceRow(0)
 			}
@@ -508,6 +672,11 @@ func (p *Pane) commitRename() {
 	path := f.Path
 	uri := lsp.PathToURI(path)
 	pos := p.renamePos
+	docVer := max(1, f.lspDocVersion)
+	text := ""
+	if f.Buf != nil {
+		text = f.Buf.Snapshot().String()
+	}
 	mgr := p.lspMgr
 	ctx := p.baseCtx()
 	p.renameBusy = true
@@ -515,27 +684,24 @@ func (p *Pane) commitRename() {
 	p.invalidate()
 
 	go func() {
-		client, ok := mgr.ClientForFile(path)
-		if !ok {
-			var err error
-			client, err = mgr.EnsureClientForFile(ctx, path)
-			if err != nil || client == nil {
-				p.post(func() {
-					p.renameBusy = false
-					if err != nil {
-						p.renameErr = err.Error()
-					}
-				})
-				return
-			}
+		client, err := mgr.EnsureDocumentOpen(ctx, path, text, docVer)
+		if err != nil || client == nil {
+			p.post(func() {
+				p.renameBusy = false
+				if err != nil {
+					p.renameErr = friendlyLSPError(err, p.serverDisplayNameForFile(path))
+				}
+			})
+			return
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		timeout := p.lspQueryTimeout(client, 30*time.Second, 60*time.Second)
+		reqCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		we, err := client.Rename(reqCtx, uri, pos, newName)
 		if err != nil {
 			p.post(func() {
 				p.renameBusy = false
-				p.renameErr = err.Error()
+				p.renameErr = friendlyLSPError(err, p.serverDisplayNameForFile(path))
 			})
 			return
 		}
@@ -593,31 +759,29 @@ func (p *Pane) OpenCodeActions() {
 
 	path := f.Path
 	uri := lsp.PathToURI(path)
+	docVer := max(1, f.lspDocVersion)
 	mgr := p.lspMgr
 	ctx := p.baseCtx()
 
 	go func() {
-		client, ok := mgr.ClientForFile(path)
-		if !ok {
-			var err error
-			client, err = mgr.EnsureClientForFile(ctx, path)
-			if err != nil || client == nil {
-				p.post(func() {
-					p.codeActionsLoading = false
-					if err != nil {
-						p.codeActionsErr = err.Error()
-					}
-				})
-				return
-			}
+		client, err := mgr.EnsureDocumentOpen(ctx, path, text, docVer)
+		if err != nil || client == nil {
+			p.post(func() {
+				p.codeActionsLoading = false
+				if err != nil {
+					p.codeActionsErr = friendlyLSPError(err, p.serverDisplayNameForFile(path))
+				}
+			})
+			return
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		timeout := p.lspQueryTimeout(client, 15*time.Second, 30*time.Second)
+		reqCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		actions, err := client.CodeAction(reqCtx, uri, rng, matching, nil)
 		if err != nil {
 			p.post(func() {
 				p.codeActionsLoading = false
-				p.codeActionsErr = err.Error()
+				p.codeActionsErr = friendlyLSPError(err, p.serverDisplayNameForFile(path))
 			})
 			return
 		}
@@ -1590,7 +1754,8 @@ func (p *Pane) refreshPullDiagnostics(f *File) {
 	ctx := p.baseCtx()
 
 	go func() {
-		reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		timeout := p.lspQueryTimeout(client, 10*time.Second, 20*time.Second)
+		reqCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		rep, err := client.PullDiagnostics(reqCtx, uri, prevID)
 		if err != nil || rep == nil {
@@ -1626,7 +1791,8 @@ func (p *Pane) refreshDocumentSymbols(f *File) {
 	ctx := p.baseCtx()
 
 	go func() {
-		reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		timeout := p.lspQueryTimeout(client, 10*time.Second, 20*time.Second)
+		reqCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		syms, err := client.DocumentSymbols(reqCtx, uri)
 		if err != nil {
@@ -1676,7 +1842,8 @@ func (p *Pane) refreshInlayHints(f *File) {
 	ctx := p.baseCtx()
 
 	go func() {
-		reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		timeout := p.lspQueryTimeout(client, 10*time.Second, 20*time.Second)
+		reqCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
 		hints, err := client.InlayHints(reqCtx, uri, rng)
 		if err != nil {
@@ -1756,6 +1923,10 @@ func (p *Pane) handleEditorInput(f *File, ev ui.InputEvent) bool {
 			}
 			if p.sigHelp != nil {
 				p.dismissSignatureHelp()
+				return true
+			}
+			if p.refsLoading {
+				p.cancelFindReferences()
 				return true
 			}
 		}
@@ -2184,6 +2355,7 @@ func (p *Pane) gotoLocationAt(f *File, offset int, kind locKind) {
 	}
 	snap := f.Buf.Snapshot()
 	text := snap.String()
+	docVer := max(1, f.lspDocVersion)
 	pos := lsp.UTF8OffsetToPosition(text, offset)
 	word := wordAtOffset(text, offset)
 	path := f.Path
@@ -2191,22 +2363,31 @@ func (p *Pane) gotoLocationAt(f *File, offset int, kind locKind) {
 	mgr := p.lspMgr
 	ctx := p.baseCtx()
 	openBufs := p.snapshotOpenBuffers()
+	serverName := p.serverDisplayNameForFile(path)
+
+	p.navBusy = true
+	p.navBusyLabel = word
+	p.invalidate()
 
 	go func() {
-		client, ok := mgr.ClientForFile(path)
-		if !ok {
-			var err error
-			client, err = mgr.EnsureClientForFile(ctx, path)
-			if err != nil || client == nil {
-				return
+		defer p.post(func() {
+			if p.navBusyLabel == word {
+				p.navBusy = false
+				p.navBusyLabel = ""
 			}
+		})
+		client, err := mgr.EnsureDocumentOpen(ctx, path, text, docVer)
+		if err != nil || client == nil {
+			if err != nil {
+				msg := friendlyLSPError(err, serverName)
+				p.post(func() { p.errMsg = msg })
+			}
+			return
 		}
-		reqCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+		timeout := p.lspQueryTimeout(client, 20*time.Second, 45*time.Second)
+		reqCtx, cancel := context.WithTimeout(ctx, timeout)
 		defer cancel()
-		var (
-			locs []lsp.Location
-			err  error
-		)
+		var locs []lsp.Location
 		switch kind {
 		case locTypeDefinition:
 			locs, err = client.TypeDefinition(reqCtx, uri, pos)
@@ -2215,7 +2396,14 @@ func (p *Pane) gotoLocationAt(f *File, offset int, kind locKind) {
 		default:
 			locs, err = client.Definition(reqCtx, uri, pos)
 		}
-		if err != nil || len(locs) == 0 {
+		if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				msg := friendlyLSPError(err, serverName)
+				p.post(func() { p.errMsg = msg })
+			}
+			return
+		}
+		if len(locs) == 0 {
 			return
 		}
 		var refItems []refItem
@@ -2227,6 +2415,8 @@ func (p *Pane) gotoLocationAt(f *File, offset int, kind locKind) {
 			if len(locs) > 1 {
 				p.refs = refItems
 				p.refsSymbol = word
+				p.refsLoading = false
+				p.refsErr = ""
 				p.dockOpen = true
 				p.dockTab = dockReferences
 			}

@@ -247,8 +247,8 @@ func (w *Workspace) groupProjectsByMachine(projects []sidebarProject) []machineP
 	var order []string
 	var activeTarget, activeDir string
 	hasActive := false
-	if at := w.ActiveTab(); at != nil && !isUtilityTab(at) && at.Focused != nil {
-		activeTarget, activeDir = w.leafTargetAndDir(at.Focused)
+	if at := w.ActiveTab(); at != nil && !isUtilityTab(at) && tabPrimaryLeaf(at) != nil {
+		activeTarget, activeDir = w.leafTargetAndDir(tabPrimaryLeaf(at))
 		hasActive = true
 	}
 	for _, p := range projects {
@@ -667,8 +667,8 @@ func (w *Workspace) navProjectRow(c *ui.Context, u *ui.Theme, p sidebarProject, 
 	fk := projectFoldKey(p)
 	open := w.foldOpen(fk, true)
 	activeProj := false
-	if at := w.ActiveTab(); at != nil && !isUtilityTab(at) && at.Focused != nil {
-		ft, fd := w.leafTargetAndDir(at.Focused)
+	if at := w.ActiveTab(); at != nil && !isUtilityTab(at) && tabPrimaryLeaf(at) != nil {
+		ft, fd := w.leafTargetAndDir(tabPrimaryLeaf(at))
 		if w.sameProject(ft, fd, p.targetID, p.dir) {
 			activeProj = true
 		}

@@ -546,7 +546,7 @@ func (w *Workspace) autoMountEditor(e *explorer, ep *editorpane.Pane) {
 	}
 	fsys := f.FS
 	if fsys == nil || fsys == vfs.Local {
-		w.autoLocalRoot(e, filepath.Dir(f.Path))
+		w.mountLocalRoot(e, filepath.Dir(f.Path))
 		e.askReveal(f.Path)
 		return
 	}
@@ -860,15 +860,22 @@ func mntDrive(cwd string) (string, string, bool) {
 	return strings.ToUpper(rest[:1]), strings.ReplaceAll(rest[2:], "/", `\`), true
 }
 
-// autoLocalRoot mounts the local tree at dir's git root and reveals
-// dir inside it — the tree follows the shell's cd.
-func (w *Workspace) autoLocalRoot(e *explorer, dir string) {
+// mountLocalRoot mounts the local tree at dir's git root without queuing a
+// reveal, so callers like autoMountEditor can call askReveal once with the
+// exact target path instead of oscillating between dir and file every frame.
+func (w *Workspace) mountLocalRoot(e *explorer, dir string) {
 	e.fsys, e.fsLabel, e.mountErr = nil, "", ""
 	e.sshBackend, e.sshHome, e.sshTargetCWD, e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = nil, "", "", "", nil, ""
 	root := gitRoot(dir)
 	if root != e.root || e.tree == nil {
 		e.newTree(vfs.Local, root)
 	}
+}
+
+// autoLocalRoot mounts the local tree at dir's git root and reveals
+// dir inside it — the tree follows the shell's cd.
+func (w *Workspace) autoLocalRoot(e *explorer, dir string) {
+	w.mountLocalRoot(e, dir)
 	e.askReveal(dir)
 }
 
@@ -1021,6 +1028,8 @@ func (e *explorer) targetDir() string {
 	return e.root
 }
 
+var iconCollapseAll = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m7 20 5-5 5 5"/><path d="m7 4 5 5 5-5"/></svg>`))
+
 func (e *explorer) ghostToolbarBtn(c *ui.Context, u *ui.Theme, icon *ui.SVG, tip string, disabled bool, fn func()) ui.Element {
 	btn := ui.Row(c).Size(22, 22).Radius(5).Justify(ui.Center).AlignItems(ui.Center).Shrink(0)
 	col := u.TextMuted
@@ -1119,6 +1128,7 @@ func (w *Workspace) explorerView(c *ui.Context, u *ui.Theme) ui.Element {
 			// Project identity strip: ecosystem badge + sub-project/env switcher,
 			// quick task runner, and inline project-wide search toggle.
 			w.explorerProjectStrip(c, u, e)
+			w.explorerProjectTargetsSection(c, u, e)
 			if e.ProjectSearchOpen() {
 				w.explorerProjectSearchView(c, u, e)
 				if xs := e.xfersList(); len(xs) > 0 {
@@ -1155,6 +1165,13 @@ func (w *Workspace) explorerView(c *ui.Context, u *ui.Theme) ui.Element {
 				})
 				e.ghostToolbarBtn(c, u, icons.FolderOpen, i18n.T("gotta.explorer.new_folder"), noTree, func() {
 					e.newUnder(e.targetDir(), true, w)
+				})
+				e.ghostToolbarBtn(c, u, iconCollapseAll, i18n.T("gotta.explorer.collapse_all"), noTree, func() {
+					if e.tree != nil {
+						e.reveal = ""
+						e.tree.CollapseAll()
+						w.changed()
+					}
 				})
 				e.ghostToolbarBtn(c, u, icons.Refresh, i18n.T("gotta.explorer.refresh"), noTree, func() {
 					if e.tree != nil {
@@ -1389,7 +1406,7 @@ func (w *Workspace) explorerRows(c *ui.Context, u *ui.Theme, e *explorer) {
 		}
 		shown++
 		depth := e.tree.DepthOf(ent)
-		row := ui.Row(c).Gap(6).Margin(0, 6).Padding(2, 8).PaddingStart(8 + float32(depth)*14).
+		row := ui.Row(c).Key("exp-row:" + ent.Path).Gap(6).Margin(0, 6).Padding(2, 8).PaddingStart(8 + float32(depth)*14).
 			Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 		sel := ent.Path == e.selPath
 		bg := ui.Transparent
@@ -1508,6 +1525,24 @@ func (e *explorer) rowContent(c *ui.Context, row ui.Element, u *ui.Theme, ent *f
 // gets copy paths, reveal, rename, delete.
 func (w *Workspace) explorerMenu(m *ui.Menu, ent *filetree.Entry, e *explorer) {
 	if !ent.Dir {
+		lower := strings.ToLower(ent.Name)
+		if strings.HasSuffix(lower, ".sln") || strings.HasSuffix(lower, ".slnx") || strings.HasSuffix(lower, ".slnf") || strings.HasSuffix(lower, ".csproj") {
+			if m.Item(i18n.T("gotta.project.load_for_lsp")).Chosen() {
+				proj := e.projState().current
+				if proj == nil && e.root != "" {
+					if p, ok := w.projectManager().FindByPath(e.targetID(), e.root); ok {
+						proj = p
+					}
+				}
+				if proj != nil {
+					rel := strings.ReplaceAll(relPathFS(e.fs(), proj.RootPath, ent.Path), `\`, "/")
+					w.LoadProjectTarget(e, proj, rel)
+				} else {
+					w.LoadLocalCSharpTarget(e.root, ent.Path)
+				}
+			}
+			m.Separator()
+		}
 		if m.Item(i18n.T("file_tree.open_file")).Chosen() {
 			e.openIn(ent.Path, 0, 0)
 		}

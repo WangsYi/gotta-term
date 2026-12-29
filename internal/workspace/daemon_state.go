@@ -3543,6 +3543,7 @@ func (w *Workspace) mountSplitPaneOpts(t *Tab, target *PaneNode, pane PaneConten
 		target.Ch[0] = newLeaf
 		target.Ch[1] = oldPtr
 	}
+	w.swapNodeMeta(target, oldPtr)
 	if _, isStruct := pane.(*AgentSessionPane); !isStruct {
 		pane.OnExit(func() { w.post(func() { w.paneExited(t, pane) }) })
 	}

@@ -641,8 +641,8 @@ func TestTurnIDPerTurnMetricsCacheRingCompactionAndCost(t *testing.T) {
 	if !foundUser || !foundAssistant {
 		t.Fatalf("missing user/assistant entries: %+v", cxSnap.Entries)
 	}
-	if cxSnap.LastCacheWriteAt.IsZero() || cxSnap.CacheTTLSeconds != 300 {
-		t.Fatalf("expected cache write timestamp & 300s TTL, got at=%v ttl=%d", cxSnap.LastCacheWriteAt, cxSnap.CacheTTLSeconds)
+	if !cxSnap.LastCacheWriteAt.IsZero() || cxSnap.CacheTTLSeconds != 0 {
+		t.Fatalf("expected no cache write timestamp & 0 TTL when unreported, got at=%v ttl=%d", cxSnap.LastCacheWriteAt, cxSnap.CacheTTLSeconds)
 	}
 	if cxSnap.LastCompactedAt.IsZero() || cxSnap.CompactionCount != 1 {
 		t.Fatalf("expected compaction count=1, got %d at=%v", cxSnap.CompactionCount, cxSnap.LastCompactedAt)

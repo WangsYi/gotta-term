@@ -4,10 +4,12 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"time"
 
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
+	"gotta/internal/lsp"
 	"gotta/internal/theme"
 
 	"github.com/egoist/mygo/ui"
@@ -43,6 +45,7 @@ func (p *Pane) View(c *ui.Context) ui.Element {
 			return
 		}
 		p.breadcrumbBar(c, u, f)
+		p.solutionFileBanner(c, u, f)
 		if p.errMsg != "" {
 			ui.Row(c).Padding(3, 10).Background(u.Surface).AlignItems(ui.Center).Gap(6).Children(func() {
 				ui.Text(c, p.errMsg).TextColor(u.Danger).FontSize(fonts.Scale(fonts.SizeCaption)).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")
@@ -147,8 +150,20 @@ func (p *Pane) tabStrip(c *ui.Context, u *ui.Theme) {
 			for i, f := range p.files {
 				i, f := i, f
 				active := i == p.active
-				t := ui.Row(c).Height(26).MaxWidth(240).Shrink(0).Gap(6).Padding(0, 6, 0, 10).Radius(6).AlignItems(ui.Center).
+				tabKey := f.Path
+				if tabKey == "" {
+					tabKey = fmt.Sprintf("tab-%d", i)
+				}
+				t := ui.Row(c).Key("ed-tab:"+tabKey).Height(26).MaxWidth(240).Shrink(0).Gap(6).Padding(0, 6, 0, 10).Radius(6).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Tooltip(fileTip(f)).
+					HandleInput(func(ev ui.InputEvent) bool {
+						// Middle-click closes tab (VS Code parity).
+						if ev.Kind == ui.InputPointerDown && ev.Button == 2 {
+							p.CloseTab(i)
+							return true
+						}
+						return false
+					}).
 					OnClick(func() {
 						if p.active != i {
 							p.recordNav()
@@ -157,43 +172,81 @@ func (p *Pane) tabStrip(c *ui.Context, u *ui.Theme) {
 						}
 					})
 				t.PopoverMenu(func(m *ui.Menu) { p.fileTabMenu(m, i) })
-				if active {
-					t = t.Background(theme.PillActive(u))
-				} else if t.Hovered() {
-					t = t.Background(theme.PillHover(u))
+				tabHov := t.Hovered()
+				tabBg := ui.Transparent
+				switch {
+				case active:
+					tabBg = theme.PillActive(u)
+				case tabHov:
+					tabBg = theme.PillHover(u)
+				}
+				t = t.Background(t.AnimateColor("tabBg", tabBg, ui.Animation{Duration: 90 * time.Millisecond}))
+				// Per-tab diagnostic dot color (errors take priority over warnings).
+				var diagDot ui.Color
+				for _, d := range f.lspDiags {
+					switch d.Severity {
+					case 0, lsp.SeverityError:
+						diagDot = theme.StatusError(u)
+					case lsp.SeverityWarning:
+						if diagDot.A == 0 {
+							diagDot = theme.StatusBlocked(u)
+						}
+					}
 				}
 				t.Children(func() {
+					// Active tab subtle left accent bar (VS Code-style focus cue).
+					barCol := ui.Transparent
+					if active {
+						barCol = u.Accent
+					}
+					ui.Box(c).Size(2, 12).Radius(1).Shrink(0).
+						Background(t.AnimateColor("tabBar", barCol, ui.Animation{Duration: 110 * time.Millisecond}))
 					if svg, colored := icons.ForFile(f.Path, false, false); svg != nil {
 						if colored {
 							ui.Image(c, svg).Width(14).Height(14).Shrink(0)
 						} else {
 							ui.Icon(c, svg).Width(14).Shrink(0).TextColor(pick(u, active))
 						}
+					} else {
+						ui.Box(c).Size(0, 0)
 					}
 					name := f.Name()
 					if f.DiffTitle != "" {
 						name = f.DiffTitle
 					}
-					if f.Dirty() {
-						name += " ●"
-					}
 					weight := 400
 					if active {
 						weight = 500
 					}
-					ui.Text(c, name).TextColor(pick(u, active)).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(weight).
+					nameCol := pick(u, active)
+					if diagDot.A > 0 {
+						nameCol = diagDot
+					}
+					ui.Text(c, name).TextColor(nameCol).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(weight).
 						MinWidth(0).Shrink(1).SingleLine().Ellipsis("…")
+					if diagDot.A > 0 {
+						ui.Box(c).Size(5, 5).Radius(2.5).Background(diagDot).Shrink(0)
+					} else {
+						ui.Box(c).Size(0, 0)
+					}
 					if f.ReadOnly {
 						ui.Text(c, i18n.T("gotta.editor.read_only")).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge)).Shrink(0)
+					} else {
+						ui.Box(c).Size(0, 0)
 					}
 					closeBtn := ui.Box(c).Size(18, 18).Shrink(0).Radius(4).Center().
-						Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.editor.close_file")).
+						Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.editor.close_file")).Label("×").
 						OnClick(func() { p.CloseTab(i) })
 					closeHov := closeBtn.Hovered()
 					if closeHov {
 						closeBtn = closeBtn.Background(theme.PillHover(u))
 					}
 					closeBtn.Children(func() {
+						// Dirty dot swaps to × on hover (VS Code behavior).
+						if f.Dirty() && !closeHov && !tabHov {
+							ui.Box(c).Size(6, 6).Radius(3).Background(u.Accent)
+							return
+						}
 						col := u.TextMuted
 						if closeHov {
 							col = u.Text
@@ -291,6 +344,19 @@ func (p *Pane) footer(c *ui.Context, u *ui.Theme, f *File) {
 	ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
 	ui.Row(c).FillWidth().Height(26).Gap(8).Padding(0, 10).Background(theme.SidebarBg(u)).AlignItems(ui.Center).Children(func() {
 		p.footerLSPStatusPill(c, u, f)
+		if p.navBusy {
+			ui.Row(c).Key("footer-nav-busy").Gap(4).Padding(1, 6).Radius(4).AlignItems(ui.Center).
+				Background(theme.StatusWorking(u).Alpha(0.12)).Shrink(0).Children(func() {
+				ui.Spinner(c).Size(9, 9).TextColor(theme.StatusWorking(u)).Shrink(0)
+				lbl := tr("Navigating…", "跳转中…")
+				if p.navBusyLabel != "" {
+					lbl = p.navBusyLabel
+				}
+				ui.Text(c, lbl).TextColor(theme.StatusWorking(u)).FontSize(fonts.Scale(fonts.SizeBadge - 1)).SingleLine()
+			})
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
 		p.footerDiagCounters(c, u, f)
 		ui.Text(c, fmt.Sprintf("%s  ·  %s", f.fs().Dir(f.Path), i18n.T("gotta.editor.files_count", len(p.files)))).
 			TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).Grow(1).MinWidth(0).SingleLine().Ellipsis("…")

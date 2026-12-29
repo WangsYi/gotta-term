@@ -70,6 +70,7 @@ func (w *Workspace) pullLeaf(t *Tab, n *PaneNode) bool {
 	}
 	sib := parent.Ch[1-which]
 	*parent = *sib
+	w.swapNodeMeta(parent, sib)
 	switch t.Focused {
 	case n:
 		t.Focused = firstLeaf(parent)

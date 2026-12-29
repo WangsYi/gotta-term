@@ -1199,8 +1199,8 @@ func TestManager_InstallServerAutoRestartsAndReopensTrackedDocs(t *testing.T) {
 		if NormalizePath(cfg.Command) != NormalizePath(wantOmni) {
 			t.Errorf("launched command = %q, want %q", cfg.Command, wantOmni)
 		}
-		if len(cfg.Args) != 1 || cfg.Args[0] != "-lsp" {
-			t.Errorf("launched args = %v, want [-lsp]", cfg.Args)
+		if len(cfg.Args) != 3 || cfg.Args[0] != "-lsp" || cfg.Args[1] != "-s" || !strings.HasSuffix(strings.ToLower(cfg.Args[2]), ".sln") {
+			t.Errorf("launched args = %v, want [-lsp -s *.sln]", cfg.Args)
 		}
 	}
 

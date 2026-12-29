@@ -4886,13 +4886,10 @@ func (p *AgentSessionPane) renderContextRing(c *ui.Context, u *ui.Theme, snap ag
 }
 
 func promptCacheRemaining(snap agentproto.Snapshot, now time.Time) (rem time.Duration, frac float64, ok bool) {
-	if snap.LastCacheWriteAt.IsZero() {
+	if snap.LastCacheWriteAt.IsZero() || snap.CacheTTLSeconds <= 0 {
 		return 0, 0, false
 	}
 	ttlSec := snap.CacheTTLSeconds
-	if ttlSec <= 0 {
-		ttlSec = 300
-	}
 	ttl := time.Duration(ttlSec) * time.Second
 	rem = ttl - now.Sub(snap.LastCacheWriteAt)
 	if rem < 0 {
