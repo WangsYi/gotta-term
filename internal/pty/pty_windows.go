@@ -26,6 +26,7 @@ var (
 	procSetInformationJobObject           = kernel32.NewProc("SetInformationJobObject")
 	procAssignProcessToJobObject          = kernel32.NewProc("AssignProcessToJobObject")
 	procIsProcessInJob                    = kernel32.NewProc("IsProcessInJob")
+	procSetConsoleCtrlHandler             = kernel32.NewProc("SetConsoleCtrlHandler")
 )
 
 const (
@@ -147,8 +148,14 @@ func (p *PTY) spawn(o Options) error {
 	si.Cb = uint32(unsafe.Sizeof(si))
 	// The console's own standard handles: without invalid ones, a child of
 	// a process whose output is redirected would write there instead.
-	si.Flags = syscall.STARTF_USESTDHANDLES
+	si.Flags = syscall.STARTF_USESTDHANDLES | syscall.STARTF_USESHOWWINDOW
+	si.ShowWindow = syscall.SW_HIDE
 	si.StdInput, si.StdOutput, si.StdErr = syscall.InvalidHandle, syscall.InvalidHandle, syscall.InvalidHandle
+
+	// Ensure IGNORE_CTRL_C is cleared before spawning so the child shell
+	// receives CTRL_C_EVENT even if this process was started with
+	// CREATE_NEW_PROCESS_GROUP by an outer launcher.
+	_, _, _ = procSetConsoleCtrlHandler.Call(0, 0)
 
 	cmdline, err := syscall.UTF16PtrFromString(commandLine(o.Path, o.Args))
 	if err != nil {

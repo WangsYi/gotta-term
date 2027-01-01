@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -733,6 +734,8 @@ func (s *SettingsPane) resetCurrentPage() {
 			v.CursorBlink = def.CursorBlink
 			v.WindowOpacity = def.WindowOpacity
 			v.WindowBlur = def.WindowBlur
+			v.RenderMode = def.RenderMode
+			v.TextSmoothing = def.TextSmoothing
 			v.ChatWidth = def.ChatWidth
 			v.ChatFontSize = def.ChatFontSize
 			v.PromptSuggestions = def.PromptSuggestions
@@ -741,6 +744,7 @@ func (s *SettingsPane) resetCurrentPage() {
 			v.Language = def.Language
 		case "Terminal":
 			v.RestoreSession = def.RestoreSession
+			v.LazyRestoreTerminals = def.LazyRestoreTerminals
 			v.ConfirmQuit = def.ConfirmQuit
 			v.ConfirmCloseSession = def.ConfirmCloseSession
 			v.CopyOnSelect = def.CopyOnSelect
@@ -750,6 +754,7 @@ func (s *SettingsPane) resetCurrentPage() {
 		case "Agents":
 			v.DefaultAgent = def.DefaultAgent
 			v.AgentWorkingSendMode = def.AgentWorkingSendMode
+			v.AgentIdleSleepMinutes = def.AgentIdleSleepMinutes
 			v.AgentExposeUIMCP = def.AgentExposeUIMCP
 			v.DaemonEnabled = def.DaemonEnabled
 			v.DaemonDefaultForGUITabs = def.DaemonDefaultForGUITabs
@@ -1381,6 +1386,60 @@ func (s *SettingsPane) panesAndWindowSection(c *ui.Context) {
 	s.switchRow(c, t, i18n.T("gotta.settings.modal_blur"), i18n.T("gotta.settings.modal_blur_desc"), v.ModalBlur, false,
 		func(vv *settings.Values, b bool) { vv.ModalBlur = b })
 	rowDivider(c, t)
+	settingRow(c, t, i18n.T("gotta.settings.render_mode"), i18n.T("gotta.settings.render_mode_desc"), func() {
+		modeIdx := 0
+		switch strings.ToLower(strings.TrimSpace(v.RenderMode)) {
+		case "cpu":
+			modeIdx = 1
+		case "gpu":
+			modeIdx = 2
+		}
+		styledSegment(c, t, []string{
+			i18n.T("gotta.settings.render_auto"),
+			i18n.T("gotta.settings.render_cpu"),
+			i18n.T("gotta.settings.render_gpu"),
+		}, modeIdx, func(i int) {
+			next := "auto"
+			switch i {
+			case 1:
+				next = "cpu"
+			case 2:
+				next = "gpu"
+			}
+			settings.Current().Set(func(vv *settings.Values) { vv.RenderMode = next })
+		})
+	})
+	rowDivider(c, t)
+	settingRow(c, t, i18n.T("gotta.settings.text_smoothing"), i18n.T("gotta.settings.text_smoothing_desc"), func() {
+		smIdx := 0
+		switch strings.ToLower(strings.TrimSpace(v.TextSmoothing)) {
+		case "grayscale":
+			smIdx = 1
+		case "cleartype":
+			smIdx = 2
+		case "system":
+			smIdx = 3
+		}
+		styledSegment(c, t, []string{
+			i18n.T("gotta.settings.text_smooth_auto"),
+			i18n.T("gotta.settings.text_smooth_grayscale"),
+			i18n.T("gotta.settings.text_smooth_cleartype"),
+			i18n.T("gotta.settings.text_smooth_system"),
+		}, smIdx, func(i int) {
+			next := "auto"
+			switch i {
+			case 1:
+				next = "grayscale"
+			case 2:
+				next = "cleartype"
+			case 3:
+				next = "system"
+			}
+			_ = os.Setenv("MYGO_TEXT_SMOOTHING", next)
+			settings.Current().Set(func(vv *settings.Values) { vv.TextSmoothing = next })
+		})
+	})
+	rowDivider(c, t)
 	s.switchRow(c, t, i18n.T("gotta.settings.sidebar_activity_mode"), i18n.T("gotta.settings.sidebar_activity_mode_desc"), v.SidebarActivityMode, false,
 		func(vv *settings.Values, b bool) { vv.SidebarActivityMode = b })
 	rowDivider(c, t)
@@ -1413,6 +1472,9 @@ func (s *SettingsPane) terminalWidgets(v settings.Values) []widget {
 				t := c.Theme()
 				s.switchRow(c, t, i18n.T("settings.features.session.restore"), i18n.T("gotta.settings.restore_desc"), v.RestoreSession, false,
 					func(vv *settings.Values, b bool) { vv.RestoreSession = b })
+				rowDivider(c, t)
+				s.switchRow(c, t, i18n.T("gotta.settings.lazy_restore"), i18n.T("gotta.settings.lazy_restore_desc"), v.LazyRestoreTerminals, !v.RestoreSession,
+					func(vv *settings.Values, b bool) { vv.LazyRestoreTerminals = b })
 				rowDivider(c, t)
 				s.switchRow(c, t, i18n.T("settings.features.quit_warning"), i18n.T("gotta.settings.quit_desc"), v.ConfirmQuit, false,
 					func(vv *settings.Values, b bool) { vv.ConfirmQuit = b })
@@ -1492,6 +1554,25 @@ func (s *SettingsPane) agentsWidgets(v settings.Values) []widget {
 						}
 						settings.Current().Set(func(vv *settings.Values) { vv.AgentWorkingSendMode = mode })
 					})
+				})
+				rowDivider(c, t)
+				settingRow(c, t, i18n.T("gotta.settings.agent_idle_sleep"), i18n.T("gotta.settings.agent_idle_sleep_desc"), func() {
+					n := float64(v.AgentIdleSleepMinutes)
+					if n < 0 {
+						n = 0
+					}
+					if n > 60 {
+						n = 60
+					}
+					ui.Slider(c, &n, 0, 60).Width(140).OnChange(func() {
+						mins := int((n + 2.5) / 5) * 5
+						settings.Current().Set(func(vv *settings.Values) { vv.AgentIdleSleepMinutes = mins })
+					})
+					lbl := i18n.T("gotta.settings.sleep_off")
+					if v.AgentIdleSleepMinutes > 0 {
+						lbl = i18n.T("gotta.settings.sleep_min", v.AgentIdleSleepMinutes)
+					}
+					ui.Text(c, lbl).Width(62).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(t.TextMuted).SingleLine()
 				})
 				rowDivider(c, t)
 				s.switchRow(c, t, i18n.T("gotta.features.agent_expose_ui_mcp"), i18n.T("gotta.settings.ui_mcp_desc"), v.AgentExposeUIMCP, false,
@@ -1671,7 +1752,7 @@ func (s *SettingsPane) agentsWidgets(v settings.Values) []widget {
 // --- Editor ------------------------------------------------------------------
 
 func (s *SettingsPane) editorWidgets(v settings.Values) []widget {
-	return []widget{
+	out := []widget{
 		{
 			terms:  "editor project explorer git hidden files file sizes pin follow 锁定 文件 Git",
 			header: i18n.T("gotta.settings.cat_files"),
@@ -1737,9 +1818,19 @@ func (s *SettingsPane) editorWidgets(v settings.Values) []widget {
 				rowDivider(c, t)
 				s.switchRow(c, t, i18n.T("settings.editor.line_numbers"), "", v.EditorLineNumbers, false,
 					func(vv *settings.Values, b bool) { vv.EditorLineNumbers = b })
+				rowDivider(c, t)
+				settingRow(c, t, i18n.T("gotta.editor.large_file_mb"), i18n.T("gotta.editor.large_file_mb_desc"), func() {
+					n := float64(max(v.EditorLargeFileMB, 1))
+					ui.Slider(c, &n, 1, 64).Width(140).OnChange(func() {
+						settings.Current().Set(func(vv *settings.Values) { vv.EditorLargeFileMB = int(n + 0.5) })
+					})
+					ui.Text(c, fmt.Sprintf("%d MB", int(n+0.5))).Width(46).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(t.TextMuted).SingleLine()
+				})
 			},
 		},
-		{
+	}
+	if lspFeatureEnabled {
+		out = append(out, widget{
 			terms:  "editor lsp language server csharp python go rust inlay hints format on save lsp.toml gopls pyright rust-analyzer csharp-ls 语言服务器 补全 诊断",
 			header: i18n.T("gotta.settings.cat_lsp"),
 			render: func(c *ui.Context) {
@@ -1759,8 +1850,9 @@ func (s *SettingsPane) editorWidgets(v settings.Values) []widget {
 				rowDivider(c, t)
 				s.renderLSPServersTable(c, t)
 			},
-		},
+		})
 	}
+	return out
 }
 
 func (s *SettingsPane) probeLSPServers(force bool) {
@@ -2300,6 +2392,9 @@ func (s *SettingsPane) keysWidget(v settings.Values) widget {
 			// Precompute live duplicate chords so conflicts surface immediately.
 			chordOwners := map[string]int{}
 			for _, b := range keymap.Defaults {
+				if !lspFeatureEnabled && isLSPOnlyAction(b.Action) {
+					continue
+				}
 				ch := strings.ToLower(strings.TrimSpace(effectiveChord(b.Action)))
 				if ch != "" {
 					chordOwners[ch]++
@@ -2312,6 +2407,9 @@ func (s *SettingsPane) keysWidget(v settings.Values) widget {
 				var rows []keymap.Binding
 				for _, b := range keymap.Defaults {
 					if b.Group != g {
+						continue
+					}
+					if !lspFeatureEnabled && isLSPOnlyAction(b.Action) {
 						continue
 					}
 					if q != "" && !strings.Contains(strings.ToLower(b.Desc+" "+b.Label()+" "+b.Action+" "+effectiveChord(b.Action)), q) {
@@ -2462,6 +2560,9 @@ func (s *SettingsPane) captureKeysOverlay(c *ui.Context, t *ui.Theme) {
 					action := s.capturing
 					var conflictWith string
 					for _, b := range keymap.Defaults {
+						if !lspFeatureEnabled && isLSPOnlyAction(b.Action) {
+							continue
+						}
 						if b.Action != action && strings.EqualFold(chord, effectiveChord(b.Action)) {
 							conflictWith = b.Label()
 							break

@@ -13,10 +13,11 @@ type ProxyActionRequest struct {
 	Images       []ImageBlock   `json:"images,omitempty"`
 	Steer        bool           `json:"steer,omitempty"`
 	QueueID      string         `json:"queue_id,omitempty"`
-	ApprovalID   string         `json:"approval_id,omitempty"`
-	OptionID     string         `json:"option_id,omitempty"`
-	Label        string         `json:"label,omitempty"`
-	Allow        bool           `json:"allow,omitempty"`
+	ApprovalID   string              `json:"approval_id,omitempty"`
+	OptionID     string              `json:"option_id,omitempty"`
+	Label        string              `json:"label,omitempty"`
+	Allow        bool                `json:"allow,omitempty"`
+	Answers      map[string][]string `json:"answers,omitempty"`
 	BoolVal      bool           `json:"bool_val,omitempty"`
 	IntVal       int            `json:"int_val,omitempty"`
 	StrVal       string         `json:"str_val,omitempty"`
@@ -59,6 +60,7 @@ type ProxyBackend interface {
 // persistent gotta-daemon. Closing the returned Session detaches only the
 // stream without terminating the underlying agent process.
 func NewProxySession(initial Snapshot, backend ProxyBackend) *Session {
+	sanitizeSnapshot(&initial)
 	caps := initial.EffectiveCapabilities()
 	initial.Capabilities = caps
 	initial.SupportsApproval = caps.Permission != PermissionNone
@@ -95,6 +97,7 @@ func (s *Session) ApplyRemoteSnapshot(snap Snapshot) {
 	if s == nil {
 		return
 	}
+	sanitizeSnapshot(&snap)
 	caps := snap.EffectiveCapabilities()
 	snap.Capabilities = caps
 	snap.SupportsApproval = caps.Permission != PermissionNone
@@ -106,7 +109,9 @@ func (s *Session) ApplyRemoteSnapshot(snap Snapshot) {
 		return
 	}
 	wasExited := s.remoteExited || s.snap.State == StateExited
+	s.remoteDisconnected = false
 	s.snap = snap
+	s.snap.Swarm = cloneSwarmState(snap.Swarm)
 	s.syncSideThreadsFromSnapshotLocked(snap.SideThreads)
 	s.activeTurn = snap.State == StateWorking || snap.State == StateBlocked || snap.State == StateStarting
 	s.queue = append([]QueuedPrompt(nil), snap.QueuedPrompts...)
@@ -162,6 +167,17 @@ func (s *Session) MarkRemoteExited(errMsg string) {
 	}
 }
 
+// IsDisconnected reports whether the daemon proxy event stream broke
+// unexpectedly without a subsequent snapshot or explicit Close().
+func (s *Session) IsDisconnected() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.remoteDisconnected
+}
+
 // MarkRemoteDisconnected records that the proxy event stream broke unexpectedly
 // (without an explicit Close() or frameExited). It clears activeTurn /
 // "__stopping__" and moves any in-flight state to StateError so the UI stops
@@ -175,6 +191,7 @@ func (s *Session) MarkRemoteDisconnected(errMsg string) {
 		s.mu.Unlock()
 		return
 	}
+	s.remoteDisconnected = true
 	if s.snap.State == StateWorking || s.snap.State == StateStarting || s.snap.State == StateBlocked {
 		s.snap.State = StateError
 	}

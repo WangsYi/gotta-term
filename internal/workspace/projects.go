@@ -508,8 +508,13 @@ func (w *Workspace) sessionSummaryForTab(tabIdx int, t *Tab) (sess sidebarSessio
 		if ag := w.navAgentFor(t, n); ag != nil {
 			agID = ag.name
 			state = ag.state
-			msg := navAgentDisplayMsg(ag, n)
-			title = navAgentTitle(msg, title, ag.name)
+			if st := agentLeafSessionTitle(t, n); st != "" {
+				title = st
+			} else if t.Rename != "" && t.named {
+				title = strings.TrimSpace(t.Rename)
+			} else {
+				title = navAgentTitle(ag.msg, title, ag.name)
+			}
 		}
 		if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap != nil && ap.Sess != nil {
 			snap := ap.Sess.Snapshot()
@@ -771,15 +776,7 @@ func (w *Workspace) sidebarProjects(query string) (pinned []sidebarSession, proj
 					targetID = ai.TargetID
 				}
 				proj := ensureProj(targetID, ai.Cwd, false)
-				msg := strings.TrimSpace(ai.Title)
-				if msg == "" {
-					msg = strings.TrimSpace(ai.Activity)
-				}
-				name := firstNonEmpty(ai.AgentID, ai.Label, ai.AgentName, ai.ID)
-				title := navAgentTitle(msg, ai.Label, name)
-				if title == "" {
-					title = ai.ID
-				}
+				title := daemonAgentDisplayTitle(ai)
 				aiCopy := ai
 				if ai.CreatedAt.After(proj.lastUpdated) {
 					proj.lastUpdated = ai.CreatedAt

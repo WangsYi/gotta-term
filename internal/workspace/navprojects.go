@@ -915,8 +915,13 @@ func (w *Workspace) navProjectSessionRow(c *ui.Context, u *ui.Theme, s sidebarSe
 				}
 				b := row.Bounds()
 				s.tab.stripBounds = b
+				s.tab.navBounds = b
 				if d := w.paneDrag; d != nil && !d.pending && s.tabIdx != w.Active &&
-					b.W > 0 && d.x >= b.X && d.x < b.X+b.W && d.y >= b.Y && d.y < b.Y+b.H {
+					rectContains(b, d.x, d.y) {
+					st.drop = true
+				}
+				if d := w.tabDrag; d != nil && !d.pending && d.tab != s.tab &&
+					rectContains(b, d.x, d.y) {
 					st.drop = true
 				}
 				row.Drag(s.tabIdx)
@@ -926,7 +931,7 @@ func (w *Workspace) navProjectSessionRow(c *ui.Context, u *ui.Theme, s sidebarSe
 				row.HandleInput(func(ev ui.InputEvent) bool {
 					if ev.Kind == ui.InputPointerDown && ev.Button == 0 && b.W > 0 {
 						px, py := b.X+ev.X, b.Y+ev.Y
-						w.tabDrag = &tabDrag{tab: s.tab, x: px, y: py, pressX: px, pressY: py, t0: time.Now(), pending: true, over: true}
+						w.tabDrag = &tabDrag{tab: s.tab, x: px, y: py, pressX: px, pressY: py, t0: time.Now(), pending: true, over: true, hoverTab: -1}
 						w.tabDragSrc = "navRow"
 						w.watchRelease(120*time.Millisecond, func() {
 							if w.tabDrag != nil {
@@ -1239,7 +1244,11 @@ func (w *Workspace) activityItems(q string) []activityItem {
 					title = lbl
 				}
 			}
-			if msg != "" {
+			if st := agentLeafSessionTitle(tb, n); st != "" {
+				title = st
+			} else if tb.Rename != "" && tb.named {
+				title = strings.TrimSpace(tb.Rename)
+			} else if msg != "" {
 				title = navAgentTitle(msg, title, agentID)
 			} else if title == "" {
 				title = firstNonEmpty(agentID, sessName, "Terminal")
@@ -1312,7 +1321,7 @@ func (w *Workspace) activityItems(q string) []activityItem {
 					continue
 				}
 				state := strings.ToLower(strings.TrimSpace(string(a.State)))
-				title := firstNonEmpty(a.Title, a.Label, a.AgentName, a.AgentID, a.ID)
+				title := daemonAgentDisplayTitle(a)
 				tID := a.TargetID
 				if host != "local" {
 					tID = "ssh:" + host

@@ -56,9 +56,12 @@ type explorer struct {
 	errMsg       string // visible inline banner for delete/rename/create errors
 	watchAt      time.Time
 	watchBusy    bool
-	selPath      string         // the row the user last clicked
-	reveal       string         // auto-follow target: expand the chain to this path
-	lastReveal   string         // the target reveal last ran for (change detection)
+	selPath       string         // the row the user last clicked
+	reveal        string         // auto-follow target: expand the chain to this path
+	lastReveal    string         // the target reveal last ran for (change detection)
+	scroll        ui.ScrollState // tree list scroll offset
+	scrollToSel   bool           // scroll selected row into view on next layout pass
+	sshRevealPath string         // pending reveal path while an SSH mount probe is in flight
 	mountErr     string         // a remote root that failed to mount (ssh probe)
 	sshBackend   vfs.SSHBackend // shared SSH connection bound to current ssh:* mount
 	sshHome      string         // cached remote home directory for current ssh:* mount
@@ -423,6 +426,198 @@ func (w *Workspace) followTargetAndDir(e *explorer, targetID, dir string, jump b
 	}
 }
 
+// hasDotSegmentUnder reports whether target sits beneath root via any hidden
+// (dot-prefixed) file or directory segment.
+func hasDotSegmentUnder(fsys vfs.FS, root, target string) bool {
+	rel, err := fsys.Rel(root, target)
+	if err != nil || rel == "." || rel == "" {
+		return false
+	}
+	for _, seg := range strings.FieldsFunc(rel, func(r rune) bool { return r == '/' || r == '\\' }) {
+		if strings.HasPrefix(seg, ".") && seg != "." && seg != ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func isUnderLocalRoot(root, target string) bool {
+	r := strings.ToLower(filepath.Clean(root))
+	t := strings.ToLower(filepath.Clean(target))
+	if r == t {
+		return true
+	}
+	sep := string(filepath.Separator)
+	if strings.HasSuffix(r, sep) {
+		return strings.HasPrefix(t, r)
+	}
+	return strings.HasPrefix(t, r+sep)
+}
+
+func ensureShowHiddenForTarget(e *explorer, fsys vfs.FS, target string) {
+	if e.tree != nil && !e.tree.ShowHidden && hasDotSegmentUnder(fsys, e.root, target) {
+		e.tree.ShowHidden = true
+		e.tree.Reload()
+	}
+}
+
+// RevealPathInExplorer opens the right sidebar File Explorer, expands ancestor
+// directories to absPath, selects it, and scrolls it into view. Works for
+// local, WSL, and SSH targets.
+func (w *Workspace) RevealPathInExplorer(targetID, absPath string) {
+	if w.explorer == nil {
+		w.explorer = w.newExplorer()
+	}
+	e := w.explorer
+	if e.svc == (ui.Services{}) && w.svc != (ui.Services{}) {
+		e.svc = w.svc
+	}
+	w.rightPage = rightFiles
+	w.rightOpen = true
+	e.search = ""
+	e.auto = false
+	e.lastReveal = ""
+	e.sshRevealPath = ""
+
+	targetID = strings.TrimSpace(targetID)
+	absPath = strings.TrimSpace(absPath)
+	if absPath == "" {
+		w.changed()
+		return
+	}
+
+	switch {
+	case strings.HasPrefix(targetID, "wsl:") || strings.HasPrefix(absPath, "//"):
+		p := strings.ReplaceAll(absPath, `\`, "/")
+		if strings.HasPrefix(p, "/") && !strings.HasPrefix(p, "//") {
+			if distro := strings.TrimPrefix(targetID, "wsl:"); distro != "" {
+				p = "//wsl.localhost/" + distro + p
+			}
+		}
+		clean := vfs.Posix.Clean(p)
+		dir := clean
+		if fi, err := vfs.Posix.Stat(clean); err != nil || !fi.Dir {
+			dir = vfs.Posix.Dir(clean)
+		}
+		key := targetID
+		if key == "" {
+			key = "wsl:"
+			parts := strings.Split(strings.TrimPrefix(clean, "//"), "/")
+			if len(parts) >= 2 && parts[1] != "" {
+				key = "wsl:" + parts[1]
+			}
+		}
+		if e.tree == nil || e.fsLabel != key || !(clean == e.root || strings.HasPrefix(clean, e.root+"/")) {
+			e.fsys, e.fsLabel, e.mountErr = vfs.Posix, key, ""
+			e.sshBackend, e.sshHome, e.sshTargetCWD, e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = nil, "", "", "", nil, ""
+			e.newTree(vfs.Posix, gitRootFS(vfs.Posix, dir))
+		}
+		ensureShowHiddenForTarget(e, vfs.Posix, clean)
+		e.askReveal(clean)
+		e.scrollToSel = true
+		w.changed()
+
+	case strings.HasPrefix(targetID, "ssh:"):
+		host := strings.TrimPrefix(targetID, "ssh:")
+		if e.tree != nil && e.fsLabel == targetID {
+			if target := resolveSSHPath(e.fs(), e.sshHome, absPath); target != "" &&
+				(e.root == "/" || target == e.root || strings.HasPrefix(target, e.root+"/")) {
+				ensureShowHiddenForTarget(e, e.fs(), target)
+				e.askReveal(target)
+				e.scrollToSel = true
+				w.changed()
+				return
+			}
+		}
+		if sh, ok := e.fsys.(*vfs.SSHFS); ok && e.fsLabel == targetID {
+			e.sshProbeSeq++
+			seq := e.sshProbeSeq
+			home := e.sshHome
+			go func() {
+				target := resolveSSHPath(sh, home, absPath)
+				if target == "" {
+					target = sh.Clean(strings.ReplaceAll(absPath, `\`, "/"))
+				}
+				root := sh.Dir(target)
+				if fi, err := sh.Stat(target); err == nil && fi.Dir {
+					root = target
+				}
+				w.post(func() {
+					if e.sshProbeSeq != seq || e.fsLabel != targetID {
+						return
+					}
+					if e.tree == nil || e.root != root {
+						e.newTree(sh, root)
+					}
+					ensureShowHiddenForTarget(e, sh, target)
+					e.askReveal(target)
+					e.scrollToSel = true
+					w.changed()
+				})
+			}()
+			w.changed()
+			return
+		}
+		e.sshRevealPath = absPath
+		w.autoMountSSHAt(e, host, nil, absPath, nil, true)
+		w.changed()
+
+	default:
+		clean := filepath.Clean(filepath.FromSlash(absPath))
+		dir := clean
+		if fi, err := os.Stat(clean); err != nil || !fi.IsDir() {
+			dir = filepath.Dir(clean)
+		}
+		if e.tree == nil || e.remote() || e.root == "" || !isUnderLocalRoot(e.root, clean) {
+			w.mountLocalRoot(e, dir)
+		}
+		ensureShowHiddenForTarget(e, e.fs(), clean)
+		e.askReveal(clean)
+		e.scrollToSel = true
+		w.changed()
+	}
+}
+
+// RevealFSPathInExplorer reveals absPath in the right sidebar explorer using
+// the given filesystem (local, WSL Posix, SSHFS, or generic/test vfs.FS).
+func (w *Workspace) RevealFSPathInExplorer(fsys vfs.FS, absPath string) {
+	if fsys == nil || fsys == vfs.Local {
+		w.RevealPathInExplorer("local", absPath)
+		return
+	}
+	if sh, ok := fsys.(*vfs.SSHFS); ok {
+		w.RevealPathInExplorer("ssh:"+sh.Host, absPath)
+		return
+	}
+	if fsys.Local() {
+		w.RevealPathInExplorer("", absPath)
+		return
+	}
+	if w.explorer == nil {
+		w.explorer = w.newExplorer()
+	}
+	e := w.explorer
+	if e.svc == (ui.Services{}) && w.svc != (ui.Services{}) {
+		e.svc = w.svc
+	}
+	w.rightPage = rightFiles
+	w.rightOpen = true
+	e.search = ""
+	e.auto = false
+	e.lastReveal = ""
+	e.sshRevealPath = ""
+	clean := fsys.Clean(absPath)
+	if e.fsys != fsys || e.tree == nil || !(e.root == "/" || clean == e.root || strings.HasPrefix(clean, e.root+"/")) {
+		e.fsys, e.fsLabel, e.mountErr = fsys, "remote", ""
+		e.sshBackend, e.sshHome, e.sshTargetCWD, e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = nil, "", "", "", nil, ""
+		e.newTree(fsys, fsys.Dir(clean))
+	}
+	ensureShowHiddenForTarget(e, fsys, clean)
+	e.askReveal(clean)
+	e.scrollToSel = true
+	w.changed()
+}
+
 // OpenProjectInExplorer opens the right Files inspector drawer rooted at the
 // given target environment and directory (Local, WSL, or SSH).
 func (w *Workspace) OpenProjectInExplorer(targetID, dir string) {
@@ -436,6 +631,7 @@ func (w *Workspace) OpenProjectInExplorer(targetID, dir string) {
 	w.rightPage = rightFiles
 	w.rightOpen = true
 	e.lastReveal = ""
+	e.auto = false
 	w.followTargetAndDir(e, targetID, dir, true)
 	w.changed()
 }
@@ -532,6 +728,7 @@ func (e *explorer) stepReveal() {
 	}
 	e.selPath = target
 	e.reveal = ""
+	e.scrollToSel = true
 }
 
 // autoMountEditor follows an editor pane: a local file's tree roots at
@@ -632,8 +829,9 @@ func (w *Workspace) autoMountSSHAt(e *explorer, host string, args []string, cwd 
 		e.sshHome, e.sshTargetCWD = "", cwd
 		e.sshAuthHost, e.sshAuthArgs, e.sshAuthCWD = "", nil, ""
 
+		initialReveal := e.sshRevealPath
 		if sharedFS != nil && sharedBackend != nil {
-			go w.probeSharedSSH(e, seq, key, sharedFS, cwd)
+			go w.probeSharedSSH(e, seq, key, sharedFS, cwd, initialReveal)
 		} else if sessFS != nil && sessFS.Backend != nil {
 			// The focused SSH pane's own connection already failed or closed
 			// and no live pooled connection exists: surface its state instead
@@ -648,7 +846,7 @@ func (w *Workspace) autoMountSSHAt(e *explorer, host string, args []string, cwd 
 				e.mountErr = i18n.T("gotta.explorer.ssh_canceled")
 			}
 		} else {
-			go w.probeSilentSSH(e, seq, key, host, append([]string(nil), args...), cwd)
+			go w.probeSilentSSH(e, seq, key, host, append([]string(nil), args...), cwd, initialReveal)
 		}
 	} else if cwd != "" {
 		e.sshTargetCWD = cwd
@@ -674,7 +872,21 @@ func (w *Workspace) autoMountSSHAt(e *explorer, host string, args []string, cwd 
 	}
 }
 
-func (w *Workspace) probeSharedSSH(e *explorer, seq uint64, key string, fsys *vfs.SSHFS, initialCWD string) {
+func resolveSSHProbeReveal(fsys *vfs.SSHFS, home, revealPath string) (root, reveal string) {
+	if strings.TrimSpace(revealPath) == "" {
+		return "", ""
+	}
+	target := resolveSSHPath(fsys, home, revealPath)
+	if target == "" {
+		target = fsys.Clean(strings.ReplaceAll(revealPath, `\`, "/"))
+	}
+	if fi, err := fsys.Stat(target); err == nil && fi.Dir {
+		return target, target
+	}
+	return fsys.Dir(target), target
+}
+
+func (w *Workspace) probeSharedSSH(e *explorer, seq uint64, key string, fsys *vfs.SSHFS, initialCWD, initialReveal string) {
 	b := fsys.Backend
 	<-b.Ready()
 	if err := b.Err(); err != nil {
@@ -692,6 +904,10 @@ func (w *Workspace) probeSharedSSH(e *explorer, seq uint64, key string, fsys *vf
 		return
 	}
 	home, err := fsys.Home()
+	revealRoot, revealTarget := "", ""
+	if err == nil && initialReveal != "" {
+		revealRoot, revealTarget = resolveSSHProbeReveal(fsys, home, initialReveal)
+	}
 	w.post(func() {
 		if e.sshProbeSeq != seq || e.fsLabel != key {
 			return
@@ -705,6 +921,17 @@ func (w *Workspace) probeSharedSSH(e *explorer, seq uint64, key string, fsys *vf
 		e.sshBackend = b
 		e.sshHome = home
 		e.mountErr = ""
+		if e.sshRevealPath != "" && revealTarget != "" {
+			e.sshRevealPath = ""
+			if e.tree == nil || e.root != revealRoot {
+				e.newTree(fsys, revealRoot)
+			}
+			ensureShowHiddenForTarget(e, fsys, revealTarget)
+			e.askReveal(revealTarget)
+			e.scrollToSel = true
+			w.changed()
+			return
+		}
 		wantCWD := e.sshTargetCWD
 		if wantCWD == "" {
 			wantCWD = initialCWD
@@ -723,7 +950,7 @@ func (w *Workspace) probeSharedSSH(e *explorer, seq uint64, key string, fsys *vf
 	})
 }
 
-func (w *Workspace) probeSilentSSH(e *explorer, seq uint64, key, host string, args []string, initialCWD string) {
+func (w *Workspace) probeSilentSSH(e *explorer, seq uint64, key, host string, args []string, initialCWD, initialReveal string) {
 	client := sshconn.NewClient(host, sshPath(), args)
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	err := client.Dial(ctx, nil)
@@ -760,6 +987,10 @@ func (w *Workspace) probeSilentSSH(e *explorer, seq uint64, key, host string, ar
 		})
 		return
 	}
+	revealRoot, revealTarget := "", ""
+	if initialReveal != "" {
+		revealRoot, revealTarget = resolveSSHProbeReveal(fsys, home, initialReveal)
+	}
 	w.pool().Register(client)
 	w.post(func() {
 		if e.sshProbeSeq != seq || e.fsLabel != key {
@@ -775,6 +1006,17 @@ func (w *Workspace) probeSilentSSH(e *explorer, seq uint64, key, host string, ar
 			if ih := tp.Sess.InlineSSH(); ih != nil && ih.Host == host {
 				tp.Sess.SSHFS = fsys
 			}
+		}
+		if e.sshRevealPath != "" && revealTarget != "" {
+			e.sshRevealPath = ""
+			if e.tree == nil || e.root != revealRoot {
+				e.newTree(fsys, revealRoot)
+			}
+			ensureShowHiddenForTarget(e, fsys, revealTarget)
+			e.askReveal(revealTarget)
+			e.scrollToSel = true
+			w.changed()
+			return
 		}
 		wantCWD := e.sshTargetCWD
 		if wantCWD == "" {
@@ -1195,7 +1437,7 @@ func (w *Workspace) explorerView(c *ui.Context, u *ui.Theme) ui.Element {
 					})
 				})
 			}
-			scr := ui.Scroll(c).Grow(1).ClipY()
+			scr := ui.Scroll(c).TrackScroll(&e.scroll).Grow(1).ClipY()
 			if e.remote() {
 				// Files dropped on empty space upload into the root.
 				if files := scr.DroppedFiles(); len(files) > 0 {
@@ -1373,15 +1615,19 @@ func (w *Workspace) explorerRootMenu(m *ui.Menu) {
 	}
 }
 
+const explorerIndentStep float32 = 16
+
 func (w *Workspace) explorerRows(c *ui.Context, u *ui.Theme, e *explorer) {
 	if e.tree == nil {
 		return
 	}
 	// The ".." row re-roots the tree one level up — a click means a
 	// manual mount, so it also leaves auto-follow mode.
+	hasParent := false
 	if e.root != "" {
 		if parent := e.fs().Dir(e.root); parent != "" && parent != e.root {
-			row := ui.Row(c).Gap(6).Margin(0, 6).Padding(2, 8).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer)
+			hasParent = true
+			row := ui.Row(c).Gap(6).Margin(0, 6).Padding(0, 8).Height(24).Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 			if row.Hovered() {
 				row = row.Background(theme.PillHover(u))
 			}
@@ -1405,8 +1651,17 @@ func (w *Workspace) explorerRows(c *ui.Context, u *ui.Theme, e *explorer) {
 			continue
 		}
 		shown++
+		if e.scrollToSel && ent.Path == e.selPath {
+			rowIdx := shown - 1
+			if hasParent {
+				rowIdx++
+			}
+			e.scroll.Y = max(0, float32(rowIdx)*24-72)
+			e.scrollToSel = false
+		}
 		depth := e.tree.DepthOf(ent)
-		row := ui.Row(c).Key("exp-row:" + ent.Path).Gap(6).Margin(0, 6).Padding(2, 8).PaddingStart(8 + float32(depth)*14).
+		level := max(depth-1, 0)
+		row := ui.Row(c).Key("exp-row:" + ent.Path).Margin(0, 6).Padding(0, 8).Height(24).
 			Radius(6).AlignItems(ui.Center).Cursor(ui.CursorPointer)
 		sel := ent.Path == e.selPath
 		bg := ui.Transparent
@@ -1426,7 +1681,7 @@ func (w *Workspace) explorerRows(c *ui.Context, u *ui.Theme, e *explorer) {
 				row = row.Background(u.Accent.Alpha(0.22))
 			}
 		}
-		e.rowContent(c, row, u, ent)
+		e.rowContent(c, row, u, ent, level)
 		row.OnClick(func() {
 			e.reveal = ""
 			e.selPath = ent.Path
@@ -1458,8 +1713,16 @@ func (w *Workspace) explorerRows(c *ui.Context, u *ui.Theme, e *explorer) {
 	}
 }
 
-func (e *explorer) rowContent(c *ui.Context, row ui.Element, u *ui.Theme, ent *filetree.Entry) {
+func (e *explorer) rowContent(c *ui.Context, row ui.Element, u *ui.Theme, ent *filetree.Entry, level int) {
 	row.Children(func() {
+		if level > 0 {
+			guideCol := u.TextMuted.Alpha(0.18)
+			for i := 0; i < level; i++ {
+				ui.Box(c).Width(explorerIndentStep).AlignSelf(ui.Stretch).Shrink(0).PaddingLeft(5.5).Children(func() {
+					ui.Box(c).Width(1).FillHeight().Background(guideCol)
+				})
+			}
+		}
 		if e.rename == ent {
 			// Commit on blur only after the input has received focus at least once,
 			// so AutoFocus's initial frame does not immediately dismiss the editor.
@@ -1492,6 +1755,7 @@ func (e *explorer) rowContent(c *ui.Context, row ui.Element, u *ui.Theme, ent *f
 		} else {
 			ui.Box(c).Size(12, 12).Shrink(0)
 		}
+		ui.Box(c).Width(5).Shrink(0)
 		if colored {
 			ui.Image(c, svg).Width(15).Height(15).Shrink(0)
 		} else {
@@ -1501,6 +1765,7 @@ func (e *explorer) rowContent(c *ui.Context, row ui.Element, u *ui.Theme, ent *f
 			}
 			ui.Icon(c, svg).Width(15).Height(15).TextColor(tint).Shrink(0)
 		}
+		ui.Box(c).Width(6).Shrink(0)
 		if ent.Dir {
 			ui.Text(c, ent.Name).TextColor(u.Text).FontSize(fonts.Scale(fonts.SizeItem)).
 				SingleLine().Ellipsis("…").MinWidth(0).Shrink(1).Grow(1)
@@ -1514,7 +1779,7 @@ func (e *explorer) rowContent(c *ui.Context, row ui.Element, u *ui.Theme, ent *f
 			t = t.TextColor(u.Text)
 		}
 		if e.tree.ShowSizes {
-			ui.Text(c, humanSize(ent.Size)).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge)).Shrink(0)
+			ui.Text(c, humanSize(ent.Size)).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeBadge)).MarginLeft(6).Shrink(0)
 		}
 	})
 }
@@ -1526,7 +1791,7 @@ func (e *explorer) rowContent(c *ui.Context, row ui.Element, u *ui.Theme, ent *f
 func (w *Workspace) explorerMenu(m *ui.Menu, ent *filetree.Entry, e *explorer) {
 	if !ent.Dir {
 		lower := strings.ToLower(ent.Name)
-		if strings.HasSuffix(lower, ".sln") || strings.HasSuffix(lower, ".slnx") || strings.HasSuffix(lower, ".slnf") || strings.HasSuffix(lower, ".csproj") {
+		if lspFeatureEnabled && (strings.HasSuffix(lower, ".sln") || strings.HasSuffix(lower, ".slnx") || strings.HasSuffix(lower, ".slnf") || strings.HasSuffix(lower, ".csproj")) {
 			if m.Item(i18n.T("gotta.project.load_for_lsp")).Chosen() {
 				proj := e.projState().current
 				if proj == nil && e.root != "" {
@@ -1545,6 +1810,36 @@ func (w *Workspace) explorerMenu(m *ui.Menu, ent *filetree.Entry, e *explorer) {
 		}
 		if m.Item(i18n.T("file_tree.open_file")).Chosen() {
 			e.openIn(ent.Path, 0, 0)
+		}
+		if editorpane.IsHTMLPath(ent.Name) {
+			if m.Item(i18n.T("gotta.html.builtin_preview")).Chosen() {
+				_ = w.OpenPathPreviewFS(e.fs(), ent.Path)
+			}
+			if !e.remote() {
+				if m.Item(i18n.T("gotta.html.open_default_browser")).Chosen() {
+					w.openLocalFileExternal(ent.Path)
+				}
+			} else {
+				if m.Item(i18n.T("gotta.html.download_open_browser")).Chosen() {
+					w.downloadRemoteFile(e.fs(), ent.Path, nil, false, true)
+				}
+				if m.Item(i18n.T("gotta.html.save_as_open_browser")).Chosen() {
+					w.downloadRemoteFile(e.fs(), ent.Path, nil, true, true)
+				}
+			}
+		} else if editorpane.IsVideoPath(ent.Name) {
+			if !e.remote() {
+				if m.Item(i18n.T("gotta.video.open_default_player")).Chosen() {
+					w.openLocalFileExternal(ent.Path)
+				}
+			} else {
+				if m.Item(i18n.T("gotta.video.download_open_player")).Chosen() {
+					w.downloadRemoteFile(e.fs(), ent.Path, nil, false, true)
+				}
+				if m.Item(i18n.T("gotta.video.save_as_open_player")).Chosen() {
+					w.downloadRemoteFile(e.fs(), ent.Path, nil, true, true)
+				}
+			}
 		}
 		if m.Item(i18n.T("file_tree.open_in_new_pane")).Chosen() {
 			w.OpenPathSplitFS(e.fs(), ent.Path)
@@ -1841,9 +2136,30 @@ func relPathFS(fsys vfs.FS, root, p string) string {
 	return p
 }
 
+// windowsExplorerPath converts a local or WSL UNC (//wsl.localhost/...) path
+// into the backslash form expected by explorer.exe.
+func windowsExplorerPath(p string) string {
+	s := strings.TrimSpace(p)
+	if strings.HasPrefix(s, "//") {
+		return strings.ReplaceAll(s, "/", `\`)
+	}
+	return filepath.Clean(filepath.FromSlash(s))
+}
+
 // reveal opens Explorer.exe with the file selected (Windows).
 func reveal(path string) {
-	_ = exec.Command("explorer.exe", "/select,"+path).Start()
+	_ = exec.Command("explorer.exe", "/select,"+windowsExplorerPath(path)).Start()
+}
+
+// openLocalPathInExplorer opens a local directory directly in Explorer.exe,
+// or reveals a local file selected inside its parent directory.
+func openLocalPathInExplorer(path string) {
+	winPath := windowsExplorerPath(path)
+	if fi, err := os.Stat(path); err == nil && fi.IsDir() {
+		_ = exec.Command("explorer.exe", winPath).Start()
+		return
+	}
+	_ = exec.Command("explorer.exe", "/select,"+winPath).Start()
 }
 
 // openPath opens a downloaded file with its associated app.

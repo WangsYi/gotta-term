@@ -1031,16 +1031,26 @@ type SubagentsBoardPane struct {
 	Parent *AgentSessionPane
 	Sess   *agentproto.Session
 
-	viewMode string // "tabs" | "grid"
-	activeID string
-	filter   string // "" | "working" | "done" | "error"
-	drafts    map[string]*string
-	scrolls   map[string]*ui.ScrollState
-	sticky    map[string]bool
-	prevMaxY  map[string]float32
-	lastSig   map[string]string
-	expanded  map[string]bool
-	wantFocus bool
+	viewMode       string // "swarm" | "tabs" | "grid"
+	viewModeManual bool
+	activeID       string
+	filter         string // "" | "working" | "done" | "error"
+	drafts         map[string]*string
+	scrolls        map[string]*ui.ScrollState
+	sticky         map[string]bool
+	prevMaxY       map[string]float32
+	lastSig        map[string]string
+	expanded       map[string]bool
+	wantFocus      bool
+
+	swarmScroll    ui.ScrollState
+	swarmSticky    bool
+	swarmPrevMaxY  float32
+	swarmLastSig   string
+	swarmDraft     string
+	swarmSending   bool
+	swarmErr       string
+	swarmWantFocus bool
 
 	gridHnd ui.Handle
 	scroll  ui.ScrollState
@@ -1062,7 +1072,9 @@ func NewSubagentsBoardPane(w *Workspace, parent *AgentSessionPane) *SubagentsBoa
 		sess = parent.Sess
 	}
 	mode := "tabs"
-	if w != nil && (w.subagentsViewMode == "tabs" || w.subagentsViewMode == "grid") {
+	if sess != nil && sess.HasSwarm() {
+		mode = "swarm"
+	} else if w != nil && (w.subagentsViewMode == "tabs" || w.subagentsViewMode == "grid") {
 		mode = w.subagentsViewMode
 	}
 	return &SubagentsBoardPane{
@@ -1070,6 +1082,7 @@ func NewSubagentsBoardPane(w *Workspace, parent *AgentSessionPane) *SubagentsBoa
 		Parent:        parent,
 		Sess:          sess,
 		viewMode:      mode,
+		swarmSticky:   true,
 		drafts:        map[string]*string{},
 		scrolls:       map[string]*ui.ScrollState{},
 		sticky:        map[string]bool{},
@@ -1227,6 +1240,16 @@ func (b *SubagentsBoardPane) ensureAutoRefresh(all []agentproto.SideThreadState)
 	if len(immediate) > 0 {
 		b.refreshSubagents(immediate)
 	}
+	if anyWorking == false {
+		if sw := sess.SwarmSnapshot(); sw != nil {
+			for _, m := range sw.Members {
+				if m.Status == "working" {
+					anyWorking = true
+					break
+				}
+			}
+		}
+	}
 	if anyWorking && b.W != nil {
 		if b.pollTimer == nil {
 			w := b.W
@@ -1258,7 +1281,25 @@ func (b *SubagentsBoardPane) ensureAutoRefresh(all []agentproto.SideThreadState)
 	}
 }
 
-func (b *SubagentsBoardPane) Title() string { return i18n.T("gotta.activity.board_title") }
+func (b *SubagentsBoardPane) Title() string {
+	if sess := b.sess(); sess != nil {
+		if sw := sess.SwarmSnapshot(); sw != nil {
+			t := strings.TrimSpace(sw.Title)
+			if t == "" {
+				t = strings.TrimSpace(sw.GoalTitle)
+			}
+			if t != "" {
+				r := []rune(t)
+				if len(r) > 22 {
+					t = string(r[:22]) + "…"
+				}
+				return "Swarm · " + t
+			}
+			return i18n.T("gotta.swarm.title")
+		}
+	}
+	return i18n.T("gotta.activity.board_title")
+}
 func (b *SubagentsBoardPane) CWD() string {
 	if b.Parent != nil {
 		return b.Parent.CWD()
@@ -1275,12 +1316,22 @@ func (b *SubagentsBoardPane) OnExit(func()) {}
 func (b *SubagentsBoardPane) View(c *ui.Context) ui.Element {
 	u := c.Theme()
 	st := theme.CurrentStyle()
-	if b.viewMode != "tabs" && b.viewMode != "grid" {
-		if b.W != nil && (b.W.subagentsViewMode == "tabs" || b.W.subagentsViewMode == "grid") {
+	var swarm *agentproto.SwarmState
+	if sess := b.sess(); sess != nil {
+		swarm = sess.SwarmSnapshot()
+	}
+	if swarm != nil && !b.viewModeManual && b.viewMode != "swarm" {
+		b.viewMode = "swarm"
+	} else if b.viewMode != "swarm" && b.viewMode != "tabs" && b.viewMode != "grid" {
+		if swarm != nil {
+			b.viewMode = "swarm"
+		} else if b.W != nil && (b.W.subagentsViewMode == "tabs" || b.W.subagentsViewMode == "grid") {
 			b.viewMode = b.W.subagentsViewMode
 		} else {
 			b.viewMode = "tabs"
 		}
+	} else if b.viewMode == "swarm" && swarm == nil {
+		b.viewMode = "tabs"
 	}
 	var all []agentproto.SideThreadState
 	var blocksByID map[string][]sideTimelineBlock
@@ -1301,50 +1352,86 @@ func (b *SubagentsBoardPane) View(c *ui.Context) ui.Element {
 		b.expanded = map[string]bool{}
 	}
 
+	headerIcon := icons.ListTree
+	headerTitle := i18n.T("gotta.activity.board_title")
+	headerCount := fmt.Sprintf("%d", len(items))
+	if b.viewMode == "swarm" && swarm != nil {
+		headerIcon = icons.Activity
+		headerTitle = i18n.T("gotta.swarm.title")
+		headerCount = fmt.Sprintf("%d", len(swarm.Members))
+	}
+
 	return ui.Column(c).Fill().Background(theme.PaneCardBg(u)).Children(func() {
 		ui.Row(c).FillWidth().Height(36).Padding(0, 10).Gap(6).
 			Background(theme.ChromeBg(u)).AlignItems(ui.Center).Children(func() {
-			ui.Icon(c, icons.ListTree).Size(13, 13).TextColor(u.Accent).Shrink(0)
-			ui.Text(c, i18n.T("gotta.activity.board_title")).FontSize(fonts.Scale(fonts.SizeCaption)).
+			ui.Icon(c, headerIcon).Size(13, 13).TextColor(u.Accent).Shrink(0)
+			ui.Text(c, headerTitle).FontSize(fonts.Scale(fonts.SizeCaption)).
 				FontWeight(600).TextColor(u.Text).SingleLine()
-			ui.Text(c, fmt.Sprintf("%d", len(items))).FontSize(fonts.Scale(fonts.SizeBadge)).
+			ui.Text(c, headerCount).FontSize(fonts.Scale(fonts.SizeBadge)).
 				TextColor(u.TextMuted).SingleLine()
 			ui.Spacer(c)
-			filters := []struct {
-				id, lbl string
-			}{
-				{"", i18n.T("gotta.activity.filter_all")},
-				{"working", i18n.T("gotta.activity.filter_running")},
-				{"done", i18n.T("gotta.activity.filter_done")},
-				{"error", i18n.T("gotta.activity.filter_error")},
-			}
-			for _, f := range filters {
-				f := f
-				active := b.filter == f.id
-				pill := ui.Row(c).Height(22).Padding(0, 7).Radius(st.BadgeRadius).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
-				fg := u.TextMuted
-				if active {
-					pill = pill.Background(theme.PillActive(u))
-					fg = u.Accent
-				} else if pill.Hovered() {
-					pill = pill.Background(theme.PillHover(u))
-					fg = u.Text
+			if b.viewMode != "swarm" {
+				filters := []struct {
+					id, lbl string
+				}{
+					{"", i18n.T("gotta.activity.filter_all")},
+					{"working", i18n.T("gotta.activity.filter_running")},
+					{"done", i18n.T("gotta.activity.filter_done")},
+					{"error", i18n.T("gotta.activity.filter_error")},
 				}
-				pill.OnClick(func() {
-					b.filter = f.id
-					if b.W != nil {
-						b.W.changed()
+				for _, f := range filters {
+					f := f
+					active := b.filter == f.id
+					pill := ui.Row(c).Height(22).Padding(0, 7).Radius(st.BadgeRadius).AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
+					fg := u.TextMuted
+					if active {
+						pill = pill.Background(theme.PillActive(u))
+						fg = u.Accent
+					} else if pill.Hovered() {
+						pill = pill.Background(theme.PillHover(u))
+						fg = u.Text
 					}
-				}).Children(func() {
-					ui.Text(c, f.lbl).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).TextColor(fg).SingleLine()
-				})
+					pill.OnClick(func() {
+						b.filter = f.id
+						if b.W != nil {
+							b.W.changed()
+						}
+					}).Children(func() {
+						ui.Text(c, f.lbl).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).TextColor(fg).SingleLine()
+					})
+				}
+				ui.Box(c).Width(1).Height(14).Background(theme.ChromeDivider(u)).Shrink(0)
+			} else {
+				ui.Box(c).Size(0, 0)
 			}
 
-			ui.Box(c).Width(1).Height(14).Background(theme.ChromeDivider(u)).Shrink(0)
-
-			// Icon-first segmented view-mode switcher (Sub-tabs | Tiled grid)
+			// Icon-first segmented view-mode switcher ([Swarm] | Sub-tabs | Tiled grid)
 			seg := ui.Row(c).Padding(1, 1).Gap(1).Radius(st.ControlRadius).Background(theme.InputBg(u)).AlignItems(ui.Center).Shrink(0)
 			seg.Children(func() {
+				if swarm != nil {
+					swBtn := ui.Row(c).Size(22, 22).Radius(max(2, st.ControlRadius-1)).Justify(ui.Center).AlignItems(ui.Center).
+						Cursor(ui.CursorPointer).Label("subagents-view-swarm").Tooltip(i18n.T("gotta.swarm.view_swarm"))
+					swCol := u.TextMuted
+					if b.viewMode == "swarm" {
+						swBtn = swBtn.Background(theme.PillActive(u))
+						swCol = u.Accent
+					} else if swBtn.Hovered() {
+						swBtn = swBtn.Background(theme.PillHover(u))
+						swCol = u.Text
+					}
+					swBtn.OnClick(func() {
+						b.viewMode = "swarm"
+						b.viewModeManual = true
+						if b.W != nil {
+							b.W.changed()
+						}
+					}).Children(func() {
+						ui.Icon(c, icons.Activity).Size(12, 12).TextColor(swCol)
+					})
+				} else {
+					ui.Box(c).Size(0, 0)
+				}
+
 				tabsBtn := ui.Row(c).Size(22, 22).Radius(max(2, st.ControlRadius-1)).Justify(ui.Center).AlignItems(ui.Center).
 					Cursor(ui.CursorPointer).Label("subagents-view-tabs").Tooltip(i18n.T("gotta.activity.view_tabs"))
 				tabsCol := u.TextMuted
@@ -1357,6 +1444,7 @@ func (b *SubagentsBoardPane) View(c *ui.Context) ui.Element {
 				}
 				tabsBtn.OnClick(func() {
 					b.viewMode = "tabs"
+					b.viewModeManual = true
 					if b.W != nil {
 						b.W.subagentsViewMode = "tabs"
 						b.W.changed()
@@ -1377,6 +1465,7 @@ func (b *SubagentsBoardPane) View(c *ui.Context) ui.Element {
 				}
 				gridBtn.OnClick(func() {
 					b.viewMode = "grid"
+					b.viewModeManual = true
 					if b.W != nil {
 						b.W.subagentsViewMode = "grid"
 						b.W.changed()
@@ -1386,13 +1475,24 @@ func (b *SubagentsBoardPane) View(c *ui.Context) ui.Element {
 				})
 			})
 
+			isSwarmView := b.viewMode == "swarm" && swarm != nil
+			rbLabel := i18n.T("gotta.activity.refresh_thread")
+			rbTip := i18n.T("gotta.activity.refresh_all")
+			if isSwarmView {
+				rbLabel = "swarm-refresh"
+				rbTip = i18n.T("gotta.swarm.refresh")
+			}
 			rb := ui.Row(c).Size(22, 22).Radius(st.ControlRadius).Justify(ui.Center).AlignItems(ui.Center).
 				Cursor(ui.CursorPointer).Shrink(0).
-				Label(i18n.T("gotta.activity.refresh_thread")).Tooltip(i18n.T("gotta.activity.refresh_all"))
+				Label(rbLabel).Tooltip(rbTip)
 			if rb.Hovered() {
 				rb = rb.Background(theme.PillHover(u))
 			}
 			rb.OnClick(func() {
+				if isSwarmView {
+					b.refreshSwarm(all)
+					return
+				}
 				var keys []string
 				for _, ts := range all {
 					if ts.ThreadID != "" {
@@ -1422,6 +1522,11 @@ func (b *SubagentsBoardPane) View(c *ui.Context) ui.Element {
 			}
 		})
 		ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
+
+		if b.viewMode == "swarm" && swarm != nil {
+			b.renderSwarmPanel(c, u, st, swarm, all)
+			return
+		}
 
 		if len(items) == 0 {
 			ui.Box(c).Grow(1).FillWidth().Center().Children(func() {
@@ -1458,6 +1563,520 @@ func (b *SubagentsBoardPane) View(c *ui.Context) ui.Element {
 				}
 			})
 		})
+	})
+}
+
+func swarmAgentColor(u *ui.Theme, name string) ui.Color {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "coordinator":
+		return u.Accent
+	case "monitor":
+		return theme.StatusBlocked(u)
+	}
+	palette := []ui.Color{
+		theme.StatusWorking(u),
+		theme.StatusDone(u),
+		ui.Hex("#A78BFA"),
+		ui.Hex("#38BDF8"),
+		ui.Hex("#FB923C"),
+		ui.Hex("#F472B6"),
+	}
+	var h uint32
+	for i := 0; i < len(name); i++ {
+		h = h*31 + uint32(name[i])
+	}
+	return palette[int(h)%len(palette)]
+}
+
+func swarmMemberStatusColor(u *ui.Theme, status string) ui.Color {
+	switch status {
+	case "working":
+		return theme.StatusWorking(u)
+	case "killed", "stopped":
+		return u.TextMuted.Alpha(0.6)
+	default:
+		return theme.StatusDone(u)
+	}
+}
+
+func swarmMemberStatusLabel(status string) string {
+	switch status {
+	case "working":
+		return i18n.T("gotta.swarm.status_working")
+	case "stopped":
+		return i18n.T("gotta.swarm.status_stopped")
+	case "killed":
+		return i18n.T("gotta.swarm.status_killed")
+	default:
+		return i18n.T("gotta.swarm.status_waiting")
+	}
+}
+
+func (b *SubagentsBoardPane) openSwarmWorkerTranscript(convID string, members []agentproto.SwarmMember, allSubs []agentproto.SideThreadState) {
+	if convID == "" {
+		return
+	}
+	key := "sub:" + convID
+	found := false
+	for _, ts := range allSubs {
+		if ts.ID == key || ts.ThreadID == convID {
+			key = ts.ID
+			found = true
+			break
+		}
+	}
+	if !found {
+		if sess := b.sess(); sess != nil {
+			title := shortThreadIDLocal(convID)
+			role := "worker"
+			model := ""
+			prompt := ""
+			status := "done"
+			for _, m := range members {
+				if m.ConversationID == convID {
+					title = m.Name
+					if m.Role != "" {
+						role = m.Role
+					}
+					model = m.Model
+					prompt = m.Task
+					if m.Status == "working" {
+						status = "running"
+					}
+					break
+				}
+			}
+			ts := sess.OpenSubagentView(agentproto.ActivityCard{
+				ID:        "agy-sub-" + convID,
+				Kind:      "subagent",
+				Title:     title,
+				Role:      role,
+				Model:     model,
+				Prompt:    prompt,
+				Status:    status,
+				ThreadIDs: []string{convID},
+			}, convID)
+			if ts.ID != "" {
+				key = ts.ID
+			}
+		}
+	}
+	b.viewMode = "tabs"
+	b.viewModeManual = true
+	b.activeID = key
+	b.wantFocus = true
+	b.refreshSubagents([]string{key})
+	if b.W != nil {
+		b.W.changed()
+	}
+}
+
+func (b *SubagentsBoardPane) refreshSwarm(all []agentproto.SideThreadState) {
+	b.cachedRev = 0
+	b.swarmLastSig = ""
+	var keys []string
+	for _, ts := range all {
+		if ts.ThreadID != "" {
+			keys = append(keys, ts.ID)
+		}
+	}
+	if len(keys) > 0 {
+		b.refreshSubagents(keys)
+	}
+	if b.W != nil {
+		b.W.changed()
+	}
+}
+
+func (b *SubagentsBoardPane) insertSwarmMention(name string) {
+	name = strings.TrimPrefix(strings.TrimSpace(name), "@")
+	if name == "" {
+		return
+	}
+	mention := "@" + name
+	for _, tok := range strings.Fields(b.swarmDraft) {
+		if strings.EqualFold(strings.TrimRight(tok, ":,;"), mention) {
+			b.swarmWantFocus = true
+			if b.W != nil {
+				b.W.changed()
+			}
+			return
+		}
+	}
+	if strings.TrimSpace(b.swarmDraft) == "" {
+		b.swarmDraft = mention + " "
+	} else {
+		b.swarmDraft = mention + " " + strings.TrimLeft(b.swarmDraft, " ")
+	}
+	b.swarmWantFocus = true
+	if b.W != nil {
+		b.W.changed()
+	}
+}
+
+func (b *SubagentsBoardPane) sendSwarmMessage() {
+	msg := strings.TrimSpace(b.swarmDraft)
+	sess := b.sess()
+	if msg == "" || sess == nil || b.swarmSending {
+		return
+	}
+	b.swarmDraft = ""
+	b.swarmSending = true
+	b.swarmErr = ""
+	w := b.W
+	if w != nil {
+		w.changed()
+	}
+	go func() {
+		err := sess.SendPrompt(context.Background(), msg)
+		finish := func() {
+			b.swarmSending = false
+			if err != nil {
+				b.swarmErr = err.Error()
+				if strings.TrimSpace(b.swarmDraft) == "" {
+					b.swarmDraft = msg
+				}
+				if w != nil {
+					w.say(err.Error())
+				}
+			}
+			if w != nil {
+				w.changed()
+			}
+		}
+		if w != nil {
+			w.post(finish)
+		} else {
+			finish()
+		}
+	}()
+}
+
+func shortThreadIDLocal(id string) string {
+	id = strings.TrimSpace(id)
+	if len(id) <= 8 {
+		return id
+	}
+	return id[len(id)-8:]
+}
+
+func (b *SubagentsBoardPane) renderSwarmPanel(c *ui.Context, u *ui.Theme, st theme.Style, swarm *agentproto.SwarmState, allSubs []agentproto.SideThreadState) {
+	workingCnt := 0
+	waitingCnt := 0
+	memberByName := map[string]agentproto.SwarmMember{}
+	for _, m := range swarm.Members {
+		memberByName[m.Name] = m
+		switch m.Status {
+		case "working":
+			workingCnt++
+		case "waiting":
+			waitingCnt++
+		}
+	}
+	sig := fmt.Sprintf("sw|%d|%d|%d|%d", len(swarm.Members), workingCnt, waitingCnt, len(swarm.Messages))
+	if n := len(swarm.Messages); n > 0 {
+		sig += fmt.Sprintf("|%d:%d", swarm.Messages[n-1].Seq, len(swarm.Messages[n-1].Text))
+	}
+	snapNow := updateSideScroll(&b.swarmScroll, &b.swarmSticky, &b.swarmPrevMaxY, &b.swarmLastSig, sig)
+
+	ui.Scroll(c).TrackScroll(&b.swarmScroll).Grow(1).Shrink(1).MinHeight(0).FillWidth().Children(func() {
+		ui.Column(c).FillWidth().Padding(14).Gap(14).Selectable().SelectionColor(u.Accent.Alpha(0.28)).Children(func() {
+			// 1. Goal / Overview Card
+			goalTitle := strings.TrimSpace(swarm.GoalTitle)
+			if goalTitle == "" {
+				goalTitle = strings.TrimSpace(swarm.Title)
+			}
+			if goalTitle == "" {
+				goalTitle = i18n.T("gotta.swarm.title")
+			}
+			ov := ui.Column(c).FillWidth().Padding(12, 14).Gap(6)
+			ov = applyCardChrome(ov, u, st, theme.ComposerBg(u))
+			ov.Children(func() {
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, goalTitle).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
+						TextColor(u.Text).Grow(1).MinWidth(0).Wrap()
+					if workingCnt > 0 {
+						wc := theme.StatusWorking(u)
+						ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(st.BadgeRadius).Background(wc.Alpha(0.14)).AlignItems(ui.Center).Shrink(0).Children(func() {
+							ui.Spinner(c).Size(9, 9).TextColor(wc)
+							ui.Text(c, fmt.Sprintf("%d %s", workingCnt, i18n.T("gotta.swarm.status_working"))).
+								FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).TextColor(wc).SingleLine()
+						})
+					}
+					if waitingCnt > 0 {
+						dc := theme.StatusDone(u)
+						ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(st.BadgeRadius).Background(dc.Alpha(0.12)).AlignItems(ui.Center).Shrink(0).Children(func() {
+							ui.Box(c).Size(6, 6).Radius(3).Background(dc)
+							ui.Text(c, fmt.Sprintf("%d %s", waitingCnt, i18n.T("gotta.swarm.status_waiting"))).
+								FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).TextColor(dc).SingleLine()
+						})
+					}
+					ui.Row(c).Height(20).Padding(0, 7).Radius(st.BadgeRadius).Background(u.Text.Alpha(0.06)).AlignItems(ui.Center).Shrink(0).Children(func() {
+						ui.Text(c, i18n.T("gotta.swarm.msgs_count", len(swarm.Messages))).
+							FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
+					})
+				})
+				if gl := strings.TrimSpace(swarm.GoalLine); gl != "" {
+					ui.Text(c, gl).FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted).Wrap()
+				}
+			})
+
+			// 2. Workstreams (from plan.json threads)
+			if len(swarm.Threads) > 0 {
+				ui.Column(c).FillWidth().Gap(8).Children(func() {
+					ui.Text(c, i18n.T("gotta.swarm.threads")).FontSize(fonts.Scale(fonts.SizeBadge)).
+						FontWeight(600).TextColor(u.TextMuted).SingleLine()
+					for _, th := range swarm.Threads {
+						th := th
+						tc := ui.Column(c).Key("sw-th:"+th.ID).FillWidth().Padding(10, 12).Gap(5)
+						tc = applyCardChrome(tc, u, st, theme.ComposerBg(u))
+						tc.Children(func() {
+							ui.Text(c, th.Title).FontSize(fonts.Scale(fonts.SizeCaption)).FontWeight(600).TextColor(u.Text).Wrap()
+							if th.Goal != "" {
+								ui.Text(c, th.Goal).FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).Wrap()
+							}
+							if len(th.Tasks) > 0 {
+								ui.Row(c).FillWidth().Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+									for _, name := range th.Tasks {
+										name := name
+										m, hasM := memberByName[name]
+										col := swarmMemberStatusColor(u, m.Status)
+										chip := ui.Row(c).Height(22).Padding(0, 7).Gap(4).Radius(st.BadgeRadius).
+											Background(u.Text.Alpha(0.05)).AlignItems(ui.Center).Shrink(0)
+										if hasM && m.ConversationID != "" && !strings.EqualFold(m.Role, "coordinator") {
+											chip = chip.Cursor(ui.CursorPointer)
+											if chip.Hovered() {
+												chip = chip.Background(theme.PillHover(u))
+											}
+											chip.OnClick(func() {
+												b.openSwarmWorkerTranscript(m.ConversationID, swarm.Members, allSubs)
+											})
+										}
+										if hasM && m.Task != "" {
+											chip = chip.Tooltip(m.Task)
+										}
+										chip.Children(func() {
+											if m.Status == "working" {
+												ui.Spinner(c).Size(8, 8).TextColor(col)
+											} else {
+												ui.Box(c).Size(5, 5).Radius(3).Background(col).Shrink(0)
+											}
+											ui.Text(c, name).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+												FontWeight(600).TextColor(u.Text).SingleLine()
+										})
+									}
+								})
+							}
+						})
+					}
+				})
+			}
+
+			// 3. Worker Roster
+			if len(swarm.Members) > 0 {
+				ui.Column(c).FillWidth().Gap(8).Children(func() {
+					ui.Text(c, i18n.T("gotta.swarm.roster")).FontSize(fonts.Scale(fonts.SizeBadge)).
+						FontWeight(600).TextColor(u.TextMuted).SingleLine()
+					ui.Row(c).FillWidth().Gap(6).Wrap().AlignItems(ui.Center).Children(func() {
+						for _, m := range swarm.Members {
+							m := m
+							sc := swarmMemberStatusColor(u, m.Status)
+							isCoord := strings.EqualFold(m.Role, "coordinator")
+							tip := swarmMemberStatusLabel(m.Status)
+							if m.Task != "" {
+								tip += " · " + m.Task
+							}
+							if m.Model != "" {
+								tip += " (" + m.Model + ")"
+							}
+							chip := ui.Row(c).Key("sw-m:"+m.Name).Height(26).Padding(0, 9).Gap(5).Radius(st.ControlRadius).
+								Background(theme.ComposerBg(u)).Border(st.ControlBorderW, theme.CardBorder(u)).
+								AlignItems(ui.Center).Shrink(0).Tooltip(tip)
+							if !isCoord && m.ConversationID != "" {
+								chip = chip.Cursor(ui.CursorPointer)
+								if chip.Hovered() {
+									chip = chip.Background(theme.PillHover(u)).Border(st.ControlBorderW, u.Accent.Alpha(0.45))
+								}
+								chip.OnClick(func() {
+									b.openSwarmWorkerTranscript(m.ConversationID, swarm.Members, allSubs)
+								})
+							}
+							chip.Children(func() {
+								if m.Status == "working" {
+									ui.Spinner(c).Size(9, 9).TextColor(sc)
+								} else {
+									ui.Box(c).Size(6, 6).Radius(3).Background(sc).Shrink(0)
+								}
+								ui.Text(c, m.Name).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+									TextColor(u.Text).SingleLine()
+								if m.Model != "" {
+									shortM := m.Model
+									if _, after, ok := strings.Cut(shortM, "/"); ok && after != "" {
+										shortM = after
+									}
+									ui.Text(c, shortM).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 2)).
+										TextColor(u.TextMuted).SingleLine()
+								}
+								if m.WorkspaceMode != "" && m.WorkspaceMode != "inherit" {
+									ui.Row(c).Padding(0, 4).Radius(3).Background(u.Accent.Alpha(0.12)).Shrink(0).Children(func() {
+										ui.Text(c, m.WorkspaceMode).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 2)).
+											TextColor(u.Accent).SingleLine()
+									})
+								}
+							})
+						}
+					})
+				})
+			}
+
+			// 4. Shared Message Board
+			ui.Column(c).FillWidth().Gap(8).Children(func() {
+				ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, i18n.T("gotta.swarm.board")).FontSize(fonts.Scale(fonts.SizeBadge)).
+						FontWeight(600).TextColor(u.TextMuted).SingleLine()
+					ui.Text(c, fmt.Sprintf("%d", len(swarm.Messages))).Font(fonts.Family).
+						FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted.Alpha(0.7)).SingleLine()
+				})
+				if len(swarm.Messages) == 0 {
+					ui.Row(c).FillWidth().Padding(14).Radius(st.ControlRadius).Background(theme.ComposerBg(u)).
+						Border(st.ControlBorderW, theme.ChromeDivider(u)).Center().Children(func() {
+						ui.Text(c, i18n.T("gotta.swarm.board_empty")).FontSize(fonts.Scale(fonts.SizeCaption)).
+							TextColor(u.TextMuted)
+					})
+				} else {
+					for _, msg := range swarm.Messages {
+						msg := msg
+						agCol := swarmAgentColor(u, msg.Agent)
+						card := ui.Column(c).Key(fmt.Sprintf("sw-msg-%d", msg.Seq)).FillWidth().Padding(10, 12).Gap(5)
+						card = applyCardChrome(card, u, st, theme.ComposerBg(u))
+						card.Children(func() {
+							ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+								ui.Text(c, fmt.Sprintf("#%d", msg.Seq)).Font(fonts.Family).
+									FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted.Alpha(0.75)).SingleLine().Shrink(0)
+								ui.Row(c).Padding(1, 6).Radius(st.BadgeRadius).Background(agCol.Alpha(0.14)).Shrink(0).Children(func() {
+									ui.Text(c, "@"+msg.Agent).Font(fonts.Family).
+										FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).TextColor(agCol).SingleLine()
+								})
+								if strings.EqualFold(msg.Kind, "brief") {
+									ui.Row(c).Padding(1, 5).Radius(st.BadgeRadius).Background(u.Accent.Alpha(0.1)).Shrink(0).Children(func() {
+										ui.Text(c, i18n.T("gotta.swarm.brief")).
+											FontSize(fonts.Scale(fonts.SizeBadge - 2)).FontWeight(600).TextColor(u.Accent).SingleLine()
+									})
+								}
+								ui.Spacer(c)
+								if msg.Time != "" {
+									ui.Text(c, msg.Time).Font(fonts.Family).
+										FontSize(fonts.Scale(fonts.SizeBadge - 2)).TextColor(u.TextMuted.Alpha(0.7)).SingleLine().Shrink(0)
+								}
+							})
+							renderMarkdown(c, u, msg.Text, nil, mdCallbacks{w: b.W})
+						})
+					}
+				}
+			})
+
+			bottom := ui.Box(c).Size(0, 0)
+			if snapNow {
+				bottom.ScrollIntoView(ui.ScrollIntoViewOptions{Block: ui.ScrollEnd})
+			}
+		})
+	})
+
+	ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
+
+	var activeMembers []agentproto.SwarmMember
+	for _, m := range swarm.Members {
+		if m.Killed || strings.EqualFold(m.Status, "killed") {
+			continue
+		}
+		activeMembers = append(activeMembers, m)
+	}
+	ui.Column(c).FillWidth().Padding(8, 12).Gap(6).Background(theme.ChromeBg(u)).Children(func() {
+		if len(activeMembers) > 0 {
+			ui.ScrollHorizontal(c).FillWidth().AlignItems(ui.Center).Children(func() {
+				ui.Row(c).Gap(5).AlignItems(ui.Center).Children(func() {
+					for _, m := range activeMembers {
+						m := m
+						agCol := swarmAgentColor(u, m.Name)
+						stCol := swarmMemberStatusColor(u, m.Status)
+						chip := ui.Row(c).Key("sw-mention:"+m.Name).Height(20).Padding(0, 7).Gap(4).
+							Radius(st.BadgeRadius).Background(agCol.Alpha(0.11)).AlignItems(ui.Center).
+							Cursor(ui.CursorPointer).Shrink(0).
+							Label("swarm-mention-"+m.Name).Tooltip(i18n.T("gotta.swarm.mention_tip", m.Name))
+						if chip.Hovered() {
+							chip = chip.Background(agCol.Alpha(0.22))
+						}
+						chip.OnClick(func() { b.insertSwarmMention(m.Name) }).Children(func() {
+							if m.Status == "working" {
+								ui.Spinner(c).Size(8, 8).TextColor(stCol)
+							} else {
+								ui.Box(c).Size(5, 5).Radius(3).Background(stCol).Shrink(0)
+							}
+							ui.Text(c, "@"+m.Name).Font(fonts.Family).
+								FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).
+								TextColor(agCol).SingleLine()
+						})
+					}
+					if len(activeMembers) >= 2 {
+						allName := i18n.T("gotta.swarm.mention_all")
+						allChip := ui.Row(c).Key("sw-mention:all").Height(20).Padding(0, 7).Gap(4).
+							Radius(st.BadgeRadius).Background(u.Text.Alpha(0.06)).AlignItems(ui.Center).
+							Cursor(ui.CursorPointer).Shrink(0).
+							Label("swarm-mention-all").Tooltip(i18n.T("gotta.swarm.mention_tip", allName))
+						if allChip.Hovered() {
+							allChip = allChip.Background(theme.PillHover(u))
+						}
+						allChip.OnClick(func() { b.insertSwarmMention(allName) }).Children(func() {
+							ui.Text(c, "@"+allName).Font(fonts.Family).
+								FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).
+								TextColor(u.TextMuted).SingleLine()
+						})
+					}
+				})
+			})
+		}
+		ui.Row(c).FillWidth().Gap(6).AlignItems(ui.Center).Children(func() {
+			inpBox := ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(30).Padding(0, 10).AlignItems(ui.Center)
+			inpBox = applyControlChrome(inpBox, u, st, theme.InputBg(u), theme.CardBorder(u))
+			inpBox.Children(func() {
+				ti := ui.TextInput(c.Key("swarm-composer-"+swarm.ID), &b.swarmDraft).Grow(1).FillHeight().
+					Placeholder(i18n.T("gotta.swarm.composer_hint")).
+					FontSize(fonts.Scale(fonts.SizeCaption)).
+					Background(ui.Transparent).Border(0, ui.Transparent).
+					OnSubmit(func() { b.sendSwarmMessage() })
+				if b.swarmWantFocus {
+					ti.Focus()
+					b.swarmWantFocus = false
+				}
+			})
+			canSend := strings.TrimSpace(b.swarmDraft) != "" && !b.swarmSending && b.sess() != nil
+			sb := ui.Row(c).Size(30, 30).Radius(st.ControlRadius).
+				Justify(ui.Center).AlignItems(ui.Center).Shrink(0).
+				Label("swarm-send").Tooltip(i18n.T("gotta.swarm.send"))
+			fg := u.TextMuted
+			if canSend {
+				sb = sb.Background(u.Accent).Cursor(ui.CursorPointer)
+				fg = u.AccentText
+				if sb.Hovered() {
+					sb = sb.Background(u.Accent.Alpha(0.88))
+				}
+				sb.OnClick(func() { b.sendSwarmMessage() })
+			} else {
+				sb = sb.Background(theme.InputBg(u))
+			}
+			sb.Children(func() {
+				if b.swarmSending {
+					ui.Spinner(c).Size(12, 12).TextColor(fg)
+				} else {
+					ui.Icon(c, icons.ArrowUp).Size(13, 13).TextColor(fg)
+				}
+			})
+		})
+		if b.swarmErr != "" {
+			ui.Text(c, i18n.T("gotta.swarm.send_failed", b.swarmErr)).
+				FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(theme.StatusError(u)).
+				SingleLine().Ellipsis("…")
+		}
 	})
 }
 

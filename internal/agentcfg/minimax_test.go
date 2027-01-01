@@ -122,3 +122,74 @@ custom_provider:
 		t.Fatalf("round-trip nested limit mismatch: %+v", reparsed.Providers[0].Models[2])
 	}
 }
+
+func TestMiniMaxYAMLCustomModelThinkingEffortAndIdempotence(t *testing.T) {
+	spec, ok := FindSpec("minimax")
+	if !ok {
+		t.Fatal("missing minimax spec")
+	}
+	raw := `defaultModel: gotta-gateway/deepseek/deepseek-v4.1-flash
+
+custom_provider:
+  gotta-gateway:
+    name: Gotta Gateway
+    kind: custom
+    enabled: true
+    api: openai-completions
+    options:
+      apiKey: "sk-test"
+      baseURL: "http://127.0.0.1:18790/v1"
+      authMode: api-key
+    models:
+      "deepseek/deepseek-v4.1-flash":
+        limit:
+          context: 1000000
+      "plain-empty": {}
+      "no-think":
+        reasoning: false
+      "custom-think":
+        reasoning: true
+        thinking:
+          effortOptions:
+            - low
+            - high
+          defaultEffort: high
+`
+	doc := ParseDoc(spec, raw, "", "")
+	out, _, _, err := RenderDoc(doc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Models lacking reasoning: false / thinking / thinking_config get effortOptions + reasoning: true.
+	if got := strings.Count(out, "effortOptions:"); got != 3 {
+		t.Fatalf("expected 3 effortOptions blocks (deepseek, plain-empty, custom-think), got %d:\n%s", got, out)
+	}
+	if !strings.Contains(out, "defaultEffort: default") {
+		t.Fatalf("expected defaultEffort: default in rendered YAML:\n%s", out)
+	}
+	// Explicit reasoning: false must remain untouched without injected thinking.
+	noThinkIdx := strings.Index(out, "no-think:")
+	customThinkIdx := strings.Index(out, "custom-think:")
+	if noThinkIdx < 0 || customThinkIdx < 0 || customThinkIdx <= noThinkIdx {
+		t.Fatalf("missing expected model sections:\n%s", out)
+	}
+	noThinkSec := out[noThinkIdx:customThinkIdx]
+	if !strings.Contains(noThinkSec, "reasoning: false") || strings.Contains(noThinkSec, "effortOptions:") {
+		t.Fatalf("no-think model should preserve reasoning: false without effortOptions:\n%s", noThinkSec)
+	}
+	// Custom thinking block must not be duplicated.
+	customSec := out[customThinkIdx:]
+	if strings.Count(customSec, "thinking:") != 1 || strings.Count(customSec, "reasoning:") != 1 {
+		t.Fatalf("custom-think block duplicated fields:\n%s", customSec)
+	}
+
+	// Second round-trip must be completely idempotent.
+	doc2 := ParseDoc(spec, out, "", "")
+	out2, _, _, err := RenderDoc(doc2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out2 != out {
+		t.Fatalf("second render not idempotent:\n--- first ---\n%s\n--- second ---\n%s", out, out2)
+	}
+}

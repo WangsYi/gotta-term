@@ -3,9 +3,13 @@ package lsp
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 )
 
 // CSharpServerSpec returns Gotta's built-in first-class C# language server
@@ -184,6 +188,60 @@ func hasArgFlag(args []string, flags ...string) bool {
 	return false
 }
 
+type csharpLSCLIStyle int
+
+const (
+	csharpLSStyleUnknown csharpLSCLIStyle = iota
+	csharpLSStyleSubcommand
+	csharpLSStyleRootFlags
+)
+
+var (
+	csharpLSStyleCache   sync.Map // map[string]csharpLSCLIStyle
+	probeCSharpLSCLIFunc = probeCSharpLSCLI
+)
+
+func parseCSharpLSHelp(out string) csharpLSCLIStyle {
+	if out == "" {
+		return csharpLSStyleUnknown
+	}
+	lower := strings.ToLower(out)
+	if strings.Contains(lower, "<subcommand>") || strings.Contains(lower, "csharp-ls server") {
+		return csharpLSStyleSubcommand
+	}
+	for _, raw := range strings.Split(lower, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "server" || strings.HasPrefix(line, "server ") || strings.HasPrefix(line, "server\t") ||
+			strings.HasPrefix(line, "server—") || strings.HasPrefix(line, "server-") {
+			return csharpLSStyleSubcommand
+		}
+	}
+	if strings.Contains(lower, "--solution") || strings.Contains(lower, " -s") || strings.Contains(lower, ", -s") {
+		return csharpLSStyleRootFlags
+	}
+	return csharpLSStyleUnknown
+}
+
+func probeCSharpLSCLI(cmd string) csharpLSCLIStyle {
+	if strings.TrimSpace(cmd) == "" {
+		return csharpLSStyleUnknown
+	}
+	key := NormalizePath(cmd)
+	if v, ok := csharpLSStyleCache.Load(key); ok {
+		return v.(csharpLSCLIStyle)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	c := exec.CommandContext(ctx, cmd, "--help")
+	hideWindow(c)
+	out, err := c.CombinedOutput()
+	style := parseCSharpLSHelp(string(out))
+	if err == nil || style != csharpLSStyleUnknown {
+		csharpLSStyleCache.Store(key, style)
+	}
+	return style
+}
+
 func isSolutionFilePath(p string) bool {
 	switch strings.ToLower(filepath.Ext(p)) {
 	case ".sln", ".slnx", ".slnf":
@@ -232,15 +290,36 @@ func prepareCSharpLaunch(rootPath string, resolved CommandCandidate, base Launch
 					argTarget = filepath.ToSlash(rel)
 				}
 			}
-			if !hasArgFlag(base.Command.Args, "-s", "--solution") {
-				base.Command.Args = append(base.Command.Args, "-s", argTarget)
-			}
-			base.Settings = deepMergeMap(base.Settings, map[string]any{
+			// Always pass solution through LSP protocol (InitOptions + Settings)
+			// so every csharp-ls version receives it safely without risking CLI errors.
+			csCfg := map[string]any{
 				"csharp": map[string]any{
 					"solution":             argTarget,
 					"solutionPathOverride": argTarget,
 				},
-			})
+			}
+			base.InitOptions = deepMergeMap(base.InitOptions, csCfg)
+			base.Settings = deepMergeMap(base.Settings, csCfg)
+
+			// Only append CLI flags matching the probed csharp-ls CLI style.
+			switch probeCSharpLSCLIFunc(resolved.Command) {
+			case csharpLSStyleSubcommand:
+				if !slices.Contains(base.Command.Args, "server") {
+					base.Command.Args = append([]string{"server"}, base.Command.Args...)
+				}
+				if !hasArgFlag(base.Command.Args, "--stdio") {
+					base.Command.Args = append(base.Command.Args, "--stdio")
+				}
+				if !hasArgFlag(base.Command.Args, "-s", "--solution") {
+					base.Command.Args = append(base.Command.Args, "-s", argTarget)
+				}
+			case csharpLSStyleRootFlags:
+				if !hasArgFlag(base.Command.Args, "-s", "--solution") {
+					base.Command.Args = append(base.Command.Args, "-s", argTarget)
+				}
+			default:
+				// Unknown CLI style: rely safely on InitOptions + Settings.
+			}
 		} else if len(projects) == 1 && isCSProjFilePath(projects[0]) && strings.TrimSpace(base.WorkspaceTarget) != "" {
 			// csharp-ls -s expects a solution file; pointing Dir at the .csproj
 			// directory lets it load that single project cleanly.

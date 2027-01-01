@@ -69,21 +69,37 @@ type problemItem struct {
 }
 
 // detectLanguage resolves the editor syntax highlighter for filename and text,
-// ensuring C# (.cs/.csx/.cake), Python (.py/.pyi/.pyw), Go (.go), Rust (.rs),
-// and shebang scripts pick the right highlighter.
+// ensuring C#, Python, Go, Rust, config/project files, scripts, and shebang
+// scripts pick a sensible highlighter.
 func detectLanguage(name, text string) *editor.Language {
 	if l := editor.LanguageForText(name, text); l != nil {
 		return l
 	}
-	switch strings.ToLower(filepath.Ext(name)) {
+	base := strings.ToLower(filepath.Base(name))
+	ext := strings.ToLower(filepath.Ext(name))
+	if strings.HasPrefix(base, ".env.") {
+		return editor.LanguageFor("config.toml")
+	}
+	if strings.HasPrefix(base, "dockerfile") {
+		return editor.LanguageFor("Dockerfile")
+	}
+	switch base {
+	case "go.mod", "go.work", "go.sum":
+		return editor.LanguageFor("main.go")
+	case ".env", ".gitignore", ".dockerignore", ".gitattributes":
+		return editor.LanguageFor("config.toml")
+	}
+	switch ext {
 	case ".cake":
 		return editor.LanguageFor("script.cs")
-	case ".csproj", ".props", ".targets", ".fsproj", ".vbproj", ".slnx":
+	case ".csproj", ".props", ".targets", ".fsproj", ".vbproj", ".slnx", ".xaml", ".axaml", ".config", ".nuspec", ".resx":
 		return editor.LanguageFor("project.xml")
-	}
-	switch strings.ToLower(filepath.Base(name)) {
-	case "go.mod", "go.work":
-		return editor.LanguageFor("main.go")
+	case ".razor", ".cshtml", ".aspx", ".jsp":
+		return editor.LanguageFor("index.html")
+	case ".ps1", ".psm1", ".psd1", ".bat", ".cmd":
+		return editor.LanguageFor("script.sh")
+	case ".env", ".gitignore", ".dockerignore", ".gitattributes", ".sln", ".conf", ".cfg", ".ini", ".cnf", ".nsh":
+		return editor.LanguageFor("config.toml")
 	}
 	return nil
 }
@@ -1079,7 +1095,7 @@ func (p *Pane) RestartLSP() {
 	if !ok {
 		return
 	}
-	root := p.lspMgr.Registry().FindRoot(spec, f.Path)
+	root := p.lspMgr.ResolveRootForFile(spec, f.Path)
 	mgr := p.lspMgr
 	ctx := p.baseCtx()
 
@@ -1456,15 +1472,42 @@ func (p *Pane) syncEditorHooks(f *File) {
 	st.OnCompletion = nil
 	st.OnHover = nil
 	st.OnDefinition = nil
-	st.OnInput = nil
-	if formattable(f.Name()) {
-		st.ContextMenu = func(m *ui.Menu) {
+	st.OnInput = func(ev ui.InputEvent) bool {
+		if ev.Kind == ui.InputKeyDown && ev.Key == ui.KeyEscape {
+			if p.bcDirOpen {
+				p.closeBreadcrumbDir()
+				return true
+			}
+			if p.symJumpOpen {
+				p.closeSymJump()
+				return true
+			}
+		}
+		return false
+	}
+	st.ContextMenu = func(m *ui.Menu) {
+		hasTop := false
+		if formattable(f.Name()) {
 			if m.Item(formatMenuLabel()).Disabled(f.ReadOnly).Chosen() {
 				p.FormatDocument()
 			}
+			hasTop = true
 		}
-	} else {
-		st.ContextMenu = nil
+		if hasTop {
+			m.Separator()
+		}
+		if m.Item(tr("Document Symbols", "文档符号")).Chosen() {
+			p.OpenDocumentSymbols()
+		}
+		if m.Item(tr("Toggle Side Outline", "切换侧边大纲")).Checked(p.sideOutlineOpen).Chosen() {
+			p.ToggleSideOutline()
+		}
+		if p.onOpenLocationSide != nil && f.Path != "" {
+			m.Separator()
+			if m.Item(tr("Open to the Side", "在右侧分屏打开")).Chosen() {
+				p.OpenActiveToSide()
+			}
+		}
 	}
 }
 
@@ -2695,7 +2738,7 @@ func (p *Pane) activeServerStatus() (lsp.ServerStatus, bool) {
 	if !ok {
 		return lsp.ServerStatus{}, false
 	}
-	root := p.lspMgr.Registry().FindRoot(spec, f.Path)
+	root := p.lspMgr.ResolveRootForFile(spec, f.Path)
 	normRoot := lsp.NormalizePath(root)
 	for _, st := range p.lspMgr.Statuses() {
 		if st.ServerID == spec.ID && lsp.NormalizePath(st.RootPath) == normRoot {

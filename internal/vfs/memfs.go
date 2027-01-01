@@ -133,11 +133,20 @@ func (m *MemFS) Dir(p string) string          { return pathpkg.Dir(p) }
 func (m *MemFS) IsAbs(p string) bool          { return strings.HasPrefix(p, "/") }
 func (m *MemFS) Local() bool                  { return false }
 func (m *MemFS) Rel(root, p string) (string, error) {
+	root = pathpkg.Clean(root)
+	p = pathpkg.Clean(p)
 	if p == root {
 		return ".", nil
 	}
-	if strings.HasPrefix(p, root+"/") {
-		return p[len(root)+1:], nil
+	if root == "/" {
+		if strings.HasPrefix(p, "/") && p != "/" {
+			return strings.TrimPrefix(p, "/"), nil
+		}
+		return "", fmt.Errorf("vfs: %s not under %s", p, root)
+	}
+	prefix := root + "/"
+	if strings.HasPrefix(p, prefix) {
+		return p[len(prefix):], nil
 	}
 	return "", fmt.Errorf("vfs: %s not under %s", p, root)
 }

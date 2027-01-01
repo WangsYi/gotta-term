@@ -391,7 +391,7 @@ func (s *Session) makeInitLocked() bool {
 	var t *terminal.Terminal
 	t, err := terminal.New(terminal.Options{
 		Conn:          c,
-		Scrollback:    4 << 20,
+		Scrollback:    2 << 20,
 		Theme:         s.theme,
 		Font:          s.font,
 		Transparent:   true,
@@ -624,7 +624,7 @@ func (s *Session) Submit(cmd string) *Block {
 	var t *terminal.Terminal
 	t, err := terminal.New(terminal.Options{
 		Conn:          conn,
-		Scrollback:    8 << 20,
+		Scrollback:    2 << 20,
 		Theme:         s.theme,
 		Font:          s.font,
 		Transparent:   true, // the pane paints the theme's fill behind

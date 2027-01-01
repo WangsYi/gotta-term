@@ -1063,3 +1063,48 @@ func TestLSPBridge_AutoStartFalseSkipsSpawnUntilRestart(t *testing.T) {
 		return starts.Load() == 2
 	}, "SetLSPAutoStart(true) started server for unattached file")
 }
+
+func TestActiveServerStatusUsesOverriddenParentRoot(t *testing.T) {
+	root := t.TempDir()
+	subDir := filepath.Join(root, "src", "App")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	slnx := filepath.Join(root, "All.slnx")
+	csproj := filepath.Join(subDir, "App.csproj")
+	csFile := filepath.Join(subDir, "Program.cs")
+	if err := os.WriteFile(slnx, []byte("<Solution/>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(csproj, []byte("<Project/>\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(csFile, []byte("class Program {}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	mgr, _, _ := newTestLSPManager(t, nil)
+	if err := mgr.SetWorkspaceTarget(context.Background(), root, "csharp", slnx); err != nil {
+		t.Fatalf("SetWorkspaceTarget: %v", err)
+	}
+
+	ep := New(theme.Dark)
+	ep.SetLSPManager(mgr)
+	ep.SetLSPConfig(true, true, false)
+	if err := ep.OpenFile(csFile, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	st, ok := ep.activeServerStatus()
+	if !ok {
+		t.Fatal("expected activeServerStatus ok=true")
+	}
+	if st.State != lsp.StateReady {
+		t.Fatalf("activeServerStatus State = %v, want StateReady (root=%s)", st.State, st.RootPath)
+	}
+	if lsp.NormalizePath(st.RootPath) != lsp.NormalizePath(root) {
+		t.Fatalf("activeServerStatus RootPath = %q, want parent root %q", st.RootPath, root)
+	}
+	if lsp.NormalizePath(st.ActiveTarget) != lsp.NormalizePath(slnx) {
+		t.Fatalf("activeServerStatus ActiveTarget = %q, want %q", st.ActiveTarget, slnx)
+	}
+}

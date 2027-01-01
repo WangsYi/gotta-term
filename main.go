@@ -131,6 +131,17 @@ func openWindow(w *workspace.Workspace, sx, sy int32) {
 			w.RequestCloseWindow()
 		}
 	})
+	var lastBgTrim atomic.Int64
+	trimBg := func() {
+		now := time.Now().UnixNano()
+		prev := lastBgTrim.Load()
+		if now-prev < int64(10*time.Second) || !lastBgTrim.CompareAndSwap(prev, now) {
+			return
+		}
+		go w.TrimBackgroundMemoryAsync()
+	}
+	win.OnMinimize(trimBg)
+	win.OnHide(trimBg)
 	w.OnLastTabClosed = win.Close
 	w.OnQuitCompletely = func() { quitApp(true) }
 	// A tab torn out of the strip — dragged out of the window, or
@@ -220,8 +231,71 @@ func windowAtPoint(src *workspace.Workspace, sx, sy int32) *workspace.Workspace 
 	return nil
 }
 
+func initMemoryTuning(isDaemon, isCPU bool) {
+	if os.Getenv("GOGC") == "" {
+		if isCPU {
+			debug.SetGCPercent(25)
+		} else {
+			debug.SetGCPercent(30)
+		}
+	}
+	if os.Getenv("GOMEMLIMIT") == "" {
+		if isDaemon {
+			debug.SetMemoryLimit(128 << 20)
+		} else {
+			debug.SetMemoryLimit(180 << 20)
+		}
+	}
+}
+
+func applyTextSmoothingEnv(mode string, force bool) {
+	if !force && os.Getenv("MYGO_TEXT_SMOOTHING") != "" {
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "auto", "grayscale", "cleartype", "system":
+		mode = strings.ToLower(strings.TrimSpace(mode))
+	default:
+		mode = "auto"
+	}
+	_ = os.Setenv("MYGO_TEXT_SMOOTHING", mode)
+}
+
+func applyRenderModeEnv(mode string) {
+	if env := os.Getenv("MYGO_GPU"); env != "" {
+		if env == "0" {
+			workspace.SetResolvedRenderer("cpu", "")
+		}
+		return
+	}
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "cpu":
+		_ = os.Setenv("MYGO_GPU", "0")
+		workspace.SetResolvedRenderer("cpu", "")
+	case "gpu":
+		_ = os.Setenv("MYGO_GPU", "1")
+		workspace.SetResolvedRenderer("", "")
+	default: // "auto"
+		hwOK, adapter := workspace.ProbeHardwareGPU()
+		if !hwOK {
+			_ = os.Setenv("MYGO_GPU", "0")
+			workspace.SetResolvedRenderer("cpu", adapter)
+			log.Printf("render_mode=auto: no hardware D3D11 GPU (adapter=%q), switching to lightweight CPU+GDI (MYGO_GPU=0)", adapter)
+		} else {
+			workspace.SetResolvedRenderer("gpu", adapter)
+		}
+	}
+}
+
 func main() {
 	initRuntimeVersion()
+	isDaemon := len(os.Args) > 0 && os.Args[0] == "--daemon"
+	if len(os.Args) > 1 && os.Args[1] == "--daemon" {
+		isDaemon = true
+	}
+	if isDaemon {
+		initMemoryTuning(true, false)
+	}
 	if maybeRunDaemon(os.Args[1:]) {
 		return
 	}
@@ -246,11 +320,14 @@ func main() {
 	fonts.Warm()         // list the system's fonts off the UI thread for the picker
 	theme.WarmPreviews() // build the settings theme cards' thumbnails early
 	if dir, err := config.Dir(); err == nil {
+		logToFile(dir)
 		settings.Current().Init(dir)
+		applyRenderModeEnv(settings.Current().Values().RenderMode)
+		applyTextSmoothingEnv(settings.Current().Values().TextSmoothing, false)
 		theme.LoadCustom(dir)
 		watchForCrashes(dir)
-		logToFile(dir)
 	}
+	initMemoryTuning(false, os.Getenv("MYGO_GPU") == "0")
 	upd := updater.Default()
 	upd.SetSkippedHooks(
 		func() string { return settings.Current().Values().SkippedUpdateVersion },
@@ -264,8 +341,12 @@ func main() {
 	upd.SetMirrorHook(func() string {
 		return settings.Current().Values().UpdateMirror
 	})
+	var ws *workspace.Workspace
 	upd.SetOnBeforeRestart(func(portableRelaunch bool) {
 		updatingExit.Store(true)
+		if ws != nil {
+			ws.StopGateway()
+		}
 		mygo.RunOnMain(func() {
 			_ = workspace.SaveWindows(closedTabs, wins)
 			if appTray != nil {
@@ -289,6 +370,7 @@ func main() {
 	settings.Current().Subscribe(func(v settings.Values) {
 		i18n.Set(v.Language)
 		fonts.SetTextScale(v.UITextScale)
+		applyTextSmoothingEnv(v.TextSmoothing, true)
 		mygo.RunOnMain(func() {
 			refreshTrayMenu()
 		})
@@ -306,15 +388,34 @@ func main() {
 			}
 		}
 	})
-	ws, err := workspace.New(terminalPane, "")
-	if err != nil {
-		log.Fatal(err)
-	}
 	var hadSaved bool
-	if settings.Current().Values().RestoreSession {
-		if saved := workspace.Load(); saved != nil {
-			hadSaved = len(saved.Tabs) > 0
-			ws.Apply(saved)
+	if os.Getenv("GOTTA_DEMO") == "" && os.Getenv("GOTTA_SCENE") == "" {
+		ws = workspace.NewEmpty(terminalPane)
+		if settings.Current().Values().RestoreSession {
+			if saved := workspace.Load(); saved != nil {
+				hadSaved = len(saved.Tabs) > 0
+				ws.Apply(saved)
+			}
+		}
+		if !hadSaved {
+			ws.OpenNewSessionReplacingEmpty()
+		}
+		if len(ws.Tabs) == 0 {
+			if err := ws.AddTab(""); err != nil {
+				log.Fatal(err)
+			}
+		}
+	} else {
+		var err error
+		ws, err = workspace.New(terminalPane, "")
+		if err != nil {
+			log.Fatal(err)
+		}
+		if settings.Current().Values().RestoreSession {
+			if saved := workspace.Load(); saved != nil {
+				hadSaved = len(saved.Tabs) > 0
+				ws.Apply(saved)
+			}
 		}
 	}
 	ws.OnStateDirty = func() {
@@ -323,14 +424,10 @@ func main() {
 		}
 		_ = workspace.SaveWindows(closedTabs, wins)
 	}
-	if os.Getenv("GOTTA_DEMO") == "" && os.Getenv("GOTTA_SCENE") == "" {
-		if !hadSaved {
-			ws.OpenNewSessionReplacingEmpty()
-		}
-	}
 	sceneInit(ws)
 	mygo.App.WhenReady(func() {
 		setupTray()
+		ws.StartGateway()
 		ws.StartDaemon()
 		ws.StartVoiceRemote()
 		newWindow(ws)
@@ -338,6 +435,13 @@ func main() {
 		runScenes(ws)
 		if autoCheck.Load() && os.Getenv("GOTTA_NO_AUTO_UPDATE") == "" {
 			upd.StartBackground(8*time.Second, 12*time.Hour)
+		}
+		if os.Getenv("GOTTA_MEM_DIAG") == "1" {
+			time.AfterFunc(5*time.Second, func() {
+				mygo.RunOnMain(func() {
+					log.Printf("memdiag:\n%s", workspace.CollectMemoryReport(ws).FormatText())
+				})
+			})
 		}
 	})
 	mygo.App.OnWindowAllClosed(func() {

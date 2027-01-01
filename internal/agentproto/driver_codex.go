@@ -67,6 +67,8 @@ type codexDriver struct {
 	closed          bool
 	mode            string
 	fastMode        bool
+	serverModel     string
+	inPlanCollab    bool
 	pendingCancel   bool
 	activeGoal      string
 	lastCwd         string
@@ -201,6 +203,7 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 		}
 		if rerr == nil {
 			var rp struct {
+				Model  string `json:"model"`
 				Thread struct {
 					ID         string `json:"id"`
 					Cwd        string `json:"cwd"`
@@ -212,6 +215,11 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 				} `json:"thread"`
 			}
 			_ = json.Unmarshal(rres, &rp)
+			if sm := strings.TrimSpace(rp.Model); sm != "" {
+				d.mu.Lock()
+				d.serverModel = sm
+				d.mu.Unlock()
+			}
 			threadID = rp.Thread.ID
 			if threadID == "" {
 				threadID = rid
@@ -255,6 +263,7 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 			return fmt.Errorf("codex thread/start: %w", err)
 		}
 		var parsed struct {
+			Model  string `json:"model"`
 			Thread struct {
 				ID         string `json:"id"`
 				Cwd        string `json:"cwd"`
@@ -266,6 +275,11 @@ func (d *codexDriver) Start(ctx context.Context, tr Transport, opts SessionOpts,
 		}
 		if err := json.Unmarshal(res, &parsed); err != nil || parsed.Thread.ID == "" {
 			return fmt.Errorf("codex thread/start invalid result: %s", string(res))
+		}
+		if sm := strings.TrimSpace(parsed.Model); sm != "" {
+			d.mu.Lock()
+			d.serverModel = sm
+			d.mu.Unlock()
 		}
 		threadID = parsed.Thread.ID
 		initCwd = strings.TrimSpace(parsed.Thread.Cwd)
@@ -446,8 +460,10 @@ func (d *codexDriver) SendPromptWithImages(ctx context.Context, text string, ima
 	d.mu.Lock()
 	tid := d.threadID
 	mdl := strings.TrimSpace(d.opts.Model)
+	effModel := firstNonEmpty(mdl, d.serverModel)
 	effort := strings.TrimSpace(d.opts.ThinkingLevel)
 	mode := d.mode
+	inPlan := d.inPlanCollab
 	fast := d.fastMode
 	d.turnID = ""
 	d.pendingCancel = false
@@ -466,16 +482,43 @@ func (d *codexDriver) SendPromptWithImages(ctx context.Context, text string, ima
 	if fast {
 		params["serviceTier"] = "fast"
 	}
+	var effortOrNil any
+	if effort != "" && effort != "off" {
+		effortOrNil = effort
+	}
+	cmSettings := map[string]any{
+		"model":                  effModel,
+		"developer_instructions": nil,
+		"reasoning_effort":       effortOrNil,
+	}
 	switch mode {
 	case "plan":
 		params["approvalPolicy"] = "on-request"
 		params["sandboxPolicy"] = map[string]any{"type": "readOnly"}
+		if effModel != "" {
+			params["collaborationMode"] = map[string]any{
+				"mode":     "plan",
+				"settings": cmSettings,
+			}
+			d.mu.Lock()
+			d.inPlanCollab = true
+			d.mu.Unlock()
+		}
 	case "auto":
 		params["approvalPolicy"] = "on-failure"
 		params["sandboxPolicy"] = map[string]any{"type": "workspaceWrite"}
 	case "yolo":
 		params["approvalPolicy"] = "never"
 		params["sandboxPolicy"] = map[string]any{"type": "dangerFullAccess"}
+	}
+	if mode != "plan" && inPlan && effModel != "" {
+		params["collaborationMode"] = map[string]any{
+			"mode":     "default",
+			"settings": cmSettings,
+		}
+		d.mu.Lock()
+		d.inPlanCollab = false
+		d.mu.Unlock()
 	}
 	res, err := d.call(ctx, "turn/start", params)
 	if err != nil {
@@ -1045,6 +1088,42 @@ func (d *codexDriver) RefreshCatalog(_ context.Context) error {
 	return nil
 }
 
+func (d *codexDriver) RespondQuestions(_ context.Context, approvalID string, answers map[string][]string, submitted bool) error {
+	d.mu.Lock()
+	uiReq, ok := d.userInputs[approvalID]
+	delete(d.userInputs, approvalID)
+	d.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("unknown question id %q", approvalID)
+	}
+	wireAnswers := map[string]any{}
+	if submitted {
+		for _, q := range uiReq.questions {
+			var vals []string
+			for _, raw := range answers[q.ID] {
+				chosen := strings.TrimSpace(raw)
+				if chosen == "" {
+					continue
+				}
+				for _, opt := range q.Options {
+					if opt.ID == chosen && opt.Label != "" {
+						chosen = opt.Label
+						break
+					}
+				}
+				vals = append(vals, chosen)
+			}
+			if len(vals) > 0 {
+				wireAnswers[q.ID] = map[string]any{"answers": vals}
+			}
+		}
+	}
+	return d.wr.writeJSON(map[string]any{
+		"id":     uiReq.rawID,
+		"result": map[string]any{"answers": wireAnswers},
+	})
+}
+
 func (d *codexDriver) RespondApproval(ctx context.Context, approvalID, optionID string, allow bool) error {
 	d.mu.Lock()
 	if uiReq, ok := d.userInputs[approvalID]; ok {
@@ -1551,6 +1630,18 @@ func (d *codexDriver) readLoop() {
 
 		case "thread/reverted":
 			d.emit(Event{Kind: "system", Text: "Thread reverted"})
+
+		case "thread/settings/updated":
+			if evTID != "" && evTID != d.currentThreadID() {
+				return
+			}
+			if ts := mapVal(params, "threadSettings"); ts != nil {
+				if sm := strings.TrimSpace(strVal(ts, "model")); sm != "" {
+					d.mu.Lock()
+					d.serverModel = sm
+					d.mu.Unlock()
+				}
+			}
 
 		case "turn/completed":
 			if ss := d.sideStreamFor(evTID); ss != nil {
@@ -2118,39 +2209,59 @@ func (d *codexDriver) mergeCodexSubAgentActivity(item map[string]any, completed 
 
 func (d *codexDriver) handleRequestUserInput(rawID json.RawMessage, params map[string]any) {
 	var qs []codexUserQuestion
+	var userQs []UserQuestion
 	var opts []ApprovalOption
 	title := "Input requested"
 	var detailParts []string
-	for _, raw := range sliceVal(params, "questions") {
+	for idx, raw := range sliceVal(params, "questions") {
 		qm, ok := raw.(map[string]any)
 		if !ok {
 			continue
 		}
-		cq := codexUserQuestion{ID: strVal(qm, "id")}
+		qid := firstNonEmpty(strVal(qm, "id"), fmt.Sprintf("q%d", idx+1))
+		hdr := strVal(qm, "header")
 		qText := strVal(qm, "question")
-		if hdr := strVal(qm, "header"); hdr != "" && title == "Input requested" {
+		isOther, _ := qm["isOther"].(bool)
+		isSecret, _ := qm["isSecret"].(bool)
+		if hdr != "" && title == "Input requested" {
 			title = hdr
 		}
 		if qText != "" {
 			detailParts = append(detailParts, qText)
 		}
+		cq := codexUserQuestion{ID: qid}
+		var qOpts []QuestionOption
 		for _, ro := range sliceVal(qm, "options") {
 			if om, ok := ro.(map[string]any); ok {
 				lbl := strVal(om, "label", "title")
+				desc := strVal(om, "description")
 				if lbl != "" {
-					ao := ApprovalOption{ID: lbl, Label: lbl, Kind: "allow_once"}
+					qOpts = append(qOpts, QuestionOption{
+						ID:          lbl,
+						Label:       lbl,
+						Description: desc,
+					})
+					ao := ApprovalOption{ID: lbl, Label: lbl, Kind: "choice"}
 					cq.Options = append(cq.Options, ao)
-					if len(opts) == 0 || len(qs) == 0 {
+					if len(qs) == 0 {
 						opts = append(opts, ao)
 					}
 				}
 			}
 		}
+		userQs = append(userQs, UserQuestion{
+			ID:         qid,
+			Header:     hdr,
+			Question:   qText,
+			Options:    qOpts,
+			AllowOther: isOther || len(qOpts) == 0,
+			IsSecret:   isSecret,
+		})
 		qs = append(qs, cq)
 	}
 	if len(opts) == 0 {
 		opts = []ApprovalOption{
-			{ID: "accept", Label: "Continue", Kind: "allow_once"},
+			{ID: "accept", Label: "Continue", Kind: "choice"},
 			{ID: "cancel", Label: "Cancel", Kind: "reject"},
 		}
 	}
@@ -2166,6 +2277,7 @@ func (d *codexDriver) handleRequestUserInput(rawID json.RawMessage, params map[s
 		ToolDetail: strings.Join(detailParts, "\n"),
 		RiskLevel:  RiskLow,
 		Options:    opts,
+		Questions:  userQs,
 	})
 }
 
@@ -2343,6 +2455,7 @@ func (d *codexDriver) fetchModels() {
 		return
 	}
 	var list []ModelOption
+	var defaultModelID string
 	for _, item := range sliceVal(m, "data", "models") {
 		mm, ok := item.(map[string]any)
 		if !ok {
@@ -2351,6 +2464,9 @@ func (d *codexDriver) fetchModels() {
 		id := strVal(mm, "id", "model")
 		if id == "" {
 			continue
+		}
+		if isDef, _ := mm["isDefault"].(bool); isDef && defaultModelID == "" {
+			defaultModelID = id
 		}
 		var efforts []string
 		for _, re := range sliceVal(mm, "supportedReasoningEfforts") {
@@ -2370,6 +2486,14 @@ func (d *codexDriver) fetchModels() {
 		})
 	}
 	if len(list) > 0 {
+		if defaultModelID == "" {
+			defaultModelID = list[0].ID
+		}
+		d.mu.Lock()
+		if d.serverModel == "" {
+			d.serverModel = defaultModelID
+		}
+		d.mu.Unlock()
 		d.emit(Event{Kind: "models", Models: list})
 	}
 }
@@ -2801,10 +2925,27 @@ func parseCodexTurns(turns []any) []Entry {
 			continue
 		}
 		turnID := strVal(tm, "id")
+		turnTS := parseEntryTimestamp(tm["timestamp"])
+		if turnTS.IsZero() {
+			turnTS = parseEntryTimestamp(tm["createdAt"])
+		}
+		if turnTS.IsZero() {
+			turnTS = parseEntryTimestamp(tm["created_at"])
+		}
 		for _, rawItem := range sliceVal(tm, "items") {
 			im, ok := rawItem.(map[string]any)
 			if !ok {
 				continue
+			}
+			itemTS := parseEntryTimestamp(im["timestamp"])
+			if itemTS.IsZero() {
+				itemTS = parseEntryTimestamp(im["createdAt"])
+			}
+			if itemTS.IsZero() {
+				itemTS = parseEntryTimestamp(im["created_at"])
+			}
+			if itemTS.IsZero() {
+				itemTS = turnTS
 			}
 			switch strVal(im, "type") {
 			case "userMessage":
@@ -2817,11 +2958,11 @@ func parseCodexTurns(turns []any) []Entry {
 					}
 				}
 				if t := strings.TrimSpace(b.String()); t != "" {
-					out = append(out, Entry{ID: nextID("cx-u"), Kind: EntryUser, Text: t, TurnID: turnID})
+					out = append(out, Entry{ID: nextID("cx-u"), Kind: EntryUser, Timestamp: itemTS, Text: t, TurnID: turnID})
 				}
 			case "agentMessage":
 				if t := strVal(im, "text"); t != "" {
-					out = append(out, Entry{ID: nextID("cx-a"), Kind: EntryAssistant, Text: t, TurnID: turnID})
+					out = append(out, Entry{ID: nextID("cx-a"), Kind: EntryAssistant, Timestamp: itemTS, Text: t, TurnID: turnID})
 				}
 			case "reasoning":
 				if t := strVal(im, "summary", "text"); t != "" {

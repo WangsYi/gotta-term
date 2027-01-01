@@ -271,3 +271,46 @@ func TestExpandedCatalogAndProbeHardening(t *testing.T) {
 		t.Fatalf("PosixProbeScript missing oh-my-zsh prompt guard")
 	}
 }
+
+func TestFindPresetCacheAndZeroAllocs(t *testing.T) {
+	// Warm builtin map.
+	if p, ok := FindPreset("Codex"); !ok || p.ID != "codex" {
+		t.Fatalf("FindPreset(Codex) = (%+v, %v)", p, ok)
+	}
+	if p, ok := FindPreset("antigravity"); !ok || p.ID != "agy" {
+		t.Fatalf("FindPreset(antigravity) = (%+v, %v)", p, ok)
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		if _, ok := FindPreset("codex"); !ok {
+			t.Fatal("missing codex")
+		}
+		if _, ok := FindPreset("antigravity"); !ok {
+			t.Fatal("missing antigravity")
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("FindPreset allocs/run = %v, want 0", allocs)
+	}
+
+	// Custom override must take precedence over built-in preset.
+	customMu.Lock()
+	prev := slices.Clone(customPresets)
+	customMu.Unlock()
+	t.Cleanup(func() {
+		customMu.Lock()
+		customPresets = prev
+		customMu.Unlock()
+	})
+	RegisterPreset(Preset{
+		ID:       "codex",
+		Name:     "Custom Codex",
+		Aliases:  []string{"my-codex"},
+		Binaries: []string{"my-codex"},
+	})
+	if p, ok := FindPreset("codex"); !ok || p.Name != "Custom Codex" {
+		t.Fatalf("expected custom override for codex, got (%+v, %v)", p, ok)
+	}
+	if p, ok := FindPreset("my-codex"); !ok || p.Name != "Custom Codex" {
+		t.Fatalf("expected custom alias lookup, got (%+v, %v)", p, ok)
+	}
+}

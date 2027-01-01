@@ -3,6 +3,7 @@ package editorpane
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -94,6 +95,8 @@ func (p *Pane) View(c *ui.Context) ui.Element {
 				}
 				ui.Image(c, f.Img).Fit(ui.Contain)
 			})
+		case f.Kind == fileVideo:
+			p.videoPreviewBody(c, u, f)
 		case f.Kind == fileBinary:
 			ui.Scroll(c).Grow(1).Children(func() {
 				ui.Text(c, hexDump(f.Bin)).Font(p.monoFamily()).FontSize(p.codeFontSize()).
@@ -107,6 +110,8 @@ func (p *Pane) View(c *ui.Context) ui.Element {
 			p.htmlPreviewBody(c, u, f)
 		case f.Preview && isMarkdown(f.Name()):
 			p.md.LoadImage = p.mdImages(f)
+			p.md.OnLink = p.mdLinkHandler(f)
+			p.md.LinkMenu = p.mdLinkMenu(f)
 			mdTh := markdown.DefaultTheme(u)
 			mdTh.Font = u.Font
 			mdTh.FontSize = fonts.Scale(fonts.SizeBody)
@@ -115,6 +120,8 @@ func (p *Pane) View(c *ui.Context) ui.Element {
 			ui.Scroll(c).Grow(1).Children(func() {
 				markdown.View(c, f.Buf.String(), &p.md).FillWidth().Padding(14, 20)
 			})
+		case f.Preview && isCSV(f.Name()):
+			p.csvBody(c, u, f)
 		default:
 			ui.Row(c).Grow(1).FillWidth().AlignItems(ui.Stretch).Children(func() {
 				editor.View(c, f.St).Grow(1).MinWidth(140).FillHeight()
@@ -371,28 +378,19 @@ func (p *Pane) footer(c *ui.Context, u *ui.Theme, f *File) {
 			p.logFooter(c, u, f)
 		case fileImage:
 			ui.Text(c, fmt.Sprintf("%d×%d  ·  %s", f.ImgW, f.ImgH, humanSize(f.Size))).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine().Shrink(0)
+		case fileVideo:
+			ext := strings.ToUpper(strings.TrimPrefix(f.Name(), strings.TrimSuffix(f.Name(), filepath.Ext(f.Name()))))
+			ext = strings.TrimPrefix(ext, ".")
+			if ext == "" {
+				ext = "VIDEO"
+			}
+			ui.Text(c, fmt.Sprintf("%s  ·  %s", ext, humanSize(f.Size))).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine().Shrink(0)
 		case fileBinary:
 			ui.Text(c, fmt.Sprintf("%s  ·  %s", i18n.T("gotta.editor.binary"), humanSize(f.Size))).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine().Shrink(0)
 			return
 		default:
 			if f.Buf == nil { // a remote file still probing
 				return
-			}
-			if isMarkdown(f.Name()) || isSVG(f.Name()) || isHTML(f.Name()) {
-				label := i18n.T("gotta.editor.preview")
-				if f.Preview {
-					label = i18n.T("gotta.editor.source")
-				}
-				ui.Text(c, label).TextColor(u.Accent).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine().Shrink(0).Cursor(ui.CursorPointer).
-					OnClick(func() {
-						f.Preview = !f.Preview
-						if !f.Preview {
-							destroyHTMLWebView(f)
-						}
-						p.invalidate()
-					})
-			} else {
-				ui.Box(c).Size(0, 0)
 			}
 			ui.Text(c, i18n.T("gotta.editor.ln_col", pos.Line+1, pos.Col+1)).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine().Shrink(0)
 			ui.Text(c, lang).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption)).SingleLine().Shrink(0)
@@ -435,6 +433,10 @@ func hexDump(data []byte) string {
 
 func humanSize(n int64) string {
 	switch {
+	case n >= 1<<40:
+		return fmt.Sprintf("%.1f TB", float64(n)/(1<<40))
+	case n >= 1<<30:
+		return fmt.Sprintf("%.1f GB", float64(n)/(1<<30))
 	case n >= 1<<20:
 		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
 	case n >= 1<<10:

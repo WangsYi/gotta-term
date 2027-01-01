@@ -855,3 +855,30 @@ func TestClient_FullSyncFallback(t *testing.T) {
 		t.Fatalf("full sync doc = %q", got)
 	}
 }
+
+func TestClientStartSurfacesStderrTailOnFailure(t *testing.T) {
+	clientEnd, serverEnd := NewPipePair()
+	stderrR, stderrW := io.Pipe()
+	client := NewClient(ClientOptions{
+		ServerID: "csharp",
+		RootPath: t.TempDir(),
+		TransportFactory: TransportFactoryFunc(func(ctx context.Context, cfg LaunchConfig) (Transport, error) {
+			go func() {
+				_, _ = io.WriteString(stderrW, "Unrecognized option '-s'\nUse 'csharp-ls server --stdio'\n")
+				_ = stderrW.Close()
+				_ = serverEnd.Close()
+			}()
+			return NewStreamTransport(clientEnd, stderrR), nil
+		}),
+	})
+	err := client.Start(context.Background())
+	if err == nil {
+		t.Fatal("expected Start to fail when server closes immediately")
+	}
+	if !strings.Contains(err.Error(), "Unrecognized option '-s'") {
+		t.Fatalf("expected stderr tail in error, got: %v", err)
+	}
+	if st := client.Status(); st.State != StateError || !strings.Contains(st.Error, "Use 'csharp-ls server --stdio'") {
+		t.Fatalf("expected stderr tail in Status.Error, got: %+v", st)
+	}
+}

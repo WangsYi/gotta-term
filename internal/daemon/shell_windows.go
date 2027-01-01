@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"gotta/internal/agentproto"
 	"gotta/internal/shell"
 )
 
@@ -84,6 +85,12 @@ func resolveCommand(sh string, command []string, dir string) (path string, args 
 	}
 	lower := strings.ToLower(exe)
 	if strings.HasSuffix(lower, ".cmd") || strings.HasSuffix(lower, ".bat") {
+		if resolvedExe, resolvedArgs, ok := agentproto.ResolveWindowsShim(exe, command[1:]); ok {
+			outArgs := make([]string, 0, len(resolvedArgs)+1)
+			outArgs = append(outArgs, filepath.Base(resolvedExe))
+			outArgs = append(outArgs, resolvedArgs...)
+			return resolvedExe, outArgs, nil, resolvedDir, nil
+		}
 		comspec := os.Getenv("COMSPEC")
 		if comspec == "" {
 			comspec = "cmd.exe"

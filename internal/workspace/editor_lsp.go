@@ -222,11 +222,74 @@ func (w *Workspace) SetProjectManager(m *project.Manager) {
 	w.projMu.Unlock()
 }
 
+// lspFeatureEnabled temporarily disables all LSP spawning and UI across the
+// workspace while keeping internal/lsp and wiring code intact for later.
+const lspFeatureEnabled = false
+
+// isLSPOnlyAction reports whether a keymap/palette action requires LSP and
+// should be hidden and ignored while lspFeatureEnabled is false.
+func isLSPOnlyAction(action string) bool {
+	switch action {
+	case "editor:goto-definition",
+		"editor:peek-definition",
+		"editor:goto-type-definition",
+		"editor:goto-implementation",
+		"editor:find-references",
+		"editor:call-hierarchy",
+		"editor:type-hierarchy",
+		"editor:workspace-symbols",
+		"editor:rename-symbol",
+		"editor:code-actions",
+		"editor:next-diagnostic",
+		"editor:prev-diagnostic",
+		"editor:toggle-problems",
+		"editor:toggle-inlay-hints",
+		"editor:restart-lsp",
+		"editor:install-lsp",
+		"lsp:open-config":
+		return true
+	default:
+		return false
+	}
+}
+
 // wireEditorLSP attaches LSP manager, live config, and navigation/config/copy
 // callbacks to any editor target satisfying lspCapableEditor.
 func (w *Workspace) wireEditorLSP(target any, fsysFn func() vfs.FS) {
 	le, ok := target.(lspCapableEditor)
 	if !ok || le == nil {
+		return
+	}
+	if !lspFeatureEnabled {
+		le.SetLSPManager(nil)
+		le.SetLSPConfig(false, false, false)
+		if as, ok := target.(lspAutoStartEditor); ok && as != nil {
+			as.SetLSPAutoStart(false)
+		}
+		le.SetOnOpenLocation(func(path string, line, col int) {
+			var fs vfs.FS
+			if fsysFn != nil {
+				fs = fsysFn()
+			}
+			_ = w.OpenPathFS(fs, path, line, col)
+		})
+		le.SetOnCopyText(func(text string) {
+			w.writeClip(text)
+			w.say(i18n.T("gotta.copymode.copied"))
+		})
+		if cb, ok := target.(codeBrowseCapableEditor); ok && cb != nil {
+			cb.SetOnOpenLocationSide(func(fsys vfs.FS, path string, line, col int) {
+				if fsys == nil && fsysFn != nil {
+					fsys = fsysFn()
+				}
+				_ = w.OpenPathToSideFS(fsys, path, line, col)
+			})
+			cb.SetOnOpenWorkspaceSymbols(nil)
+		}
+		if pt, ok := target.(projectTargetsCapableEditor); ok && pt != nil {
+			pt.SetProjectTargetsProvider(nil)
+			pt.SetOnSelectProjectTarget(nil)
+		}
 		return
 	}
 	le.SetLSPManager(w.lspManager())
@@ -366,6 +429,15 @@ func (w *Workspace) LoadLocalCSharpTarget(rootPath, absTarget string) {
 
 // syncEditorLSPConfig pushes current LSP settings to target each frame.
 func (w *Workspace) syncEditorLSPConfig(target any, v settings.Values) {
+	if !lspFeatureEnabled {
+		if le, ok := target.(lspCapableEditor); ok && le != nil {
+			le.SetLSPConfig(false, false, false)
+		}
+		if as, ok := target.(lspAutoStartEditor); ok && as != nil {
+			as.SetLSPAutoStart(false)
+		}
+		return
+	}
 	if le, ok := target.(lspCapableEditor); ok && le != nil {
 		le.SetLSPConfig(v.LSPEnabled, v.LSPInlayHints, v.LSPFormatOnSave)
 	}
@@ -377,6 +449,9 @@ func (w *Workspace) syncEditorLSPConfig(target any, v settings.Values) {
 // runEditorLSPAction dispatches an `editor:*` LSP action to target.
 // Returns true if the action was recognized as an LSP editor action.
 func (w *Workspace) runEditorLSPAction(target any, action string) bool {
+	if !lspFeatureEnabled && isLSPOnlyAction(action) {
+		return true
+	}
 	le, ok := target.(lspCapableEditor)
 	switch action {
 	case "editor:goto-definition":

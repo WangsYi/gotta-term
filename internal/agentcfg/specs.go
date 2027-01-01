@@ -18,6 +18,7 @@ const (
 	FormatCodexTOML        ConfigFormat = "codex_toml"
 	FormatOpenCodeJSON     ConfigFormat = "opencode_json"
 	FormatGeminiSettings   ConfigFormat = "gemini_settings_json"
+	FormatAgySettings      ConfigFormat = "agy_settings_json"
 	FormatMiniMaxYAML      ConfigFormat = "minimax_yaml"
 	FormatKimiTOML         ConfigFormat = "kimi_toml"
 	FormatOMPYAML          ConfigFormat = "omp_models_yaml"
@@ -90,7 +91,7 @@ type AgentConfigSpec struct {
 // form editor for this agent (beyond opening the raw config file).
 func (s AgentConfigSpec) SupportsStructuredEditor() bool {
 	switch s.Format {
-	case FormatPiModelsJSON, FormatClaudeSettings, FormatCodexTOML, FormatOpenCodeJSON, FormatGeminiSettings, FormatMiniMaxYAML, FormatKimiTOML, FormatOMPYAML, FormatContinueYAML, FormatVibeTOML, FormatGenericJSON:
+	case FormatPiModelsJSON, FormatClaudeSettings, FormatCodexTOML, FormatOpenCodeJSON, FormatGeminiSettings, FormatAgySettings, FormatMiniMaxYAML, FormatKimiTOML, FormatOMPYAML, FormatContinueYAML, FormatVibeTOML, FormatGenericJSON:
 		return true
 	default:
 		return false
@@ -200,7 +201,23 @@ func BuiltinSpecs() []AgentConfigSpec {
 			ConfigRelPath: ".gemini/settings.json",
 			AuthRelPath:   ".gemini/oauth_creds.json",
 			Format:        FormatGeminiSettings,
-			DefaultAPI:    "google-generative-ai",
+			LoginHint:     "/auth",
+			LoginMethods: []LoginMethod{
+				{ID: "oauth-tui", LabelKey: "gotta.agentcfg.login_tui"},
+				{ID: "api-key", LabelKey: "gotta.agentcfg.login_add_key", Kind: "api_key", Provider: "gemini"},
+			},
+			DefaultAPI: "google-generative-ai",
+		},
+		{
+			AgentID:       "agy",
+			DisplayName:   "Antigravity (agy)",
+			ConfigRelPath: ".gemini/antigravity-cli/settings.json",
+			Format:        FormatAgySettings,
+			LoginArgs:     []string{"login"},
+			LoginMethods: []LoginMethod{
+				{ID: "oauth", LabelKey: "gotta.agentcfg.login_oauth", Args: []string{"login"}},
+			},
+			DefaultAPI: "google-generative-ai",
 		},
 		{
 			AgentID:       "qwen",
@@ -388,8 +405,7 @@ type ProviderPreset struct {
 // ProviderPresets lists all bundled LLM providers and local inference servers
 // (featured providers first, then alphabetical by name).
 func ProviderPresets() []ProviderPreset {
-	loadCatalog()
-	return slices.Clone(catalogLoaded)
+	return FilterProviderPresets("")
 }
 
 // KnownAPIs returns the supported wire API protocols.
@@ -438,6 +454,8 @@ type Doc struct {
 	SettingsRaw    string
 	AuthRaw        string
 	DefaultModel   string
+	ToolPermission string
+	AgentMode      string
 	RoleModels     map[string]string
 	RoleEfforts    map[string]string
 	ActiveProvider string

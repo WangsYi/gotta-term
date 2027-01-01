@@ -215,8 +215,9 @@ func (g *gitPanel) pickerPanel(c *ui.Context, u *ui.Theme) {
 					continue // the root's own row is the header
 				}
 				depth := g.pick.DepthOf(ent)
+				level := max(depth-1, 0)
 				row := ui.Row(c).Gap(4).Padding(2, 6).
-					PaddingStart(6 + float32(depth)*12).AlignItems(ui.Center)
+					PaddingStart(6 + float32(level)*16).AlignItems(ui.Center)
 				if row.Hovered() && ent.Dir {
 					row = row.Background(u.Accent.Alpha(0.10))
 				}

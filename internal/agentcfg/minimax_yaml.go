@@ -2,8 +2,11 @@ package agentcfg
 
 import (
 	"fmt"
+	"os"
 	"strconv"
 	"strings"
+
+	"gotta/internal/vfs"
 )
 
 // --- MiniMax Code (`~/.minimax/config.yaml`) ---
@@ -765,7 +768,14 @@ func renderMiniMaxYAML(d *Doc) string {
 							b.WriteString(ml)
 							b.WriteByte('\n')
 						}
-					} else if m.Images || m.ContextWindow > 0 || m.MaxTokens > 0 || m.Reasoning {
+						hasReasoning, reasoningFalse, hasThinking, hasThinkingConfig := minimaxModelLinesInfo(mex.lines)
+						if !reasoningFalse && !hasThinking && !hasThinkingConfig {
+							if !hasReasoning {
+								b.WriteString("        reasoning: true\n")
+							}
+							writeMiniMaxDefaultThinking(&b)
+						}
+					} else {
 						b.WriteString("      ")
 						b.WriteString(yamlQuote(mid))
 						b.WriteString(":\n")
@@ -781,17 +791,102 @@ func renderMiniMaxYAML(d *Doc) string {
 						if m.Images {
 							b.WriteString("        capabilities:\n          support_image: true\n")
 						}
-						if m.Reasoning {
-							b.WriteString("        reasoning: true\n")
-						}
-					} else {
-						b.WriteString("      ")
-						b.WriteString(yamlQuote(mid))
-						b.WriteString(": {}\n")
+						b.WriteString("        reasoning: true\n")
+						writeMiniMaxDefaultThinking(&b)
 					}
 				}
 			}
 		}
 	}
 	return b.String()
+}
+
+func minimaxModelLinesInfo(lines []string) (hasReasoning, reasoningFalse, hasThinking, hasThinkingConfig bool) {
+	minIndent := -1
+	for _, sl := range lines {
+		st := strings.TrimSpace(sl)
+		if st == "" || strings.HasPrefix(st, "#") {
+			continue
+		}
+		ind := yamlIndent(sl)
+		if minIndent < 0 || ind < minIndent {
+			minIndent = ind
+		}
+	}
+	if minIndent < 0 {
+		return false, false, false, false
+	}
+	for _, sl := range lines {
+		st := strings.TrimSpace(sl)
+		if st == "" || strings.HasPrefix(st, "#") || yamlIndent(sl) != minIndent {
+			continue
+		}
+		k, v, ok := yamlSplitKV(st)
+		if !ok {
+			continue
+		}
+		switch k {
+		case "reasoning":
+			hasReasoning = true
+			if strings.EqualFold(yamlUnquote(v), "false") {
+				reasoningFalse = true
+			}
+		case "thinking":
+			hasThinking = true
+		case "thinking_config":
+			hasThinkingConfig = true
+		}
+	}
+	return hasReasoning, reasoningFalse, hasThinking, hasThinkingConfig
+}
+
+func writeMiniMaxDefaultThinking(b *strings.Builder) {
+	b.WriteString("        thinking:\n")
+	b.WriteString("          effortOptions:\n")
+	b.WriteString("            - default\n")
+	b.WriteString("            - low\n")
+	b.WriteString("            - medium\n")
+	b.WriteString("            - high\n")
+	b.WriteString("            - xhigh\n")
+	b.WriteString("            - max\n")
+	b.WriteString("          defaultEffort: default\n")
+}
+
+// EnsureMiniMaxCustomThinkingEffort upgrades an existing MiniMax Code
+// config.yaml so custom_provider models advertise thinking.effortOptions and
+// reasoning: true (preserving explicit reasoning: false / thinking /
+// thinking_config blocks). Safe and idempotent on repeated calls.
+func EnsureMiniMaxCustomThinkingEffort(fsys vfs.FS) (bool, error) {
+	if fsys == nil {
+		fsys = vfs.Local
+	}
+	if !fsys.Local() {
+		return false, nil
+	}
+	spec, ok := FindSpec("minimax")
+	if !ok {
+		return false, nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil || strings.TrimSpace(home) == "" {
+		return false, err
+	}
+	doc, err := Load(fsys, "local", home, spec)
+	if err != nil {
+		return false, err
+	}
+	if strings.TrimSpace(doc.RawText) == "" || len(doc.Providers) == 0 {
+		return false, nil
+	}
+	out, _, _, err := RenderDoc(doc)
+	if err != nil {
+		return false, err
+	}
+	if out == doc.RawText {
+		return false, nil
+	}
+	if err := Save(fsys, doc); err != nil {
+		return false, err
+	}
+	return true, nil
 }

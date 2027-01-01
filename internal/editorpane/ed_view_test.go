@@ -108,8 +108,9 @@ func TestBinaryPreviewView(t *testing.T) {
 	}
 }
 
-// Markdown files open in the rendered preview; the footer toggle
-// switches back to the source editor.
+// Markdown files open in the rendered preview; the top-right toolbar icon
+// button switches between Preview and Source (with no duplicate text toggle
+// in the footer).
 func TestMarkdownPreview(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "README.md")
@@ -127,13 +128,102 @@ func TestMarkdownPreview(t *testing.T) {
 	if !tt.HasText("Big Title") {
 		t.Fatalf("preview empty: %v", tt.Texts())
 	}
-	if !tt.HasText(i18n.T("gotta.editor.source")) {
-		t.Fatal("footer lacks the source toggle")
+	// Source toggle lives in the top-right breadcrumb toolbar (Y < 80), NOT the footer.
+	srcRect, ok := tt.Find(i18n.T("gotta.editor.source"))
+	if !ok {
+		t.Fatalf("toolbar lacks the source icon toggle: %v", tt.Texts())
 	}
-	f.Preview = false
+	if srcRect.Y > 80 {
+		t.Fatalf("source toggle should be in the top-right toolbar, got rect=%+v", srcRect)
+	}
+	if srcRect.X < 600 {
+		t.Fatalf("source toggle should be on the right side of the toolbar, got rect=%+v", srcRect)
+	}
+	tt.ClickAt(srcRect.X+srcRect.W/2, srcRect.Y+srcRect.H/2)
 	tt.Frame()
-	if !tt.HasText(i18n.T("gotta.editor.preview")) {
-		t.Fatal("footer lacks the preview toggle")
+	if f.Preview {
+		t.Fatal("clicking top-right source icon did not switch to Source mode")
+	}
+	prevRect, ok := tt.Find(i18n.T("gotta.editor.preview"))
+	if !ok {
+		t.Fatalf("toolbar lacks the preview icon toggle in source mode: %v", tt.Texts())
+	}
+	if prevRect.Y > 80 || prevRect.X < 600 {
+		t.Fatalf("preview toggle should be in top-right toolbar, got rect=%+v", prevRect)
+	}
+	tt.ClickAt(prevRect.X+prevRect.W/2, prevRect.Y+prevRect.H/2)
+	tt.Frame()
+	if !f.Preview {
+		t.Fatal("clicking top-right preview icon did not switch back to Preview mode")
+	}
+}
+
+func TestMarkdownLocalFileLinks(t *testing.T) {
+	dir := t.TempDir()
+	subDir := filepath.Join(dir, "sub")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	readme := filepath.Join(dir, "README.md")
+	notes := filepath.Join(dir, "notes.md")
+	codeFile := filepath.Join(subDir, "hello.go")
+	spaced := filepath.Join(dir, "my doc.md")
+	other := filepath.Join(dir, "other.go")
+
+	_ = os.WriteFile(notes, []byte("# Notes\n"), 0o644)
+	_ = os.WriteFile(codeFile, []byte("package sub\n\nfunc Hi() {}\n"), 0o644)
+	_ = os.WriteFile(spaced, []byte("# Spaced\n"), 0o644)
+	_ = os.WriteFile(other, []byte("package main\n\nfunc A() {}\nfunc B() {}\n"), 0o644)
+	_ = os.WriteFile(readme, []byte("# Home\n\n[notes](notes.md)\n"), 0o644)
+
+	ep := New(theme.Dark)
+	if err := ep.OpenFile(readme, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	handler := ep.mdLinkHandler(ep.Active())
+
+	// 1. Relative markdown link
+	handler("notes.md")
+	if ep.ActivePath() != notes {
+		t.Fatalf("relative notes.md opened %q, want %q", ep.ActivePath(), notes)
+	}
+
+	// 2. Relative link with GitHub #L3 fragment
+	handler("./sub/hello.go#L3")
+	if ep.ActivePath() != codeFile {
+		t.Fatalf("./sub/hello.go#L3 opened %q, want %q", ep.ActivePath(), codeFile)
+	}
+	if got := ep.Active().St.CursorPos().Line + 1; got != 3 {
+		t.Fatalf("expected caret on line 3, got %d", got)
+	}
+
+	// 3. URL-encoded space in filename
+	handler("my%20doc.md")
+	if ep.ActivePath() != spaced {
+		t.Fatalf("my%%20doc.md opened %q, want %q", ep.ActivePath(), spaced)
+	}
+
+	// 4. Relative link with :line:col
+	handler("other.go:4:6")
+	if ep.ActivePath() != other {
+		t.Fatalf("other.go:4:6 opened %q, want %q", ep.ActivePath(), other)
+	}
+	if pos := ep.Active().St.CursorPos(); pos.Line+1 != 4 || pos.Col+1 != 6 {
+		t.Fatalf("expected caret 4:6, got %d:%d", pos.Line+1, pos.Col+1)
+	}
+
+	// 5. file:/// URL
+	handler(fileToURL(notes))
+	if ep.ActivePath() != notes {
+		t.Fatalf("file:// URL opened %q, want %q", ep.ActivePath(), notes)
+	}
+
+	// 6. External https URL routes to onOpenURL, not OpenFileFS
+	var gotURL string
+	ep.SetOnOpenURL(func(u string) { gotURL = u })
+	handler("https://example.com/docs")
+	if gotURL != "https://example.com/docs" {
+		t.Fatalf("external URL = %q, want https://example.com/docs", gotURL)
 	}
 }
 

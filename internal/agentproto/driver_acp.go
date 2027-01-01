@@ -58,11 +58,19 @@ type acpDriver struct {
 	pendingToolCmd      map[string]string
 	lastCwd             string
 	closed              bool
+	stopCh              chan struct{}
+	agyWG               sync.WaitGroup
+	agyBrainRoot        string
+	agyLastFP           string
+	agySubSigs          map[string]string
 	activePromptGen     uint64
 	activePromptCancel  context.CancelFunc
 	activeCancelTimer   *time.Timer
 	cancelForcedGen     uint64
+	cancelRequestedGen  uint64
 	supportsImagePrompt bool
+	availableModels     []ModelOption
+	currentModel        string
 	modelConfigID       string
 	thoughtConfigID     string
 	sawConfigOptions    bool
@@ -86,7 +94,67 @@ func init() {
 			Resume:          true,
 		},
 		NewDriver: func() Driver { return &acpDriver{} },
+		BuildArgv: buildACPArgv,
 	})
+}
+
+func buildACPArgv(opts SessionOpts) []string {
+	exe := strings.TrimSpace(opts.BinaryPath)
+	if exe == "" && len(opts.Agent.Binaries) > 0 {
+		exe = opts.Agent.Binaries[0]
+	}
+	sf := opts.Agent.StructuredFlags
+	isMinimax := strings.EqualFold(opts.Agent.ID, "minimax")
+	modeFlag := firstNonEmpty(sf.ModeFlag, opts.Agent.Flags.ModeFlag)
+	argv := []string{exe}
+
+	// Copy StructuredArgs cleanly: deduplicate conflicting --ptc / --no-ptc flags
+	// (last wins) and omit --mode on MiniMax `mcode acp`, which only accepts
+	// --mode on the top-level interactive TUI command.
+	ptcIdx := -1
+	for i := 0; i < len(opts.Agent.StructuredArgs); i++ {
+		arg := opts.Agent.StructuredArgs[i]
+		if isMinimax && modeFlag != "" {
+			if arg == modeFlag {
+				if i+1 < len(opts.Agent.StructuredArgs) {
+					i++
+				}
+				continue
+			}
+			if strings.HasPrefix(arg, modeFlag+"=") {
+				continue
+			}
+		}
+		if (sf.PTCFlag != "" && arg == sf.PTCFlag) || (sf.NoPTCFlag != "" && arg == sf.NoPTCFlag) {
+			if ptcIdx >= 0 {
+				argv[ptcIdx] = arg
+			} else {
+				ptcIdx = len(argv)
+				argv = append(argv, arg)
+			}
+			continue
+		}
+		argv = append(argv, arg)
+	}
+	if opts.Agent.StructuredYolo && opts.Yolo && len(opts.Agent.YoloArgs) > 0 {
+		argv = append(argv, opts.Agent.YoloArgs...)
+	}
+	if rid := strings.TrimSpace(opts.ResumeSessionID); rid != "" && len(sf.ResumeFlag) > 0 {
+		argv = append(argv, sf.ResumeFlag...)
+		argv = append(argv, rid)
+	} else if opts.ContinueLatest && len(sf.ContinueArgs) > 0 {
+		argv = append(argv, sf.ContinueArgs...)
+	}
+	if mdl := strings.TrimSpace(opts.Model); mdl != "" && sf.ModelFlag != "" {
+		argv = append(argv, sf.ModelFlag, mdl)
+	}
+	if th := strings.TrimSpace(opts.ThinkingLevel); th != "" && sf.ThinkingFlag != "" {
+		argv = append(argv, sf.ThinkingFlag, th)
+	}
+	if cfg := strings.TrimSpace(opts.ClaudeMCPConfig); cfg != "" && sf.MCPConfigFlag != "" {
+		argv = append(argv, sf.MCPConfigFlag, cfg)
+	}
+	return argv
 }
 
 func (d *acpDriver) Name() string { return "ACP" }
@@ -102,6 +170,8 @@ func (d *acpDriver) Start(ctx context.Context, tr Transport, opts SessionOpts, e
 	d.sideStreams = map[string]*acpSideStream{}
 	d.subagents = map[string]*ActivityCard{}
 	d.pendingToolCmd = map[string]string{}
+	d.stopCh = make(chan struct{})
+	d.agySubSigs = map[string]string{}
 	d.lastCwd = strings.TrimSpace(opts.Cwd)
 	d.supportsImagePrompt = true
 
@@ -170,11 +240,39 @@ func (d *acpDriver) Start(ctx context.Context, tr Transport, opts SessionOpts, e
 	d.mu.Lock()
 	d.sessionID = sessionID
 	d.mu.Unlock()
+	if strings.EqualFold(opts.Agent.ID, "agy") {
+		d.startAgySwarmWatcher(sessionID)
+	}
 	emit(Event{Kind: "session_id", SessionID: sessionID})
 	d.emitCapabilities()
 	d.parseACPSessionMeta(sessionMetaRaw)
 	if mdl := strings.TrimSpace(opts.Model); mdl != "" {
 		_ = d.SetModel(ctx, mdl)
+	} else if strings.EqualFold(opts.Agent.ID, "minimax") {
+		d.mu.Lock()
+		noThought := d.thoughtConfigID == ""
+		curModel := d.currentModel
+		var curHasEfforts bool
+		if noThought && curModel != "" {
+			for _, m := range d.availableModels {
+				if strings.EqualFold(m.ID, curModel) && len(m.ThinkingLevels) > 0 {
+					curHasEfforts = true
+					break
+				}
+			}
+		}
+		d.mu.Unlock()
+		if noThought && curHasEfforts {
+			_ = d.SetModel(ctx, curModel)
+		}
+	}
+	if th := strings.TrimSpace(opts.ThinkingLevel); th != "" {
+		d.mu.Lock()
+		hasThought := d.thoughtConfigID != ""
+		d.mu.Unlock()
+		if hasThought {
+			_ = d.SetThinking(ctx, th)
+		}
 	}
 	emit(Event{Kind: "state", State: StateIdle})
 	return nil
@@ -283,6 +381,7 @@ func (d *acpDriver) SendPromptWithImages(ctx context.Context, text string, image
 		})
 		d.mu.Lock()
 		forced := d.cancelForcedGen == gen
+		cancelReq := d.cancelRequestedGen == gen
 		if d.activePromptGen == gen {
 			d.activePromptCancel = nil
 			if d.activeCancelTimer != nil {
@@ -292,7 +391,7 @@ func (d *acpDriver) SendPromptWithImages(ctx context.Context, text string, image
 		}
 		d.mu.Unlock()
 		if err != nil {
-			if forced && errors.Is(err, context.Canceled) {
+			if (forced && errors.Is(err, context.Canceled)) || (cancelReq && isACPCancelledErr(err)) {
 				d.emit(Event{Kind: "turn_done"})
 				return
 			}
@@ -335,11 +434,25 @@ func (d *acpDriver) RespondApproval(ctx context.Context, approvalID, optionID st
 	})
 }
 
+func isACPCancelledErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "cancel") || strings.Contains(low, "-32800")
+}
+
 func (d *acpDriver) Cancel(ctx context.Context) error {
 	d.mu.Lock()
 	sid := d.sessionID
 	gen := d.activePromptGen
 	cancelFn := d.activePromptCancel
+	if sid != "" {
+		d.cancelRequestedGen = gen
+	}
 	d.mu.Unlock()
 	if sid == "" {
 		if cancelFn != nil {
@@ -394,10 +507,83 @@ func (d *acpDriver) Cancel(ctx context.Context) error {
 	return nil
 }
 
+func isAgyYoloMode(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "yolo", "turbo", "always-proceed":
+		return true
+	}
+	return false
+}
+
+func (d *acpDriver) normalizeModesForAgent(modes []ModeOption, cur string) ([]ModeOption, string) {
+	if !strings.EqualFold(d.opts.Agent.ID, "agy") || len(modes) == 0 {
+		return modes, cur
+	}
+	hasYolo := false
+	autoIdx := -1
+	planIdx := -1
+	for i, m := range modes {
+		id := strings.ToLower(strings.TrimSpace(m.ID))
+		if isAgyYoloMode(id) || id == "bypasspermissions" || id == "bypass_permissions" {
+			hasYolo = true
+		}
+		if id == "auto" {
+			autoIdx = i
+		}
+		if id == "plan" && planIdx == -1 {
+			planIdx = i
+		}
+	}
+	if !hasYolo {
+		turbo := ModeOption{
+			ID:          "yolo",
+			Name:        "Turbo",
+			Description: "Run all commands without restriction",
+		}
+		insertAt := len(modes)
+		if autoIdx >= 0 {
+			insertAt = autoIdx + 1
+		} else if planIdx >= 0 {
+			insertAt = planIdx
+		}
+		out := make([]ModeOption, 0, len(modes)+1)
+		out = append(out, modes[:insertAt]...)
+		out = append(out, turbo)
+		out = append(out, modes[insertAt:]...)
+		modes = out
+	}
+	d.mu.Lock()
+	yolo := d.opts.Yolo
+	d.mu.Unlock()
+	if yolo && (cur == "" || strings.EqualFold(cur, "auto") || strings.EqualFold(cur, "default")) {
+		cur = "yolo"
+	}
+	return modes, cur
+}
+
 func (d *acpDriver) SetYolo(enabled bool) {
 	d.mu.Lock()
 	d.opts.Yolo = enabled
+	isAgy := strings.EqualFold(d.opts.Agent.ID, "agy")
+	emit := d.emit
 	d.mu.Unlock()
+	if isAgy && emit != nil {
+		if enabled {
+			emit(Event{Kind: "mode", Mode: "yolo"})
+		} else {
+			emit(Event{Kind: "mode", Mode: "auto"})
+		}
+	}
+}
+
+func (d *acpDriver) resolveAdvertisedModel(model string) string {
+	d.mu.Lock()
+	models := cloneModelOptions(d.availableModels)
+	d.mu.Unlock()
+	if opt, ok := findModelOption(models, model); ok && opt.ID != "" {
+		return opt.ID
+	}
+	return model
 }
 
 func (d *acpDriver) SetModel(ctx context.Context, model string) error {
@@ -405,6 +591,7 @@ func (d *acpDriver) SetModel(ctx context.Context, model string) error {
 	if model == "" {
 		return nil
 	}
+	wireModel := d.resolveAdvertisedModel(model)
 	d.mu.Lock()
 	sid := d.sessionID
 	cfgID := d.modelConfigID
@@ -416,20 +603,20 @@ func (d *acpDriver) SetModel(ctx context.Context, model string) error {
 		if res, err := d.call(ctx, "session/set_config_option", map[string]any{
 			"sessionId": sid,
 			"configId":  cfgID,
-			"value":     model,
+			"value":     wireModel,
 		}); err == nil {
 			d.parseACPSessionMeta(res)
-			d.emit(Event{Kind: "model", Model: model})
+			d.emit(Event{Kind: "model", Model: wireModel})
 			return nil
 		}
 	}
 	res, err := d.call(ctx, "session/set_model", map[string]any{
 		"sessionId": sid,
-		"modelId":   model,
+		"modelId":   wireModel,
 	})
 	if err == nil {
 		d.parseACPSessionMeta(res)
-		d.emit(Event{Kind: "model", Model: model})
+		d.emit(Event{Kind: "model", Model: wireModel})
 	}
 	return err
 }
@@ -465,6 +652,41 @@ func (d *acpDriver) SetMode(ctx context.Context, mode string) error {
 	mode = strings.TrimSpace(mode)
 	if mode == "" {
 		return nil
+	}
+	if strings.EqualFold(d.opts.Agent.ID, "agy") {
+		if isAgyYoloMode(mode) {
+			d.mu.Lock()
+			d.opts.Yolo = true
+			sid := d.sessionID
+			cfgID := d.modeConfigID
+			d.mu.Unlock()
+			if sid != "" {
+				if cfgID != "" {
+					if res, err := d.call(ctx, "session/set_config_option", map[string]any{
+						"sessionId": sid,
+						"configId":  cfgID,
+						"value":     "auto",
+					}); err == nil {
+						d.parseACPSessionMeta(res)
+					} else {
+						_, _ = d.call(ctx, "session/set_mode", map[string]any{
+							"sessionId": sid,
+							"modeId":    "auto",
+						})
+					}
+				} else if res, err := d.call(ctx, "session/set_mode", map[string]any{
+					"sessionId": sid,
+					"modeId":    "auto",
+				}); err == nil {
+					d.parseACPSessionMeta(res)
+				}
+			}
+			d.emit(Event{Kind: "mode", Mode: "yolo"})
+			return nil
+		}
+		d.mu.Lock()
+		d.opts.Yolo = false
+		d.mu.Unlock()
 	}
 	d.mu.Lock()
 	sid := d.sessionID
@@ -589,13 +811,18 @@ func (d *acpDriver) Close() error {
 	}
 	if !d.closed {
 		d.closed = true
+		if d.stopCh != nil {
+			close(d.stopCh)
+		}
 		for id, ch := range d.pending {
 			close(ch)
 			delete(d.pending, id)
 		}
 	}
 	d.mu.Unlock()
-	return d.tr.Close()
+	err := d.tr.Close()
+	d.agyWG.Wait()
+	return err
 }
 
 func (d *acpDriver) currentCwd() string {
@@ -740,6 +967,14 @@ func (d *acpDriver) handleUpdate(raw json.RawMessage) {
 		}
 	case "current_mode_update":
 		if mid := strVal(upd, "currentModeId", "modeId"); mid != "" {
+			if strings.EqualFold(d.opts.Agent.ID, "agy") {
+				d.mu.Lock()
+				yolo := d.opts.Yolo
+				d.mu.Unlock()
+				if yolo && strings.EqualFold(mid, "auto") {
+					return
+				}
+			}
 			d.emit(Event{Kind: "mode", Mode: mid})
 		}
 	case "config_option_update", "config_options_update":
@@ -847,6 +1082,12 @@ func (d *acpDriver) handleUpdate(raw json.RawMessage) {
 				}
 			}
 			if detail != "" {
+				var parsed map[string]any
+				if json.Unmarshal([]byte(strings.TrimSpace(detail)), &parsed) == nil {
+					if cid := strVal(parsed, "conversation_id", "conversationId"); cid != "" {
+						card.ThreadIDs = []string{cid}
+					}
+				}
 				if card.Status == "done" || card.Status == "error" {
 					card.Output = detail
 				} else {
@@ -1198,17 +1439,26 @@ func (d *acpDriver) parseACPSessionMeta(raw json.RawMessage) {
 			if mm, ok := item.(map[string]any); ok {
 				id := strVal(mm, "modelId", "id")
 				if id != "" {
-					list = append(list, ModelOption{
+					opt := ModelOption{
 						ID:   id,
 						Name: strVal(mm, "name"),
-					})
+					}
+					parseACPModelOptionMeta(mm, &opt)
+					list = append(list, opt)
 				}
 			}
 		}
 		if len(list) > 0 {
+			d.mu.Lock()
+			mergeModelOptionMeta(d.availableModels, list)
+			d.availableModels = cloneModelOptions(list)
+			d.mu.Unlock()
 			d.emit(Event{Kind: "models", Models: list})
 		}
 		if cur := strVal(modelsMap, "currentModelId"); cur != "" {
+			d.mu.Lock()
+			d.currentModel = cur
+			d.mu.Unlock()
 			d.emit(Event{Kind: "model", Model: cur})
 		}
 	}
@@ -1226,6 +1476,7 @@ func (d *acpDriver) parseACPSessionMeta(raw json.RawMessage) {
 			}
 		}
 		cur := strVal(modesMap, "currentModeId")
+		modes, cur = d.normalizeModesForAgent(modes, cur)
 		if cur != "" || len(modes) > 0 {
 			d.emit(Event{Kind: "mode", Mode: cur, Modes: modes})
 		}
@@ -1290,6 +1541,64 @@ func parseACPCommands(raw []any) []SlashCommand {
 	return cmds
 }
 
+func mergeModelOptionMeta(prev, next []ModelOption) {
+	if len(prev) == 0 || len(next) == 0 {
+		return
+	}
+	byID := make(map[string]ModelOption, len(prev))
+	for _, m := range prev {
+		byID[strings.ToLower(m.ID)] = m
+	}
+	for i := range next {
+		old, ok := byID[strings.ToLower(next[i].ID)]
+		if !ok {
+			continue
+		}
+		if len(next[i].ThinkingLevels) == 0 && len(old.ThinkingLevels) > 0 {
+			next[i].ThinkingLevels = append([]string(nil), old.ThinkingLevels...)
+		}
+		if next[i].ContextWindow == 0 && old.ContextWindow > 0 {
+			next[i].ContextWindow = old.ContextWindow
+		}
+	}
+}
+
+func parseACPModelOptionMeta(mm map[string]any, opt *ModelOption) {
+	meta := mapVal(mm, "_meta")
+	if meta == nil {
+		return
+	}
+	mc := mapVal(meta, "minimax-code/model")
+	if mc == nil {
+		return
+	}
+	if th := mapVal(mc, "thinking"); th != nil {
+		var levels []string
+		for _, raw := range sliceVal(th, "effortOptions") {
+			if s, ok := raw.(string); ok {
+				if s = strings.TrimSpace(s); s != "" {
+					levels = append(levels, s)
+				}
+			}
+		}
+		if len(levels) > 0 {
+			opt.ThinkingLevels = levels
+		}
+	}
+	if opt.ContextWindow == 0 {
+		switch v := mc["contextLimit"].(type) {
+		case float64:
+			if v > 0 {
+				opt.ContextWindow = int(v)
+			}
+		case int:
+			if v > 0 {
+				opt.ContextWindow = v
+			}
+		}
+	}
+}
+
 func (d *acpDriver) parseACPConfigOptions(cfgs []any, isFullSnapshot bool) {
 	if len(cfgs) == 0 {
 		return
@@ -1319,14 +1628,23 @@ func (d *acpDriver) parseACPConfigOptions(cfgs []any, isFullSnapshot bool) {
 			for _, rawOpt := range sliceVal(cm, "options") {
 				if om, ok := rawOpt.(map[string]any); ok {
 					if id := strVal(om, "value", "id"); id != "" {
-						opts = append(opts, ModelOption{ID: id, Name: strVal(om, "name", "label")})
+						opt := ModelOption{ID: id, Name: strVal(om, "name", "label")}
+						parseACPModelOptionMeta(om, &opt)
+						opts = append(opts, opt)
 					}
 				}
 			}
 			if len(opts) > 0 {
+				d.mu.Lock()
+				mergeModelOptionMeta(d.availableModels, opts)
+				d.availableModels = cloneModelOptions(opts)
+				d.mu.Unlock()
 				d.emit(Event{Kind: "models", Models: opts})
 			}
 			if curVal != "" {
+				d.mu.Lock()
+				d.currentModel = curVal
+				d.mu.Unlock()
 				d.emit(Event{Kind: "model", Model: curVal})
 			}
 		case "thought_level", "thinking":
@@ -1368,6 +1686,7 @@ func (d *acpDriver) parseACPConfigOptions(cfgs []any, isFullSnapshot bool) {
 					}
 				}
 			}
+			modes, curVal = d.normalizeModesForAgent(modes, curVal)
 			if curVal != "" || len(modes) > 0 {
 				d.emit(Event{Kind: "mode", Mode: curVal, Modes: modes})
 			}

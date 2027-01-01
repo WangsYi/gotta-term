@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/egoist/mygo/ui"
+
 	"gotta/internal/agentproto"
 	"gotta/internal/daemon"
 	"gotta/internal/i18n"
@@ -196,6 +198,7 @@ func TestRecoverHostLeavesHandlesAllLeafKindsAndIsolation(t *testing.T) {
 
 	w := newWS(t)
 	w.AttachDaemonClient("dgx-head", cli)
+	w.drainWork()
 	defer w.DetachDaemons()
 	defer w.CloseSources()
 
@@ -344,6 +347,7 @@ func TestSubmitOnSessionClosedRecoveryMatrix(t *testing.T) {
 
 	w := newWS(t)
 	w.AttachDaemonClient("dgx-head", cli)
+	w.drainWork()
 	defer w.DetachDaemons()
 	defer w.CloseSources()
 
@@ -654,5 +658,179 @@ func TestStructuredAgentTabSurvivesProcessExitWithoutAutoClosing(t *testing.T) {
 	}
 	if apTab.closed || apSplit.closed {
 		t.Fatalf("structured agent panes must remain open for transcript/recovery: tabClosed=%v splitClosed=%v", apTab.closed, apSplit.closed)
+	}
+}
+
+func TestRemoteDaemonRestartRetryAndAutoRecovery(t *testing.T) {
+	testStore(t)
+	dir := t.TempDir()
+	srv, err := daemon.NewServer(daemon.Options{StateDir: dir, Host: "dgx-head"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	mode := "fake-remote-live-reattach"
+	agentproto.RegisterProtocol(agentproto.ProtocolSpec{
+		ID:        mode,
+		NewDriver: func() agentproto.Driver { return &fakeRecoveryDriver{} },
+	})
+	srv.SetAgentSessionFactory(func(ctx context.Context, opts agentproto.SessionOpts) (*agentproto.Session, error) {
+		opts.Agent.StructuredMode = mode
+		pp := agentproto.NewPipePair()
+		return agentproto.NewSessionWithTransport(ctx, pp.Client, opts)
+	})
+
+	dctx, dcancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dcancel()
+	cli, err := daemon.DialStateDir(dctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	w := newWS(t)
+	w.AttachDaemonClient("dgx-head", cli)
+	w.drainWork()
+	defer w.DetachDaemons()
+	defer w.CloseSources()
+
+	var mu sync.Mutex
+	var reqs []LaunchAgentRequest
+	w.resumeAgentHook = func(req LaunchAgentRequest) {
+		mu.Lock()
+		reqs = append(reqs, req)
+		mu.Unlock()
+	}
+
+	// 1. Red error banner is suppressed while pendingOp == "reconnect" even with snap.Err populated.
+	sessDisc := agentproto.NewProxySession(agentproto.Snapshot{
+		AgentID:  "codex",
+		TargetID: "ssh:dgx-head",
+		Cwd:      "/home/wangs/llm",
+		State:    agentproto.StateWorking,
+		Entries: []agentproto.Entry{
+			{ID: "u-1", Kind: agentproto.EntryUser, Text: "hi"},
+		},
+	}, stubProxyBackend{})
+	sessDisc.MarkRemoteDisconnected("EOF")
+	if !sessDisc.IsDisconnected() {
+		t.Fatal("expected IsDisconnected() == true after MarkRemoteDisconnected")
+	}
+
+	ap1 := NewAgentSessionPane(w, sessDisc, LaunchAgentRequest{
+		AgentID:  "codex",
+		TargetID: "ssh:dgx-head",
+		Cwd:      "/home/wangs/llm",
+	})
+	ap1.pendingOp = "reconnect"
+	ap1.pendingLabel = i18n.T("gotta.daemon.reconnecting_ssh", "dgx-head")
+	n1 := w.Tabs[0].Focused
+	n1.Leaf = ap1
+	n1.TargetID = "ssh:dgx-head"
+	n1.DaemonHost = "dgx-head"
+	n1.DaemonAgentID = "ag-missing-1"
+
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
+	tt.Frame()
+	if tt.HasText("daemon stream disconnected: EOF") {
+		t.Fatalf("expected error banner suppressed while reconnecting, texts=%v", tt.Texts())
+	}
+
+	// 2. Clicking Retry (retryLastTurn) on a disconnected/exited remote proxy triggers recovery instead of failing.
+	ap1.pendingOp = ""
+	ap1.lastUserPrompt = "hi"
+	ap1.retryLastTurn(sessDisc.Snapshot())
+	waitCond(t, 3*time.Second, func() bool {
+		w.drainWork()
+		mu.Lock()
+		defer mu.Unlock()
+		return len(reqs) == 1
+	}, "retryLastTurn on disconnected remote proxy did not trigger recovery")
+	if strings.Contains(strings.ToLower(ap1.queueErr), "closed") || strings.Contains(strings.ToLower(ap1.queueErr), "eof") {
+		t.Fatalf("retryLastTurn leaked raw disconnect error: %q", ap1.queueErr)
+	}
+
+	// 3. Submitting a prompt on a disconnected (not yet exited) proxy preserves draft, sets no raw error, and recovers immediately.
+	sessDisc2 := agentproto.NewProxySession(agentproto.Snapshot{
+		AgentID:  "codex",
+		TargetID: "ssh:dgx-head",
+		Cwd:      "/home/wangs/llm",
+		State:    agentproto.StateIdle,
+	}, stubProxyBackend{})
+	sessDisc2.MarkRemoteDisconnected("EOF")
+	ap2 := NewAgentSessionPane(w, sessDisc2, LaunchAgentRequest{
+		AgentID:  "codex",
+		TargetID: "ssh:dgx-head",
+		Cwd:      "/home/wangs/llm",
+	})
+	ap2.Prompt = "继续2"
+	tb2 := w.pushTabIn(ap2, "Codex2", w.curSpaceKey())
+	n2 := tb2.Focused
+	n2.TargetID = "ssh:dgx-head"
+	n2.DaemonHost = "dgx-head"
+	n2.DaemonAgentID = "ag-missing-2"
+
+	ap2.submitPromptWithSteer(false)
+	waitCond(t, 3*time.Second, func() bool {
+		w.drainWork()
+		mu.Lock()
+		defer mu.Unlock()
+		return len(reqs) == 2
+	}, "submitPromptWithSteer on disconnected proxy did not trigger recovery")
+	if ap2.Prompt != "继续2" {
+		t.Fatalf("submitPromptWithSteer lost draft prompt: got %q", ap2.Prompt)
+	}
+	if ap2.queueErr != "" {
+		t.Fatalf("expected no raw queueErr on disconnected submit recovery, got %q", ap2.queueErr)
+	}
+
+	// 4. AttachDaemonClient after dropRemoteDaemonClient (oldCli == nil, replacedCli == false)
+	// automatically reattaches a disconnected remote agent leaf without manual submit,
+	// AND preserves DraftPrompt on live attach success.
+	liveCreated, err := cli.CreateAgent(dctx, daemon.CreateAgentRequest{
+		Label:   "LiveCodex",
+		AgentID: "codex",
+		Cwd:     "/home/wangs/llm",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessDrop := agentproto.NewProxySession(agentproto.Snapshot{
+		AgentID:  "codex",
+		TargetID: "ssh:dgx-head",
+		Cwd:      "/home/wangs/llm",
+		State:    agentproto.StateIdle,
+	}, stubProxyBackend{})
+	sessDrop.MarkRemoteDisconnected("EOF")
+	ap3 := NewAgentSessionPane(w, sessDrop, LaunchAgentRequest{
+		AgentID:  "codex",
+		TargetID: "ssh:dgx-head",
+		Cwd:      "/home/wangs/llm",
+	})
+	ap3.Prompt = "保留草稿"
+	tb3 := w.pushTabIn(ap3, "LiveCodex", w.curSpaceKey())
+	n3 := tb3.Focused
+	n3.TargetID = "ssh:dgx-head"
+	n3.DaemonHost = "dgx-head"
+	n3.DaemonAgentID = liveCreated.Info.ID
+
+	w.dropRemoteDaemonClient("dgx-head", cli)
+	cli2, err := daemon.DialStateDir(dctx, dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.AttachDaemonClient("dgx-head", cli2)
+	waitCond(t, 4*time.Second, func() bool {
+		w.drainWork()
+		cur, ok := n3.Leaf.(*AgentSessionPane)
+		return ok && cur != ap3 && cur.Sess != nil && !cur.Sess.IsDisconnected() && !n3.reattaching
+	}, "AttachDaemonClient after dropRemoteDaemonClient did not auto-reattach disconnected agent leaf")
+
+	reattached, ok := n3.Leaf.(*AgentSessionPane)
+	if !ok {
+		t.Fatalf("expected *AgentSessionPane after reattach, got %T", n3.Leaf)
+	}
+	if reattached.Prompt != "保留草稿" {
+		t.Fatalf("live reattach lost DraftPrompt: got %q, want %q", reattached.Prompt, "保留草稿")
 	}
 }

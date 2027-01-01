@@ -33,6 +33,10 @@ type quickLaunchState struct {
 	targetID       string
 	cwd            string
 	splitOpen      bool
+	splitTab       *Tab
+	splitNode      *PaneNode
+	splitDir       int
+	splitSecond    bool
 	worktree       bool
 
 	projectQuery  string
@@ -113,10 +117,25 @@ func (w *Workspace) OpenNewSession(targetID, cwd string) {
 		mode:          quickLaunchModeLaunch,
 		targetID:      tID,
 		cwd:           dir,
+		splitDir:      DirH,
+		splitSecond:   true,
 		wantProjFocus: true,
 	}
 	w.ProbeEnvironment(tID)
 	w.changed()
+}
+
+// OpenNewSessionSplit opens the Quick Launch modal targeting a split next to
+// splitNode in splitTab using (dir, second).
+func (w *Workspace) OpenNewSessionSplit(targetID, cwd string, splitTab *Tab, splitNode *PaneNode, dir int, second bool) {
+	w.OpenNewSession(targetID, cwd)
+	if ql := w.quickLaunch; ql != nil {
+		ql.splitOpen = true
+		ql.splitTab = splitTab
+		ql.splitNode = splitNode
+		ql.splitDir = dir
+		ql.splitSecond = second
+	}
 }
 
 // OpenNewSessionBrowse opens the Quick Launch modal directly inside its inline
@@ -433,8 +452,14 @@ func (ql *quickLaunchState) projQueryReset() {
 }
 
 func (w *Workspace) quickLaunchPlacement() string {
-	if w.quickLaunch != nil && w.quickLaunch.splitOpen && w.ActiveTab() != nil && !isUtilityTab(w.ActiveTab()) {
-		return "split-right"
+	if ql := w.quickLaunch; ql != nil && ql.splitOpen {
+		targetTab := ql.splitTab
+		if targetTab == nil {
+			targetTab = w.ActiveTab()
+		}
+		if targetTab != nil && !isUtilityTab(targetTab) {
+			return splitPlacement(ql.splitDir, ql.splitSecond)
+		}
 	}
 	return "tab"
 }
@@ -508,6 +533,12 @@ func (w *Workspace) quickLaunchCommit(ql *quickLaunchState, agentID string, useC
 			}
 		}
 	}
+	var splitTab *Tab
+	var splitNode *PaneNode
+	if ql.splitOpen {
+		splitTab = ql.splitTab
+		splitNode = ql.splitNode
+	}
 	w.CloseNewSessionModal()
 	w.launchQuickSession(LaunchAgentRequest{
 		TargetID:   tID,
@@ -515,6 +546,8 @@ func (w *Workspace) quickLaunchCommit(ql *quickLaunchState, agentID string, useC
 		BinaryPath: binPath,
 		Cwd:        dir,
 		Placement:  placement,
+		SplitTab:   splitTab,
+		SplitNode:  splitNode,
 	}, useCLI, wt)
 }
 
@@ -525,7 +558,14 @@ func (w *Workspace) quickLaunchCommitShell(ql *quickLaunchState, shellID string)
 	if dir != "" && tID != "" && !isScratchProject(tID, dir) {
 		w.AddProject(tID, dir)
 	}
-	split := ql.splitOpen && w.ActiveTab() != nil && !isUtilityTab(w.ActiveTab())
+	placement := w.quickLaunchPlacement()
+	split := placement != "tab"
+	var splitTab *Tab
+	var splitNode *PaneNode
+	if ql.splitOpen {
+		splitTab = ql.splitTab
+		splitNode = ql.splitNode
+	}
 	w.CloseNewSessionModal()
 	if tID == "local" && shellID != "" && !split {
 		_ = w.AddTabShell(shellID, dir)
@@ -535,7 +575,9 @@ func (w *Workspace) quickLaunchCommitShell(ql *quickLaunchState, shellID string)
 		TargetID:  tID,
 		AgentID:   "",
 		Cwd:       dir,
-		Placement: map[bool]string{true: "split-right", false: "tab"}[split],
+		Placement: placement,
+		SplitTab:  splitTab,
+		SplitNode: splitNode,
 	}, false, false)
 }
 

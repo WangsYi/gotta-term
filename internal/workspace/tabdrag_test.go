@@ -4,6 +4,8 @@ import (
 	"testing"
 
 	"github.com/egoist/mygo/ui"
+
+	"gotta/internal/agentproto"
 )
 
 // dragTabOut drags the sidebar session row at b off the left edge of the window.
@@ -205,5 +207,100 @@ func TestAdoptRebindsPaneWorkspace(t *testing.T) {
 	}
 	if sp.W != nw {
 		t.Fatal("the settings page still points at the window it came from")
+	}
+}
+
+func TestTabDragCombinesTwoAgentTabsIntoSplit(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	defer w.CloseSources()
+	w.OutlineOpen()
+	w.explorerFor().frac = 1
+
+	a1 := NewAgentSessionPane(w, agentproto.NewDemoSession(agentproto.Snapshot{AgentID: "codex", AgentName: "Codex CLI", State: agentproto.StateIdle, Title: "Codex A"}), LaunchAgentRequest{TargetID: "local", AgentID: "codex"})
+	a2 := NewAgentSessionPane(w, agentproto.NewDemoSession(agentproto.Snapshot{AgentID: "pi", AgentName: "Pi", State: agentproto.StateIdle, Title: "Pi B"}), LaunchAgentRequest{TargetID: "local", AgentID: "pi"})
+	t1 := w.Tabs[0]
+	t1.Root = &PaneNode{Leaf: a1, TargetID: "local", DaemonAgentID: "ag-1"}
+	t1.Focused = t1.Root
+	t2 := &Tab{
+		Space:   w.tabSpace(t1),
+		Root:    &PaneNode{Leaf: a2, TargetID: "local", DaemonAgentID: "ag-2"},
+		bounds:  map[*PaneNode]ui.Rect{},
+	}
+	t2.Focused = t2.Root
+	w.Tabs = append(w.Tabs, t2)
+	w.Activate(0)
+
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 760)
+	tt.Frame()
+	tt.Frame()
+
+	// Drag tab 2's sidebar row into tab 1's right drop zone.
+	srcBounds := t2.navBounds
+	if srcBounds.W == 0 {
+		t.Fatal("agent tab 2 sidebar row has no navBounds")
+	}
+	dstLeaf := t1.bounds[t1.Root]
+	if dstLeaf.W == 0 {
+		t.Fatal("agent tab 1 leaf has no bounds")
+	}
+	gx, gy := srcBounds.X+srcBounds.W/2, srcBounds.Y+srcBounds.H/2
+	tx, ty := dstLeaf.X+dstLeaf.W-20, dstLeaf.Y+dstLeaf.H/2
+
+	tt.Press(gx, gy)
+	tt.Frame()
+	for i := 1; i <= 6; i++ {
+		tt.Move(gx+float32(i)*(tx-gx)/6, gy+float32(i)*(ty-gy)/6)
+		tt.Frame()
+	}
+	tt.Release(tx, ty)
+	tt.Frame()
+
+	if len(w.Tabs) != 1 {
+		t.Fatalf("expected combined into 1 tab, got %d", len(w.Tabs))
+	}
+	merged := w.Tabs[0]
+	if merged.LeafCount() != 2 || merged.Root.Dir != DirH {
+		t.Fatalf("expected horizontal 2-pane split, leaves=%d dir=%d", merged.LeafCount(), merged.Root.Dir)
+	}
+	if merged.Root.Ch[0].Leaf != a1 || merged.Root.Ch[0].DaemonAgentID != "ag-1" {
+		t.Fatalf("left leaf lost codex session or daemon ID: %+v", merged.Root.Ch[0])
+	}
+	if merged.Root.Ch[1].Leaf != a2 || merged.Root.Ch[1].DaemonAgentID != "ag-2" {
+		t.Fatalf("right leaf lost pi session or daemon ID: %+v", merged.Root.Ch[1])
+	}
+
+	// Separate back, then verify dragging inactive tab 2 down from the top bar
+	// onto active tab 1's bottom drop zone combines them vertically.
+	sep := w.DetachPaneToTab(merged.Root.Ch[1])
+	if sep == nil || len(w.Tabs) != 2 {
+		t.Fatalf("DetachPaneToTab failed: tabs=%d", len(w.Tabs))
+	}
+	w.Activate(0)
+	tt.Frame()
+	tt.Frame()
+
+	pillBounds := sep.stripBounds
+	if pillBounds.W == 0 {
+		t.Fatal("tab 2 pill has no stripBounds")
+	}
+	dstLeaf = w.Tabs[0].bounds[w.Tabs[0].Root]
+	pgx, pgy := pillBounds.X+pillBounds.W/2, pillBounds.Y+pillBounds.H/2
+	ptx, pty := dstLeaf.X+dstLeaf.W/2, dstLeaf.Y+dstLeaf.H-20
+
+	tt.Press(pgx, pgy)
+	tt.Frame()
+	for i := 1; i <= 6; i++ {
+		tt.Move(pgx+float32(i)*(ptx-pgx)/6, pgy+float32(i)*(pty-pgy)/6)
+		tt.Frame()
+	}
+	tt.Release(ptx, pty)
+	tt.Frame()
+
+	if len(w.Tabs) != 1 || w.Tabs[0].LeafCount() != 2 || w.Tabs[0].Root.Dir != DirV {
+		t.Fatalf("top-bar drag down did not combine vertically: tabs=%d leaves=%d dir=%d", len(w.Tabs), w.Tabs[0].LeafCount(), w.Tabs[0].Root.Dir)
+	}
+	if w.Tabs[0].Root.Ch[0].DaemonAgentID != "ag-1" || w.Tabs[0].Root.Ch[1].DaemonAgentID != "ag-2" {
+		t.Fatalf("daemon IDs lost after top-bar vertical combine: top=%q bot=%q", w.Tabs[0].Root.Ch[0].DaemonAgentID, w.Tabs[0].Root.Ch[1].DaemonAgentID)
 	}
 }

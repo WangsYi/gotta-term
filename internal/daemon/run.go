@@ -93,6 +93,7 @@ func buildSpawnArgs(bin, stateDir string, autoResume bool) []string {
 // RunForeground runs a daemon server in the foreground until ctx cancels,
 // SIGINT/SIGTERM arrives, or server.shutdown RPC is invoked.
 func RunForeground(ctx context.Context, opts Options) error {
+	resetConsoleCtrlHandler()
 	srv, err := NewServer(opts)
 	if err != nil {
 		return err

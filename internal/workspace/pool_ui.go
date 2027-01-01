@@ -2,6 +2,7 @@ package workspace
 
 import (
 	"context"
+	"flag"
 	"fmt"
 	"strconv"
 	"strings"
@@ -33,8 +34,12 @@ type poolUIState struct {
 	fetchingIdx   int
 	revealKeys    map[int]bool
 	newModelBufs  map[int]string
-	roleBufs      map[string]*string
-	roleBufPool   *agentcfg.PoolConfig
+	roleBufs        map[string]*string
+	roleBufPool     *agentcfg.PoolConfig
+	quotas          map[string]gateway.ProviderQuota
+	quotasLoading   bool
+	quotasAutoRan   bool
+	quotasFetchedAt time.Time
 }
 
 func (s *poolUIState) ensureMaps() {
@@ -46,6 +51,9 @@ func (s *poolUIState) ensureMaps() {
 	}
 	if s.roleBufs == nil {
 		s.roleBufs = map[string]*string{}
+	}
+	if s.quotas == nil {
+		s.quotas = map[string]gateway.ProviderQuota{}
 	}
 	if !s.loaded {
 		s.fetchingIdx = -1
@@ -70,7 +78,7 @@ func (s *poolUIState) roleBuf(pool *agentcfg.PoolConfig, slot string) *string {
 
 func (w *Workspace) ensureGlobalPool() *agentcfg.PoolConfig {
 	w.gwMu.Lock()
-	defer w.gwMu.Unlock()
+	needApply := false
 	if w.gwPool == nil {
 		p, err := agentcfg.LoadPool()
 		if err != nil || p == nil {
@@ -78,14 +86,96 @@ func (w *Workspace) ensureGlobalPool() *agentcfg.PoolConfig {
 			p.Normalize()
 		}
 		w.gwPool = p
-		if w.gwSrv == nil {
-			w.gwSrv = gateway.New(p)
-			if p.Gateway.Enabled {
-				_ = w.gwSrv.Apply(p)
+	}
+	if w.gwSrv == nil {
+		w.gwSrv = gateway.New(w.gwPool)
+		needApply = w.gwPool.Gateway.Enabled
+	}
+	p := w.gwPool
+	srv := w.gwSrv
+	w.gwMu.Unlock()
+	if needApply {
+		_ = srv.Apply(p)
+	}
+	return p
+}
+
+// StartGateway ensures the local loopback gateway is running whenever enabled
+// in providers.json, retrying briefly if the previous Gotta instance is still
+// releasing the port during an update/relaunch.
+func (w *Workspace) StartGateway() {
+	if w == nil {
+		return
+	}
+	p := w.ensureGlobalPool()
+	if !p.Gateway.Enabled {
+		return
+	}
+	w.gwMu.Lock()
+	srv := w.gwSrv
+	if srv == nil || srv.Running() {
+		w.gwMu.Unlock()
+		return
+	}
+	w.gwMu.Unlock()
+	if err := srv.Apply(p); err == nil {
+		return
+	}
+	w.gwMu.Lock()
+	if w.gwRetryStop != nil || w.gwSrv != srv || srv.Running() || w.gwPool == nil || !w.gwPool.Gateway.Enabled {
+		w.gwMu.Unlock()
+		return
+	}
+	stopCh := make(chan struct{})
+	w.gwRetryStop = stopCh
+	w.gwMu.Unlock()
+
+	go func() {
+		ticker := time.NewTicker(250 * time.Millisecond)
+		defer ticker.Stop()
+		defer func() {
+			w.gwMu.Lock()
+			if w.gwRetryStop == stopCh {
+				w.gwRetryStop = nil
+			}
+			w.gwMu.Unlock()
+		}()
+		for attempt := 0; attempt < 20; attempt++ {
+			select {
+			case <-stopCh:
+				return
+			case <-ticker.C:
+			}
+			w.gwMu.Lock()
+			curPool := w.gwPool
+			curSrv := w.gwSrv
+			w.gwMu.Unlock()
+			if curPool == nil || !curPool.Gateway.Enabled || curSrv == nil || curSrv.Running() {
+				return
+			}
+			if err := curSrv.Apply(curPool); err == nil {
+				w.post(func() { w.changed() })
+				return
 			}
 		}
+	}()
+}
+
+// StopGateway cancels any pending gateway bind retry and stops the loopback listener.
+func (w *Workspace) StopGateway() {
+	if w == nil {
+		return
 	}
-	return w.gwPool
+	w.gwMu.Lock()
+	if w.gwRetryStop != nil {
+		close(w.gwRetryStop)
+		w.gwRetryStop = nil
+	}
+	srv := w.gwSrv
+	w.gwMu.Unlock()
+	if srv != nil {
+		_ = srv.Stop()
+	}
 }
 
 func (w *Workspace) gatewaySnapshot() gateway.Snapshot {
@@ -115,6 +205,49 @@ func (w *Workspace) saveAndApplyGlobalPool(p *agentcfg.PoolConfig) error {
 	srv := w.gwSrv
 	w.gwMu.Unlock()
 	return srv.Apply(p)
+}
+
+func (a *AgentsPane) refreshPoolQuotas(force bool) {
+	a.poolUI.ensureMaps()
+	if a.poolUI.quotasLoading {
+		return
+	}
+	a.W.ensureGlobalPool()
+	a.W.gwMu.Lock()
+	srv := a.W.gwSrv
+	a.W.gwMu.Unlock()
+	if srv == nil {
+		return
+	}
+	a.poolUI.quotasLoading = true
+	a.poolUI.quotasAutoRan = true
+	w := a.W
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		res := srv.QueryAllQuotas(ctx, force)
+		cancel()
+		w.post(func() {
+			a.poolUI.ensureMaps()
+			m := make(map[string]gateway.ProviderQuota, len(res))
+			for _, q := range res {
+				m[strings.ToLower(strings.TrimSpace(q.ProviderID))] = q
+			}
+			a.poolUI.quotas = m
+			a.poolUI.quotasFetchedAt = time.Now()
+			a.poolUI.quotasLoading = false
+			w.changed()
+		})
+	}()
+	w.changed()
+}
+
+func (a *AgentsPane) maybeAutoRefreshQuotas(pool *agentcfg.PoolConfig) {
+	if pool == nil || len(pool.Providers) == 0 || a.poolUI.quotasLoading || flag.Lookup("test.v") != nil {
+		return
+	}
+	if !a.poolUI.quotasAutoRan || time.Since(a.poolUI.quotasFetchedAt) > 2*time.Minute {
+		a.refreshPoolQuotas(false)
+	}
 }
 
 func (a *AgentsPane) ensurePoolUIState() *agentcfg.PoolConfig {
@@ -161,7 +294,9 @@ func (a *AgentsPane) syncAllAgentsToPool(sel envTarget) {
 		w.post(func() {
 			for aid, doc := range syncedDocs {
 				var opts []agentproto.ModelOption
+				defM := ""
 				if doc != nil {
+					defM = doc.DefaultModel
 					for _, it := range doc.ModelOptionsGrouped() {
 						lbl := it.Name
 						if lbl == "" {
@@ -174,7 +309,7 @@ func (a *AgentsPane) syncAllAgentsToPool(sel envTarget) {
 						})
 					}
 				}
-				w.notifyAgentConfigUpdated(targetID, aid, opts)
+				w.notifyAgentConfigUpdated(targetID, aid, opts, defM)
 			}
 			if firstErr != nil {
 				a.poolUI.errMsg = firstErr.Error()
@@ -227,7 +362,9 @@ func (a *AgentsPane) switchAgentPoolMode(sel envTarget, spec agentcfg.AgentConfi
 				a.cfg.statusMsg = i18n.T("gotta.pool.synced_fmt", 1)
 				a.cfg.showSavedHint = true
 				var opts []agentproto.ModelOption
+				defM := ""
 				if synced != nil {
+					defM = synced.DefaultModel
 					for _, it := range synced.ModelOptionsGrouped() {
 						lbl := it.Name
 						if lbl == "" {
@@ -240,7 +377,7 @@ func (a *AgentsPane) switchAgentPoolMode(sel envTarget, spec agentcfg.AgentConfi
 						})
 					}
 				}
-				w.notifyAgentConfigUpdated(targetID, spec.AgentID, opts)
+				w.notifyAgentConfigUpdated(targetID, spec.AgentID, opts, defM)
 			}
 			w.changed()
 		})
@@ -408,6 +545,7 @@ func (a *AgentsPane) envGlobalPoolCard(c *ui.Context, u *ui.Theme, sel envTarget
 				} else {
 					a.poolUI.errMsg = ""
 					a.poolUI.statusMsg = i18n.T("gotta.pool.saved")
+					a.poolUI.quotasAutoRan = false
 				}
 				a.W.changed()
 			}).Children(func() {

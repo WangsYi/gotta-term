@@ -47,9 +47,13 @@ type Values struct {
 	SyncWithOS         bool    `key:"appearance.themes.system_theme"`
 	SelectedLightTheme string  `key:"appearance.themes.selected_system_themes.light"`
 	SelectedDarkTheme  string  `key:"appearance.themes.selected_system_themes.dark"`
-	FontName           string  `key:"appearance.text.font_name"`
-	FontSize           float32 `key:"appearance.text.font_size"`
-	LineHeight         float32 `key:"appearance.text.line_height_ratio"`
+	FontName   string  `key:"appearance.text.font_name"`
+	FontSize   float32 `key:"appearance.text.font_size"`
+	LineHeight float32 `key:"appearance.text.line_height_ratio"`
+	// TextSmoothing controls DirectWrite 2D antialiasing / ClearType behavior:
+	// "auto" (default: 2D grayscale on RDP, ClearType locally, never GDI/aliased),
+	// "grayscale" (Orca-like 2D grayscale everywhere), "cleartype", or "system".
+	TextSmoothing string `key:"appearance.text.smoothing"`
 	// UIFontName is an optional user-selected UI font family; empty uses
 	// fonts.DefaultUIFamily.
 	UIFontName string `key:"appearance.ui_font_name"`
@@ -84,9 +88,11 @@ type Values struct {
 	WindowOpacity       float32 `key:"appearance.window.override_opacity"`
 	WindowBlur          float32 `key:"appearance.window.override_blur"`
 	ModalBlur           bool    `key:"appearance.window.modal_blur"`
+	RenderMode          string  `key:"appearance.window.render_mode"` // "auto" | "cpu" | "gpu"
 	SchemaVersion       int     `key:"general.settings_version"`
-	RestoreSession      bool    `key:"general.restore_session"`
-	ConfirmQuit          bool    `key:"general.show_warning_before_quitting"`
+	RestoreSession        bool   `key:"general.restore_session"`
+	LazyRestoreTerminals  bool   `key:"general.lazy_restore_terminals"`
+	ConfirmQuit           bool   `key:"general.show_warning_before_quitting"`
 	ConfirmCloseSession  bool    `key:"general.should_confirm_close_session"`
 	AutoCheckUpdates     bool    `key:"general.auto_check_updates"`
 	SkippedUpdateVersion string  `key:"general.skipped_update_version"`
@@ -103,6 +109,7 @@ type Values struct {
 	EditorTabSize         int     `key:"code.editor.tab_size"`
 	EditorSoftWrap        bool    `key:"code.editor.soft_wrap"`
 	EditorLineNumbers     bool    `key:"code.editor.line_numbers"`
+	EditorLargeFileMB     int     `key:"code.editor.large_file_mb"`
 	// LSP settings (Language Server Protocol integration in the code editor).
 	LSPEnabled            bool    `key:"lsp.enabled"`
 	LSPInlayHints         bool    `key:"lsp.inlay_hints"`
@@ -146,6 +153,10 @@ type Values struct {
 	// agent is already working: "queue" (default, wait and send next) or "steer"
 	// (send immediately / steer when supported by the agent, else queue).
 	AgentWorkingSendMode string `key:"agent.working_send_mode"`
+	// AgentIdleSleepMinutes hibernates inactive idle structured agent sessions
+	// after N minutes (0 disables auto-sleep). Transcript stays visible and
+	// sending a message wakes & resumes transparently.
+	AgentIdleSleepMinutes int `key:"agent.idle_sleep_minutes"`
 	// AgentExposeUIMCP controls whether local structured sessions receive the
 	// lightweight per-session gotta-ui MCP bridge (ui_render_widget, ui_ask_form,
 	// ui_patch_state). Defaults to true so local CLIs can render native AG-UI cards.
@@ -194,6 +205,7 @@ func Default() Values {
 		FontName:              "",
 		FontSize:              fonts.DefaultTerminalSize,
 		LineHeight:            fonts.DefaultTerminalLineHeight,
+		TextSmoothing:         "auto",
 		UIFontName:            "",
 		UITextScale:           fonts.DefaultUITextScale,
 		UIZoom:                fonts.DefaultUIZoom,
@@ -205,20 +217,23 @@ func Default() Values {
 		CursorBlink:           true,
 		WindowOpacity:         100,
 		ModalBlur:             false,
+		RenderMode:            "auto",
 		RestoreSession:        true,
+		LazyRestoreTerminals:  true,
 		ConfirmQuit:           false,
 		ConfirmCloseSession:   true,
 		AutoCheckUpdates:      true,
 		EditorShowHiddenFiles: true, EditorShowFileSizes: true,
 		EditorFontName: "", EditorFontSize: fonts.DefaultEditorSize, EditorLineHeight: fonts.DefaultEditorLineHeight,
-		EditorTabSize: 4, EditorSoftWrap: false, EditorLineNumbers: true,
-		LSPEnabled: true, LSPInlayHints: true, LSPFormatOnSave: false, LSPAutoStart: true,
+		EditorTabSize: 4, EditorSoftWrap: false, EditorLineNumbers: true, EditorLargeFileMB: 4,
+		LSPEnabled: false, LSPInlayHints: false, LSPFormatOnSave: false, LSPAutoStart: false,
 		MuxTmux: true, MuxZellij: true,
 		SidebarActivityMode: false, SidebarActivityGroup: "priority",
 		DaemonEnabled: true, DaemonAutoResume: false, RemoteDaemonAutoDeploy: true,
 		DaemonDefaultForGUITabs: true, DaemonWebCompanionAddr: "",
 		ResumeStripDangerousFlags: true,
 		AgentWorkingSendMode:      "queue",
+		AgentIdleSleepMinutes:     15,
 		AgentExposeUIMCP:          true,
 		VoiceEnabled:              true,
 		VoiceSource:               "mic",
@@ -489,6 +504,13 @@ func applyParsed(v *Values, m map[string]string) {
 	s("appearance.text.font_name", &v.FontName)
 	f("appearance.text.font_size", &v.FontSize)
 	f("appearance.text.line_height_ratio", &v.LineHeight)
+	s("appearance.text.smoothing", &v.TextSmoothing)
+	switch strings.ToLower(strings.TrimSpace(v.TextSmoothing)) {
+	case "auto", "grayscale", "cleartype", "system":
+		v.TextSmoothing = strings.ToLower(strings.TrimSpace(v.TextSmoothing))
+	default:
+		v.TextSmoothing = "auto"
+	}
 	s("appearance.ui_font_name", &v.UIFontName)
 	f("appearance.ui_text_scale", &v.UITextScale)
 	f("appearance.ui_zoom", &v.UIZoom)
@@ -508,8 +530,16 @@ func applyParsed(v *Values, m map[string]string) {
 	f("appearance.window.override_opacity", &v.WindowOpacity)
 	f("appearance.window.override_blur", &v.WindowBlur)
 	b("appearance.window.modal_blur", &v.ModalBlur)
+	s("appearance.window.render_mode", &v.RenderMode)
+	switch strings.ToLower(strings.TrimSpace(v.RenderMode)) {
+	case "cpu", "gpu", "auto":
+		v.RenderMode = strings.ToLower(strings.TrimSpace(v.RenderMode))
+	default:
+		v.RenderMode = "auto"
+	}
 	n("general.settings_version", &v.SchemaVersion)
 	b("general.restore_session", &v.RestoreSession)
+	b("general.lazy_restore_terminals", &v.LazyRestoreTerminals)
 	b("general.show_warning_before_quitting", &v.ConfirmQuit)
 	b("general.should_confirm_close_session", &v.ConfirmCloseSession)
 	b("general.auto_check_updates", &v.AutoCheckUpdates)
@@ -526,6 +556,7 @@ func applyParsed(v *Values, m map[string]string) {
 	n("code.editor.tab_size", &v.EditorTabSize)
 	b("code.editor.soft_wrap", &v.EditorSoftWrap)
 	b("code.editor.line_numbers", &v.EditorLineNumbers)
+	n("code.editor.large_file_mb", &v.EditorLargeFileMB)
 	b("lsp.enabled", &v.LSPEnabled)
 	b("lsp.inlay_hints", &v.LSPInlayHints)
 	b("lsp.format_on_save", &v.LSPFormatOnSave)
@@ -543,6 +574,13 @@ func applyParsed(v *Values, m map[string]string) {
 	b("resume.strip_dangerous_flags", &v.ResumeStripDangerousFlags)
 	s("agent.default", &v.DefaultAgent)
 	s("agent.working_send_mode", &v.AgentWorkingSendMode)
+	n("agent.idle_sleep_minutes", &v.AgentIdleSleepMinutes)
+	if v.AgentIdleSleepMinutes < 0 {
+		v.AgentIdleSleepMinutes = 0
+	}
+	if v.AgentIdleSleepMinutes > 240 {
+		v.AgentIdleSleepMinutes = 240
+	}
 	b("agent.expose_ui_mcp", &v.AgentExposeUIMCP)
 	b("agent.expose_browser_mcp", &v.AgentExposeBrowserMCP)
 	b("voice.enabled", &v.VoiceEnabled)
@@ -638,6 +676,11 @@ func (s *Store) marshal() string {
 	}
 	w("", "font_size", strconv.FormatFloat(float64(v.FontSize), 'g', -1, 32))
 	w("", "line_height_ratio", strconv.FormatFloat(float64(v.LineHeight), 'g', -1, 32))
+	if v.TextSmoothing == "" {
+		w("", "smoothing", q("auto"))
+	} else {
+		w("", "smoothing", q(v.TextSmoothing))
+	}
 	b.WriteString("\n[appearance.panes]\n")
 	w("", "should_dim_inactive_panes", strconv.FormatBool(v.DimInactivePanes))
 	if v.PaneDividerColor != "" {
@@ -671,11 +714,17 @@ func (s *Store) marshal() string {
 	w("", "override_opacity", strconv.FormatFloat(float64(v.WindowOpacity), 'g', -1, 32))
 	w("", "override_blur", strconv.FormatFloat(float64(v.WindowBlur), 'g', -1, 32))
 	w("", "modal_blur", strconv.FormatBool(v.ModalBlur))
+	if v.RenderMode == "" {
+		w("", "render_mode", q("auto"))
+	} else {
+		w("", "render_mode", q(v.RenderMode))
+	}
 	b.WriteString("\n[general]\n")
 	w("", "settings_version", strconv.Itoa(v.SchemaVersion))
 	w("", "restore_session", strconv.FormatBool(v.RestoreSession))
 	w("", "show_warning_before_quitting", strconv.FormatBool(v.ConfirmQuit))
 	w("", "should_confirm_close_session", strconv.FormatBool(v.ConfirmCloseSession))
+	w("", "lazy_restore_terminals", strconv.FormatBool(v.LazyRestoreTerminals))
 	w("", "auto_check_updates", strconv.FormatBool(v.AutoCheckUpdates))
 	if v.SkippedUpdateVersion != "" {
 		w("", "skipped_update_version", q(v.SkippedUpdateVersion))
@@ -700,6 +749,7 @@ func (s *Store) marshal() string {
 	w("", "tab_size", strconv.Itoa(v.EditorTabSize))
 	w("", "soft_wrap", strconv.FormatBool(v.EditorSoftWrap))
 	w("", "line_numbers", strconv.FormatBool(v.EditorLineNumbers))
+	w("", "large_file_mb", strconv.Itoa(v.EditorLargeFileMB))
 	b.WriteString("\n[lsp]\n")
 	w("", "enabled", strconv.FormatBool(v.LSPEnabled))
 	w("", "inlay_hints", strconv.FormatBool(v.LSPInlayHints))
@@ -726,18 +776,17 @@ func (s *Store) marshal() string {
 	}
 	b.WriteString("\n[resume]\n")
 	w("", "strip_dangerous_flags", strconv.FormatBool(v.ResumeStripDangerousFlags))
-	if v.DefaultAgent != "" || v.AgentWorkingSendMode != "" || !v.AgentExposeUIMCP || v.AgentExposeBrowserMCP {
-		b.WriteString("\n[agent]\n")
-		if v.DefaultAgent != "" {
-			w("", "default", q(v.DefaultAgent))
-		}
-		if v.AgentWorkingSendMode != "" {
-			w("", "working_send_mode", q(v.AgentWorkingSendMode))
-		}
-		w("", "expose_ui_mcp", strconv.FormatBool(v.AgentExposeUIMCP))
-		if v.AgentExposeBrowserMCP {
-			w("", "expose_browser_mcp", strconv.FormatBool(v.AgentExposeBrowserMCP))
-		}
+	b.WriteString("\n[agent]\n")
+	if v.DefaultAgent != "" {
+		w("", "default", q(v.DefaultAgent))
+	}
+	if v.AgentWorkingSendMode != "" {
+		w("", "working_send_mode", q(v.AgentWorkingSendMode))
+	}
+	w("", "idle_sleep_minutes", strconv.Itoa(v.AgentIdleSleepMinutes))
+	w("", "expose_ui_mcp", strconv.FormatBool(v.AgentExposeUIMCP))
+	if v.AgentExposeBrowserMCP {
+		w("", "expose_browser_mcp", strconv.FormatBool(v.AgentExposeBrowserMCP))
 	}
 	b.WriteString("\n[voice]\n")
 	w("", "enabled", strconv.FormatBool(v.VoiceEnabled))

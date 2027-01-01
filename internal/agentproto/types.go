@@ -51,6 +51,28 @@ type ApprovalOption struct {
 	Kind  string `json:"kind"` // "allow_once", "allow_always", "reject"
 }
 
+// QuestionOption is one selectable choice inside an interactive user question.
+type QuestionOption struct {
+	ID          string `json:"id,omitempty"`
+	Label       string `json:"label"`
+	Description string `json:"description,omitempty"`
+}
+
+// UserQuestion represents one structured interactive question asked by an agent
+// (e.g., Codex item/tool/requestUserInput, Claude AskUserQuestion, Pi select/input/editor).
+type UserQuestion struct {
+	ID           string           `json:"id"`
+	Header       string           `json:"header,omitempty"`
+	Question     string           `json:"question"`
+	Placeholder  string           `json:"placeholder,omitempty"`
+	DefaultValue string           `json:"default_value,omitempty"`
+	Options      []QuestionOption `json:"options,omitempty"`
+	MultiSelect  bool             `json:"multi_select,omitempty"`
+	AllowOther   bool             `json:"allow_other,omitempty"`
+	IsSecret     bool             `json:"is_secret,omitempty"`
+	Multiline    bool             `json:"multiline,omitempty"`
+}
+
 // ApprovalRequest describes the structured metadata of a pending permission prompt.
 type ApprovalRequest struct {
 	ApprovalID  string           `json:"approval_id"`
@@ -63,6 +85,7 @@ type ApprovalRequest struct {
 	Command     string           `json:"command,omitempty"`
 	TargetPath  string           `json:"target_path,omitempty"`
 	Options     []ApprovalOption `json:"options,omitempty"`
+	Questions   []UserQuestion   `json:"questions,omitempty"`
 }
 
 // PlanStep is one structured step inside an agent's live execution plan.
@@ -144,9 +167,11 @@ type Entry struct {
 	DiffText    string           `json:"diff_text,omitempty"`
 	Command     string           `json:"command,omitempty"`
 	TargetPath  string           `json:"target_path,omitempty"`
-	Options     []ApprovalOption `json:"options,omitempty"`
-	Resolved      bool             `json:"resolved,omitempty"`
-	ChosenLabel   string           `json:"chosen_label,omitempty"`
+	Options         []ApprovalOption    `json:"options,omitempty"`
+	Questions       []UserQuestion      `json:"questions,omitempty"`
+	QuestionAnswers map[string][]string `json:"question_answers,omitempty"`
+	Resolved        bool                `json:"resolved,omitempty"`
+	ChosenLabel     string              `json:"chosen_label,omitempty"`
 	Widget        *WidgetSpec      `json:"widget,omitempty"`
 	Activity      *ActivityCard    `json:"activity,omitempty"`
 	SubagentRunID string           `json:"subagent_run_id,omitempty"`
@@ -167,6 +192,7 @@ func (e Entry) ApprovalRequest() ApprovalRequest {
 		Command:     e.Command,
 		TargetPath:  e.TargetPath,
 		Options:     append([]ApprovalOption(nil), e.Options...),
+		Questions:   cloneUserQuestions(e.Questions),
 	}
 }
 
@@ -180,6 +206,73 @@ type Usage struct {
 	ContextPct       int     `json:"context_pct,omitempty"`
 	CostUSD          float64 `json:"cost_usd,omitempty"`
 	Model            string  `json:"model,omitempty"`
+}
+
+// SwarmMember represents one agent participating in an Antigravity /swarm.
+type SwarmMember struct {
+	Name           string `json:"name"`
+	ConversationID string `json:"conversation_id,omitempty"`
+	Role           string `json:"role,omitempty"`
+	Model          string `json:"model,omitempty"`
+	WorkspaceMode  string `json:"workspace_mode,omitempty"`
+	Status         string `json:"status,omitempty"` // "working" | "waiting" | "stopped" | "killed"
+	Task           string `json:"task,omitempty"`
+	WaitSince      int    `json:"wait_since,omitempty"`
+	LastReadSeq    int    `json:"last_read_seq,omitempty"`
+	Killed         bool   `json:"killed,omitempty"`
+}
+
+// SwarmThread represents one high-level workstream from plan.json.
+type SwarmThread struct {
+	ID    string   `json:"id"`
+	Title string   `json:"title"`
+	Goal  string   `json:"goal,omitempty"`
+	Tasks []string `json:"tasks,omitempty"`
+}
+
+// SwarmMessage represents one post on the shared swarm message board.
+type SwarmMessage struct {
+	Seq   int    `json:"seq"`
+	Agent string `json:"agent"`
+	Text  string `json:"text"`
+	Time  string `json:"time,omitempty"`
+	Kind  string `json:"kind,omitempty"`
+}
+
+// SwarmState is a normalized snapshot of an active Antigravity /swarm session.
+type SwarmState struct {
+	ID        string         `json:"id,omitempty"`
+	Title     string         `json:"title,omitempty"`
+	GoalTitle string         `json:"goal_title,omitempty"`
+	GoalLine  string         `json:"goal_line,omitempty"`
+	Backend   string         `json:"backend,omitempty"`
+	CreatedAt string         `json:"created_at,omitempty"`
+	Members   []SwarmMember  `json:"members,omitempty"`
+	Threads   []SwarmThread  `json:"threads,omitempty"`
+	Messages  []SwarmMessage `json:"messages,omitempty"`
+}
+
+func cloneSwarmState(s *SwarmState) *SwarmState {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	if len(s.Members) > 0 {
+		cp.Members = append([]SwarmMember(nil), s.Members...)
+	}
+	if len(s.Threads) > 0 {
+		cp.Threads = make([]SwarmThread, len(s.Threads))
+		for i, th := range s.Threads {
+			cp.Threads[i] = th
+			if len(th.Tasks) > 0 {
+				cp.Threads[i].Tasks = append([]string(nil), th.Tasks...)
+			}
+		}
+	}
+	if len(s.Messages) > 0 {
+		cp.Messages = append([]SwarmMessage(nil), s.Messages...)
+	}
+	return &cp
 }
 
 // QueuedPrompt is a user message waiting to be sent when the active turn finishes.
@@ -233,6 +326,7 @@ type Snapshot struct {
 	StateChanges      []StateChange     `json:"state_changes,omitempty"`
 	ClientStatePatch  []JSONPatchOp     `json:"client_state_patch,omitempty"`
 	SideThreads       []SideThreadState `json:"side_threads,omitempty"`
+	Swarm             *SwarmState       `json:"swarm,omitempty"`
 	Err               string            `json:"err,omitempty"`
 	StartedAt         time.Time    `json:"started_at"`
 	TurnStartedAt     time.Time    `json:"turn_started_at,omitempty"`
@@ -285,7 +379,7 @@ func modesIncludePermission(modes []ModeOption) bool {
 		id := strings.ToLower(strings.TrimSpace(m.ID))
 		nm := strings.ToLower(strings.TrimSpace(m.Name))
 		switch id {
-		case "default", "auto", "accept_edits", "acceptedits", "dontask", "dont_ask", "bypasspermissions", "bypass_permissions", "full-auto", "yolo", "on-request":
+		case "auto", "accept_edits", "acceptedits", "dontask", "dont_ask", "bypasspermissions", "bypass_permissions", "full-auto", "yolo", "turbo", "always-proceed", "on-request":
 			return true
 		}
 		if strings.Contains(nm, "accept edit") || strings.Contains(nm, "bypass") || strings.Contains(nm, "full access") || strings.Contains(nm, "full auto") {
@@ -391,6 +485,7 @@ type Event struct {
 	ThinkingLevels   []string
 	ResetThinking    bool
 	Entries          []Entry
+	Swarm            *SwarmState
 	ContextWindow    int
 	ToolID           string
 	ToolName         string
@@ -405,6 +500,7 @@ type Event struct {
 	Command          string
 	TargetPath       string
 	Options          []ApprovalOption
+	Questions        []UserQuestion
 	Usage             *Usage
 	UsagePerTurn      bool  // true when Usage holds per-step/per-turn deltas rather than cumulative session totals
 	UsageCacheInInput bool  // true when Usage.InputTokens already includes CacheReadTokens (OpenAI/Codex convention)
@@ -430,6 +526,12 @@ type Driver interface {
 	RespondApproval(ctx context.Context, approvalID, optionID string, allow bool) error
 	Cancel(ctx context.Context) error
 	Close() error
+}
+
+// QuestionDriver is an optional interface implemented by drivers that natively
+// handle multi-question / free-text interactive prompts from the agent.
+type QuestionDriver interface {
+	RespondQuestions(ctx context.Context, approvalID string, answers map[string][]string, submitted bool) error
 }
 
 // CommandDriver is an optional interface implemented by structured protocol

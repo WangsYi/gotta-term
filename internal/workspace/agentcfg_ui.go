@@ -260,7 +260,7 @@ func (a *AgentsPane) saveAgentCfg(sel envTarget) {
 						Provider: firstNonEmptyText(it.GroupName, it.GroupID),
 					})
 				}
-				w.notifyAgentConfigUpdated(targetID, doc.Spec.AgentID, opts)
+				w.notifyAgentConfigUpdated(targetID, doc.Spec.AgentID, opts, doc.DefaultModel)
 			}
 			w.changed()
 		})
@@ -276,7 +276,7 @@ func firstNonEmptyText(vals ...string) string {
 	return ""
 }
 
-func (w *Workspace) notifyAgentConfigUpdated(targetID, agentID string, models []agentproto.ModelOption) {
+func (w *Workspace) notifyAgentConfigUpdated(targetID, agentID string, models []agentproto.ModelOption, defaultModel ...string) {
 	if w == nil {
 		return
 	}
@@ -285,6 +285,10 @@ func (w *Workspace) notifyAgentConfigUpdated(targetID, agentID string, models []
 		tID = "local"
 	}
 	aID := strings.ToLower(strings.TrimSpace(agentID))
+	defModel := ""
+	if len(defaultModel) > 0 {
+		defModel = strings.TrimSpace(defaultModel[0])
+	}
 	if aID != "" {
 		if len(models) > 0 {
 			w.CacheAgentModels(tID, aID, models)
@@ -324,6 +328,42 @@ func (w *Workspace) notifyAgentConfigUpdated(targetID, agentID string, models []
 				delete(pane.modelRoleLoading, k)
 				if pane.showModelPicker && strings.EqualFold(firstNonEmptyText(pane.modelPickerAgentID, pane.AgentID), aID) {
 					pane.ensureModelRolesLoaded(aID)
+				}
+				if defModel != "" && strings.EqualFold(pane.AgentID, aID) && pane.Sess != nil && !pane.closed {
+					snap := pane.Sess.Snapshot()
+					switch snap.State {
+					case agentproto.StateWorking, agentproto.StateStarting, agentproto.StateExited, agentproto.StateError:
+						continue
+					}
+					if modelOptionActive(snap.Usage.Model, agentproto.ModelOption{ID: defModel}) {
+						continue
+					}
+					targetWire := defModel
+					matchedLive := false
+					for _, opt := range snap.AvailableModels {
+						if modelOptionActive(defModel, opt) && strings.TrimSpace(opt.ID) != "" {
+							targetWire = opt.ID
+							matchedLive = true
+							break
+						}
+					}
+					// If an ACP subprocess hasn't advertised this model yet (e.g. a newly
+					// added provider not loaded on disk at process start), avoid sending a
+					// doomed SetModel call — it needs a session restart via the saved hint.
+					if strings.EqualFold(snap.Protocol, "acp") && len(snap.AvailableModels) > 0 && !matchedLive {
+						continue
+					}
+					sess := pane.Sess
+					p := pane
+					go func() {
+						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+						_ = sess.SetModel(ctx, targetWire)
+						cancel()
+						w.post(func() {
+							p.cachedSnapSess = nil
+							w.changed()
+						})
+					}()
 				}
 			} else {
 				pane.modelRoleCache = nil
@@ -545,6 +585,7 @@ func (a *AgentsPane) runAgentAuthCmd(sel envTarget, ag agentcli.DetectedAgent, a
 			if strings.HasPrefix(targetID, "wsl:") {
 				distro := strings.TrimPrefix(targetID, "wsl:")
 				cmd := exec.CommandContext(ctx, "wsl.exe", "-d", distro, "--", "sh", "-lc", agentcli.PosixPathSetupScript()+line)
+				hideCmdWindow(cmd)
 				cmd.Stdout = &out
 				cmd.Stderr = &out
 				err = cmd.Run()
@@ -571,6 +612,7 @@ func (a *AgentsPane) runAgentAuthCmd(sel envTarget, ag agentcli.DetectedAgent, a
 			} else {
 				cmd = exec.CommandContext(ctx, bin, args...)
 			}
+			hideCmdWindow(cmd)
 			cmd.Env = append(os.Environ(), extraEnv...)
 			cmd.Stdout = &out
 			cmd.Stderr = &out
@@ -629,6 +671,7 @@ func (a *AgentsPane) applyProfile(sel envTarget, prof agentcfg.Profile) {
 			return
 		}
 		applied := 0
+		var savedDocs []*agentcfg.Doc
 		for agentID, entry := range prof.Entries {
 			spec, ok := agentcfg.FindSpec(agentID)
 			if !ok {
@@ -649,9 +692,25 @@ func (a *AgentsPane) applyProfile(sel envTarget, prof agentcfg.Profile) {
 			}
 			if changed && agentcfg.Save(fsys, doc) == nil {
 				applied++
+				savedDocs = append(savedDocs, doc)
 			}
 		}
 		w.post(func() {
+			for _, doc := range savedDocs {
+				var opts []agentproto.ModelOption
+				for _, it := range doc.ModelOptionsGrouped() {
+					lbl := it.Name
+					if lbl == "" {
+						lbl = it.Label
+					}
+					opts = append(opts, agentproto.ModelOption{
+						ID:       it.ID,
+						Name:     lbl,
+						Provider: firstNonEmptyText(it.GroupName, it.GroupID),
+					})
+				}
+				w.notifyAgentConfigUpdated(targetID, doc.Spec.AgentID, opts, doc.DefaultModel)
+			}
 			a.cfg.statusMsg = i18n.T("gotta.agentcfg.profile_applied", prof.Name, applied)
 			if a.cfg.doc != nil {
 				a.reloadAgentCfg(sel, a.cfg.doc.Spec)
@@ -663,6 +722,14 @@ func (a *AgentsPane) applyProfile(sel envTarget, prof agentcfg.Profile) {
 
 func (a *AgentsPane) restartMatchingSessions(sel envTarget, agentID string) {
 	w := a.W
+	selID := strings.TrimSpace(sel.ID)
+	if selID == "" {
+		selID = "local"
+	}
+	cfgModel := ""
+	if a.cfg.doc != nil && strings.EqualFold(a.cfg.doc.Spec.AgentID, agentID) {
+		cfgModel = strings.TrimSpace(a.cfg.doc.DefaultModel)
+	}
 	restarted := 0
 	for _, tb := range w.Tabs {
 		if tb == nil {
@@ -670,8 +737,12 @@ func (a *AgentsPane) restartMatchingSessions(sel envTarget, agentID string) {
 		}
 		for _, n := range tb.Leaves() {
 			if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap != nil {
-				if ap.TargetID == sel.ID && strings.EqualFold(ap.AgentID, agentID) {
-					w.RestartAgentSession(ap)
+				pt := strings.TrimSpace(ap.TargetID)
+				if pt == "" {
+					pt = "local"
+				}
+				if pt == selID && strings.EqualFold(ap.AgentID, agentID) {
+					w.RestartAgentSessionWithConfigModel(ap, cfgModel)
 					restarted++
 				}
 			}

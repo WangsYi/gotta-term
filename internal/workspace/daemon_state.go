@@ -433,11 +433,9 @@ func spawnLocalDaemonHTTP(ctx context.Context, bin, stateDir string, autoResume 
 	if httpListen != "" {
 		args = append(args, "--http-listen", httpListen)
 	}
-	cmd := exec.Command(bin, args...)
-	if err := cmd.Start(); err != nil {
+	if err := daemon.SpawnDetached(bin, args); err != nil {
 		return nil, err
 	}
-	go func() { _ = cmd.Wait() }()
 
 	deadline := time.Now().Add(6 * time.Second)
 	var lastErr error
@@ -592,11 +590,9 @@ func (w *Workspace) AttachDaemonClient(host string, cli *daemon.Client) {
 				continue
 			}
 			for _, n := range tb.Leaves() {
-				nh := n.DaemonHost
-				if nh == "" {
-					nh = "local"
-				}
-				if nh != host || n.reattaching {
+				matched := (host != "local" && leafMatchesRemoteHost(n, host)) ||
+					(host == "local" && (n.DaemonHost == "" || n.DaemonHost == "local"))
+				if !matched || n.reattaching {
 					continue
 				}
 				if n.DaemonAgentID != "" {
@@ -604,7 +600,8 @@ func (w *Workspace) AttachDaemonClient(host string, cli *daemon.Client) {
 						if !ap.Sess.IsDaemonBacked() && ap.Sess.Meta().State == agentproto.StateStarting {
 							n.reattaching = true
 							go w.reattachPendingAgentLeaf(host, cli, n)
-						} else if replacedCli && ap.Sess.IsDaemonBacked() {
+						} else if ap.Sess.IsDaemonBacked() && !ap.resuming &&
+							(replacedCli || ap.pendingOp == "reconnect" || ap.Sess.Exited() || ap.Sess.IsDisconnected() || isDaemonDisconnectErrStr(ap.Sess.Meta().Err)) {
 							n.reattaching = true
 							go w.reattachPendingAgentLeafOpt(host, cli, n, true)
 						}
@@ -613,6 +610,11 @@ func (w *Workspace) AttachDaemonClient(host string, cli *daemon.Client) {
 					if _, ok := n.Leaf.(*reconnectingPane); ok {
 						n.reattaching = true
 						go w.reattachPendingPaneLeaf(host, cli, n)
+					}
+				} else if host != "local" {
+					if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap != nil && ap.Sess != nil && !ap.resuming &&
+						(ap.pendingOp == "reconnect" || ap.Sess.Exited() || ap.Sess.IsDisconnected()) {
+						w.RestartAgentSession(ap)
 					}
 				}
 			}
@@ -704,6 +706,33 @@ func isSessionClosedErr(err error) bool {
 	low := strings.ToLower(err.Error())
 	return strings.Contains(low, "agentproto: session closed") ||
 		strings.Contains(low, "session closed")
+}
+
+func isDaemonDisconnectErrStr(msg string) bool {
+	low := strings.ToLower(strings.TrimSpace(msg))
+	if low == "" {
+		return false
+	}
+	return strings.Contains(low, "daemon stream disconnected") ||
+		strings.Contains(low, "daemon client closed") ||
+		strings.Contains(low, "daemon connection unavailable") ||
+		strings.Contains(low, "daemon closed") ||
+		strings.Contains(low, "reconnect failed") ||
+		strings.Contains(low, "ssh: not connected") ||
+		strings.Contains(low, "use of closed network connection") ||
+		strings.Contains(low, "broken pipe") ||
+		strings.Contains(low, "connection reset") ||
+		strings.Contains(low, "connection refused") ||
+		strings.Contains(low, "unexpected eof") ||
+		low == "eof" ||
+		strings.HasSuffix(low, ": eof") ||
+		strings.Contains(low, "agentproto: session closed") ||
+		strings.Contains(low, "session closed") ||
+		(strings.Contains(low, "agent ") && strings.Contains(low, "not found"))
+}
+
+func isDaemonSessionLostErr(err error) bool {
+	return err != nil && (isSSHDisconnectedErr(err) || isSessionClosedErr(err) || isDaemonNotFoundErr(err) || isDaemonDisconnectErrStr(err.Error()))
 }
 
 // ConnectRemoteDaemon tunnels via sshconn pool to host's gotta-daemon.
@@ -939,8 +968,11 @@ func (w *Workspace) RestartRemoteDaemon(host string) {
 			}
 			_ = cli.Close()
 		}
+		w.dropRemoteDaemonClient(host, cli)
 		w.post(func() {
-			w.DisconnectRemoteDaemon(host)
+			dm := w.daemonMgrFor()
+			dm.snaps[host] = daemonHostSnap{Host: host, Connecting: true}
+			w.changed()
 		})
 		if oldPID > 0 {
 			if sc := w.pool().GetByHost(host); sc != nil && sc.Alive() {
@@ -1014,6 +1046,20 @@ func (w *Workspace) watchDaemonEvents(ctx context.Context, host string, cli *dae
 		}
 		if ctx.Err() != nil {
 			return
+		}
+		if w.daemonClient(host) != cli {
+			return
+		}
+		if host != "" && host != "local" {
+			w.post(func() {
+				w.markHostReconnectPending(host, i18n.T("gotta.daemon.reconnecting_ssh", host))
+			})
+			if attempt >= 1 {
+				w.post(func() {
+					w.ReconnectRemoteDaemon(host)
+				})
+				return
+			}
 		}
 		retrying := attempt < len(daemonReconnectBackoffs)
 		w.post(func() {
@@ -2688,9 +2734,11 @@ type LaunchAgentRequest struct {
 	HandoffNotice   string
 	DraftPrompt     string
 	DraftFiles      []string
-	Placement                string    // "replace", "tab", "split-right", "split-below"
+	Placement                string    // "replace", "tab", "split-right", "split-below", "split-left", "split-above"
 	ReplaceTab               *Tab      // when Placement == "replace", target tab holding ReplaceNode
 	ReplaceNode              *PaneNode // when Placement == "replace", leaf to morph in-place
+	SplitTab                 *Tab      // optional explicit target tab when Placement is split-*
+	SplitNode                *PaneNode // optional explicit target leaf when Placement is split-*
 	ReplaceKillDaemonHost    string    // optional old daemon host to kill before creating replacement
 	ReplaceKillDaemonAgentID string    // optional old daemon agent ID to kill before creating replacement
 	FallbackFreshOnResumeErr bool      // when automatic recovery fails with ResumeSessionID, retry fresh with handoff context
@@ -2748,6 +2796,7 @@ func (w *Workspace) LaunchAgent(req LaunchAgentRequest) {
 	var targetTab *Tab
 	var targetNode *PaneNode
 	dir := DirH
+	splitFirst := false
 	switch req.Placement {
 	case "replace":
 		replaceTab = req.ReplaceTab
@@ -2758,18 +2807,10 @@ func (w *Workspace) LaunchAgent(req LaunchAgentRequest) {
 				replaceNode = at.Focused
 			}
 		}
-	case "split-right":
-		targetTab = w.ActiveTab()
-		if targetTab != nil {
-			targetNode = targetTab.Focused
+	case "split-right", "split-below", "split-left", "split-above":
+		if st, sn, d, sf, ok := w.resolveLaunchSplit(req); ok {
+			targetTab, targetNode, dir, splitFirst = st, sn, d, sf
 		}
-		dir = DirH
-	case "split-below":
-		targetTab = w.ActiveTab()
-		if targetTab != nil {
-			targetNode = targetTab.Focused
-		}
-		dir = DirV
 	}
 
 	mountOpts := launchMountOpts{
@@ -2780,6 +2821,7 @@ func (w *Workspace) LaunchAgent(req LaunchAgentRequest) {
 		splitTab:    targetTab,
 		splitNode:   targetNode,
 		dir:         dir,
+		splitFirst:  splitFirst,
 	}
 
 	switch {
@@ -3552,8 +3594,26 @@ func (w *Workspace) mountSplitPaneOpts(t *Tab, target *PaneNode, pane PaneConten
 	} else if t.Focused == target {
 		t.Focused = oldPtr
 	}
+	t.Maxed = false
 	w.changed()
 	return newLeaf
+}
+
+func (w *Workspace) resolveLaunchSplit(req LaunchAgentRequest) (splitTab *Tab, splitNode *PaneNode, dir int, splitFirst bool, ok bool) {
+	switch req.Placement {
+	case "split-right":
+		dir, splitFirst = DirH, false
+	case "split-below":
+		dir, splitFirst = DirV, false
+	case "split-left":
+		dir, splitFirst = DirH, true
+	case "split-above":
+		dir, splitFirst = DirV, true
+	default:
+		return nil, nil, DirH, false, false
+	}
+	splitTab, splitNode = w.resolveSplitTarget(req.SplitTab, req.SplitNode)
+	return splitTab, splitNode, dir, splitFirst, splitTab != nil
 }
 
 func (w *Workspace) tryRebuildDaemonLeaf(ns *NodeState) *PaneNode {
@@ -3986,6 +4046,7 @@ func (w *Workspace) markHostReconnectPending(host, label string) {
 				ap.pendingOp = "reconnect"
 				ap.pendingLabel = label
 				ap.pendingSince = time.Now()
+				ap.queueErr = ""
 				changed = true
 			}
 		}
@@ -4145,7 +4206,28 @@ func (w *Workspace) reattachPendingAgentLeafOpt(host string, cli *daemon.Client,
 	ctx, cancel := context.WithTimeout(context.Background(), 6*time.Second)
 	sess, info, err := cli.AttachAgent(ctx, n.DaemonAgentID)
 	cancel()
+	if err != nil && !isDaemonNotFoundErr(err) && host != "" && host != "local" && (isDaemonSessionLostErr(err) || errors.Is(err, context.DeadlineExceeded)) {
+		time.Sleep(500 * time.Millisecond)
+		retryCli := w.daemonClient(host)
+		if retryCli == nil {
+			retryCli = cli
+		}
+		rctx, rcancel := context.WithTimeout(context.Background(), 6*time.Second)
+		sess, info, err = retryCli.AttachAgent(rctx, n.DaemonAgentID)
+		rcancel()
+		if err == nil {
+			cli = retryCli
+		}
+	}
 	if err != nil {
+		pingFailed := false
+		if !isDaemonNotFoundErr(err) && host != "" && host != "local" {
+			pctx, pcancel := context.WithTimeout(context.Background(), 2*time.Second)
+			if perr := cli.Ping(pctx); perr != nil {
+				pingFailed = true
+			}
+			pcancel()
+		}
 		w.post(func() {
 			n.reattaching = false
 			// Only spawn a replacement session when the daemon confirms the old agent
@@ -4155,6 +4237,17 @@ func (w *Workspace) reattachPendingAgentLeafOpt(host string, cli *daemon.Client,
 				if curCli := w.daemonClient(host); curCli != nil && curCli != cli && n.DaemonAgentID != "" {
 					n.reattaching = true
 					go w.reattachPendingAgentLeafOpt(host, curCli, n, replaceLive)
+					return
+				}
+				if pingFailed && host != "" && host != "local" {
+					if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap != nil {
+						ap.pendingOp = "reconnect"
+						ap.pendingLabel = i18n.T("gotta.daemon.reconnecting_ssh", host)
+						ap.pendingSince = time.Now()
+						ap.queueErr = ""
+					}
+					w.ReconnectRemoteDaemon(host)
+					w.changed()
 					return
 				}
 				if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap.Sess != nil {
@@ -4240,12 +4333,16 @@ func (w *Workspace) reattachPendingAgentLeafOpt(host string, cli *daemon.Client,
 	w.post(func() {
 		n.reattaching = false
 		var oldSess *agentproto.Session
-		if cur, ok := n.Leaf.(*AgentSessionPane); ok && cur.Sess != nil && cur.Sess.IsDaemonBacked() {
-			if !replaceLive {
-				sess.Close()
-				return
+		var draftPrompt string
+		if cur, ok := n.Leaf.(*AgentSessionPane); ok && cur != nil {
+			draftPrompt = cur.Prompt
+			if cur.Sess != nil && cur.Sess.IsDaemonBacked() {
+				if !replaceLive {
+					sess.Close()
+					return
+				}
+				oldSess = cur.Sess
 			}
-			oldSess = cur.Sess
 		}
 		targetID := n.TargetID
 		if targetID == "" {
@@ -4264,10 +4361,11 @@ func (w *Workspace) reattachPendingAgentLeafOpt(host string, cli *daemon.Client,
 			}
 		}
 		pane := NewAgentSessionPane(w, sess, LaunchAgentRequest{
-			TargetID: targetID,
-			AgentID:  agID,
-			Cwd:      cwd,
-			Label:    lbl,
+			TargetID:    targetID,
+			AgentID:     agID,
+			Cwd:         cwd,
+			Label:       lbl,
+			DraftPrompt: draftPrompt,
 		})
 		n.Leaf = pane
 		n.DaemonLabel = lbl

@@ -56,32 +56,34 @@ func TestCodeBrowse_WorkspaceSymbolsPaletteAndSideBySideSplit(t *testing.T) {
 	}
 
 	// 2. Ctrl+T Workspace Symbols Palette surfaces symbols across open buffers and jumps on Enter.
-	w.Run("editor:workspace-symbols")
-	if !w.paletteOpen || w.pal.mode != "symbols" {
-		t.Fatalf("expected palette open in symbols mode, got open=%v mode=%q", w.paletteOpen, w.pal.mode)
-	}
-	w.SetPaletteQuery("FetchBeta")
-	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		tt.Frame()
-		if tt.HasText("FetchBeta") {
-			break
+	if lspFeatureEnabled {
+		w.Run("editor:workspace-symbols")
+		if !w.paletteOpen || w.pal.mode != "symbols" {
+			t.Fatalf("expected palette open in symbols mode, got open=%v mode=%q", w.paletteOpen, w.pal.mode)
 		}
-		time.Sleep(15 * time.Millisecond)
-	}
-	if !tt.HasText("FetchBeta") {
-		t.Fatalf("expected Workspace Symbols palette to show FetchBeta, got %v", tt.Texts())
-	}
+		w.SetPaletteQuery("FetchBeta")
+		tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
+		deadline := time.Now().Add(2 * time.Second)
+		for time.Now().Before(deadline) {
+			tt.Frame()
+			if tt.HasText("FetchBeta") {
+				break
+			}
+			time.Sleep(15 * time.Millisecond)
+		}
+		if !tt.HasText("FetchBeta") {
+			t.Fatalf("expected Workspace Symbols palette to show FetchBeta, got %v", tt.Texts())
+		}
 
-	// Verify typing "#" in normal palette activates workspace symbol search too.
-	w.OpenPalette()
-	w.SetPaletteQuery("#HandleAlpha")
-	tt.Frame()
-	if !tt.HasText("HandleAlpha") {
-		t.Fatalf("expected # prefix in palette to find HandleAlpha, got %v", tt.Texts())
+		// Verify typing "#" in normal palette activates workspace symbol search too.
+		w.OpenPalette()
+		w.SetPaletteQuery("#HandleAlpha")
+		tt.Frame()
+		if !tt.HasText("HandleAlpha") {
+			t.Fatalf("expected # prefix in palette to find HandleAlpha, got %v", tt.Texts())
+		}
+		w.ClosePalette()
 	}
-	w.ClosePalette()
 
 	// 3. Verify all new code-viewing chords parse cleanly.
 	for _, action := range []string{

@@ -210,8 +210,9 @@ func TestACPDriverLifecycleAndPermissionApproval(t *testing.T) {
 	if len(snap.AvailableModels) != 2 || snap.Usage.Model != "gemini-2.5-pro" {
 		t.Fatalf("expected ACP session/new models populated: %+v", snap)
 	}
-	if snap.Mode != "code" || len(snap.AvailableModes) != 2 {
-		t.Fatalf("expected ACP modes populated: mode=%q modes=%+v", snap.Mode, snap.AvailableModes)
+	if snap.Mode != "code" || len(snap.AvailableModes) != 3 ||
+		snap.AvailableModes[0].ID != "code" || snap.AvailableModes[1].ID != "yolo" || snap.AvailableModes[2].ID != "plan" {
+		t.Fatalf("expected ACP modes [code yolo plan] with agy Turbo injected: mode=%q modes=%+v", snap.Mode, snap.AvailableModes)
 	}
 	if snap.ThinkingLevel != "medium" || len(snap.AvailableThinking) != 3 {
 		t.Fatalf("expected ACP configOptions thinking populated: %+v", snap)

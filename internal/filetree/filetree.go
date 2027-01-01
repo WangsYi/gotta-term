@@ -21,6 +21,8 @@ type Entry struct {
 	Ignored bool
 	Size    int64 // files only
 	ModTime time.Time
+	// Depth is the node's nesting level below Root (0 for Root, 1 for direct children).
+	Depth int
 	// Children is set for expanded directories: nil while unloaded.
 	Children []*Entry
 	Loaded   bool
@@ -160,6 +162,7 @@ func (t *Tree) Drain() {
 					e.Children = r.kids
 					e.Loaded = true
 					for _, k := range r.kids {
+						k.Depth = e.Depth + 1
 						t.nodes[k.Path] = k
 					}
 				}
@@ -209,24 +212,35 @@ func (t *Tree) Visible() []*Entry {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	var out []*Entry
-	out = append(out, t.nodes[t.Root])
-	var emit func(kids []*Entry)
-	emit = func(kids []*Entry) {
+	root := t.nodes[t.Root]
+	if root != nil {
+		root.Depth = 0
+	}
+	out = append(out, root)
+	var emit func(kids []*Entry, depth int)
+	emit = func(kids []*Entry, depth int) {
 		for _, k := range kids {
+			k.Depth = depth
 			out = append(out, k)
 			if k.Dir && k.Loaded {
-				emit(k.Children)
+				emit(k.Children, depth+1)
 			}
 		}
 	}
-	if r := t.nodes[t.Root]; r != nil && r.Loaded {
-		emit(r.Children)
+	if root != nil && root.Loaded {
+		emit(root.Children, 1)
 	}
 	return out
 }
 
 // DepthOf returns the entry's depth below the root.
 func (t *Tree) DepthOf(e *Entry) int {
+	if e == nil || e.Path == t.Root {
+		return 0
+	}
+	if e.Depth > 0 {
+		return e.Depth
+	}
 	rel, err := t.FS.Rel(t.Root, e.Path)
 	if err != nil || rel == "." {
 		return 0

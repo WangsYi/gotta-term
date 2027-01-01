@@ -100,6 +100,7 @@ func searchDirs() []string {
 			add(filepath.Join(home, ".opencode", "bin"))
 			add(filepath.Join(home, ".claude", "local"))
 			add(filepath.Join(home, ".minimax", "bin"))
+			add(filepath.Join(home, ".minimax-code"))
 			add(filepath.Join(home, ".bun", "bin"))
 			add(filepath.Join(home, ".local", "bin"))
 			add(filepath.Join(home, ".cargo", "bin"))

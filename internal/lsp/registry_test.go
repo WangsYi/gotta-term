@@ -283,7 +283,31 @@ func TestDetectServer(t *testing.T) {
 	}
 }
 
+func TestParseCSharpLSHelp(t *testing.T) {
+	modern := `USAGE: csharp-ls [--help] [--version] [<subcommand> [<options>]]
+SUBCOMMANDS:
+    server    run the language server
+    diagnose  load the solution in the current directory and report problems
+`
+	if got := parseCSharpLSHelp(modern); got != csharpLSStyleSubcommand {
+		t.Fatalf("modern help = %v, want csharpLSStyleSubcommand", got)
+	}
+	legacy := `Usage: csharp-ls [options]
+Options:
+  -s, --solution <path>  Specify .sln file to load
+`
+	if got := parseCSharpLSHelp(legacy); got != csharpLSStyleRootFlags {
+		t.Fatalf("legacy help = %v, want csharpLSStyleRootFlags", got)
+	}
+	if got := parseCSharpLSHelp("custom wrapper banner"); got != csharpLSStyleUnknown {
+		t.Fatalf("unknown help = %v, want csharpLSStyleUnknown", got)
+	}
+}
+
 func TestCSharpPrepareLaunch_CSharpLSAndOmniSharpAndNestedSlnx(t *testing.T) {
+	origProbe := probeCSharpLSCLIFunc
+	t.Cleanup(func() { probeCSharpLSCLIFunc = origProbe })
+
 	root := t.TempDir()
 	nestedDir := filepath.Join(root, "tools")
 	if err := os.MkdirAll(nestedDir, 0o755); err != nil {
@@ -302,18 +326,53 @@ func TestCSharpPrepareLaunch_CSharpLSAndOmniSharpAndNestedSlnx(t *testing.T) {
 	}
 
 	spec := CSharpServerSpec()
-	// csharp-ls with explicit nested .slnx passes relative -s tools/Tool.slnx.
-	adj := spec.PrepareLaunch(root, CommandCandidate{Command: "csharp-ls"}, LaunchAdjustment{
+	assertSolutionCfg := func(t *testing.T, adj LaunchAdjustment, want string) {
+		t.Helper()
+		for name, m := range map[string]map[string]any{"InitOptions": adj.InitOptions, "Settings": adj.Settings} {
+			cs, ok := m["csharp"].(map[string]any)
+			if !ok || cs["solution"] != want || cs["solutionPathOverride"] != want {
+				t.Fatalf("%s[csharp] = %v, want solution/solutionPathOverride=%q", name, m["csharp"], want)
+			}
+		}
+	}
+
+	// 1. Modern csharp-ls (subcommand style): server --stdio -s tools/Tool.slnx.
+	probeCSharpLSCLIFunc = func(string) csharpLSCLIStyle { return csharpLSStyleSubcommand }
+	adjSub := spec.PrepareLaunch(root, CommandCandidate{Command: "csharp-ls"}, LaunchAdjustment{
 		Command:         CommandCandidate{Command: "csharp-ls"},
 		WorkspaceTarget: nestedSlnx,
 	})
-	wantArgs := []string{"-s", "tools/Tool.slnx"}
-	if len(adj.Command.Args) != 2 || adj.Command.Args[0] != wantArgs[0] || adj.Command.Args[1] != wantArgs[1] {
-		t.Fatalf("csharp-ls args = %v, want %v", adj.Command.Args, wantArgs)
+	wantSub := []string{"server", "--stdio", "-s", "tools/Tool.slnx"}
+	if !slicesEqual(adjSub.Command.Args, wantSub) {
+		t.Fatalf("subcommand csharp-ls args = %v, want %v", adjSub.Command.Args, wantSub)
 	}
-	if adj.WorkspaceTarget != nestedSlnx {
-		t.Fatalf("WorkspaceTarget = %q, want %q", adj.WorkspaceTarget, nestedSlnx)
+	if adjSub.WorkspaceTarget != nestedSlnx {
+		t.Fatalf("WorkspaceTarget = %q, want %q", adjSub.WorkspaceTarget, nestedSlnx)
 	}
+	assertSolutionCfg(t, adjSub, "tools/Tool.slnx")
+
+	// 2. Legacy csharp-ls (root flags style): -s tools/Tool.slnx.
+	probeCSharpLSCLIFunc = func(string) csharpLSCLIStyle { return csharpLSStyleRootFlags }
+	adjLegacy := spec.PrepareLaunch(root, CommandCandidate{Command: "csharp-ls"}, LaunchAdjustment{
+		Command:         CommandCandidate{Command: "csharp-ls"},
+		WorkspaceTarget: nestedSlnx,
+	})
+	wantLegacy := []string{"-s", "tools/Tool.slnx"}
+	if !slicesEqual(adjLegacy.Command.Args, wantLegacy) {
+		t.Fatalf("legacy csharp-ls args = %v, want %v", adjLegacy.Command.Args, wantLegacy)
+	}
+	assertSolutionCfg(t, adjLegacy, "tools/Tool.slnx")
+
+	// 3. Unknown CLI style: no extra CLI args, relies safely on InitOptions + Settings.
+	probeCSharpLSCLIFunc = func(string) csharpLSCLIStyle { return csharpLSStyleUnknown }
+	adjUnk := spec.PrepareLaunch(root, CommandCandidate{Command: "csharp-ls"}, LaunchAdjustment{
+		Command:         CommandCandidate{Command: "csharp-ls"},
+		WorkspaceTarget: nestedSlnx,
+	})
+	if len(adjUnk.Command.Args) != 0 {
+		t.Fatalf("unknown csharp-ls args = %v, want []", adjUnk.Command.Args)
+	}
+	assertSolutionCfg(t, adjUnk, "tools/Tool.slnx")
 
 	// csharp-ls with explicit .csproj sets Dir instead of -s.
 	adjProj := spec.PrepareLaunch(root, CommandCandidate{Command: "csharp-ls"}, LaunchAdjustment{
@@ -335,6 +394,18 @@ func TestCSharpPrepareLaunch_CSharpLSAndOmniSharpAndNestedSlnx(t *testing.T) {
 	if len(adjOmni.Command.Args) != 3 || adjOmni.Command.Args[1] != "-s" || adjOmni.Command.Args[2] != nestedSlnx {
 		t.Fatalf("OmniSharp args = %v, want [-lsp -s %s]", adjOmni.Command.Args, nestedSlnx)
 	}
+}
+
+func slicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
 }
 
 func TestUserConfigTOML_ExtensibilityAndOverrides(t *testing.T) {

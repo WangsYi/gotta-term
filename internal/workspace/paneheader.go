@@ -180,11 +180,7 @@ func (w *Workspace) paneHeaderActions(c *ui.Context, u *ui.Theme, t *Tab, n *Pan
 	if active {
 		iconAlpha = 0.92
 	}
-	split := func(dir int) {
-		t.Focused = n
-		_ = t.Split(w, dir, true)
-	}
-	hdrBtn := func(key string, ic *ui.SVG, tip string, danger bool, onClick func(), rMenu func(*ui.Menu)) {
+	hdrBtn := func(key string, ic *ui.SVG, tip string, danger bool, onClick func(), menu func(*ui.Menu)) {
 		btn := ui.Row(c).Key(key).Size(22, 22).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
 			Shrink(0).Cursor(ui.CursorPointer).Label(tip).Tooltip(tip)
 		fg := u.TextMuted.Alpha(iconAlpha)
@@ -197,19 +193,22 @@ func (w *Workspace) paneHeaderActions(c *ui.Context, u *ui.Theme, t *Tab, n *Pan
 				fg = u.Text
 			}
 		}
-		if rMenu != nil {
-			btn.ContextMenu(rMenu)
+		if menu != nil {
+			btn = btn.Menu(menu)
 		}
 		btn.Children(func() {
 			ui.Icon(c, ic).Size(12, 12).TextColor(fg)
-		}).OnClick(onClick)
+		})
+		if onClick != nil {
+			btn.OnClick(onClick)
+		}
 	}
 
 	ui.Row(c).Gap(2).AlignItems(ui.Center).Shrink(0).Children(func() {
 		hdrBtn("pane-split-right", icons.PanelRight, i18n.T("terminal.menu.split_pane_right"), false,
-			func() { split(DirH) }, func(m *ui.Menu) { w.splitEnvTargetsMenu(m, t, n, DirH) })
+			nil, func(m *ui.Menu) { w.splitCreateMenu(m, t, n, DirH, true) })
 		hdrBtn("pane-split-down", icons.PanelBottom, i18n.T("terminal.menu.split_pane_down"), false,
-			func() { split(DirV) }, func(m *ui.Menu) { w.splitEnvTargetsMenu(m, t, n, DirV) })
+			nil, func(m *ui.Menu) { w.splitCreateMenu(m, t, n, DirV, true) })
 
 		// Detach daemon pane/agent to background OR toggle pane maximize for local panes.
 		if n.DaemonPaneID != "" || n.DaemonAgentID != "" {

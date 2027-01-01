@@ -70,11 +70,20 @@ func (PosixFS) Dir(p string) string {
 }
 func (PosixFS) IsAbs(p string) bool          { return strings.HasPrefix(p, "/") }
 func (PosixFS) Rel(root, p string) (string, error) {
+	root = posixClean(root)
+	p = posixClean(p)
 	if p == root {
 		return ".", nil
 	}
-	if strings.HasPrefix(p, root+"/") {
-		return p[len(root)+1:], nil
+	if root == "/" {
+		if strings.HasPrefix(p, "/") && p != "/" {
+			return strings.TrimPrefix(p, "/"), nil
+		}
+		return "", fmt.Errorf("vfs: %s not under %s", p, root)
+	}
+	prefix := root + "/"
+	if strings.HasPrefix(p, prefix) {
+		return p[len(prefix):], nil
 	}
 	return "", fmt.Errorf("vfs: %s not under %s", p, root)
 }

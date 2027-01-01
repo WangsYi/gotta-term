@@ -15,13 +15,16 @@ import (
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
+	"gotta/internal/theme"
 )
 
-// logBody renders a fileLog: find bar + paged lines + footer status.
+// logBody renders a fileLog: streaming toolbar + find bar + paged lines (or
+// streaming CSV table preview for huge CSV/TSV files).
 func (p *Pane) logBody(c *ui.Context, u *ui.Theme, f *File) {
 	lv := f.Log
 	lv.drain()
 	lv.tick()
+	p.logToolbar(c, u, f)
 	if lv.findOn {
 		p.logFindBar(c, u, lv)
 	} else {
@@ -35,6 +38,10 @@ func (p *Pane) logBody(c *ui.Context, u *ui.Theme, f *File) {
 			}
 			ui.Text(c, msg).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeItem))
 		})
+		return
+	}
+	if f.Preview && isCSV(f.Name()) {
+		p.csvLogBody(c, u, f)
 		return
 	}
 	// Last frame's visible range steers the window's edge loads.
@@ -62,10 +69,69 @@ func (p *Pane) logBody(c *ui.Context, u *ui.Theme, f *File) {
 	})
 }
 
+func (p *Pane) logToolbar(c *ui.Context, u *ui.Theme, f *File) {
+	lv := f.Log
+	ui.Column(c).Key("log-toolbar").FillWidth().Children(func() {
+		ui.Row(c).FillWidth().Height(26).Padding(0, 8).Gap(6).
+			Background(theme.ChromeBg(u)).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, f.Name()).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(500).
+				TextColor(u.Text).SingleLine().Shrink(1).Ellipsis("…")
+			ui.Row(c).Padding(1, 5).Radius(4).Background(theme.PillActive(u)).Shrink(0).Children(func() {
+				ui.Text(c, fmt.Sprintf("%s · less", humanSize(f.Size))).
+					FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.Accent).SingleLine()
+			})
+			ui.Spacer(c)
+			pct := float64(lv.percent())
+			ui.Slider(c, &pct, 0, 100).Width(110).Tooltip(i18n.T("gotta.log.seek_tip")).OnChange(func() {
+				lv.jumpPercent(pct)
+				p.invalidate()
+			})
+			ui.Text(c, fmt.Sprintf("%d%%", int(pct+0.5))).Width(32).TextAlign(ui.End).
+				FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.TextMuted).SingleLine().Shrink(0)
+			if isCSV(f.Name()) {
+				svg, tip := iconTable, i18n.T("gotta.csv.table_view")
+				if f.Preview {
+					svg, tip = iconCode, i18n.T("gotta.editor.source")
+				}
+				p.iconBtn(c, u, svg, tip, f.Preview, func() {
+					f.Preview = !f.Preview
+					p.invalidate()
+				})
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
+			p.iconBtn(c, u, icons.Search, tr("Find (/ or Ctrl+F)", "搜索 (/ 或 Ctrl+F)"), lv.findOn, func() {
+				lv.findOn = !lv.findOn
+				p.invalidate()
+			})
+			p.iconBtn(c, u, iconJumpTop, i18n.T("gotta.log.jump_top"), false, func() {
+				lv.jumpTop()
+				p.invalidate()
+			})
+			p.iconBtn(c, u, iconJumpEnd, i18n.T("gotta.log.jump_end"), false, func() {
+				lv.jumpEnd()
+				p.invalidate()
+			})
+			p.iconBtn(c, u, icons.Refresh, i18n.T("gotta.log.follow"), lv.follow, func() {
+				lv.follow = !lv.follow
+				p.invalidate()
+			})
+		})
+		ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
+	})
+}
+
 // key is the viewer's less-like command set. Navigation keys stay
 // with the List itself; the bar's input keeps plain text keys.
 func (lv *logView) key(ev ui.InputEvent) bool {
-	if ev.Kind != ui.InputKeyDown || ev.Mods&^ui.Shift != 0 {
+	if ev.Kind != ui.InputKeyDown {
+		return false
+	}
+	if ev.Mods == ui.Ctrl && ev.Key == ui.KeyF {
+		lv.findOn = true
+		return true
+	}
+	if ev.Mods&^ui.Shift != 0 {
 		return false
 	}
 	shift := ev.Mods&ui.Shift != 0
@@ -86,10 +152,18 @@ func (lv *logView) key(ev ui.InputEvent) bool {
 		} else {
 			lv.jumpTop()
 		}
+	case ui.KeyHome:
+		lv.jumpTop()
+	case ui.KeyEnd:
+		lv.jumpEnd()
 	case ui.KeyF:
 		lv.follow = !lv.follow
 	case ui.KeyEscape:
-		lv.findOn = false
+		if lv.scan {
+			lv.cancelSearch()
+		} else {
+			lv.findOn = false
+		}
 	default:
 		return false
 	}
@@ -159,6 +233,10 @@ func (p *Pane) logFindBar(c *ui.Context, u *ui.Theme, lv *logView) {
 			Tooltip(i18n.T("gotta.log.follow")).OnClick(func() { lv.follow = !lv.follow })
 		if lv.status != "" {
 			ui.Text(c, lv.status).TextColor(u.TextMuted).FontSize(fonts.Scale(fonts.SizeCaption))
+		}
+		if lv.scan {
+			ui.Icon(c, icons.Close).Size(12, 12).TextColor(u.Danger).Cursor(ui.CursorPointer).
+				Tooltip(i18n.T("gotta.log.cancel_search")).OnClick(lv.cancelSearch)
 		}
 		ui.Spacer(c)
 		ui.Text(c, "✕").TextColor(u.TextMuted).Cursor(ui.CursorPointer).OnClick(func() { lv.findOn = false })

@@ -197,6 +197,7 @@ func (d *detached) view(c *ui.Context) {
 	d.pane.ApplyTheme(th)
 	d.pane.ApplyFont(edFontFamily(v), v.EditorFontSize, v.EditorLineHeight)
 	d.pane.ApplyOptions(v.EditorTabSize, v.EditorSoftWrap, v.EditorLineNumbers)
+	d.pane.SetLargeFileLimit(int64(max(v.EditorLargeFileMB, 1)) << 20)
 	w.syncEditorLSPConfig(d.pane, v)
 	ui.Column(c).Fill().Background(theme.Canvas(u)).Children(func() {
 		// Detached editor: one unified floating rounded card starting cardInset
@@ -310,9 +311,20 @@ func (w *Workspace) movePaneToTab(src *PaneNode, dest *Tab) {
 		parent, which := home.parentOf(src)
 		sib := parent.Ch[1-which]
 		*parent = *sib
+		w.swapNodeMeta(sib, parent)
+		if parent.Leaf != nil {
+			w.wireLeaf(home, parent)
+		} else {
+			for _, lf := range subtreeLeaves(parent) {
+				w.wireLeaf(home, lf)
+			}
+		}
 		if home.Focused == sib {
 			home.Focused = parent
+		} else if !home.rootHas(home.Focused) {
+			home.Focused = firstLeaf(home.Root)
 		}
+		home.Maxed = false
 	}
 	// Insert beside the destination's focused leaf (or as its root).
 	var srcNode *PaneNode

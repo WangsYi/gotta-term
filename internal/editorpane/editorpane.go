@@ -28,9 +28,9 @@ import (
 )
 
 const (
-	maxEditableSize = 2 << 20  // >2 MiB opens read-only
-	maxOpenSize     = 16 << 20 // >16 MiB refused outright
-	probeLen        = 8 << 10  // first 8 KiB sniffed for NULs
+	maxEditableSize = 2 << 20 // >2 MiB opens read-only
+	maxOpenSize     = 4 << 20 // >4 MiB opens in streaming less mode
+	probeLen        = 8 << 10 // first 8 KiB sniffed for NULs
 )
 
 // File is one open document: buffer, saved-state bookkeeping and view
@@ -43,6 +43,7 @@ type fileKind int
 const (
 	fileText   fileKind = iota
 	fileImage           // decoded raster preview
+	fileVideo           // streaming HTML5 video preview
 	fileBinary          // hex dump of the head of the file
 	fileLog             // paged viewer, files over maxOpenSize
 	fileDiff            // a two-text comparison, the git panel's tabs
@@ -67,6 +68,7 @@ type File struct {
 	Merge *mergeDoc        // fileMerge's resolution state
 	DiffTitle string       // the diff/merge tab's label
 	Log  *logView       // fileLog's pager state
+	CSV  *csvDoc        // spreadsheet table preview/editor state for CSV/TSV
 	Img  ui.ImageSource // fileImage's raster, or a text file's SVG
 	Vid  *ui.VideoPlayer // an animated GIF's player, nil for stills
 	ImgW int            // decoded pixel size (0 for vector)
@@ -79,6 +81,14 @@ type File struct {
 	HTMLOff    func()
 	HTMLWebErr string
 	HTMLRev    uint64
+	HTMLLoaded bool
+
+	// Lazy video preview state (loopback HTTP Range server + WebView2).
+	VideoSrv    *videoMediaServer
+	VideoWeb    *mygo.WebView
+	VideoOff    func()
+	VideoWebErr string
+	VideoLoaded bool
 
 	// LSP per-document state (UI thread only unless guarded).
 	lspOpened        bool
@@ -140,8 +150,9 @@ type Pane struct {
 	fontFamily string
 	fontSize   float32
 	lineHeight float32
-	tabsTop    bool // file tabs render in the host's title bar, not in-pane
-	openRes  chan openResult // remote probes landing, drained in View
+	tabsTop        bool // file tabs render in the host's title bar, not in-pane
+	largeFileLimit int64
+	openRes        chan openResult // remote probes landing, drained in View
 
 	onChange func()
 	onTitle  func(string)
@@ -155,9 +166,14 @@ type Pane struct {
 	OnMerged func(fsys vfs.FS, path string)
 	md       markdown.Options // preview state (image cache)
 
-	// Optional lazy WebView host & external URL handler for HTML preview.
-	webFactory WebViewFactory
-	onOpenURL  func(string)
+	// Optional lazy WebView host & external URL / file / remote-download handlers for HTML preview.
+	webFactory         WebViewFactory
+	htmlWebAvail       func() bool // nil defaults to mygo.WebViewAvailable
+	onOpenURL          func(string)
+	onOpenExternalFile func(localPath string)
+	onLocateInExplorer func(fsys vfs.FS, path string)
+	onRevealLocalPath  func(localPath string)
+	onDownloadRemote   func(fsys vfs.FS, remotePath string, content []byte, saveAs bool, openAfter bool)
 
 	// UI-thread work queue for off-thread LSP callbacks.
 	workMu    sync.Mutex
@@ -432,6 +448,19 @@ func (p *Pane) ApplyOptions(tabSize int, softWrap bool, lineNumbers bool) {
 	p.invalidate()
 }
 
+// SetLargeFileLimit configures the byte threshold above which files open in
+// streaming less mode (0 or negative falls back to maxOpenSize).
+func (p *Pane) SetLargeFileLimit(bytes int64) {
+	p.largeFileLimit = bytes
+}
+
+func (p *Pane) largeFileBytes() int64 {
+	if p != nil && p.largeFileLimit > 0 {
+		return p.largeFileLimit
+	}
+	return maxOpenSize
+}
+
 // SetError shows a transient notice (an open the pane refused).
 func (p *Pane) SetError(msg string) { p.errMsg = msg; p.invalidate() }
 
@@ -459,7 +488,7 @@ func (p *Pane) OpenFileFS(fsys vfs.FS, path string, line, col int) error {
 		return err
 	}
 	for i, f := range p.files {
-		if f.Path == abs && f.fs() == fsys && f.Kind == fileText && f.DiffTitle == "" {
+		if f.Path == abs && f.fs() == fsys && f.Kind != fileDiff && f.Kind != fileMerge && f.DiffTitle == "" {
 			if p.active != i || line > 0 {
 				p.recordNav()
 			}
@@ -472,6 +501,7 @@ func (p *Pane) OpenFileFS(fsys vfs.FS, path string, line, col int) error {
 		}
 	}
 	p.recordNav()
+	limit := p.largeFileBytes()
 	if !fsys.Local() {
 		// Remote probes are ssh round trips: open a loading tab at once
 		// and fill it when the worker's reads land (drained in View).
@@ -483,7 +513,7 @@ func (p *Pane) OpenFileFS(fsys vfs.FS, path string, line, col int) error {
 			p.onTitle(f.Name())
 		}
 		go func() {
-			p.openRes <- openResult{f: f, pr: probeFile(fsys, abs, line, col)}
+			p.openRes <- openResult{f: f, pr: probeFile(fsys, abs, line, col, limit)}
 			if p.onChange != nil {
 				p.onChange()
 			}
@@ -491,8 +521,8 @@ func (p *Pane) OpenFileFS(fsys vfs.FS, path string, line, col int) error {
 		return nil
 	}
 	f := &File{Path: abs, FS: fsys}
-	pr := probeFile(fsys, abs, line, col)
-	p.finishOpen(f, pr)
+	pr := probeFile(fsys, abs, line, col, limit)
+	p.finishOpen(f, pr, limit)
 	if f.OpenErr != "" {
 		return errors.New(f.OpenErr)
 	}
@@ -520,8 +550,11 @@ type openResult struct {
 }
 
 // probeFile does an open's reads: stat, head probe for files over the
-// cap, the full read otherwise. Safe on a worker — it only talks fs.
-func probeFile(fsys vfs.FS, abs string, line, col int) openProbe {
+// limit, the full read otherwise. Safe on a worker — it only talks fs.
+func probeFile(fsys vfs.FS, abs string, line, col int, limit int64) openProbe {
+	if limit <= 0 {
+		limit = maxOpenSize
+	}
 	pr := openProbe{line: line, col: col}
 	fi, err := fsys.Stat(abs)
 	if err != nil {
@@ -533,7 +566,10 @@ func probeFile(fsys vfs.FS, abs string, line, col int) openProbe {
 		return pr
 	}
 	pr.fi = fi
-	if fi.Size > maxOpenSize {
+	if isVideoExt(abs) {
+		return pr
+	}
+	if fi.Size > limit {
 		pr.head, pr.err = fsys.ReadRange(abs, 0, probeLen)
 		return pr
 	}
@@ -546,7 +582,7 @@ func (p *Pane) drainOpens() {
 	for {
 		select {
 		case r := <-p.openRes:
-			p.finishOpen(r.f, r.pr)
+			p.finishOpen(r.f, r.pr, p.largeFileBytes())
 		default:
 			return
 		}
@@ -555,8 +591,11 @@ func (p *Pane) drainOpens() {
 
 // finishOpen fills a File from a probe — the UI-thread half of every
 // open, remote (Loading placeholder) or local (fresh tab): binary and
-// image previews, the paged log view over the cap, the text buffer.
-func (p *Pane) finishOpen(f *File, pr openProbe) {
+// image previews, the paged log view over the limit, the text buffer.
+func (p *Pane) finishOpen(f *File, pr openProbe, limit int64) {
+	if limit <= 0 {
+		limit = maxOpenSize
+	}
 	f.Loading = false
 	if pr.err != nil {
 		f.OpenErr = pr.err.Error()
@@ -566,7 +605,13 @@ func (p *Pane) finishOpen(f *File, pr openProbe) {
 	fsys, abs := f.fs(), f.Path
 	fi := pr.fi
 	f.ModTime, f.Size = fi.ModTime, fi.Size
-	if fi.Size > maxOpenSize {
+	if isVideoExt(abs) {
+		f.Kind = fileVideo
+		f.ReadOnly = true
+		p.invalidate()
+		return
+	}
+	if fi.Size > limit {
 		f.ReadOnly = true
 		if isBinary(pr.head) {
 			f.Kind = fileBinary
@@ -574,6 +619,9 @@ func (p *Pane) finishOpen(f *File, pr openProbe) {
 		} else {
 			f.Kind = fileLog
 			f.Log = newLogView(fsys, abs, fi.Size, p.invalidate)
+			if isCSV(fsys.Base(abs)) {
+				f.Preview = true
+			}
 		}
 		p.invalidate()
 		return
@@ -629,10 +677,12 @@ func (p *Pane) finishOpen(f *File, pr openProbe) {
 		Theme:       codeTheme(p.th),
 	}
 	f.Buf, f.St, f.ReadOnly = buf, st, readOnly
+	f.HTMLLoaded = false
 	f.lastLSPVer = buf.Version()
 	f.lastCaretOff = -1
 	f.lspDocVersion = 1
-	f.Preview = isMarkdown(fsys.Base(abs))
+	base := fsys.Base(abs)
+	f.Preview = isMarkdown(base) || isCSV(base) || (isHTML(base) && p.canHTMLPreview())
 	p.syncEditorHooks(f)
 	// A new buffer's caret sits at its end; open at the top by default.
 	st.GoTo(editor.Pos{Line: max(pr.line-1, 0), Col: max(pr.col-1, 0)})
@@ -789,6 +839,7 @@ func (p *Pane) dropFile(idx int) {
 		f.Vid.Close()
 	}
 	destroyHTMLWebView(f)
+	destroyVideoPreview(f)
 	p.files = append(p.files[:idx], p.files[idx+1:]...)
 	if p.active >= len(p.files) {
 		p.active = len(p.files) - 1
@@ -887,6 +938,7 @@ func (p *Pane) Close() {
 			f.Vid.Close()
 		}
 		destroyHTMLWebView(f)
+		destroyVideoPreview(f)
 	}
 	p.files, p.active = nil, -1
 	p.invalidate()
@@ -934,6 +986,10 @@ func (p *Pane) pollWatches() {
 		if err != nil || (fi.ModTime.Equal(f.ModTime) && fi.Size == f.Size) {
 			continue
 		}
+		if f.Kind == fileVideo {
+			f.ModTime, f.Size = fi.ModTime, fi.Size
+			continue
+		}
 		if !f.Dirty() {
 			_ = f // reload below
 			p.reload(f)
@@ -954,6 +1010,7 @@ func (p *Pane) reload(f *File) {
 	}
 	pos := f.St.CursorPos()
 	f.Buf.Reset(string(data))
+	f.HTMLLoaded = false
 	f.Buf.SetLanguage(detectLanguage(f.Name(), f.Buf.String()))
 	maxLine := max(f.Buf.LineCount()-1, 0)
 	f.St.GoTo(editor.Pos{Line: min(pos.Line, maxLine), Col: pos.Col})

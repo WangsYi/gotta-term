@@ -26,6 +26,8 @@ import (
 	"strings"
 
 	"github.com/egoist/mygo/ui"
+	"gotta/internal/agentcli"
+	"gotta/internal/daemon"
 	"gotta/internal/fonts"
 	"gotta/internal/i18n"
 	"gotta/internal/icons"
@@ -51,6 +53,7 @@ type navAgentEntry struct {
 	muxChild *muxChild
 
 	name  string
+	title string
 	state string
 	msg   string
 	where string
@@ -85,24 +88,59 @@ func (w *Workspace) navAgentEntries() []navAgentEntry {
 	return w.allAgentEntries(w.outlineQ())
 }
 
-// navAgentDisplayMsg returns the message/title shown for a live agent leaf,
-// preferring a non-generic AgentSessionPane title when idle or no live status
-// message is present.
-func navAgentDisplayMsg(a *navAgent, n *PaneNode) string {
-	if a == nil {
+// agentLeafSessionTitle returns the canonical session title for a structured
+// AgentSessionPane leaf, matching Tab.Title() while preserving explicit user
+// renames and ignoring stale generic placeholders like "Pi" or "Codex".
+func agentLeafSessionTitle(t *Tab, n *PaneNode) string {
+	if n == nil {
 		return ""
 	}
-	msg := a.msg
-	if n != nil {
-		if ap, ok := n.Leaf.(*AgentSessionPane); ok && ap != nil {
-			if t := strings.TrimSpace(ap.Title()); t != "" && !isGenericAgentLabel(t, ap.AgentID, ap.agentDisplayName()) {
-				if msg == "" || strings.EqualFold(a.state, "idle") {
-					msg = t
-				}
-			}
-		}
+	ap, ok := n.Leaf.(*AgentSessionPane)
+	if !ok || ap == nil {
+		return ""
 	}
-	return msg
+	if t != nil && t.Rename != "" && (t.named || !isGenericAgentLabel(t.Rename, ap.AgentID, ap.agentDisplayName())) {
+		return strings.TrimSpace(t.Rename)
+	}
+	return strings.TrimSpace(ap.Title())
+}
+
+// daemonAgentDisplayTitle returns the canonical display title for a detached
+// background daemon agent without falling back to raw internal activity tags.
+func daemonAgentDisplayTitle(a daemon.AgentInfo) string {
+	if t := strings.TrimSpace(stripInlineBackticks(a.Title)); t != "" {
+		return t
+	}
+	lbl := strings.TrimSpace(stripInlineBackticks(a.Label))
+	if lbl != "" && !isGenericAgentLabel(lbl, a.AgentID, a.AgentName) {
+		return lbl
+	}
+	if n := strings.TrimSpace(stripInlineBackticks(a.AgentName)); n != "" {
+		return n
+	}
+	if lbl != "" {
+		return lbl
+	}
+	if id := strings.ToLower(strings.TrimSpace(a.AgentID)); id != "" {
+		if pre, ok := agentcli.FindPreset(id); ok && strings.TrimSpace(pre.Name) != "" {
+			return strings.TrimSpace(pre.Name)
+		}
+		return strings.TrimSpace(a.AgentID)
+	}
+	return strings.TrimSpace(a.ID)
+}
+
+// navAgentRowTitle returns the visible headline for a navAgentEntry, preferring
+// the canonical session title before falling back to live status or agent name.
+func navAgentRowTitle(r navAgentEntry) string {
+	if s := strings.TrimSpace(stripInlineBackticks(r.title)); s != "" {
+		return s
+	}
+	fallback := ""
+	if r.tab != nil {
+		fallback = strings.TrimSpace(r.tab.Title())
+	}
+	return navAgentTitle(r.msg, fallback, r.name)
 }
 
 // allAgentEntries collects active pane and background daemon agents matching q
@@ -120,13 +158,19 @@ func (w *Workspace) allAgentEntries(q string) []navAgentEntry {
 			}
 			where := w.navPaneWhere(t, n)
 			a := w.navAgentFor(t, n)
-			if a == nil || a.name == "" || !outlineHit(q, a.name, a.state, a.msg, where) {
+			if a == nil || a.name == "" {
 				continue
 			}
-			msg := navAgentDisplayMsg(a, n)
+			rowTitle := agentLeafSessionTitle(t, n)
+			if rowTitle == "" && t.Rename != "" && t.named {
+				rowTitle = strings.TrimSpace(t.Rename)
+			}
+			if !outlineHit(q, a.name, rowTitle, a.state, a.msg, where) {
+				continue
+			}
 			rows = append(rows, navAgentEntry{
 				ti: ti, node: n, tab: t,
-				name: a.name, state: a.state, msg: msg,
+				name: a.name, title: rowTitle, state: a.state, msg: a.msg,
 				screen: !a.told,
 				where:  where,
 			})
@@ -187,22 +231,17 @@ func (w *Workspace) allAgentEntries(q string) []navAgentEntry {
 				if attachedAgents[host+"\x00"+a.ID] {
 					continue
 				}
-			name := a.AgentID
-			if name == "" {
-				name = a.Label
-			}
-			msg := strings.TrimSpace(a.Title)
-			if msg == "" {
-				msg = a.Activity
-			}
-			st := string(a.State)
-			if name == "" || !outlineHit(q, name, a.Label, a.Title, st, a.Activity, where) {
-				continue
-			}
-			rows = append(rows, navAgentEntry{
-				name: name, state: st, msg: msg,
-				where: where, daemonHost: host, daemonAgentID: a.ID,
-			})
+				name := firstNonEmpty(a.AgentID, a.Label)
+				rowTitle := daemonAgentDisplayTitle(a)
+				liveMsg := stripInlineBackticks(formatLiveActivity(a.Activity, a.State))
+				st := string(a.State)
+				if name == "" || !outlineHit(q, name, rowTitle, a.Label, a.Title, st, liveMsg, where) {
+					continue
+				}
+				rows = append(rows, navAgentEntry{
+					name: name, title: rowTitle, state: st, msg: liveMsg,
+					where: where, daemonHost: host, daemonAgentID: a.ID,
+				})
 			}
 		}
 	}
@@ -608,11 +647,7 @@ func (w *Workspace) navAgentRow(c *ui.Context, u *ui.Theme, r navAgentEntry) {
 			w.changed()
 		}
 	}
-	fallback := ""
-	if r.tab != nil {
-		fallback = strings.TrimSpace(r.tab.Title())
-	}
-	title := navAgentTitle(r.msg, fallback, r.name)
+	title := navAgentRowTitle(r)
 	stateCol := navAgentColorFor(u, r.state)
 	brandCol := agentBrandColor(u, r.name)
 	stateLbl := ""
@@ -649,7 +684,7 @@ func (w *Workspace) navAgentRow(c *ui.Context, u *ui.Theme, r navAgentEntry) {
 				indent: 6,
 				click:  activate,
 				menu:   menu,
-				tip:    navAgentTooltip(r.name, r.state, r.where, r.msg),
+				tip:    navAgentTooltip(r.name, r.state, r.where, firstNonEmpty(r.msg, title)),
 				bg: func(s navRowState) ui.Color {
 					if s.hover {
 						return theme.PillHover(u)

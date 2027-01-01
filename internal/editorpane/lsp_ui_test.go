@@ -258,6 +258,10 @@ func TestLSPUI_DemoStateBreadcrumbsDockAndFooter(t *testing.T) {
 }
 
 func TestLSPUI_SolutionBannerAndReferencesErrorRetry(t *testing.T) {
+	prevLang := i18n.Current()
+	i18n.Set(i18n.LangEN)
+	t.Cleanup(func() { i18n.Set(prevLang) })
+
 	dir := t.TempDir()
 	slnx := filepath.Join(dir, "App.slnx")
 	if err := os.WriteFile(slnx, []byte("<Solution/>\n"), 0o644); err != nil {
@@ -689,5 +693,37 @@ func TestLSPUI_OneClickInstallFlowProgressCancelAndAutoRestart(t *testing.T) {
 	tt.Frame()
 	if st, ok := ep.activeServerStatus(); !ok || st.ServerName != "DemoServer" || st.State != lsp.StateReady {
 		t.Fatalf("demo state was overwritten: ok=%v st=%+v", ok, st)
+	}
+}
+
+func TestDetectLanguageExpandedFormats(t *testing.T) {
+	cases := []struct {
+		name string
+		text string
+	}{
+		{"App.csproj", "<Project></Project>"},
+		{"Directory.Build.props", "<Project></Project>"},
+		{"Demo.slnx", "<Solution></Solution>"},
+		{"MainView.xaml", "<Window></Window>"},
+		{"Index.razor", "<h1>Hi</h1>"},
+		{"build.ps1", "Write-Host 'hi'"},
+		{"run.cmd", "@echo off"},
+		{".env", "FOO=bar"},
+		{".env.production", "FOO=prod"},
+		{".gitignore", "build/"},
+		{"nginx.conf", "server {}"},
+		{"app.ini", "[main]"},
+		{"installer.nsh", "Section"},
+		{"build.cake", "Task(\"Build\");"},
+		{"go.mod", "module demo"},
+		{"go.work", "go 1.24"},
+		{"go.sum", "example.com/a v1.0.0 h1:abc"},
+		{"Dockerfile.dev", "FROM alpine"},
+		{"Demo.sln", "Microsoft Visual Studio Solution File"},
+	}
+	for _, tc := range cases {
+		if l := detectLanguage(tc.name, tc.text); l == nil {
+			t.Errorf("detectLanguage(%q) = nil, expected highlighter", tc.name)
+		}
 	}
 }

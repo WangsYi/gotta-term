@@ -114,6 +114,9 @@ func pumpUntil(t *testing.T, tt *ui.Tester, timeout time.Duration, cond func() b
 }
 
 func TestEditorLSPWireAndDispatch(t *testing.T) {
+	if !lspFeatureEnabled {
+		t.Skip("LSP temporarily disabled")
+	}
 	t.Setenv("GOTTA_CONFIG_DIR", t.TempDir())
 	testStore(t)
 	w := newWS(t)
@@ -227,6 +230,9 @@ func TestEditorLSPWireAndDispatch(t *testing.T) {
 }
 
 func TestEditorLSPSettingsUIAndStatusTable(t *testing.T) {
+	if !lspFeatureEnabled {
+		t.Skip("LSP temporarily disabled")
+	}
 	cfgDir := t.TempDir()
 	t.Setenv("GOTTA_CONFIG_DIR", cfgDir)
 	testStore(t)
@@ -680,6 +686,9 @@ func TestProjectExplorerFileCRUD(t *testing.T) {
 }
 
 func TestEditorLSPAndProjectCommandPalette(t *testing.T) {
+	if !lspFeatureEnabled {
+		t.Skip("LSP temporarily disabled")
+	}
 	testStore(t)
 	w := newWS(t)
 	mgr := project.NewInMemoryManager(nil)
@@ -780,6 +789,9 @@ func makeLSPTestZip(t *testing.T, binaryName string, payload []byte) []byte {
 }
 
 func TestEditorLSPSettingsOneClickInstallProgressCancelAndRetry(t *testing.T) {
+	if !lspFeatureEnabled {
+		t.Skip("LSP temporarily disabled")
+	}
 	prevLang := i18n.Current()
 	i18n.Set(i18n.LangEN)
 	t.Cleanup(func() { i18n.Set(prevLang) })
@@ -1054,6 +1066,9 @@ func TestEditorLSPSettingsOneClickInstallProgressCancelAndRetry(t *testing.T) {
 }
 
 func TestProjectExplorerMultiSolutionLoadsLSPTarget(t *testing.T) {
+	if !lspFeatureEnabled {
+		t.Skip("LSP temporarily disabled")
+	}
 	testStore(t)
 	i18n.Set(i18n.LangEN)
 	w := newWS(t)
@@ -1113,5 +1128,105 @@ EndProject
 		if _, ep := tb.editorLeaf(); ep != nil && strings.HasSuffix(strings.ToLower(ep.ActivePath()), ".slnx") {
 			t.Fatalf("clicking Tools.slnx in Projects & Solutions should load into LSP, not open XML editor: %s", ep.ActivePath())
 		}
+	}
+}
+
+func TestLSPDisabledHidesUIAndKeepsCommonEditorWorking(t *testing.T) {
+	if lspFeatureEnabled {
+		t.Skip("only applies when LSP feature is disabled")
+	}
+	prevLang := i18n.Current()
+	i18n.Set(i18n.LangEN)
+	t.Cleanup(func() { i18n.Set(prevLang) })
+
+	testStore(t)
+	// Even if a user's settings.toml previously enabled LSP, workspace forces it off.
+	settings.Current().Set(func(v *settings.Values) {
+		v.LSPEnabled = true
+		v.LSPInlayHints = true
+		v.LSPFormatOnSave = true
+		v.LSPAutoStart = true
+	})
+
+	w := newWS(t)
+	defer w.CloseSources()
+	w.SetProjectManager(project.NewInMemoryManager(nil))
+
+	// 1. wireEditorLSP injects nil manager and forces all LSP flags off.
+	fe := &fakeLSPEditor{}
+	w.wireEditorLSP(fe, func() vfs.FS { return vfs.Local })
+	if fe.mgr != nil {
+		t.Fatal("expected nil LSP manager when LSP feature is disabled")
+	}
+	if fe.enabled || fe.inlayHints || fe.formatOnSave || fe.autoStart {
+		t.Fatalf("expected all LSP flags forced false, got enabled=%v inlay=%v formatOnSave=%v autoStart=%v",
+			fe.enabled, fe.inlayHints, fe.formatOnSave, fe.autoStart)
+	}
+
+	// 2. LSP-only actions are ignored; non-LSP editor actions still dispatch.
+	if !w.runEditorLSPAction(fe, "editor:goto-definition") || !w.runEditorLSPAction(fe, "editor:restart-lsp") {
+		t.Fatal("expected LSP-only actions to be handled as no-ops")
+	}
+	if len(fe.calls) != 0 {
+		t.Fatalf("expected zero calls for LSP-only actions, got %v", fe.calls)
+	}
+	for _, tc := range []struct {
+		action string
+		method string
+	}{
+		{"editor:format", "FormatDocument"},
+		{"editor:document-symbols", "OpenDocumentSymbols"},
+		{"editor:toggle-outline", "ToggleOutlinePanel"},
+	} {
+		if !w.runEditorLSPAction(fe, tc.action) {
+			t.Fatalf("expected %q to be recognized", tc.action)
+		}
+	}
+	if len(fe.calls) != 3 || fe.calls[0] != "FormatDocument" || fe.calls[1] != "OpenDocumentSymbols" || fe.calls[2] != "ToggleOutlinePanel" {
+		t.Fatalf("unexpected non-LSP dispatch calls: %v", fe.calls)
+	}
+
+	// 3. Command palette omits LSP-only items and keeps non-LSP editor items.
+	byID := map[string]bool{}
+	for _, it := range paletteItems(w) {
+		byID[it.ID] = true
+	}
+	for _, banned := range []string{"editor:goto-definition", "editor:find-references", "editor:rename-symbol", "editor:restart-lsp", "editor:install-lsp", "lsp:open-config"} {
+		if byID[banned] {
+			t.Fatalf("palette should hide %q when LSP is disabled", banned)
+		}
+	}
+	for _, kept := range []string{"editor:format", "editor:document-symbols", "editor:toggle-outline", "editor:toggle-side-outline"} {
+		if !byID[kept] {
+			t.Fatalf("palette should keep %q when LSP is disabled", kept)
+		}
+	}
+
+	// 4. OpenWorkspaceSymbolsPalette does nothing when disabled.
+	w.OpenWorkspaceSymbolsPalette()
+	if w.paletteOpen {
+		t.Fatal("OpenWorkspaceSymbolsPalette should not open palette when LSP is disabled")
+	}
+
+	// 5. Explorer hides Projects & Solutions LSP targets section even for a multi-sln C# project.
+	csDir := makeTempCSharpProject(t)
+	w.OpenFilesDrawer()
+	w.ExplorerMount(vfs.Local, csDir, "")
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 820)
+	e := w.Explorer()
+	pumpUntil(t, tt, 3*time.Second, func() bool {
+		return e.Project() != nil && e.Project().Kind == project.KindCSharp
+	})
+	tt.Frame()
+	if tt.HasText(i18n.T("gotta.project.targets_title")) {
+		t.Fatalf("expected LSP targets panel hidden when LSP is disabled, texts=%v", tt.Texts())
+	}
+
+	// 6. Settings -> Editor hides Language Servers section.
+	w.OpenSettingsPage("Editor")
+	tt.Scroll(750, 600, 0, 1600)
+	tt.Advance(50 * time.Millisecond)
+	if tt.HasText(i18n.T("gotta.settings.cat_lsp")) {
+		t.Fatalf("expected Settings -> Editor to hide LSP section when disabled, texts=%v", tt.Texts())
 	}
 }

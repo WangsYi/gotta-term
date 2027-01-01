@@ -59,8 +59,12 @@ type Preset struct {
 }
 
 var (
-	customMu      sync.RWMutex
-	customPresets []Preset
+	customMu       sync.RWMutex
+	customPresets  []Preset
+	builtinOnce    sync.Once
+	builtinCatalog []Preset
+	builtinByID    map[string]int
+	builtinByAlias map[string]int
 )
 
 // RegisterPreset registers or replaces a custom coding-agent CLI preset at
@@ -104,8 +108,9 @@ func (p Preset) ProtocolBadge() string {
 
 // Catalog returns all built-in coding-agent CLI presets (indices 0..6 kept
 // stable) followed by any custom presets registered via RegisterPreset.
-func Catalog() []Preset {
-	builtins := []Preset{
+func ensureBuiltinCatalog() {
+	builtinOnce.Do(func() {
+		builtins := []Preset{
 		{
 			ID:              "claude",
 			Name:            "Claude Code",
@@ -120,7 +125,7 @@ func Catalog() []Preset {
 				ModelFlag:    "--model",
 			},
 			StructuredMode: "claude-stream",
-			StructuredArgs: []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages"},
+			StructuredArgs: []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose", "--include-partial-messages", "--permission-prompt-tool", "stdio"},
 			StructuredFlags: CLIFlags{
 				ResumeFlag:    []string{"--resume"},
 				ContinueArgs:  []string{"--continue"},
@@ -689,6 +694,7 @@ func Catalog() []Preset {
 			Name:            "Oh My Pi (omp)",
 			Aliases:         []string{"oh-my-pi", "omp-cli"},
 			Binaries:        []string{"omp"},
+			YoloArgs:        []string{"--auto-approve"},
 			PromptFlag:      "-p",
 			SkillRelPath:    ".omp/agent/skills/gotta/SKILL.md",
 			SupportsOSC7501: true,
@@ -696,30 +702,69 @@ func Catalog() []Preset {
 				ResumeFlag:   []string{"--resume"},
 				ContinueArgs: []string{"--continue"},
 				ModelFlag:    "--model",
+				ThinkingFlag: "--thinking",
+				ProfileFlag:  "--profile",
+			},
+			StructuredMode: "acp",
+			StructuredArgs: []string{"--mode", "acp"},
+			StructuredFlags: CLIFlags{
+				ModelFlag:    "--model",
+				ThinkingFlag: "--thinking",
+				ProfileFlag:  "--profile",
 			},
 			Install: InstallSpec{
-				NpmPkg: "@oh-my-pi/pi-coding-agent",
+				NpmPkg:           "@oh-my-pi/pi-coding-agent",
+				NativeUpdateArgs: []string{"update"},
 			},
 		},
 	}
 
+		builtinCatalog = builtins
+		builtinByID = make(map[string]int, len(builtins))
+		builtinByAlias = make(map[string]int, len(builtins))
+		for i := range builtins {
+			idKey := strings.ToLower(strings.TrimSpace(builtins[i].ID))
+			if idKey != "" {
+				builtinByID[idKey] = i
+			}
+			for _, al := range builtins[i].Aliases {
+				alKey := strings.ToLower(strings.TrimSpace(al))
+				if alKey != "" {
+					if _, exists := builtinByAlias[alKey]; !exists {
+						builtinByAlias[alKey] = i
+					}
+				}
+			}
+		}
+	})
+}
+
+// Catalog returns all built-in coding-agent CLI presets (indices 0..6 kept
+// stable) followed by any custom presets registered via RegisterPreset.
+func Catalog() []Preset {
+	ensureBuiltinCatalog()
+	out := slices.Clone(builtinCatalog)
 	customMu.RLock()
-	extra := slices.Clone(customPresets)
+	hasCustom := len(customPresets) > 0
+	var extra []Preset
+	if hasCustom {
+		extra = slices.Clone(customPresets)
+	}
 	customMu.RUnlock()
 	for _, cp := range extra {
 		replaced := false
-		for i := range builtins {
-			if strings.EqualFold(builtins[i].ID, cp.ID) {
-				builtins[i] = cp
+		for i := range out {
+			if strings.EqualFold(out[i].ID, cp.ID) {
+				out[i] = cp
 				replaced = true
 				break
 			}
 		}
 		if !replaced {
-			builtins = append(builtins, cp)
+			out = append(out, cp)
 		}
 	}
-	return builtins
+	return out
 }
 
 // FindPreset returns the registered Preset matching id or any of its Aliases
@@ -729,18 +774,31 @@ func FindPreset(id string) (Preset, bool) {
 	if norm == "" {
 		return Preset{}, false
 	}
-	all := Catalog()
-	for _, p := range all {
-		if strings.EqualFold(p.ID, norm) {
+	customMu.RLock()
+	for i := range customPresets {
+		if strings.EqualFold(customPresets[i].ID, norm) {
+			p := customPresets[i]
+			customMu.RUnlock()
 			return p, true
 		}
 	}
-	for _, p := range all {
-		for _, al := range p.Aliases {
+	for i := range customPresets {
+		for _, al := range customPresets[i].Aliases {
 			if strings.EqualFold(al, norm) {
+				p := customPresets[i]
+				customMu.RUnlock()
 				return p, true
 			}
 		}
+	}
+	customMu.RUnlock()
+
+	ensureBuiltinCatalog()
+	if idx, ok := builtinByID[norm]; ok {
+		return builtinCatalog[idx], true
+	}
+	if idx, ok := builtinByAlias[norm]; ok {
+		return builtinCatalog[idx], true
 	}
 	return Preset{}, false
 }

@@ -9,7 +9,12 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 )
+
+type piPendingUI struct {
+	method string
+}
 
 type piDriver struct {
 	tr     Transport
@@ -28,10 +33,18 @@ type piDriver struct {
 	currentProvider string
 	pendingHint     map[string]string
 	pendingToolCmd  map[string]string
+	pendingUI       map[string]piPendingUI
+	pendingRPC      map[string]chan map[string]any
+	sessionID       string
 	lastCwd         string
 	sawAgentEnd     bool
 	lastTurnErr     string
 }
+
+var (
+	_ ForkDriver  = (*piDriver)(nil)
+	_ ShellDriver = (*piDriver)(nil)
+)
 
 func init() {
 	RegisterProtocol(ProtocolSpec{
@@ -47,6 +60,8 @@ func init() {
 			Clear:               true,
 			ListSessions:        true,
 			Resume:              true,
+			Fork:                true,
+			ShellCmd:            true,
 			Rename:              true,
 			ModelsTrackThinking: true,
 			Steer:               true,
@@ -71,6 +86,8 @@ func (d *piDriver) Start(ctx context.Context, tr Transport, opts SessionOpts, em
 	d.ready = readyCh
 	d.pendingHint = map[string]string{}
 	d.pendingToolCmd = map[string]string{}
+	d.pendingUI = map[string]piPendingUI{}
+	d.pendingRPC = map[string]chan map[string]any{}
 	d.lastCwd = strings.TrimSpace(opts.Cwd)
 
 	go d.readLoop()
@@ -153,7 +170,59 @@ func (d *piDriver) sendPromptKind(kind, text string, images []ImageBlock) error 
 	return d.wr.writeJSON(payload)
 }
 
+func (d *piDriver) RespondQuestions(_ context.Context, approvalID string, answers map[string][]string, submitted bool) error {
+	d.mu.Lock()
+	pu := d.pendingUI[approvalID]
+	delete(d.pendingUI, approvalID)
+	d.mu.Unlock()
+	if !submitted {
+		return d.wr.writeJSON(map[string]any{
+			"type":      "extension_ui_response",
+			"id":        approvalID,
+			"cancelled": true,
+		})
+	}
+	var rawVals []string
+	if vs := answers["value"]; len(vs) > 0 {
+		rawVals = vs
+	} else {
+		for _, vs := range answers {
+			if len(vs) > 0 {
+				rawVals = vs
+				break
+			}
+		}
+	}
+	var clean []string
+	for _, v := range rawVals {
+		if tv := strings.TrimSpace(v); tv != "" {
+			clean = append(clean, tv)
+		}
+	}
+	sep := ", "
+	if pu.method == "editor" {
+		sep = "\n"
+	}
+	val := strings.Join(clean, sep)
+	if pu.method == "confirm" {
+		lv := strings.ToLower(val)
+		return d.wr.writeJSON(map[string]any{
+			"type":      "extension_ui_response",
+			"id":        approvalID,
+			"confirmed": lv != "deny" && lv != "false" && lv != "no",
+		})
+	}
+	return d.wr.writeJSON(map[string]any{
+		"type":  "extension_ui_response",
+		"id":    approvalID,
+		"value": val,
+	})
+}
+
 func (d *piDriver) RespondApproval(ctx context.Context, approvalID, optionID string, allow bool) error {
+	d.mu.Lock()
+	delete(d.pendingUI, approvalID)
+	d.mu.Unlock()
 	resp := map[string]any{
 		"type":      "extension_ui_response",
 		"id":        approvalID,
@@ -298,8 +367,158 @@ func (d *piDriver) RenameSession(_ context.Context, title string) error {
 func (d *piDriver) Close() error {
 	d.mu.Lock()
 	d.closed = true
+	for id, ch := range d.pendingRPC {
+		close(ch)
+		delete(d.pendingRPC, id)
+	}
 	d.mu.Unlock()
 	return d.tr.Close()
+}
+
+func (d *piDriver) callRPC(ctx context.Context, typ string, params map[string]any) (map[string]any, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	id := fmt.Sprintf("%s-%d", typ, d.nextID.Add(1))
+	payload := make(map[string]any, len(params)+2)
+	for k, v := range params {
+		payload[k] = v
+	}
+	payload["id"] = id
+	payload["type"] = typ
+
+	ch := make(chan map[string]any, 1)
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil, fmt.Errorf("closed")
+	}
+	if d.pendingRPC == nil {
+		d.pendingRPC = map[string]chan map[string]any{}
+	}
+	d.pendingRPC[id] = ch
+	d.mu.Unlock()
+
+	if err := d.wr.writeJSON(payload); err != nil {
+		d.mu.Lock()
+		delete(d.pendingRPC, id)
+		d.mu.Unlock()
+		return nil, err
+	}
+
+	select {
+	case resp, ok := <-ch:
+		if !ok {
+			return nil, transportClosedErr(d.tr, "pi rpc closed")
+		}
+		return resp, nil
+	case <-ctx.Done():
+		d.mu.Lock()
+		delete(d.pendingRPC, id)
+		d.mu.Unlock()
+		return nil, ctx.Err()
+	}
+}
+
+func (d *piDriver) ForkSession(ctx context.Context, lastTurnID string, _ bool) (string, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	entryID := strings.TrimSpace(lastTurnID)
+	if entryID == "" {
+		resp, err := d.callRPC(ctx, "get_fork_messages", nil)
+		if err != nil {
+			return "", fmt.Errorf("pi get_fork_messages: %w", err)
+		}
+		if ok, has := resp["success"].(bool); has && !ok {
+			return "", fmt.Errorf("pi get_fork_messages: %s", firstNonEmpty(strVal(resp, "error"), "command failed"))
+		}
+		if data := mapVal(resp, "data"); data != nil {
+			msgs := sliceVal(data, "messages")
+			for i := len(msgs) - 1; i >= 0; i-- {
+				if mm, ok := msgs[i].(map[string]any); ok {
+					if eid := strings.TrimSpace(strVal(mm, "entryId", "entry_id", "id")); eid != "" {
+						entryID = eid
+						break
+					}
+				}
+			}
+		}
+	}
+	var resp map[string]any
+	var err error
+	if entryID != "" {
+		resp, err = d.callRPC(ctx, "fork", map[string]any{"entryId": entryID})
+	} else {
+		resp, err = d.callRPC(ctx, "clone", nil)
+	}
+	if err != nil {
+		return "", fmt.Errorf("pi fork: %w", err)
+	}
+	if ok, has := resp["success"].(bool); has && !ok {
+		return "", fmt.Errorf("pi fork: %s", firstNonEmpty(strVal(resp, "error"), "command failed"))
+	}
+	if data := mapVal(resp, "data"); data != nil {
+		if cancelled, _ := data["cancelled"].(bool); cancelled {
+			return "", fmt.Errorf("pi fork cancelled")
+		}
+		if sid := strings.TrimSpace(strVal(data, "sessionId", "session_id")); sid != "" {
+			d.mu.Lock()
+			d.sessionID = sid
+			d.mu.Unlock()
+			return sid, nil
+		}
+	}
+	stateCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	if stResp, serr := d.callRPC(stateCtx, "get_state", nil); serr == nil {
+		if data := mapVal(stResp, "data"); data != nil {
+			if sid := strings.TrimSpace(strVal(data, "sessionId")); sid != "" {
+				return sid, nil
+			}
+		}
+	}
+	d.mu.Lock()
+	sid := d.sessionID
+	d.mu.Unlock()
+	if sid != "" {
+		return sid, nil
+	}
+	return entryID, nil
+}
+
+func (d *piDriver) RunShellCommand(ctx context.Context, command string) (string, error) {
+	command = strings.TrimSpace(command)
+	if command == "" {
+		return "", nil
+	}
+	resp, err := d.callRPC(ctx, "bash", map[string]any{"command": command})
+	if err != nil {
+		return "", fmt.Errorf("pi bash: %w", err)
+	}
+	if ok, has := resp["success"].(bool); has && !ok {
+		return "", fmt.Errorf("pi bash: %s", firstNonEmpty(strVal(resp, "error"), "command failed"))
+	}
+	data := mapVal(resp, "data")
+	output := strVal(data, "output")
+	exitCode := intVal(data, "exitCode")
+	cancelled, _ := data["cancelled"].(bool)
+	truncated, _ := data["truncated"].(bool)
+	fullPath := strVal(data, "fullOutputPath")
+	if truncated && fullPath != "" {
+		output += fmt.Sprintf("\n[truncated; full output: %s]", fullPath)
+	}
+	note := "Executed shell command: " + command
+	if cancelled {
+		note += " (cancelled)"
+	} else if exitCode != 0 {
+		note += fmt.Sprintf(" (exit %d)", exitCode)
+	}
+	d.emit(Event{Kind: "system", Text: note})
+	if cancelled {
+		return output, fmt.Errorf("pi bash command cancelled")
+	}
+	return output, nil
 }
 
 func (d *piDriver) currentCwd() string {
@@ -364,7 +583,18 @@ func (d *piDriver) handleResponse(m map[string]any) {
 	d.mu.Lock()
 	hint := d.pendingHint[reqID]
 	delete(d.pendingHint, reqID)
+	rpcCh, isRPC := d.pendingRPC[reqID]
+	if isRPC {
+		delete(d.pendingRPC, reqID)
+	}
 	d.mu.Unlock()
+	if isRPC {
+		rpcCh <- m
+		switch cmd {
+		case "fork", "get_fork_messages", "clone", "bash":
+			return
+		}
+	}
 
 	if ok, has := m["success"].(bool); has && !ok {
 		errMsg := strVal(m, "error")
@@ -404,6 +634,9 @@ func (d *piDriver) handleResponse(m map[string]any) {
 				d.emit(Event{Kind: "session_file", SessionFile: sf})
 			}
 			if sid := strVal(data, "sessionId"); sid != "" {
+				d.mu.Lock()
+				d.sessionID = sid
+				d.mu.Unlock()
 				d.emit(Event{Kind: "session_id", SessionID: sid})
 			}
 			if name := strVal(data, "sessionName", "name", "title"); name != "" {
@@ -805,7 +1038,80 @@ func (d *piDriver) readLoop() {
 			method := strVal(m, "method")
 			reqID := strVal(m, "id")
 			title := strVal(m, "title", "message")
-			if method == "confirm" || method == "select" {
+			reqCwd := strVal(m, "cwd")
+			if reqCwd != "" {
+				d.emitCwdIfChanged(reqCwd)
+			}
+			switch method {
+			case "select":
+				var qOpts []QuestionOption
+				for _, o := range sliceVal(m, "options") {
+					switch ov := o.(type) {
+					case string:
+						if strings.TrimSpace(ov) != "" {
+							qOpts = append(qOpts, QuestionOption{ID: ov, Label: ov})
+						}
+					case map[string]any:
+						lbl := strVal(ov, "label", "title", "value", "id")
+						oid := firstNonEmpty(strVal(ov, "value", "id"), lbl)
+						if lbl != "" {
+							qOpts = append(qOpts, QuestionOption{
+								ID:          oid,
+								Label:       lbl,
+								Description: strVal(ov, "description"),
+							})
+						}
+					}
+				}
+				d.mu.Lock()
+				if d.pendingUI == nil {
+					d.pendingUI = map[string]piPendingUI{}
+				}
+				d.pendingUI[reqID] = piPendingUI{method: "select"}
+				d.mu.Unlock()
+				d.emit(Event{
+					Kind:       "approval_request",
+					ApprovalID: reqID,
+					ToolName:   "select",
+					Text:       title,
+					ToolDetail: strVal(m, "message"),
+					Cwd:        reqCwd,
+					RiskLevel:  RiskLow,
+					Questions: []UserQuestion{{
+						ID:       "value",
+						Header:   title,
+						Question: firstNonEmpty(strVal(m, "message"), title),
+						Options:  qOpts,
+					}},
+				})
+
+			case "input", "editor":
+				d.mu.Lock()
+				if d.pendingUI == nil {
+					d.pendingUI = map[string]piPendingUI{}
+				}
+				d.pendingUI[reqID] = piPendingUI{method: method}
+				d.mu.Unlock()
+				d.emit(Event{
+					Kind:       "approval_request",
+					ApprovalID: reqID,
+					ToolName:   method,
+					Text:       title,
+					ToolDetail: strVal(m, "message"),
+					Cwd:        reqCwd,
+					RiskLevel:  RiskLow,
+					Questions: []UserQuestion{{
+						ID:           "value",
+						Header:       title,
+						Question:     firstNonEmpty(strVal(m, "message"), title),
+						Placeholder:  strVal(m, "placeholder"),
+						DefaultValue: strVal(m, "prefill", "defaultValue"),
+						AllowOther:   true,
+						Multiline:    method == "editor",
+					}},
+				})
+
+			case "confirm":
 				d.mu.Lock()
 				yolo := d.opts.Yolo
 				d.mu.Unlock()
@@ -817,29 +1123,22 @@ func (d *piDriver) readLoop() {
 					})
 					return
 				}
-				opts := []ApprovalOption{
-					{ID: "allow", Label: "Allow", Kind: "allow_once"},
-					{ID: "deny", Label: "Deny", Kind: "reject"},
+				d.mu.Lock()
+				if d.pendingUI == nil {
+					d.pendingUI = map[string]piPendingUI{}
 				}
-				if rawOpts := sliceVal(m, "options"); len(rawOpts) > 0 {
-					opts = nil
-					for _, o := range rawOpts {
-						if s, ok := o.(string); ok {
-							opts = append(opts, ApprovalOption{ID: s, Label: s, Kind: "allow_once"})
-						}
-					}
-				}
-				reqCwd := strVal(m, "cwd")
-				if reqCwd != "" {
-					d.emitCwdIfChanged(reqCwd)
-				}
+				d.pendingUI[reqID] = piPendingUI{method: "confirm"}
+				d.mu.Unlock()
 				d.emit(Event{
 					Kind:       "approval_request",
 					ApprovalID: reqID,
 					Text:       title,
 					ToolDetail: strVal(m, "message"),
 					Cwd:        reqCwd,
-					Options:    opts,
+					Options: []ApprovalOption{
+						{ID: "allow", Label: "Allow", Kind: "allow_once"},
+						{ID: "deny", Label: "Deny", Kind: "reject"},
+					},
 				})
 			}
 		}
@@ -847,6 +1146,10 @@ func (d *piDriver) readLoop() {
 	waitErr := d.tr.Wait()
 	d.mu.Lock()
 	closed := d.closed
+	for id, ch := range d.pendingRPC {
+		close(ch)
+		delete(d.pendingRPC, id)
+	}
 	initOK := d.initOK
 	if !closed && !initOK && d.startErr == nil {
 		tail := ""
@@ -932,15 +1235,16 @@ func parsePiHistoryMessages(msgs []any) []Entry {
 			continue
 		}
 		role := strVal(msg, "role")
+		ts := parseEntryTimestamp(msg["timestamp"])
 		switch role {
 		case "user":
 			txt := extractPiContentText(msg["content"])
 			if txt != "" {
-				out = append(out, Entry{ID: nextID("pi-u"), Kind: EntryUser, Text: txt})
+				out = append(out, Entry{ID: nextID("pi-u"), Kind: EntryUser, Timestamp: ts, Text: txt})
 			}
 		case "assistant":
 			if s, ok := msg["content"].(string); ok && strings.TrimSpace(s) != "" {
-				out = append(out, Entry{ID: nextID("pi-a"), Kind: EntryAssistant, Text: s})
+				out = append(out, Entry{ID: nextID("pi-a"), Kind: EntryAssistant, Timestamp: ts, Text: s})
 				continue
 			}
 			var txtBuf strings.Builder
@@ -953,7 +1257,7 @@ func parsePiHistoryMessages(msgs []any) []Entry {
 				switch strVal(bm, "type") {
 				case "thinking":
 					if th := strVal(bm, "thinking", "text"); th != "" {
-						out = append(out, Entry{ID: nextID("pi-th"), Kind: EntryThought, Text: truncRunes(th, 4000)})
+						out = append(out, Entry{ID: nextID("pi-th"), Kind: EntryThought, Timestamp: ts, Text: truncRunes(th, 4000)})
 					}
 				case "text":
 					txtBuf.WriteString(strVal(bm, "text"))
@@ -971,6 +1275,7 @@ func parsePiHistoryMessages(msgs []any) []Entry {
 					out = append(out, Entry{
 						ID:         tid,
 						Kind:       EntryToolCall,
+						Timestamp:  ts,
 						ToolName:   strVal(bm, "name", "toolName"),
 						ToolStatus: "completed",
 						ToolDetail: truncRunes(formatPiArgs(args), 2000),
@@ -981,7 +1286,7 @@ func parsePiHistoryMessages(msgs []any) []Entry {
 				}
 			}
 			if t := strings.TrimSpace(txtBuf.String()); t != "" || len(imgs) > 0 {
-				out = append(out, Entry{ID: nextID("pi-a"), Kind: EntryAssistant, Text: t, Images: imgs})
+				out = append(out, Entry{ID: nextID("pi-a"), Kind: EntryAssistant, Timestamp: ts, Text: t, Images: imgs})
 			}
 		case "toolResult":
 			tid := strVal(msg, "toolCallId")

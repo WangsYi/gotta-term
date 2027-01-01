@@ -120,6 +120,8 @@ type Client struct {
 	progress      map[string]*ProgressInfo
 	progressSeq   uint64
 	registrations map[string]Registration
+	stderrTail    []string
+	stderrDone    chan struct{}
 	shuttingDown  bool
 	exitNotified  bool
 }
@@ -169,15 +171,23 @@ func (c *Client) Start(ctx context.Context) error {
 		OnNotification: c.handleServerNotification,
 	})
 
+	var stderrDone chan struct{}
+	stderr := tr.Stderr()
+	if stderr != nil {
+		stderrDone = make(chan struct{})
+	}
+
 	c.mu.Lock()
 	c.transport = tr
 	c.conn = conn
+	c.stderrTail = nil
+	c.stderrDone = stderrDone
 	c.shuttingDown = false
 	c.exitNotified = false
 	c.mu.Unlock()
 
-	if stderr := tr.Stderr(); stderr != nil {
-		go c.drainStderr(stderr)
+	if stderr != nil {
+		go c.drainStderr(stderr, stderrDone)
 	}
 
 	conn.Start()
@@ -188,7 +198,13 @@ func (c *Client) Start(ctx context.Context) error {
 		c.mu.Unlock()
 		_ = conn.Close()
 		_ = tr.Close()
-		c.setState(StateError, err.Error())
+		c.waitStderrBrief(stderrDone)
+		msg := err.Error()
+		if tail := c.stderrSummary(); tail != "" {
+			msg += ": " + tail
+			err = fmt.Errorf("%w: %s", err, tail)
+		}
+		c.setState(StateError, msg)
 		return err
 	}
 
@@ -208,7 +224,13 @@ func (c *Client) Start(ctx context.Context) error {
 			c.mu.Unlock()
 			_ = conn.Close()
 			_ = tr.Close()
-			c.setState(StateError, err.Error())
+			c.waitStderrBrief(stderrDone)
+			msg := err.Error()
+			if tail := c.stderrSummary(); tail != "" {
+				msg += ": " + tail
+				err = fmt.Errorf("%w: %s", err, tail)
+			}
+			c.setState(StateError, msg)
 			return err
 		}
 	}
@@ -268,6 +290,7 @@ func (c *Client) watchExit(conn *Conn, tr Transport) {
 	rpcErr := conn.Err()
 
 	c.mu.Lock()
+	stderrDone := c.stderrDone
 	shutting := c.shuttingDown
 	alreadyNotified := c.exitNotified
 	c.exitNotified = true
@@ -279,12 +302,20 @@ func (c *Client) watchExit(conn *Conn, tr Transport) {
 		c.emitStatus(status)
 		return
 	}
+	c.mu.Unlock()
+
+	c.waitStderrBrief(stderrDone)
+
+	c.mu.Lock()
 	exitErr := waitErr
 	if exitErr == nil {
 		exitErr = rpcErr
 	}
 	if exitErr == nil {
 		exitErr = errors.New("language server exited unexpectedly")
+	}
+	if tail := c.stderrSummaryLocked(); tail != "" {
+		exitErr = fmt.Errorf("%w: %s", exitErr, tail)
 	}
 	c.state = StateError
 	c.lastErr = exitErr.Error()
@@ -299,15 +330,59 @@ func (c *Client) watchExit(conn *Conn, tr Transport) {
 	}
 }
 
-func (c *Client) drainStderr(r interface{ Read([]byte) (int, error) }) {
+func (c *Client) waitStderrBrief(done chan struct{}) {
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(30 * time.Millisecond):
+	}
+}
+
+func (c *Client) drainStderr(r interface{ Read([]byte) (int, error) }, done chan struct{}) {
+	if done != nil {
+		defer close(done)
+	}
 	scanner := bufio.NewScanner(r)
 	scanner.Buffer(make([]byte, 0, 16*1024), 512*1024)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
-		if line != "" && c.opts.OnLog != nil {
+		if line == "" {
+			continue
+		}
+		c.mu.Lock()
+		c.stderrTail = append(c.stderrTail, line)
+		if len(c.stderrTail) > 6 {
+			c.stderrTail = append([]string(nil), c.stderrTail[len(c.stderrTail)-6:]...)
+		}
+		c.mu.Unlock()
+		if c.opts.OnLog != nil {
 			c.opts.OnLog(MessageLog, line)
 		}
 	}
+}
+
+func (c *Client) stderrSummary() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.stderrSummaryLocked()
+}
+
+func (c *Client) stderrSummaryLocked() string {
+	if len(c.stderrTail) == 0 {
+		return ""
+	}
+	start := 0
+	if len(c.stderrTail) > 3 {
+		start = len(c.stderrTail) - 3
+	}
+	s := strings.Join(c.stderrTail[start:], " | ")
+	runes := []rune(s)
+	if len(runes) > 280 {
+		s = string(runes[:279]) + "…"
+	}
+	return s
 }
 
 // Shutdown performs a graceful LSP shutdown/exit handshake and closes the

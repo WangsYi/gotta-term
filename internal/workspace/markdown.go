@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -30,21 +31,30 @@ type mdCallbacks struct {
 	copyText   func(string)
 	quoteText  func(string)
 	openURL    func(string)
-	openFile   func(path string, line, col int)
-	openImage  func(ib agentproto.ImageBlock, src ui.ImageSource)
+	openFile      func(path string, line, col int)
+	locateInFiles func(absPath string)
+	revealPath    func(absPath string)
+	openImage     func(ib agentproto.ImageBlock, src ui.ImageSource)
 	resolveRef func(raw string) (absPath string, line, col int, ok bool)
 	w          *Workspace
 }
 
+const (
+	maxMDImageCacheBytes   int64 = 24 << 20
+	maxMDImageCacheEntries       = 48
+)
+
 type cachedImageEntry struct {
-	src     ui.ImageSource
-	raw     []byte
-	isSVG   bool
-	loading bool
-	err     string
-	width   float32
-	height  float32
-	label   string
+	src         ui.ImageSource
+	raw         []byte
+	isSVG       bool
+	loading     bool
+	err         string
+	width       float32
+	height      float32
+	label       string
+	lastUsed    time.Time
+	approxBytes int64
 }
 
 type mdImageCache struct {
@@ -52,6 +62,8 @@ type mdImageCache struct {
 	entries        map[string]*cachedImageEntry
 	copiedAt       map[string]time.Time
 	diagramShowRaw map[string]bool
+	expandedTables map[string]bool
+	expandedBlocks map[string]bool
 }
 
 func newMDImageCache() *mdImageCache {
@@ -59,7 +71,131 @@ func newMDImageCache() *mdImageCache {
 		entries:        map[string]*cachedImageEntry{},
 		copiedAt:       map[string]time.Time{},
 		diagramShowRaw: map[string]bool{},
+		expandedTables: map[string]bool{},
+		expandedBlocks: map[string]bool{},
 	}
+}
+
+func isMDTableExpanded(cache *mdImageCache, key string) bool {
+	if cache == nil || key == "" {
+		return false
+	}
+	cache.mu.Lock()
+	v := cache.expandedTables[key]
+	cache.mu.Unlock()
+	return v
+}
+
+func toggleMDTableExpanded(cache *mdImageCache, key string, w *Workspace) {
+	if cache == nil || key == "" {
+		return
+	}
+	cache.mu.Lock()
+	if cache.expandedTables == nil {
+		cache.expandedTables = map[string]bool{}
+	}
+	cache.expandedTables[key] = !cache.expandedTables[key]
+	cache.mu.Unlock()
+	if w != nil {
+		w.changed()
+	}
+}
+
+func isMDBlocksExpanded(cache *mdImageCache, key string) bool {
+	if cache == nil || key == "" {
+		return false
+	}
+	cache.mu.Lock()
+	v := cache.expandedBlocks[key]
+	cache.mu.Unlock()
+	return v
+}
+
+func toggleMDBlocksExpanded(cache *mdImageCache, key string, w *Workspace) {
+	if cache == nil || key == "" {
+		return
+	}
+	cache.mu.Lock()
+	if cache.expandedBlocks == nil {
+		cache.expandedBlocks = map[string]bool{}
+	}
+	cache.expandedBlocks[key] = !cache.expandedBlocks[key]
+	cache.mu.Unlock()
+	if w != nil {
+		w.changed()
+	}
+}
+
+func estimateImageEntryBytes(ent *cachedImageEntry) int64 {
+	if ent == nil {
+		return 0
+	}
+	n := int64(len(ent.raw))
+	if ent.width > 0 && ent.height > 0 {
+		n += int64(ent.width) * int64(ent.height) * 4
+	} else if ent.src != nil {
+		n += 512 << 10
+	}
+	return n
+}
+
+func (mc *mdImageCache) putLocked(key string, ent *cachedImageEntry) {
+	if ent == nil {
+		return
+	}
+	ent.lastUsed = time.Now()
+	ent.approxBytes = estimateImageEntryBytes(ent)
+	mc.entries[key] = ent
+	mc.evictLocked()
+}
+
+func (mc *mdImageCache) evictLocked() {
+	var total int64
+	for _, ent := range mc.entries {
+		total += ent.approxBytes
+	}
+	for len(mc.entries) > maxMDImageCacheEntries || total > maxMDImageCacheBytes {
+		var oldestKey string
+		var oldestTime time.Time
+		for k, ent := range mc.entries {
+			if ent.loading {
+				continue
+			}
+			if oldestKey == "" || ent.lastUsed.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = ent.lastUsed
+			}
+		}
+		if oldestKey == "" {
+			break
+		}
+		total -= mc.entries[oldestKey].approxBytes
+		delete(mc.entries, oldestKey)
+	}
+}
+
+func (mc *mdImageCache) Clear() {
+	if mc == nil {
+		return
+	}
+	mc.mu.Lock()
+	clear(mc.entries)
+	clear(mc.expandedTables)
+	clear(mc.expandedBlocks)
+	mc.mu.Unlock()
+}
+
+func (mc *mdImageCache) Stats() (count int, bytes int64) {
+	if mc == nil {
+		return 0, 0
+	}
+	mc.mu.Lock()
+	count = len(mc.entries)
+	for _, ent := range mc.entries {
+		bytes += ent.approxBytes
+	}
+	mc.mu.Unlock()
+	return count, bytes
 }
 
 var (
@@ -215,6 +351,7 @@ func (mc *mdImageCache) resolve(ib agentproto.ImageBlock, cwd string, u *ui.Them
 	key := baseKey + "|" + themeKey
 	mc.mu.Lock()
 	if ent, ok := mc.entries[key]; ok {
+		ent.lastUsed = time.Now()
 		cp := *ent
 		mc.mu.Unlock()
 		return &cp
@@ -251,7 +388,7 @@ func (mc *mdImageCache) resolve(ib agentproto.ImageBlock, cwd string, u *ui.Them
 				ent.isSVG = isSVG
 			}
 		}
-		mc.entries[key] = ent
+		mc.putLocked(key, ent)
 		cp := *ent
 		mc.mu.Unlock()
 		return &cp
@@ -271,14 +408,14 @@ func (mc *mdImageCache) resolve(ib agentproto.ImageBlock, cwd string, u *ui.Them
 		} else {
 			ent.src = src
 		}
-		mc.entries[key] = ent
+		mc.putLocked(key, ent)
 		cp := *ent
 		mc.mu.Unlock()
 		return &cp
 	}
 
 	ent := &cachedImageEntry{loading: true}
-	mc.entries[key] = ent
+	mc.putLocked(key, ent)
 	mc.mu.Unlock()
 
 	ref := strings.TrimSpace(ib.Path)
@@ -299,9 +436,9 @@ func (mc *mdImageCache) resolve(ib agentproto.ImageBlock, cwd string, u *ui.Them
 		}
 		mc.mu.Lock()
 		if err != nil {
-			mc.entries[key] = &cachedImageEntry{err: err.Error()}
+			mc.putLocked(key, &cachedImageEntry{err: err.Error()})
 		} else {
-			mc.entries[key] = &cachedImageEntry{src: src, raw: raw, isSVG: isSVG}
+			mc.putLocked(key, &cachedImageEntry{src: src, raw: raw, isSVG: isSVG})
 		}
 		mc.mu.Unlock()
 		if notify != nil {
@@ -434,6 +571,24 @@ func renderImageBlock(c *ui.Context, u *ui.Theme, cache *mdImageCache, cb mdCall
 			if srcRef == "" {
 				srcRef = strings.TrimSpace(ib.URL)
 			}
+			if (cb.locateInFiles != nil || cb.revealPath != nil) && strings.TrimSpace(ib.Path) != "" {
+				imgPath := strings.TrimSpace(ib.Path)
+				low := strings.ToLower(imgPath)
+				if !strings.HasPrefix(low, "http://") && !strings.HasPrefix(low, "https://") && !strings.HasPrefix(low, "data:") {
+					p := strings.TrimPrefix(imgPath, "file:///")
+					p = strings.TrimPrefix(p, "file://")
+					if !filepath.IsAbs(p) && cb.cwd != "" {
+						p = filepath.Join(cb.cwd, p)
+					}
+					cleanImg := filepath.Clean(p)
+					if cb.locateInFiles != nil && m.Item(i18n.T("gotta.chat.locate_in_files")).Chosen() {
+						cb.locateInFiles(cleanImg)
+					}
+					if cb.revealPath != nil && m.Item(i18n.T("gotta.chat.open_path")).Chosen() {
+						cb.revealPath(cleanImg)
+					}
+				}
+			}
 			if srcRef != "" && cb.copyText != nil {
 				if m.Item(i18n.T("gotta.chat.copy_path")).Chosen() {
 					cb.copyText(srcRef)
@@ -478,14 +633,27 @@ type mdBlock struct {
 	img     agentproto.ImageBlock
 }
 
+const (
+	maxVisibleMDBlocks    = 64
+	maxVisibleMDTableRows = 31 // 1 header row + 30 body rows
+)
+
 func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache, cb mdCallbacks) {
 	blocks := parseMarkdownBlocks(text)
 	if len(blocks) == 0 {
 		return
 	}
+	docKey := codeBlockCopyKey(text)
+	visibleBlocks := blocks
+	hiddenBlocks := 0
+	if len(blocks) > maxVisibleMDBlocks && !isMDBlocksExpanded(cache, docKey) {
+		visibleBlocks = blocks[:maxVisibleMDBlocks]
+		hiddenBlocks = len(blocks) - maxVisibleMDBlocks
+	}
 	ui.Column(c).FillWidth().Gap(8).Children(func() {
-		for _, blk := range blocks {
+		for bIdx, blk := range visibleBlocks {
 			blk := blk
+			bIdx := bIdx
 			switch blk.kind {
 			case mdHeading:
 				sz := fonts.SizeItem
@@ -616,13 +784,20 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 				if maxCols == 0 {
 					break
 				}
+				tblKey := fmt.Sprintf("%s:t:%d", docKey, bIdx)
+				visibleRows := blk.rows
+				hiddenRows := 0
+				if len(blk.rows) > maxVisibleMDTableRows && !isMDTableExpanded(cache, tblKey) {
+					visibleRows = blk.rows[:maxVisibleMDTableRows]
+					hiddenRows = len(blk.rows) - maxVisibleMDTableRows
+				}
 				cellSize := fonts.ChatScale(fonts.SizeCaption)
 				padX := float32(10)
 				padY := float32(7)
 				minColW := float32(56)
 				maxColW := float32(280)
 				colWidths := make([]float32, maxCols)
-				for rIdx, row := range blk.rows {
+				for rIdx, row := range visibleRows {
 					weight := 400
 					if rIdx == 0 {
 						weight = 600
@@ -662,7 +837,7 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 						grid = grid.Border(st.CardBorderWidth, theme.CardBorder(u))
 					}
 					grid.Children(func() {
-						for rIdx, row := range blk.rows {
+						for rIdx, row := range visibleRows {
 							rowBg := ui.Transparent
 							weight := 400
 							fg := u.Text
@@ -692,12 +867,38 @@ func renderMarkdown(c *ui.Context, u *ui.Theme, text string, cache *mdImageCache
 								}
 							})
 						}
+						if hiddenRows > 0 {
+							more := ui.Row(c).Width(totalW).Padding(6, 10).Gap(6).AlignItems(ui.Center).
+								BorderWidth(1, 0, 0, 0).BorderColor(theme.ChromeDivider(u)).
+								Background(u.Text.Alpha(0.03)).Cursor(ui.CursorPointer).Unselectable()
+							if more.Hovered() {
+								more = more.Background(theme.PillHover(u))
+							}
+							more.OnClick(func() { toggleMDTableExpanded(cache, tblKey, cb.w) }).Children(func() {
+								ui.Icon(c, icons.ChevDown).Size(11, 11).TextColor(u.Accent)
+								ui.Text(c, i18n.T("gotta.md.expand_table_rows", hiddenRows)).
+									FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.Accent).SingleLine()
+							})
+						}
 					})
 				})
 
 			default:
 				renderInlineMarkdown(c, u, blk.text, fonts.ChatScale(fonts.SizeItem), 400, u.Text, cb)
 			}
+		}
+		if hiddenBlocks > 0 {
+			moreBtn := ui.Row(c).Padding(5, 10).Gap(6).Radius(6).AlignItems(ui.Center).
+				Background(theme.InputBg(u)).Border(1, theme.CardBorder(u)).
+				Cursor(ui.CursorPointer).Unselectable()
+			if moreBtn.Hovered() {
+				moreBtn = moreBtn.Background(theme.PillHover(u))
+			}
+			moreBtn.OnClick(func() { toggleMDBlocksExpanded(cache, docKey, cb.w) }).Children(func() {
+				ui.Icon(c, icons.ChevDown).Size(11, 11).TextColor(u.Accent)
+				ui.Text(c, i18n.T("gotta.md.expand_blocks", hiddenBlocks)).
+					FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.Accent).SingleLine()
+			})
 		}
 	})
 }
@@ -726,13 +927,36 @@ func mdCellNaturalWidth(c *ui.Context, cell string, size float32, weight int) fl
 	return w
 }
 
-const maxMDBlockCacheEntries = 512
+const maxMDBlockCacheEntries = 128
 
 var (
 	mdBlockCacheMu sync.Mutex
 	mdBlockCache   = map[string][]mdBlock{}
 	mdBlockOrder   []string
 )
+
+// ClearMarkdownCaches releases parsed Markdown block, inline run, syntax token,
+// and copy-feedback caches so idle memory can be returned to the OS.
+func ClearMarkdownCaches() {
+	mdBlockCacheMu.Lock()
+	clear(mdBlockCache)
+	mdBlockOrder = nil
+	mdBlockCacheMu.Unlock()
+
+	inlineRunCacheMu.Lock()
+	clear(inlineRunCache)
+	inlineRunOrder = nil
+	inlineRunCacheMu.Unlock()
+
+	codeTokenCacheMu.Lock()
+	clear(codeTokenCache)
+	codeTokenOrder = nil
+	codeTokenCacheMu.Unlock()
+
+	mdCopyFallbackMu.Lock()
+	clear(mdCopyFallbackAt)
+	mdCopyFallbackMu.Unlock()
+}
 
 func parseMarkdownBlocks(text string) []mdBlock {
 	if text == "" {
@@ -1178,6 +1402,10 @@ func isURLWordBefore(b byte) bool {
 
 func trimURLSuffix(raw string) string {
 	for raw != "" {
+		if strings.HasSuffix(raw, "…") {
+			raw = strings.TrimSuffix(raw, "…")
+			continue
+		}
 		last := raw[len(raw)-1]
 		switch last {
 		case '.', ',', ';', ':', '!', '?', ']':
@@ -1210,7 +1438,7 @@ func scanBareURL(s string, start int) (urlStr string, end int, ok bool) {
 				w = len(string(rr))
 				break
 			}
-			if strings.ContainsRune("，。；：！？（）【】「」》》、", r) || unicode.IsSpace(r) {
+			if strings.ContainsRune("，。；：！？（）【】「」》》、…", r) || unicode.IsSpace(r) {
 				break
 			}
 			i += w
@@ -1222,15 +1450,41 @@ func scanBareURL(s string, start int) (urlStr string, end int, ok bool) {
 		i++
 	}
 	u := trimURLSuffix(s[start:i])
-	if len(u) <= len("https://") {
+	minLen := len("http://")
+	if strings.HasPrefix(u, "https://") {
+		minLen = len("https://")
+	}
+	if len(u) <= minLen {
 		return "", start, false
 	}
 	return u, start + len(u), true
 }
 
+// scanInlineCodeURL recognizes an inline-code span whose content is a single
+// safe http/https URL (optionally followed by truncation ellipsis or closing
+// punctuation). It returns the trimmed URL to open.
+func scanInlineCodeURL(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", false
+	}
+	u, end, ok := scanBareURL(trimmed, 0)
+	if !ok || !ui.SafeToOpen(u) {
+		return "", false
+	}
+	for _, r := range trimmed[end:] {
+		switch r {
+		case '.', ',', ';', ':', '!', '?', ']', ')', '…', '。', '，', '；', '：', '！', '？', '）', '】':
+		default:
+			return "", false
+		}
+	}
+	return u, true
+}
+
 const (
-	maxInlineRunCacheEntries = 512
-	maxCodeTokenCacheEntries = 2048
+	maxInlineRunCacheEntries = 256
+	maxCodeTokenCacheEntries = 1024
 )
 
 var (
@@ -1271,6 +1525,201 @@ func parseInlineRuns(s string) []inlineRun {
 }
 
 func parseInlineRunsUncached(s string) []inlineRun {
+	return parseInlineRunsDepth(s, 0)
+}
+
+func scanMarkdownLink(s string, start int) (run inlineRun, end int, ok bool) {
+	if start >= len(s) || s[start] != '[' {
+		return inlineRun{}, start, false
+	}
+	// Scan [...] label with nested bracket depth and inline backtick awareness.
+	depth := 1
+	labelEnd := -1
+	inTick := false
+	for j := start + 1; j < len(s); j++ {
+		ch := s[j]
+		if ch == '\n' {
+			return inlineRun{}, start, false
+		}
+		if ch == '\\' && !inTick && j+1 < len(s) {
+			j++
+			continue
+		}
+		if ch == '`' {
+			inTick = !inTick
+			continue
+		}
+		if inTick {
+			continue
+		}
+		if ch == '[' {
+			depth++
+		} else if ch == ']' {
+			depth--
+			if depth == 0 {
+				labelEnd = j
+				break
+			}
+		}
+	}
+	if labelEnd < 0 || labelEnd+1 >= len(s) || s[labelEnd+1] != '(' {
+		return inlineRun{}, start, false
+	}
+	label := s[start+1 : labelEnd]
+	p := labelEnd + 2
+	for p < len(s) && (s[p] == ' ' || s[p] == '\t') {
+		p++
+	}
+	if p >= len(s) {
+		return inlineRun{}, start, false
+	}
+
+	var dest string
+	closeIdx := -1
+	if s[p] == '<' {
+		// Angle-bracket destination: <...> allows spaces and parentheses.
+		// Do not treat backslashes inside a Windows drive path (<D:\foo\>) as escapes.
+		isWinPath := p+3 < len(s) && unicode.IsLetter(rune(s[p+1])) && s[p+2] == ':' && s[p+3] == '\\'
+		gt := -1
+		for j := p + 1; j < len(s); j++ {
+			ch := s[j]
+			if ch == '\n' {
+				return inlineRun{}, start, false
+			}
+			if !isWinPath && ch == '\\' && j+1 < len(s) {
+				j++
+				continue
+			}
+			if ch == '>' {
+				gt = j
+				break
+			}
+		}
+		if gt < 0 {
+			return inlineRun{}, start, false
+		}
+		dest = strings.TrimSpace(s[p+1 : gt])
+		q := gt + 1
+		for q < len(s) && (s[q] == ' ' || s[q] == '\t') {
+			q++
+		}
+		// Optional quoted link title ("..." or '...') before closing ')'.
+		if q < len(s) && (s[q] == '"' || s[q] == '\'') {
+			quote := s[q]
+			q++
+			for q < len(s) && s[q] != quote {
+				if s[q] == '\\' && q+1 < len(s) {
+					q++
+				}
+				q++
+			}
+			if q >= len(s) {
+				return inlineRun{}, start, false
+			}
+			q++
+			for q < len(s) && (s[q] == ' ' || s[q] == '\t') {
+				q++
+			}
+		}
+		if q >= len(s) || s[q] != ')' {
+			return inlineRun{}, start, false
+		}
+		closeIdx = q
+	} else {
+		// Bare destination: balance nested parentheses; stop on whitespace before optional title.
+		// Do not treat backslashes inside a Windows drive path (D:\foo\) as escapes.
+		isWinPath := p+2 < len(s) && unicode.IsLetter(rune(s[p])) && s[p+1] == ':' && s[p+2] == '\\'
+		parenDepth := 0
+		destEnd := -1
+		for j := p; j < len(s); j++ {
+			ch := s[j]
+			if ch == '\n' {
+				return inlineRun{}, start, false
+			}
+			if !isWinPath && ch == '\\' && j+1 < len(s) {
+				j++
+				continue
+			}
+			if ch == '(' {
+				parenDepth++
+				continue
+			}
+			if ch == ')' {
+				if parenDepth == 0 {
+					destEnd = j
+					closeIdx = j
+					break
+				}
+				parenDepth--
+				continue
+			}
+			if ch == ' ' || ch == '\t' {
+				destEnd = j
+				q := j
+				for q < len(s) && (s[q] == ' ' || s[q] == '\t') {
+					q++
+				}
+				if q < len(s) && (s[q] == '"' || s[q] == '\'') {
+					quote := s[q]
+					q++
+					for q < len(s) && s[q] != quote {
+						if s[q] == '\\' && q+1 < len(s) {
+							q++
+						}
+						q++
+					}
+					if q >= len(s) {
+						return inlineRun{}, start, false
+					}
+					q++
+					for q < len(s) && (s[q] == ' ' || s[q] == '\t') {
+						q++
+					}
+				}
+				if q < len(s) && s[q] == ')' {
+					closeIdx = q
+					break
+				}
+				return inlineRun{}, start, false
+			}
+		}
+		if closeIdx < 0 || destEnd < p {
+			return inlineRun{}, start, false
+		}
+		dest = strings.TrimSpace(s[p:destEnd])
+	}
+
+	if dest == "" {
+		return inlineRun{}, start, false
+	}
+
+	var bold, italic, code bool
+	// Unwrap single surrounding inline formatting markers inside link labels.
+	if len(label) >= 2 && label[0] == '`' && label[len(label)-1] == '`' && !strings.ContainsRune(label[1:len(label)-1], '`') {
+		label = label[1 : len(label)-1]
+		code = true
+	} else if len(label) >= 4 && strings.HasPrefix(label, "**") && strings.HasSuffix(label, "**") {
+		inner := label[2 : len(label)-2]
+		if inner != "" && !strings.Contains(inner, "**") {
+			label = inner
+			bold = true
+		}
+	} else if len(label) >= 2 && label[0] == '*' && label[len(label)-1] == '*' && !strings.HasPrefix(label, "**") {
+		inner := label[1 : len(label)-1]
+		if inner != "" && !strings.ContainsRune(inner, '*') {
+			label = inner
+			italic = true
+		}
+	}
+
+	return inlineRun{text: label, url: dest, bold: bold, italic: italic, code: code}, closeIdx + 1, true
+}
+
+func isSpaceByte(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r'
+}
+
+func parseInlineRunsDepth(s string, depth int) []inlineRun {
 	var runs []inlineRun
 	flushPlain := func(p string) {
 		if p != "" {
@@ -1298,47 +1747,68 @@ func parseInlineRunsUncached(s string) []inlineRun {
 			plainStart = i
 			continue
 		}
-		// Bold **...**
-		if strings.HasPrefix(s[i:], "**") {
-			if end := strings.Index(s[i+2:], "**"); end > 0 {
+		// Bold **...** (recursively parses nested links/code/emphasis)
+		if strings.HasPrefix(s[i:], "**") && i+2 < len(s) && !isSpaceByte(s[i+2]) {
+			if end := strings.Index(s[i+2:], "**"); end > 0 && !isSpaceByte(s[i+2+end-1]) {
 				flushPlain(s[plainStart:i])
-				runs = append(runs, inlineRun{text: s[i+2 : i+2+end], bold: true})
+				inner := s[i+2 : i+2+end]
+				if depth < 4 {
+					sub := parseInlineRunsDepth(inner, depth+1)
+					for _, sr := range sub {
+						sr.bold = true
+						runs = append(runs, sr)
+					}
+				} else {
+					runs = append(runs, inlineRun{text: inner, bold: true})
+				}
 				i = i + 2 + end + 2
 				plainStart = i
 				continue
 			}
 		}
-		// Strikethrough ~~...~~
+		// Strikethrough ~~...~~ (recursively parses nested links/code/emphasis)
 		if strings.HasPrefix(s[i:], "~~") {
 			if end := strings.Index(s[i+2:], "~~"); end > 0 {
 				flushPlain(s[plainStart:i])
-				runs = append(runs, inlineRun{text: s[i+2 : i+2+end], strike: true})
+				inner := s[i+2 : i+2+end]
+				if depth < 4 {
+					sub := parseInlineRunsDepth(inner, depth+1)
+					for _, sr := range sub {
+						sr.strike = true
+						runs = append(runs, sr)
+					}
+				} else {
+					runs = append(runs, inlineRun{text: inner, strike: true})
+				}
 				i = i + 2 + end + 2
 				plainStart = i
 				continue
 			}
 		}
-		// Link [label](url)
+		// Link [label](url) or [label](<url with spaces or parens>)
 		if s[i] == '[' {
-			if mid := strings.Index(s[i+1:], "]("); mid > 0 {
-				restIdx := i + 1 + mid + 2
-				if closeParen := strings.IndexByte(s[restIdx:], ')'); closeParen > 0 {
-					flushPlain(s[plainStart:i])
-					runs = append(runs, inlineRun{
-						text: s[i+1 : i+1+mid],
-						url:  strings.TrimSpace(s[restIdx : restIdx+closeParen]),
-					})
-					i = restIdx + closeParen + 1
-					plainStart = i
-					continue
-				}
+			if run, end, ok := scanMarkdownLink(s, i); ok {
+				flushPlain(s[plainStart:i])
+				runs = append(runs, run)
+				i = end
+				plainStart = i
+				continue
 			}
 		}
-		// Italic *...* (single asterisk not preceded/followed by *)
-		if s[i] == '*' && !strings.HasPrefix(s[i:], "**") {
-			if end := strings.IndexByte(s[i+1:], '*'); end > 0 {
+		// Italic *...* (CommonMark-style flanking prevents stray math/bullet * from swallowing links)
+		if s[i] == '*' && !strings.HasPrefix(s[i:], "**") && i+1 < len(s) && !isSpaceByte(s[i+1]) {
+			if end := strings.IndexByte(s[i+1:], '*'); end > 0 && !isSpaceByte(s[i+1+end-1]) {
 				flushPlain(s[plainStart:i])
-				runs = append(runs, inlineRun{text: s[i+1 : i+1+end], italic: true})
+				inner := s[i+1 : i+1+end]
+				if depth < 4 {
+					sub := parseInlineRunsDepth(inner, depth+1)
+					for _, sr := range sub {
+						sr.italic = true
+						runs = append(runs, sr)
+					}
+				} else {
+					runs = append(runs, inlineRun{text: inner, italic: true})
+				}
 				i = i + 1 + end + 1
 				plainStart = i
 				continue
@@ -1351,14 +1821,20 @@ func parseInlineRunsUncached(s string) []inlineRun {
 }
 
 // parseFileRef parses a path[:line[:col]] or path[:line-endLine] or file:// URL.
-// Windows drive prefixes ("C:\...", "E:/...") are preserved.
+// Windows drive prefixes ("C:\...", "E:/...") are preserved. Angle-bracket
+// destinations ("</path/with spaces.html>") allow spaces.
 func parseFileRef(raw string) (path string, line, col int, ok bool) {
-	s := strings.TrimSpace(raw)
-	s = strings.Trim(s, `"'<>()`)
-	if s == "" || strings.ContainsAny(s, "\r\n\t ") {
+	trimmed := strings.TrimSpace(raw)
+	hadAngle := strings.HasPrefix(trimmed, "<") && strings.HasSuffix(trimmed, ">")
+	s := strings.Trim(trimmed, `"'<>()`)
+	if s == "" || strings.ContainsAny(s, "\r\n\t") {
 		return "", 0, 0, false
 	}
 	low := strings.ToLower(s)
+	isFileURL := strings.HasPrefix(low, "file:///")
+	if !hadAngle && !isFileURL && strings.ContainsRune(s, ' ') {
+		return "", 0, 0, false
+	}
 	if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") ||
 		strings.HasPrefix(low, "mailto:") || strings.HasPrefix(low, "data:") ||
 		strings.HasPrefix(low, "javascript:") {
@@ -1368,7 +1844,7 @@ func parseFileRef(raw string) (path string, line, col int, ok bool) {
 		return "", 0, 0, false
 	}
 
-	if strings.HasPrefix(low, "file:///") {
+	if isFileURL {
 		s = strings.TrimPrefix(s[8:], "/")
 		if len(s) >= 2 && unicode.IsLetter(rune(s[0])) && s[1] == ':' {
 			// E:/foo -> keep as Windows path
@@ -1392,6 +1868,15 @@ func parseFileRef(raw string) (path string, line, col int, ok bool) {
 				line = n
 			}
 		}
+	}
+	if (hadAngle || isFileURL) && strings.ContainsRune(s, '%') {
+		if unesc, err := url.PathUnescape(s); err == nil {
+			s = unesc
+		}
+	}
+	// Strip leading slash before Windows drive letter (e.g. "/E:/work/foo.html").
+	if len(s) >= 3 && s[0] == '/' && unicode.IsLetter(rune(s[1])) && s[2] == ':' {
+		s = s[1:]
 	}
 
 	// Preserve Windows drive colon at index 1 ("C:\...") when stripping :line[:col].
@@ -1443,11 +1928,18 @@ func parseFileRef(raw string) (path string, line, col int, ok bool) {
 		ext := base[dot+1:]
 		if len(ext) >= 1 && len(ext) <= 10 {
 			hasExt = true
+			hasLetter := false
 			for _, r := range ext {
-				if !unicode.IsLetter(r) && !unicode.IsDigit(r) {
+				if unicode.IsLetter(r) {
+					hasLetter = true
+				} else if !unicode.IsDigit(r) {
 					hasExt = false
 					break
 				}
+			}
+			// Bare host:port / IP / numeric versions like "127.0.0.1:8080" are not files.
+			if hasExt && !hasSep && !hasLetter {
+				hasExt = false
 			}
 		}
 	}
@@ -1470,6 +1962,7 @@ func renderInlineMarkdown(c *ui.Context, u *ui.Theme, text string, size float32,
 	type resolvedInline struct {
 		run      inlineRun
 		isWeb    bool
+		webURL   string
 		isFile   bool
 		fileAbs  string
 		fileLine int
@@ -1483,9 +1976,14 @@ func renderInlineMarkdown(c *ui.Context, u *ui.Theme, text string, size float32,
 		if r.url != "" {
 			if ui.SafeToOpen(r.url) {
 				ri.isWeb = true
+				ri.webURL = r.url
 				hasInteractive = true
 			} else if cb.resolveRef != nil {
-				if abs, ln, col, ok := cb.resolveRef(r.url); ok {
+				abs, ln, col, ok := cb.resolveRef(r.url)
+				if !ok && strings.ContainsRune(r.url, ' ') {
+					abs, ln, col, ok = cb.resolveRef("<" + r.url + ">")
+				}
+				if ok {
 					ri.isFile = true
 					ri.fileAbs = abs
 					ri.fileLine = ln
@@ -1493,13 +1991,19 @@ func renderInlineMarkdown(c *ui.Context, u *ui.Theme, text string, size float32,
 					hasInteractive = true
 				}
 			}
-		} else if r.code && cb.resolveRef != nil {
-			if abs, ln, col, ok := cb.resolveRef(r.text); ok {
-				ri.isFile = true
-				ri.fileAbs = abs
-				ri.fileLine = ln
-				ri.fileCol = col
+		} else if r.code {
+			if u, ok := scanInlineCodeURL(r.text); ok {
+				ri.isWeb = true
+				ri.webURL = u
 				hasInteractive = true
+			} else if cb.resolveRef != nil {
+				if abs, ln, col, ok := cb.resolveRef(r.text); ok {
+					ri.isFile = true
+					ri.fileAbs = abs
+					ri.fileLine = ln
+					ri.fileCol = col
+					hasInteractive = true
+				}
 			}
 		}
 		resolved[i] = ri
@@ -1537,32 +2041,60 @@ func renderInlineMarkdown(c *ui.Context, u *ui.Theme, text string, size float32,
 		return
 	}
 
+	// Coalesce consecutive non-interactive runs with identical styles to avoid
+	// allocating redundant child ui.Text nodes and ui.state structs.
+	compact := make([]resolvedInline, 0, len(resolved))
+	for _, ri := range resolved {
+		if len(compact) > 0 {
+			last := &compact[len(compact)-1]
+			if !last.isWeb && !last.isFile && !ri.isWeb && !ri.isFile &&
+				last.run.bold == ri.run.bold &&
+				last.run.italic == ri.run.italic &&
+				last.run.strike == ri.run.strike &&
+				last.run.code == ri.run.code {
+				last.run.text += ri.run.text
+				continue
+			}
+		}
+		compact = append(compact, ri)
+	}
+
 	ui.RichText(c).FontSize(size).FontWeight(baseWeight).TextColor(baseCol).Wrap().Children(func() {
-		for _, ri := range resolved {
+		for _, ri := range compact {
 			ri := ri
 			r := ri.run
 			if ri.isWeb {
+				targetURL := ri.webURL
 				lnk := ui.Text(c, r.text).FontSize(size).TextColor(u.Accent).
-					Underline().Cursor(ui.CursorPointer).Tooltip(r.url)
+					Underline().Cursor(ui.CursorPointer).Tooltip(targetURL)
+				if r.bold {
+					lnk = lnk.FontWeight(700)
+				}
+				if r.italic {
+					lnk = lnk.Italic()
+				}
+				if r.code {
+					lnk = lnk.Font(fonts.Family).Background(theme.InputBg(u)).Radius(4)
+				}
 				if lnk.Hovered() {
 					lnk = lnk.TextColor(u.Accent.Alpha(0.78))
 				}
 				lnk.OnClick(func() {
 					if cb.openURL != nil {
-						cb.openURL(r.url)
+						cb.openURL(targetURL)
 					} else if cb.w != nil {
-						cb.w.openExternalURL(r.url)
+						cb.w.openExternalURL(targetURL)
 					}
 				}).ContextMenu(func(m *ui.Menu) {
 					if m.Item(i18n.T("gotta.chat.open_link")).Chosen() {
 						if cb.openURL != nil {
-							cb.openURL(r.url)
+							cb.openURL(targetURL)
 						} else if cb.w != nil {
-							cb.w.openExternalURL(r.url)
+							cb.w.openExternalURL(targetURL)
 						}
 					}
 					if cb.copyText != nil && m.Item(i18n.T("gotta.chat.copy_link")).Chosen() {
-						cb.copyText(r.url)
+						cb.copyText(targetURL)
 					}
 					m.Separator()
 					m.EditItems()
@@ -1574,6 +2106,9 @@ func renderInlineMarkdown(c *ui.Context, u *ui.Theme, text string, size float32,
 					Background(u.Accent.Alpha(0.11)).Radius(4).
 					TextColor(u.Accent).Underline().Cursor(ui.CursorPointer).
 					Tooltip(i18n.T("gotta.chat.open_file_tip", ri.fileAbs))
+				if r.bold {
+					fEl = fEl.FontWeight(700)
+				}
 				if fEl.Hovered() {
 					fEl = fEl.Background(u.Accent.Alpha(0.22))
 				}
@@ -1584,6 +2119,12 @@ func renderInlineMarkdown(c *ui.Context, u *ui.Theme, text string, size float32,
 				}).ContextMenu(func(m *ui.Menu) {
 					if cb.openFile != nil && m.Item(i18n.T("gotta.chat.open_file")).Chosen() {
 						cb.openFile(ri.fileAbs, ri.fileLine, ri.fileCol)
+					}
+					if cb.locateInFiles != nil && m.Item(i18n.T("gotta.chat.locate_in_files")).Chosen() {
+						cb.locateInFiles(ri.fileAbs)
+					}
+					if cb.revealPath != nil && m.Item(i18n.T("gotta.chat.open_path")).Chosen() {
+						cb.revealPath(ri.fileAbs)
 					}
 					if cb.copyText != nil && m.Item(i18n.T("gotta.chat.copy_path")).Chosen() {
 						cb.copyText(ri.fileAbs)
@@ -1751,33 +2292,61 @@ func renderDiffLines(c *ui.Context, u *ui.Theme, diffText string, maxRunes int) 
 	}
 	sz := fonts.ChatScale(fonts.SizeBadge)
 	lines := strings.Split(shown, "\n")
+	const maxDiffLines = 250
+	omitted := 0
+	if len(lines) > maxDiffLines {
+		omitted = len(lines) - maxDiffLines
+		lines = lines[:maxDiffLines]
+	}
+	classify := func(ln string) (ui.Color, ui.Color, int) {
+		switch {
+		case strings.HasPrefix(ln, "+") && !strings.HasPrefix(ln, "+++"):
+			return theme.DiffAddBg(u), theme.DiffAddFg(u), 400
+		case strings.HasPrefix(ln, "-") && !strings.HasPrefix(ln, "---"):
+			return theme.DiffDelBg(u), theme.DiffDelFg(u), 400
+		case strings.HasPrefix(ln, "@@"):
+			return u.Accent.Alpha(0.08), u.Accent, 600
+		case strings.HasPrefix(ln, "diff --git") || strings.HasPrefix(ln, "+++") || strings.HasPrefix(ln, "---"):
+			return ui.Transparent, u.Text, 600
+		default:
+			return ui.Transparent, u.TextMuted, 400
+		}
+	}
 	ui.Column(c).FillWidth().Gap(1).Children(func() {
-		for _, ln := range lines {
-			lnBg := ui.Transparent
-			lnFg := u.TextMuted
-			weight := 400
-			switch {
-			case strings.HasPrefix(ln, "+") && !strings.HasPrefix(ln, "+++"):
-				lnBg = theme.DiffAddBg(u)
-				lnFg = theme.DiffAddFg(u)
-			case strings.HasPrefix(ln, "-") && !strings.HasPrefix(ln, "---"):
-				lnBg = theme.DiffDelBg(u)
-				lnFg = theme.DiffDelFg(u)
-			case strings.HasPrefix(ln, "@@"):
-				lnBg = u.Accent.Alpha(0.08)
-				lnFg = u.Accent
-				weight = 600
-			case strings.HasPrefix(ln, "diff --git") || strings.HasPrefix(ln, "+++") || strings.HasPrefix(ln, "---"):
-				lnFg = u.Text
-				weight = 600
+		var (
+			curBg     ui.Color
+			curFg     ui.Color
+			curWeight int
+			grp       []string
+		)
+		flush := func() {
+			if len(grp) == 0 {
+				return
 			}
-			display := ln
-			if display == "" {
+			display := strings.Join(grp, "\n")
+			if len(grp) == 1 && grp[0] == "" {
 				display = " "
 			}
-			ui.Row(c).FillWidth().Padding(1, 6).Radius(2).Background(lnBg).Children(func() {
-				ui.Text(c, display).Font(fonts.Family).FontSize(sz).FontWeight(weight).
-					TextColor(lnFg).Wrap()
+			bg, fg, w := curBg, curFg, curWeight
+			ui.Row(c).FillWidth().Padding(1, 6).Radius(2).Background(bg).Children(func() {
+				ui.Text(c, display).Font(fonts.Family).FontSize(sz).FontWeight(w).
+					TextColor(fg).Wrap()
+			})
+			grp = grp[:0]
+		}
+		for _, ln := range lines {
+			lnBg, lnFg, weight := classify(ln)
+			if len(grp) > 0 && (lnBg != curBg || lnFg != curFg || weight != curWeight) {
+				flush()
+			}
+			curBg, curFg, curWeight = lnBg, lnFg, weight
+			grp = append(grp, ln)
+		}
+		flush()
+		if omitted > 0 {
+			ui.Row(c).FillWidth().Padding(1, 6).Radius(2).Children(func() {
+				ui.Text(c, fmt.Sprintf("… (+%d lines omitted)", omitted)).
+					Font(fonts.Family).FontSize(sz).TextColor(u.TextMuted).SingleLine()
 			})
 		}
 	})
@@ -1786,7 +2355,7 @@ func renderDiffLines(c *ui.Context, u *ui.Theme, diffText string, maxRunes int) 
 func renderHighlightedCode(c *ui.Context, u *ui.Theme, code, lang string) {
 	normLang := normalizeCodeLang(lang)
 	if normLang == "diff" || normLang == "patch" {
-		renderDiffLines(c, u, code, 0)
+		renderDiffLines(c, u, code, 16000)
 		return
 	}
 	sz := fonts.ChatScale(fonts.SizeCaption)
@@ -1794,40 +2363,54 @@ func renderHighlightedCode(c *ui.Context, u *ui.Theme, code, lang string) {
 	if len(lines) == 0 {
 		return
 	}
-	ui.Column(c).FillWidth().Gap(1).Children(func() {
-		for _, ln := range lines {
-			if ln == "" {
+	const codeLinesPerRichText = 24
+	ui.Column(c).FillWidth().Gap(0).Children(func() {
+		for start := 0; start < len(lines); start += codeLinesPerRichText {
+			end := min(start+codeLinesPerRichText, len(lines))
+			spans := make([]ui.Span, 0, (end-start)*3)
+			for li := start; li < end; li++ {
+				if li > start {
+					spans = append(spans, ui.Span{Text: "\n", Font: fonts.Family, Size: sz, Color: u.Text})
+				}
+				ln := lines[li]
+				if ln == "" {
+					if end-start == 1 {
+						spans = append(spans, ui.Span{Text: " ", Font: fonts.Family, Size: sz, Color: u.Text})
+					}
+					continue
+				}
+				toks := tokenizeCodeLine(ln, normLang)
+				if len(toks) == 0 {
+					spans = append(spans, ui.Span{Text: ln, Font: fonts.Family, Size: sz, Color: u.Text})
+					continue
+				}
+				for _, tk := range toks {
+					col := u.Text
+					switch tk.kind {
+					case tokKeyword:
+						col = theme.SyntaxKeyword(u)
+					case tokString:
+						col = theme.SyntaxString(u)
+					case tokComment:
+						col = theme.SyntaxComment(u)
+					case tokNumber:
+						col = theme.SyntaxNumber(u)
+					case tokType:
+						col = theme.SyntaxType(u)
+					case tokFunc:
+						col = theme.SyntaxFunc(u)
+					}
+					spans = append(spans, ui.Span{
+						Text:  tk.text,
+						Font:  fonts.Family,
+						Size:  sz,
+						Color: col,
+					})
+				}
+			}
+			if len(spans) == 0 {
 				ui.Text(c, " ").Font(fonts.Family).FontSize(sz).SingleLine()
 				continue
-			}
-			toks := tokenizeCodeLine(ln, normLang)
-			if len(toks) == 0 {
-				ui.Text(c, ln).Font(fonts.Family).FontSize(sz).TextColor(u.Text).Wrap()
-				continue
-			}
-			spans := make([]ui.Span, len(toks))
-			for i, tk := range toks {
-				col := u.Text
-				switch tk.kind {
-				case tokKeyword:
-					col = theme.SyntaxKeyword(u)
-				case tokString:
-					col = theme.SyntaxString(u)
-				case tokComment:
-					col = theme.SyntaxComment(u)
-				case tokNumber:
-					col = theme.SyntaxNumber(u)
-				case tokType:
-					col = theme.SyntaxType(u)
-				case tokFunc:
-					col = theme.SyntaxFunc(u)
-				}
-				spans[i] = ui.Span{
-					Text:  tk.text,
-					Font:  fonts.Family,
-					Size:  sz,
-					Color: col,
-				}
 			}
 			ui.RichText(c, spans...).Font(fonts.Family).FontSize(sz).TextColor(u.Text).Wrap()
 		}

@@ -1038,14 +1038,18 @@ func loadLocalHistoryWithHome(agentID, sessionToken, cwd, home string) []Entry {
 			if msg == nil {
 				continue
 			}
+			ts := parseEntryTimestamp(m["timestamp"])
+			if ts.IsZero() {
+				ts = parseEntryTimestamp(msg["timestamp"])
+			}
 			switch typ {
 			case "user":
 				if txt := extractAllText(msg["content"]); txt != "" {
-					out = append(out, Entry{ID: nextID("hist-u"), Kind: EntryUser, Text: txt})
+					out = append(out, Entry{ID: nextID("hist-u"), Kind: EntryUser, Timestamp: ts, Text: txt})
 				}
 			case "assistant":
 				if s, ok := msg["content"].(string); ok && strings.TrimSpace(s) != "" {
-					out = append(out, Entry{ID: nextID("hist-a"), Kind: EntryAssistant, Text: s})
+					out = append(out, Entry{ID: nextID("hist-a"), Kind: EntryAssistant, Timestamp: ts, Text: s})
 					continue
 				}
 				var txtBuf strings.Builder
@@ -1059,12 +1063,13 @@ func loadLocalHistoryWithHome(agentID, sessionToken, cwd, home string) []Entry {
 						txtBuf.WriteString(strVal(bm, "text"))
 					case "thinking":
 						if th := strVal(bm, "thinking", "text"); th != "" {
-							out = append(out, Entry{ID: nextID("hist-th"), Kind: EntryThought, Text: th})
+							out = append(out, Entry{ID: nextID("hist-th"), Kind: EntryThought, Timestamp: ts, Text: th})
 						}
 					case "tool_use":
 						out = append(out, Entry{
 							ID:         strVal(bm, "id"),
 							Kind:       EntryToolCall,
+							Timestamp:  ts,
 							ToolName:   strVal(bm, "name"),
 							ToolStatus: "completed",
 							ToolDetail: extractTextPreview(bm["input"], 160),
@@ -1072,13 +1077,17 @@ func loadLocalHistoryWithHome(agentID, sessionToken, cwd, home string) []Entry {
 					}
 				}
 				if t := strings.TrimSpace(txtBuf.String()); t != "" {
-					out = append(out, Entry{ID: nextID("hist-a"), Kind: EntryAssistant, Text: t})
+					out = append(out, Entry{ID: nextID("hist-a"), Kind: EntryAssistant, Timestamp: ts, Text: t})
 				}
 			}
 		case "codex":
 			p := mapVal(m, "payload")
 			if p == nil {
 				continue
+			}
+			ts := parseEntryTimestamp(m["timestamp"])
+			if ts.IsZero() {
+				ts = parseEntryTimestamp(p["timestamp"])
 			}
 			ptyp := strVal(p, "type")
 			role := strVal(p, "role")
@@ -1089,7 +1098,7 @@ func loadLocalHistoryWithHome(agentID, sessionToken, cwd, home string) []Entry {
 					txt = extractAllText(p["content"])
 				}
 				if txt != "" {
-					out = append(out, Entry{ID: nextID("hist-u"), Kind: EntryUser, Text: txt})
+					out = append(out, Entry{ID: nextID("hist-u"), Kind: EntryUser, Timestamp: ts, Text: txt})
 				}
 			case ptyp == "agent_message" || role == "assistant":
 				txt := strVal(p, "message", "text")
@@ -1097,12 +1106,58 @@ func loadLocalHistoryWithHome(agentID, sessionToken, cwd, home string) []Entry {
 					txt = extractAllText(p["content"])
 				}
 				if txt != "" {
-					out = append(out, Entry{ID: nextID("hist-a"), Kind: EntryAssistant, Text: txt})
+					out = append(out, Entry{ID: nextID("hist-a"), Kind: EntryAssistant, Timestamp: ts, Text: txt})
 				}
 			}
 		}
 	}
 	return out
+}
+
+func parseEntryTimestamp(v any) time.Time {
+	switch x := v.(type) {
+	case string:
+		s := strings.TrimSpace(x)
+		if s == "" {
+			return time.Time{}
+		}
+		if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+			return t
+		}
+		if t, err := time.Parse(time.RFC3339, s); err == nil {
+			return t
+		}
+		if n, err := strconv.ParseInt(s, 10, 64); err == nil {
+			return epochToTime(n)
+		}
+		if f, err := strconv.ParseFloat(s, 64); err == nil {
+			return epochToTime(int64(f))
+		}
+	case float64:
+		return epochToTime(int64(x))
+	case int64:
+		return epochToTime(x)
+	case int:
+		return epochToTime(int64(x))
+	case json.Number:
+		if n, err := x.Int64(); err == nil {
+			return epochToTime(n)
+		}
+		if f, err := x.Float64(); err == nil {
+			return epochToTime(int64(f))
+		}
+	}
+	return time.Time{}
+}
+
+func epochToTime(n int64) time.Time {
+	if n >= 1_000_000_000_000 {
+		return time.UnixMilli(n)
+	}
+	if n >= 1_000_000_000 {
+		return time.Unix(n, 0)
+	}
+	return time.Time{}
 }
 
 func extractAllText(v any) string {

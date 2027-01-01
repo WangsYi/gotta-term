@@ -5,7 +5,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sync"
 	"testing"
+	"time"
 	"unsafe"
 )
 
@@ -56,5 +58,101 @@ func TestEnsureConPTYLayout(t *testing.T) {
 	got, err := os.ReadFile(dllPath)
 	if err != nil || !bytes.Equal(got, sentinel) {
 		t.Fatalf("EnsureConPTYLayout overwrote existing non-empty file: got=%q err=%v", got, err)
+	}
+}
+
+func TestStartResetsIgnoreCtrlC(t *testing.T) {
+	psPath, err := exec.LookPath("powershell.exe")
+	if err != nil {
+		t.Skip("no powershell.exe")
+	}
+	// Simulate an outer launcher that set IGNORE_CTRL_C (e.g. CREATE_NEW_PROCESS_GROUP).
+	procSetConsoleCtrlHandler.Call(0, 1)
+	defer procSetConsoleCtrlHandler.Call(0, 0)
+
+	p, err := Start(Options{
+		Path: psPath,
+		Args: []string{"powershell.exe", "-NoLogo", "-NoProfile"},
+		Cols: 120,
+		Rows: 32,
+	})
+	if err != nil {
+		t.Fatalf("pty.Start: %v", err)
+	}
+	defer func() {
+		_ = p.Kill()
+		_ = p.Close()
+	}()
+
+	var mu sync.Mutex
+	var out bytes.Buffer
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, rerr := p.Read(buf)
+			if n > 0 {
+				mu.Lock()
+				out.Write(buf[:n])
+				mu.Unlock()
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}()
+
+	waitFor := func(timeout time.Duration, pred func([]byte) bool) bool {
+		deadline := time.Now().Add(timeout)
+		for time.Now().Before(deadline) {
+			mu.Lock()
+			ok := pred(out.Bytes())
+			mu.Unlock()
+			if ok {
+				return true
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+		return false
+	}
+
+	if !waitFor(10*time.Second, func(b []byte) bool { return bytes.Contains(b, []byte("PS ")) }) {
+		mu.Lock()
+		got := out.String()
+		mu.Unlock()
+		t.Fatalf("timed out waiting for PowerShell prompt; got=%q", got)
+	}
+
+	if _, err := p.Write([]byte("ping -n 30 127.0.0.1\r")); err != nil {
+		t.Fatalf("write ping: %v", err)
+	}
+	if !waitFor(8*time.Second, func(b []byte) bool {
+		return bytes.Contains(b, []byte("127.0.0.1")) && bytes.Contains(b, []byte("TTL="))
+	}) {
+		mu.Lock()
+		got := out.String()
+		mu.Unlock()
+		t.Fatalf("timed out waiting for ping TTL= output; got=%q", got)
+	}
+
+	mu.Lock()
+	mark := out.Len()
+	mu.Unlock()
+
+	if _, err := p.Write([]byte{3}); err != nil {
+		t.Fatalf("write Ctrl+C: %v", err)
+	}
+	if !waitFor(5*time.Second, func(b []byte) bool {
+		if len(b) <= mark {
+			return false
+		}
+		return bytes.Contains(b[mark:], []byte("PS "))
+	}) {
+		mu.Lock()
+		tail := out.String()
+		if len(tail) > mark {
+			tail = tail[mark:]
+		}
+		mu.Unlock()
+		t.Fatalf("PowerShell did not return to prompt after Ctrl+C (IGNORE_CTRL_C leaked); tail=%q", tail)
 	}
 }

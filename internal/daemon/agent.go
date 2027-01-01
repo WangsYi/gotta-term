@@ -432,6 +432,8 @@ func (s *Server) agentAction(req AgentActionRequest) (*AgentActionResult, error)
 		sess.ClearAllowAlways()
 	case "respond_approval":
 		err = sess.RespondApproval(r.ApprovalID, r.OptionID, r.Label, r.Allow)
+	case "respond_questions":
+		err = sess.RespondQuestions(r.ApprovalID, r.Answers, r.Label, r.Allow)
 	case "set_yolo":
 		sess.SetYolo(r.BoolVal)
 	case "set_model":
@@ -574,24 +576,78 @@ func (s *Server) handleAgentAttach(conn net.Conn, br *bufio.Reader, req handshak
 		}
 	}()
 
+	const streamCoalesceWindow = 100 * time.Millisecond
+	lastSent := time.Now()
+	lastState := initSnap.State
+	lastHasAppr := initSnap.PendingApproval != nil
+	var pending *agentproto.Snapshot
+	flushTimer := time.NewTimer(streamCoalesceWindow)
+	if !flushTimer.Stop() {
+		select {
+		case <-flushTimer.C:
+		default:
+		}
+	}
+	defer flushTimer.Stop()
+	timerArmed := false
+
+	sendSnap := func(snap agentproto.Snapshot) error {
+		b, merr := json.Marshal(snap)
+		if merr != nil {
+			return nil
+		}
+		if werr := writeFrame(conn, frameSnapshot, b); werr != nil {
+			return werr
+		}
+		lastSent = time.Now()
+		lastState = snap.State
+		lastHasAppr = snap.PendingApproval != nil
+		pending = nil
+		if timerArmed {
+			if !flushTimer.Stop() {
+				select {
+				case <-flushTimer.C:
+				default:
+				}
+			}
+			timerArmed = false
+		}
+		if snap.State == agentproto.StateExited {
+			_ = writeFrame(conn, frameExited, []byte(snap.Err))
+			return errors.New("agent exited")
+		}
+		return nil
+	}
+
 	for {
 		select {
 		case <-disc:
 			return
+		case <-flushTimer.C:
+			timerArmed = false
+			if pending != nil {
+				if err := sendSnap(*pending); err != nil {
+					return
+				}
+			}
 		case snap, ok := <-ch:
 			if !ok {
 				return
 			}
-			b, merr := json.Marshal(snap)
-			if merr != nil {
+			hasAppr := snap.PendingApproval != nil
+			urgent := snap.State != lastState || hasAppr != lastHasAppr || snap.State == agentproto.StateExited
+			elapsed := time.Since(lastSent)
+			if urgent || elapsed >= streamCoalesceWindow {
+				if err := sendSnap(snap); err != nil {
+					return
+				}
 				continue
 			}
-			if werr := writeFrame(conn, frameSnapshot, b); werr != nil {
-				return
-			}
-			if snap.State == agentproto.StateExited {
-				_ = writeFrame(conn, frameExited, []byte(snap.Err))
-				return
+			cp := snap
+			pending = &cp
+			if !timerArmed {
+				flushTimer.Reset(streamCoalesceWindow - elapsed)
+				timerArmed = true
 			}
 		}
 	}

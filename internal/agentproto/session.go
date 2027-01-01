@@ -2,12 +2,19 @@ package agentproto
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
+)
+
+const (
+	maxToolDetailBytes = 24 << 10
+	maxSessionEntries  = 300
 )
 
 // SessionMeta is a lightweight, allocation-free snapshot of scalar session
@@ -37,9 +44,10 @@ type Session struct {
 	mu              sync.Mutex
 	rev             atomic.Uint64
 	driver          Driver
-	proxy           ProxyBackend
-	remoteExited    bool
-	snap            Snapshot
+	proxy              ProxyBackend
+	remoteExited       bool
+	remoteDisconnected bool
+	snap               Snapshot
 	closed          bool
 	onChg           []func()
 	onExit          []func()
@@ -51,9 +59,10 @@ type Session struct {
 	stateUndoStack      []map[string]any
 	pendingHandoff      string
 	recordedHistory     bool
-	activeTurn          bool
-	cancelSuppressFlush bool
-	queue               []QueuedPrompt
+	activeTurn           bool
+	cancelSuppressFlush  bool
+	interruptFlushQueued bool
+	queue                []QueuedPrompt
 	allowAlways         map[string]map[string]bool
 	lastRuleCwd         string
 	titleAuthoritative  bool
@@ -156,6 +165,7 @@ func NewSessionWithTransport(ctx context.Context, tr Transport, opts SessionOpts
 // NewDemoSession creates a purely in-memory populated Session for GUI testing
 // and screenshot verification without spawning an external process.
 func NewDemoSession(snap Snapshot) *Session {
+	sanitizeSnapshot(&snap)
 	caps := snap.EffectiveCapabilities()
 	snap.Capabilities = caps
 	snap.SupportsApproval = caps.Permission != PermissionNone
@@ -165,7 +175,9 @@ func NewDemoSession(snap Snapshot) *Session {
 		toolIdx:     map[string]int{},
 		widgetIdx:   map[string]int{},
 		activityIdx: map[string]int{},
+		sideThreads: map[string]*SideThreadState{},
 	}
+	s.syncSideThreadsFromSnapshotLocked(snap.SideThreads)
 	s.rev.Store(1)
 	return s
 }
@@ -208,6 +220,37 @@ func (s *Session) Meta() SessionMeta {
 
 // Snapshot returns a thread-safe deep copy of the session's current state and
 // conversation timeline.
+// EntryCount returns the number of timeline entries without cloning the Snapshot.
+func (s *Session) EntryCount() int {
+	if s == nil {
+		return 0
+	}
+	s.mu.Lock()
+	n := len(s.snap.Entries)
+	s.mu.Unlock()
+	return n
+}
+
+// SwarmSnapshot returns a cloned snapshot of the active swarm state, or nil.
+func (s *Session) SwarmSnapshot() *SwarmState {
+	if s == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return cloneSwarmState(s.snap.Swarm)
+}
+
+// HasSwarm reports whether the session currently has an active swarm state.
+func (s *Session) HasSwarm() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.snap.Swarm != nil
+}
+
 func (s *Session) Snapshot() Snapshot {
 	if s == nil {
 		return Snapshot{}
@@ -227,6 +270,7 @@ func (s *Session) Snapshot() Snapshot {
 		cp.ClientStatePatch = append([]JSONPatchOp(nil), s.snap.ClientStatePatch...)
 	}
 	cp.SideThreads = s.sideThreadsSnapshotLocked()
+	cp.Swarm = cloneSwarmState(s.snap.Swarm)
 	cp.AvailableModes = append([]ModeOption(nil), s.snap.AvailableModes...)
 	cp.AvailablePermissionModes = append([]ModeOption(nil), s.snap.AvailablePermissionModes...)
 	cp.AvailableThinking = append([]string(nil), s.snap.AvailableThinking...)
@@ -249,6 +293,8 @@ func (s *Session) Snapshot() Snapshot {
 	if s.snap.PendingApproval != nil {
 		pa := *s.snap.PendingApproval
 		pa.Options = append([]ApprovalOption(nil), pa.Options...)
+		pa.Questions = cloneUserQuestions(pa.Questions)
+		pa.QuestionAnswers = cloneAnswerMap(pa.QuestionAnswers)
 		cp.PendingApproval = &pa
 	}
 	return cp
@@ -463,10 +509,27 @@ func (s *Session) rollbackEntry(id string) {
 	}
 }
 
+// ErrQueuedPromptNotFound is returned when a queued prompt ID has already been
+// flushed, steered, or removed before an edit/steer action ran.
+var ErrQueuedPromptNotFound = errors.New("agentproto: queued prompt not found")
+
+// IsQueuedPromptNotFound reports whether err represents a missing/already-flushed
+// queued prompt (including serialized daemon JSON-RPC error strings).
+func IsQueuedPromptNotFound(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, ErrQueuedPromptNotFound) {
+		return true
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "queued prompt") && strings.Contains(low, "not found")
+}
+
 // EditQueuedPrompt updates the text of a queued prompt identified by id.
 func (s *Session) EditQueuedPrompt(id, text string) error {
 	if s == nil || id == "" {
-		return fmt.Errorf("agentproto: queued prompt not found")
+		return ErrQueuedPromptNotFound
 	}
 	text = strings.TrimSpace(text)
 	s.mu.Lock()
@@ -489,7 +552,7 @@ func (s *Session) EditQueuedPrompt(id, text string) error {
 	}
 	if idx < 0 {
 		s.mu.Unlock()
-		return fmt.Errorf("agentproto: queued prompt %q not found", id)
+		return fmt.Errorf("%w: %q", ErrQueuedPromptNotFound, id)
 	}
 	if text == "" && len(s.queue[idx].Images) == 0 {
 		s.mu.Unlock()
@@ -510,7 +573,7 @@ func (s *Session) EditQueuedPrompt(id, text string) error {
 //   - if idle, it dispatches the prompt immediately.
 func (s *Session) SteerQueuedPrompt(id string) error {
 	if s == nil || id == "" {
-		return fmt.Errorf("agentproto: queued prompt not found")
+		return ErrQueuedPromptNotFound
 	}
 	s.mu.Lock()
 	if s.proxy != nil {
@@ -539,7 +602,7 @@ func (s *Session) SteerQueuedPrompt(id string) error {
 	}
 	if idx < 0 {
 		s.mu.Unlock()
-		return fmt.Errorf("agentproto: queued prompt %q not found", id)
+		return fmt.Errorf("%w: %q", ErrQueuedPromptNotFound, id)
 	}
 	qp := s.queue[idx]
 	busy := s.activeTurn || s.snap.State == StateWorking || s.snap.State == StateBlocked || s.snap.State == StateStarting
@@ -589,6 +652,29 @@ func (s *Session) SteerQueuedPrompt(id string) error {
 			s.queue = append([]QueuedPrompt{qp}, s.queue...)
 		}
 		s.cancelSuppressFlush = false
+		if s.activeTurn || s.snap.State == StateWorking || s.snap.State == StateBlocked {
+			s.interruptFlushQueued = true
+			prevActivity := s.snap.Activity
+			s.snap.Activity = "__stopping__"
+			drv := s.driver
+			s.syncQueueLocked()
+			s.rev.Add(1)
+			s.mu.Unlock()
+			s.notifyChange()
+			err := drv.Cancel(context.Background())
+			if err != nil {
+				s.mu.Lock()
+				s.interruptFlushQueued = false
+				if !s.closed && s.snap.Activity == "__stopping__" {
+					s.snap.Activity = prevActivity
+				}
+				s.rev.Add(1)
+				s.mu.Unlock()
+				s.notifyChange()
+				return err
+			}
+			return nil
+		}
 		s.syncQueueLocked()
 		s.mu.Unlock()
 		s.notifyChange()
@@ -1186,12 +1272,170 @@ func (s *Session) markApprovalResolvedLocked(approvalID, chosenLabel string, all
 	}
 	if s.snap.State == StateBlocked {
 		s.metrics.onApprovalResolved(time.Now())
-		if allow {
+		_, isClaude := s.driver.(*claudeDriver)
+		if allow || isClaude {
 			s.snap.State = StateWorking
 		} else {
 			s.snap.State = StateDone
 		}
 	}
+}
+
+// RespondQuestions resolves a pending interactive multi-question prompt on the session.
+// Raw answers are delivered to the driver while any secret question values are masked
+// inside the stored session snapshot.
+func (s *Session) RespondQuestions(approvalID string, answers map[string][]string, chosenLabel string, submitted bool) error {
+	s.mu.Lock()
+	if s.proxy != nil {
+		pr := s.proxy
+		closed := s.closed || s.remoteExited
+		s.mu.Unlock()
+		if closed {
+			return fmt.Errorf("agentproto: session closed")
+		}
+		_, err := pr.Action(context.Background(), ProxyActionRequest{
+			Action:     "respond_questions",
+			ApprovalID: approvalID,
+			Answers:    cloneAnswerMap(answers),
+			Label:      chosenLabel,
+			Allow:      submitted,
+		})
+		return err
+	}
+	var pending Entry
+	hasPending := false
+	if s.snap.PendingApproval != nil && s.snap.PendingApproval.ApprovalID == approvalID {
+		pending = *s.snap.PendingApproval
+		pending.Questions = cloneUserQuestions(s.snap.PendingApproval.Questions)
+		hasPending = true
+	} else {
+		for i := len(s.snap.Entries) - 1; i >= 0; i-- {
+			if s.snap.Entries[i].Kind == EntryApproval && s.snap.Entries[i].ApprovalID == approvalID {
+				pending = s.snap.Entries[i]
+				pending.Questions = cloneUserQuestions(s.snap.Entries[i].Questions)
+				hasPending = true
+				break
+			}
+		}
+	}
+	displayAnswers := cloneAnswerMap(answers)
+	if submitted && displayAnswers != nil {
+		for _, q := range pending.Questions {
+			if !q.IsSecret {
+				continue
+			}
+			if vals := displayAnswers[q.ID]; len(vals) > 0 {
+				masked := make([]string, len(vals))
+				for i, v := range vals {
+					if strings.TrimSpace(v) != "" {
+						masked[i] = "••••••"
+					}
+				}
+				displayAnswers[q.ID] = masked
+			}
+		}
+	}
+	if strings.TrimSpace(chosenLabel) == "" {
+		if !submitted {
+			chosenLabel = "Cancelled"
+		} else {
+			var parts []string
+			for _, q := range pending.Questions {
+				for _, v := range displayAnswers[q.ID] {
+					if tv := strings.TrimSpace(v); tv != "" {
+						parts = append(parts, tv)
+					}
+				}
+			}
+			if len(parts) > 0 {
+				chosenLabel = strings.Join(parts, ", ")
+			} else {
+				chosenLabel = "Submitted"
+			}
+		}
+	}
+	if s.driver == nil && hasPending {
+		s.markQuestionsResolvedLocked(approvalID, displayAnswers, chosenLabel, submitted, len(pending.Questions) > 0)
+		s.mu.Unlock()
+		s.notifyChange()
+		return nil
+	}
+	if s.closed || s.driver == nil {
+		s.mu.Unlock()
+		return fmt.Errorf("agentproto: session closed")
+	}
+	s.markQuestionsResolvedLocked(approvalID, displayAnswers, chosenLabel, submitted, len(pending.Questions) > 0)
+	drv := s.driver
+	s.mu.Unlock()
+	s.notifyChange()
+	if qd, ok := drv.(QuestionDriver); ok {
+		return qd.RespondQuestions(context.Background(), approvalID, answers, submitted)
+	}
+	firstVal := ""
+	for _, q := range pending.Questions {
+		if vals := answers[q.ID]; len(vals) > 0 && strings.TrimSpace(vals[0]) != "" {
+			firstVal = strings.TrimSpace(vals[0])
+			break
+		}
+	}
+	if firstVal == "" {
+		for _, vals := range answers {
+			if len(vals) > 0 && strings.TrimSpace(vals[0]) != "" {
+				firstVal = strings.TrimSpace(vals[0])
+				break
+			}
+		}
+	}
+	return drv.RespondApproval(context.Background(), approvalID, firstVal, submitted)
+}
+
+func (s *Session) markQuestionsResolvedLocked(approvalID string, displayAnswers map[string][]string, chosenLabel string, submitted, isQuestion bool) {
+	if s.snap.PendingApproval != nil && s.snap.PendingApproval.ApprovalID == approvalID {
+		s.snap.PendingApproval.Resolved = true
+		s.snap.PendingApproval.ChosenLabel = chosenLabel
+		s.snap.PendingApproval.QuestionAnswers = cloneAnswerMap(displayAnswers)
+		s.snap.PendingApproval = nil
+	}
+	for i := len(s.snap.Entries) - 1; i >= 0; i-- {
+		if s.snap.Entries[i].Kind == EntryApproval && s.snap.Entries[i].ApprovalID == approvalID {
+			s.snap.Entries[i].Resolved = true
+			s.snap.Entries[i].ChosenLabel = chosenLabel
+			s.snap.Entries[i].QuestionAnswers = cloneAnswerMap(displayAnswers)
+			break
+		}
+	}
+	if s.snap.State == StateBlocked {
+		s.metrics.onApprovalResolved(time.Now())
+		if submitted || (isQuestion && s.activeTurn) {
+			s.snap.State = StateWorking
+		} else {
+			s.snap.State = StateDone
+		}
+	}
+}
+
+func pickAutoAllowOption(opts []ApprovalOption) (optID, label string, ok bool) {
+	for _, o := range opts {
+		k := strings.ToLower(strings.TrimSpace(o.Kind))
+		if k == "allow_once" || k == "allow_always" {
+			return o.ID, o.Label, true
+		}
+	}
+	for _, o := range opts {
+		k := strings.ToLower(strings.TrimSpace(o.Kind))
+		if !strings.Contains(k, "reject") && !strings.Contains(k, "deny") && !strings.Contains(k, "cancel") {
+			return o.ID, o.Label, true
+		}
+	}
+	return "", "", false
+}
+
+func isModeYoloName(mode string) bool {
+	switch strings.ToLower(strings.TrimSpace(mode)) {
+	case "yolo", "turbo", "always-proceed", "bypasspermissions", "bypass_permissions":
+		return true
+	}
+	return false
 }
 
 // SetYolo toggles auto-approval of permissions for this session.
@@ -1213,11 +1457,20 @@ func (s *Session) SetYolo(enabled bool) {
 	}
 	s.snap.Yolo = enabled
 	drv := s.driver
+	var pendingID, pendingOptID, pendingLabel string
+	var approvePending bool
+	if enabled && s.snap.PendingApproval != nil {
+		pendingID = s.snap.PendingApproval.ApprovalID
+		pendingOptID, pendingLabel, approvePending = pickAutoAllowOption(s.snap.PendingApproval.Options)
+	}
 	s.mu.Unlock()
 	if cd, ok := drv.(CommandDriver); ok {
 		cd.SetYolo(enabled)
 	}
 	s.notifyChange()
+	if approvePending && pendingID != "" {
+		_ = s.RespondApproval(pendingID, pendingOptID, pendingLabel, true)
+	}
 }
 
 // SetModel updates the active model via the underlying structured driver.
@@ -1227,24 +1480,16 @@ func (s *Session) SetModel(ctx context.Context, model string) error {
 		return nil
 	}
 	s.mu.Lock()
-	if s.proxy != nil {
-		pr := s.proxy
-		s.snap.Usage.Model = model
-		s.metrics.setModel(model)
-		s.mu.Unlock()
-		s.notifyChange()
-		if ctx == nil {
-			ctx = context.Background()
-		}
-		_, err := pr.Action(ctx, ProxyActionRequest{
-			Action: "set_model",
-			StrVal: model,
-		})
-		return err
-	}
-	s.snap.Usage.Model = model
-	s.metrics.setModel(model)
+	prevModel := s.snap.Usage.Model
+	prevThinking := append([]string(nil), s.snap.AvailableThinking...)
+	prevThinkLvl := s.snap.ThinkingLevel
+	prevCtxWin := s.snap.ContextWindow
+
+	wireModel := model
 	if opt, ok := findModelOption(s.snap.AvailableModels, model); ok {
+		if opt.ID != "" {
+			wireModel = opt.ID
+		}
 		if len(opt.ThinkingLevels) > 0 {
 			s.snap.AvailableThinking = append([]string(nil), opt.ThinkingLevels...)
 		} else if modelsTrackThinking(s.snap.AvailableModels, s.snap.Protocol) {
@@ -1255,6 +1500,37 @@ func (s *Session) SetModel(ctx context.Context, model string) error {
 			s.snap.ContextWindow = opt.ContextWindow
 		}
 	}
+	s.snap.Usage.Model = wireModel
+	s.metrics.setModel(wireModel)
+	rollback := func() {
+		s.mu.Lock()
+		if s.snap.Usage.Model == wireModel {
+			s.snap.Usage.Model = prevModel
+			s.metrics.setModel(prevModel)
+			s.snap.AvailableThinking = prevThinking
+			s.snap.ThinkingLevel = prevThinkLvl
+			s.snap.ContextWindow = prevCtxWin
+		}
+		s.mu.Unlock()
+		s.notifyChange()
+	}
+	if s.proxy != nil {
+		pr := s.proxy
+		s.mu.Unlock()
+		s.notifyChange()
+		if ctx == nil {
+			ctx = context.Background()
+		}
+		_, err := pr.Action(ctx, ProxyActionRequest{
+			Action: "set_model",
+			StrVal: wireModel,
+		})
+		if err != nil {
+			rollback()
+			return err
+		}
+		return nil
+	}
 	drv := s.driver
 	s.mu.Unlock()
 	s.notifyChange()
@@ -1262,7 +1538,8 @@ func (s *Session) SetModel(ctx context.Context, model string) error {
 		if ctx == nil {
 			ctx = context.Background()
 		}
-		if err := cd.SetModel(ctx, model); err != nil {
+		if err := cd.SetModel(ctx, wireModel); err != nil {
+			rollback()
 			s.recordSystemError(err)
 			return err
 		}
@@ -1351,6 +1628,12 @@ func (s *Session) SetPermissionMode(ctx context.Context, mode string) error {
 	return nil
 }
 
+func syncAgyYoloForMode(snap *Snapshot, mode string) {
+	if strings.EqualFold(snap.AgentID, "agy") && mode != "" {
+		snap.Yolo = strings.EqualFold(mode, "yolo") || strings.EqualFold(mode, "turbo") || strings.EqualFold(mode, "always-proceed")
+	}
+}
+
 // SetMode switches the active execution, permission, or collaboration mode.
 func (s *Session) SetMode(ctx context.Context, mode string) error {
 	mode = strings.TrimSpace(mode)
@@ -1361,6 +1644,7 @@ func (s *Session) SetMode(ctx context.Context, mode string) error {
 	if s.proxy != nil {
 		pr := s.proxy
 		s.snap.Mode = mode
+		syncAgyYoloForMode(&s.snap, mode)
 		s.mu.Unlock()
 		s.notifyChange()
 		if ctx == nil {
@@ -1373,7 +1657,14 @@ func (s *Session) SetMode(ctx context.Context, mode string) error {
 		return err
 	}
 	s.snap.Mode = mode
+	syncAgyYoloForMode(&s.snap, mode)
 	drv := s.driver
+	var pendingID, pendingOptID, pendingLabel string
+	var approvePending bool
+	if isModeYoloName(mode) && s.snap.PendingApproval != nil {
+		pendingID = s.snap.PendingApproval.ApprovalID
+		pendingOptID, pendingLabel, approvePending = pickAutoAllowOption(s.snap.PendingApproval.Options)
+	}
 	s.mu.Unlock()
 	s.notifyChange()
 	if md, ok := drv.(ModeDriver); ok {
@@ -1384,6 +1675,9 @@ func (s *Session) SetMode(ctx context.Context, mode string) error {
 			s.recordSystemError(err)
 			return err
 		}
+	}
+	if approvePending && pendingID != "" {
+		_ = s.RespondApproval(pendingID, pendingOptID, pendingLabel, true)
 	}
 	return nil
 }
@@ -1529,6 +1823,7 @@ func (s *Session) Clear(ctx context.Context) error {
 		Timestamp: time.Now(),
 		Text:      "Started a new session (/clear)",
 	})
+	s.trimEntriesLocked()
 	s.rev.Add(1)
 	s.mu.Unlock()
 	s.notifyChange()
@@ -2033,9 +2328,11 @@ func (s *Session) Cancel() error {
 	}
 	prevActivity := s.snap.Activity
 	s.cancelSuppressFlush = true
+	s.interruptFlushQueued = false
 	s.syncQueueLocked()
 	s.snap.Activity = "__stopping__"
 	drv := s.driver
+	s.trimEntriesLocked()
 	s.rev.Add(1)
 	s.mu.Unlock()
 	s.notifyChange()
@@ -2096,6 +2393,7 @@ func (s *Session) Close() {
 		s.snap.State = StateExited
 	}
 	exits := append([]func(){}, s.onExit...)
+	s.trimEntriesLocked()
 	s.rev.Add(1)
 	s.mu.Unlock()
 	if drv != nil {
@@ -2280,6 +2578,7 @@ func (s *Session) applyEvent(ev Event) {
 	case "mode":
 		if ev.Mode != "" {
 			s.snap.Mode = ev.Mode
+			syncAgyYoloForMode(&s.snap, ev.Mode)
 		}
 		if len(ev.Modes) > 0 {
 			s.snap.AvailableModes = append([]ModeOption(nil), ev.Modes...)
@@ -2291,6 +2590,8 @@ func (s *Session) applyEvent(ev Event) {
 		if len(ev.PermissionModes) > 0 {
 			s.snap.AvailablePermissionModes = append([]ModeOption(nil), ev.PermissionModes...)
 		}
+	case "swarm_update":
+		s.snap.Swarm = cloneSwarmState(ev.Swarm)
 	case "fast_mode":
 		if ev.FastMode != nil {
 			s.snap.FastMode = *ev.FastMode
@@ -2587,17 +2888,18 @@ func (s *Session) applyEvent(ev Event) {
 			Timestamp:   time.Now(),
 			ToolName:    ev.ToolName,
 			Text:        ev.Text,
-			ToolDetail:  ev.ToolDetail,
+			ToolDetail:  capToolDetail(ev.ToolDetail),
 			ApprovalID:  ev.ApprovalID,
 			RiskLevel:   risk,
 			Destructive: destructive,
-			DiffText:    ev.DiffText,
+			DiffText:    capToolDetail(ev.DiffText),
 			Command:     ev.Command,
 			TargetPath:  ev.TargetPath,
 			Options:     append([]ApprovalOption(nil), ev.Options...),
+			Questions:   cloneUserQuestions(ev.Questions),
 			TurnID:      s.currentTurnID,
 		}
-		if !destructive && s.driver != nil && s.isAllowedAlwaysLocked(s.snap.Cwd, toolKey) {
+		if len(ev.Questions) == 0 && !destructive && s.driver != nil && s.isAllowedAlwaysLocked(s.snap.Cwd, toolKey) {
 			ent.Resolved = true
 			ent.ChosenLabel = "Allowed always (directory rule)"
 			s.snap.Entries = append(s.snap.Entries, ent)
@@ -2650,8 +2952,25 @@ func (s *Session) applyEvent(ev Event) {
 				recordSess = rec
 			}
 		}
+		s.interruptFlushQueued = false
 	case "error":
+		if s.interruptFlushQueued && !s.closed && !s.cancelSuppressFlush && s.driver != nil && len(s.queue) > 0 && ev.State != StateIdle {
+			s.interruptFlushQueued = false
+			s.activeTurn = false
+			s.currentTurnID = ""
+			next := s.queue[0]
+			s.queue = s.queue[1:]
+			s.syncQueueLocked()
+			var rec *SavedSession
+			flushDrv, flushText, rec = s.prepareDispatchLocked(next.Text, next.Images)
+			flushImgs = next.Images
+			if rec != nil {
+				recordSess = rec
+			}
+			break
+		}
 		if ev.State != StateIdle {
+			s.interruptFlushQueued = false
 			s.activeTurn = false
 			s.currentTurnID = ""
 			if m := s.metrics.finish(time.Now(), false); m != nil {
@@ -2687,6 +3006,7 @@ func (s *Session) applyEvent(ev Event) {
 		fireExits = append([]func(){}, s.onExit...)
 		s.onExit = nil
 	}
+	s.trimEntriesLocked()
 	s.rev.Add(1)
 	s.mu.Unlock()
 	if recordSess != nil {
@@ -2782,7 +3102,7 @@ func (s *Session) upsertToolLocked(ev Event) {
 				}
 			}
 			if ev.ToolDetail != "" {
-				cur.ToolDetail = ev.ToolDetail
+				cur.ToolDetail = capToolDetail(ev.ToolDetail)
 			}
 			if ev.TargetPath != "" {
 				cur.TargetPath = ev.TargetPath
@@ -2791,7 +3111,7 @@ func (s *Session) upsertToolLocked(ev Event) {
 				cur.Command = ev.Command
 			}
 			if ev.DiffText != "" {
-				cur.DiffText = ev.DiffText
+				cur.DiffText = capToolDetail(ev.DiffText)
 			}
 			return
 		}
@@ -2811,10 +3131,10 @@ func (s *Session) upsertToolLocked(ev Event) {
 		ToolName:   ev.ToolName,
 		ToolKind:   ev.ToolKind,
 		ToolStatus: st,
-		ToolDetail: ev.ToolDetail,
+		ToolDetail: capToolDetail(ev.ToolDetail),
 		TargetPath: ev.TargetPath,
 		Command:    ev.Command,
-		DiffText:   ev.DiffText,
+		DiffText:   capToolDetail(ev.DiffText),
 		TurnID:     s.currentTurnID,
 	}
 	idx := len(s.snap.Entries)
@@ -2822,6 +3142,105 @@ func (s *Session) upsertToolLocked(ev Event) {
 	if ev.ToolID != "" {
 		s.toolIdx[ev.ToolID] = idx
 	}
+}
+
+func capToolDetail(s string) string {
+	if len(s) <= maxToolDetailBytes {
+		return s
+	}
+	const headBudget = 16 << 10
+	const tailBudget = 6 << 10
+	headEnd := headBudget
+	for headEnd > 0 && !utf8.RuneStart(s[headEnd]) {
+		headEnd--
+	}
+	tailStart := len(s) - tailBudget
+	for tailStart < len(s) && !utf8.RuneStart(s[tailStart]) {
+		tailStart++
+	}
+	droppedKB := (tailStart - headEnd) / 1024
+	if droppedKB < 1 {
+		droppedKB = 1
+	}
+	return fmt.Sprintf("%s\n… [truncated %d KB] …\n%s", s[:headEnd], droppedKB, s[tailStart:])
+}
+
+func capEntryStrings(e *Entry) {
+	if e == nil {
+		return
+	}
+	e.ToolDetail = capToolDetail(e.ToolDetail)
+	e.DiffText = capToolDetail(e.DiffText)
+	for i := range e.Images {
+		if (e.Images[i].Path != "" || e.Images[i].URL != "") && e.Images[i].DataBase64 != "" {
+			e.Images[i].DataBase64 = ""
+		}
+	}
+}
+
+func sanitizeSnapshot(snap *Snapshot) {
+	if snap == nil {
+		return
+	}
+	if len(snap.Entries) > maxSessionEntries {
+		drop := len(snap.Entries) - maxSessionEntries
+		if snap.PendingApproval != nil && !snap.PendingApproval.Resolved {
+			pid := snap.PendingApproval.ApprovalID
+			for i := 0; i < drop && i < len(snap.Entries); i++ {
+				if snap.Entries[i].Kind == EntryApproval && snap.Entries[i].ApprovalID == pid {
+					drop = i
+					break
+				}
+			}
+		}
+		if drop > 0 {
+			kept := make([]Entry, len(snap.Entries)-drop)
+			copy(kept, snap.Entries[drop:])
+			snap.Entries = kept
+		}
+	}
+	for i := range snap.Entries {
+		capEntryStrings(&snap.Entries[i])
+	}
+	if snap.PendingApproval != nil {
+		snap.PendingApproval.ToolDetail = capToolDetail(snap.PendingApproval.ToolDetail)
+		snap.PendingApproval.DiffText = capToolDetail(snap.PendingApproval.DiffText)
+	}
+}
+
+func (s *Session) trimEntriesLocked() {
+	if len(s.snap.Entries) <= maxSessionEntries+64 {
+		return
+	}
+	drop := len(s.snap.Entries) - maxSessionEntries
+	// Never drop an unresolved PendingApproval entry.
+	if s.snap.PendingApproval != nil && !s.snap.PendingApproval.Resolved {
+		pid := s.snap.PendingApproval.ApprovalID
+		for i := 0; i < drop && i < len(s.snap.Entries); i++ {
+			if s.snap.Entries[i].Kind == EntryApproval && s.snap.Entries[i].ApprovalID == pid {
+				drop = i
+				break
+			}
+		}
+	}
+	if drop <= 0 {
+		return
+	}
+	kept := make([]Entry, len(s.snap.Entries)-drop)
+	copy(kept, s.snap.Entries[drop:])
+	s.snap.Entries = kept
+	shiftIndexMap := func(m map[string]int) {
+		for k, idx := range m {
+			if idx < drop {
+				delete(m, k)
+			} else {
+				m[k] = idx - drop
+			}
+		}
+	}
+	shiftIndexMap(s.toolIdx)
+	shiftIndexMap(s.widgetIdx)
+	shiftIndexMap(s.activityIdx)
 }
 
 func cloneModelOptions(src []ModelOption) []ModelOption {
@@ -2850,6 +3269,12 @@ func cloneEntries(src []Entry) []Entry {
 		if len(out[i].Options) > 0 {
 			out[i].Options = append([]ApprovalOption(nil), out[i].Options...)
 		}
+		if len(out[i].Questions) > 0 {
+			out[i].Questions = cloneUserQuestions(out[i].Questions)
+		}
+		if len(out[i].QuestionAnswers) > 0 {
+			out[i].QuestionAnswers = cloneAnswerMap(out[i].QuestionAnswers)
+		}
 		if len(out[i].PlanSteps) > 0 {
 			out[i].PlanSteps = append([]PlanStep(nil), out[i].PlanSteps...)
 		}
@@ -2862,6 +3287,31 @@ func cloneEntries(src []Entry) []Entry {
 		if out[i].Metrics != nil {
 			out[i].Metrics = out[i].Metrics.clone()
 		}
+	}
+	return out
+}
+
+func cloneUserQuestions(src []UserQuestion) []UserQuestion {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]UserQuestion, len(src))
+	for i, q := range src {
+		out[i] = q
+		if len(q.Options) > 0 {
+			out[i].Options = append([]QuestionOption(nil), q.Options...)
+		}
+	}
+	return out
+}
+
+func cloneAnswerMap(src map[string][]string) map[string][]string {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make(map[string][]string, len(src))
+	for k, v := range src {
+		out[k] = append([]string(nil), v...)
 	}
 	return out
 }
@@ -3107,6 +3557,7 @@ func (s *Session) SetSharedStateSnapshot(state map[string]any) {
 	s.snap.StateChanges = []StateChange{{Path: "/", Op: "replace", NewValue: DeepCloneJSONMap(state)}}
 	s.snap.ClientStatePatch = nil
 	s.stateUndoStack = nil
+	s.trimEntriesLocked()
 	s.rev.Add(1)
 	s.mu.Unlock()
 	s.notifyChange()
@@ -3244,6 +3695,7 @@ func (s *Session) ConsumeClientStateContext() string {
 	st := DeepCloneJSONMap(s.snap.SharedState)
 	s.snap.ClientStatePatch = nil
 	s.stateUndoStack = nil
+	s.trimEntriesLocked()
 	s.rev.Add(1)
 	s.mu.Unlock()
 	s.notifyChange()
@@ -3262,6 +3714,14 @@ func modelsTrackThinking(models []ModelOption, proto string) bool {
 	return false
 }
 
+func stripCustomProviderPrefix(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= len("custom_provider:") && strings.EqualFold(s[:len("custom_provider:")], "custom_provider:") {
+		return strings.TrimSpace(s[len("custom_provider:"):])
+	}
+	return s
+}
+
 func findModelOption(models []ModelOption, query string) (ModelOption, bool) {
 	q := strings.TrimSpace(query)
 	if q == "" {
@@ -3272,9 +3732,17 @@ func findModelOption(models []ModelOption, query string) (ModelOption, bool) {
 			return m, true
 		}
 	}
+	// Match after stripping custom_provider: prefix (e.g. MiniMax Code ACP
+	// advertises "custom_provider:gotta-gateway/deepseek/deepseek-v4.1-flash").
+	qStripped := stripCustomProviderPrefix(q)
+	for _, m := range models {
+		if strings.EqualFold(stripCustomProviderPrefix(m.ID), qStripped) {
+			return m, true
+		}
+	}
 	// Match bare model ID without provider prefix (e.g. "infernix-qwen4-nvfp4" matches "litellm/infernix-qwen4-nvfp4").
 	for _, m := range models {
-		if _, after, ok := strings.Cut(m.ID, "/"); ok && strings.EqualFold(after, q) {
+		if _, after, ok := strings.Cut(stripCustomProviderPrefix(m.ID), "/"); ok && strings.EqualFold(after, qStripped) {
 			return m, true
 		}
 	}

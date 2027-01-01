@@ -165,7 +165,30 @@ func (p *Pane) breadcrumbBar(c *ui.Context, u *ui.Theme, f *File) {
 				}
 			})
 
-			// Icon-first code browsing toolbar (fixed slot count for stable IDs).
+			// Icon-first code browsing & preview toolbar (fixed slot count for stable IDs).
+			if hasPreviewMode(f) {
+				svg, tip := iconEye, i18n.T("gotta.editor.preview")
+				if isCSV(f.Name()) {
+					svg = iconTable
+				}
+				if f.Preview {
+					svg, tip = iconCode, i18n.T("gotta.editor.source")
+				}
+				p.iconBtn(c, u, svg, tip, f.Preview, func() {
+					f.Preview = !f.Preview
+					if !f.Preview {
+						destroyHTMLWebView(f)
+					}
+					p.invalidate()
+				})
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
+			if isHTML(f.Name()) && f.Kind == fileText && f.Buf != nil && f.DiffTitle == "" {
+				p.htmlBrowserControlBtn(c, u, f)
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
 			if p.fileHasLSPUI(f) {
 				p.iconBtn(c, u, icons.Locate, tr("Peek Definition (Alt+F12)", "速览定义 (Alt+F12)"), p.peekOpen, func() {
 					p.PeekDefinition()
@@ -246,16 +269,21 @@ func (p *Pane) codeViewMenuBtn(c *ui.Context, u *ui.Theme) {
 		if m.Item(tr("Word Wrap", "自动换行")).Checked(p.softWrap).Chosen() {
 			p.ToggleWordWrap()
 		}
-		if m.Item(tr("Inlay Hints", "内联提示")).Checked(p.lspInlayHints).Chosen() {
-			p.ToggleInlayHints()
+		showLSP := p.lspEnabled || p.demoActive
+		if showLSP {
+			if m.Item(tr("Inlay Hints", "内联提示")).Checked(p.lspInlayHints).Chosen() {
+				p.ToggleInlayHints()
+			}
 		}
 		m.Separator()
 		if m.Item(tr("Side Outline", "侧边大纲栏")).Checked(p.sideOutlineOpen).Chosen() {
 			p.ToggleSideOutline()
 		}
-		if m.Item(tr("Problems / Refs / Hierarchy Dock", "底部代码面板")).Checked(p.dockOpen).Chosen() {
-			p.dockOpen = !p.dockOpen
-			p.invalidate()
+		if showLSP {
+			if m.Item(tr("Problems / Refs / Hierarchy Dock", "底部代码面板")).Checked(p.dockOpen).Chosen() {
+				p.dockOpen = !p.dockOpen
+				p.invalidate()
+			}
 		}
 	}, ui.PopoverMenuButtonOptions{
 		At:   ui.AnchorBottomEnd,

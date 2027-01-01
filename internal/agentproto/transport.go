@@ -218,12 +218,16 @@ func SpawnTransport(ctx context.Context, opts SessionOpts) (Transport, error) {
 		args := argv[1:]
 		lower := strings.ToLower(bin)
 		if runtime.GOOS == "windows" && (strings.HasSuffix(lower, ".cmd") || strings.HasSuffix(lower, ".bat")) {
-			comspec := os.Getenv("COMSPEC")
-			if comspec == "" {
-				comspec = "cmd.exe"
+			if exe, rargs, ok := ResolveWindowsShim(bin, args); ok {
+				cmd = exec.Command(exe, rargs...)
+			} else {
+				comspec := os.Getenv("COMSPEC")
+				if comspec == "" {
+					comspec = "cmd.exe"
+				}
+				cargs := append([]string{"/d", "/c", bin}, args...)
+				cmd = exec.Command(comspec, cargs...)
 			}
-			cargs := append([]string{"/d", "/c", bin}, args...)
-			cmd = exec.Command(comspec, cargs...)
 		} else {
 			cmd = exec.Command(bin, args...)
 		}
@@ -287,6 +291,20 @@ func sessionExtraEnv(opts SessionOpts) []string {
 		if !has {
 			if kv, ok := formatPiMCPEnv(opts.MCPServers); ok {
 				env = append(env, kv)
+			}
+		}
+	}
+	if runtime.GOOS == "windows" && (strings.EqualFold(opts.Agent.StructuredMode, "claude-stream") || strings.EqualFold(opts.Agent.ID, "claude")) {
+		hasBash := strings.TrimSpace(os.Getenv("CLAUDE_CODE_GIT_BASH_PATH")) != ""
+		for _, kv := range env {
+			if k, _, ok := strings.Cut(kv, "="); ok && strings.EqualFold(strings.TrimSpace(k), "CLAUDE_CODE_GIT_BASH_PATH") {
+				hasBash = true
+				break
+			}
+		}
+		if !hasBash {
+			if p := detectGitBashPath(); p != "" {
+				env = append(env, "CLAUDE_CODE_GIT_BASH_PATH="+p)
 			}
 		}
 	}

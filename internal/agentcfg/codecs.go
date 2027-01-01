@@ -52,6 +52,8 @@ func ParseDoc(spec AgentConfigSpec, raw, settingsRaw, authRaw string) *Doc {
 		parseOpenCode(d, raw)
 	case FormatGeminiSettings:
 		parseGemini(d, raw)
+	case FormatAgySettings:
+		parseAgySettings(d, raw)
 	case FormatMiniMaxYAML:
 		parseMiniMaxYAML(d, raw)
 	case FormatKimiTOML:
@@ -119,6 +121,9 @@ func RenderDoc(d *Doc) (mainText, settingsText, authText string, err error) {
 		return mainText, settingsText, authText, err
 	case FormatGeminiSettings:
 		mainText, err = renderGemini(d)
+		return mainText, settingsText, authText, err
+	case FormatAgySettings:
+		mainText, err = renderAgySettings(d)
 		return mainText, settingsText, authText, err
 	case FormatMiniMaxYAML:
 		mainText = renderMiniMaxYAML(d)

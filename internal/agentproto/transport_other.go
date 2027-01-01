@@ -14,3 +14,5 @@ func killProcessTree(proc *os.Process) {
 		_ = proc.Kill()
 	}
 }
+
+func detectGitBashPath() string { return "" }

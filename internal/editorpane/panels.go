@@ -97,22 +97,33 @@ func (p *Pane) bottomDock(c *ui.Context, u *ui.Theme, f *File) {
 				return false
 			})
 		// Header bar with tabs + context-specific controls + height/close icons.
+		showLSP := p.lspEnabled || p.demoActive
+		activeTab := p.dockTab
+		if !showLSP {
+			activeTab = dockOutline
+		}
 		ui.Row(c).FillWidth().Height(28).Padding(0, 6).Gap(3).Background(theme.ChromeBg(u)).AlignItems(ui.Center).Children(func() {
-			p.dockTabBtn(c, u, dockProblems,
-				tr("Problems", "问题"),
-				fmt.Sprintf("%d/%d", errCnt, warnCnt),
-				errCnt > 0,
-			)
-			p.dockTabBtn(c, u, dockReferences,
-				tr("References", "引用"),
-				fmt.Sprintf("%d", len(p.refs)),
-				false,
-			)
-			p.dockTabBtn(c, u, dockHierarchy,
-				tr("Hierarchy", "层级"),
-				"",
-				false,
-			)
+			if showLSP {
+				p.dockTabBtn(c, u, dockProblems,
+					tr("Problems", "问题"),
+					fmt.Sprintf("%d/%d", errCnt, warnCnt),
+					errCnt > 0,
+				)
+				p.dockTabBtn(c, u, dockReferences,
+					tr("References", "引用"),
+					fmt.Sprintf("%d", len(p.refs)),
+					false,
+				)
+				p.dockTabBtn(c, u, dockHierarchy,
+					tr("Hierarchy", "层级"),
+					"",
+					false,
+				)
+			} else {
+				ui.Box(c).Size(0, 0)
+				ui.Box(c).Size(0, 0)
+				ui.Box(c).Size(0, 0)
+			}
 			p.dockTabBtn(c, u, dockOutline,
 				tr("Outline", "大纲"),
 				fmt.Sprintf("%d", len(outlineFlat)),
@@ -122,7 +133,7 @@ func (p *Pane) bottomDock(c *ui.Context, u *ui.Theme, f *File) {
 			// Context-specific controls in a shrinkable right-aligned slot so
 			// height-toggle and close icons never clip on narrow split panes.
 			ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Justify(ui.End).AlignItems(ui.Center).Gap(3).Children(func() {
-				switch p.dockTab {
+				switch activeTab {
 				case dockProblems:
 					ui.TextInput(c, &p.dockProblemQuery).Grow(1).Shrink(1).MinWidth(52).MaxWidth(148).Height(22).
 						Padding(2, 7).Radius(5).
@@ -208,11 +219,11 @@ func (p *Pane) bottomDock(c *ui.Context, u *ui.Theme, f *File) {
 		ui.Box(c).FillWidth().Height(1).Background(theme.ChromeDivider(u))
 
 		// Active dock tab content.
-		if p.dockTab == dockReferences {
+		if activeTab == dockReferences {
 			p.dockReferencesBody(c, u)
 		} else {
 			ui.Scroll(c).Key("editor-dock-scroll").Grow(1).FillWidth().Children(func() {
-				switch p.dockTab {
+				switch activeTab {
 				case dockProblems:
 					p.dockProblemsBody(c, u, problems)
 				case dockHierarchy:

@@ -213,3 +213,86 @@ func TestLogViewHorizontalScroll(t *testing.T) {
 		t.Fatalf("horizontal scroll did not shift log line: before=%v after=%v", before.X, after.X)
 	}
 }
+
+func TestDecodeLogLongSingleLine(t *testing.T) {
+	// A minified/single-line chunk larger than maxLogLineBytes with multi-byte
+	// UTF-8 runes still emits displayable slices on rune boundaries.
+	body := strings.Repeat("你", maxLogLineBytes)
+	ls, offs, end := decodeLog([]byte(body), 0, false)
+	if len(ls) == 0 || end <= 0 {
+		t.Fatalf("expected non-empty split lines for long single-line input, got len=%d end=%d", len(ls), end)
+	}
+	if offs[0] != 0 {
+		t.Fatalf("offs[0] = %d, want 0", offs[0])
+	}
+	for i, s := range ls {
+		if len(s) > maxLogLineBytes {
+			t.Fatalf("line %d exceeds maxLogLineBytes: %d", i, len(s))
+		}
+	}
+}
+
+// virtualBigFS simulates a 4 GiB file without allocating RAM or disk space.
+type virtualBigFS struct {
+	vfs.MemFS
+	size int64
+}
+
+func (v *virtualBigFS) Local() bool { return true }
+func (v *virtualBigFS) Abs(p string) (string, error) {
+	return p, nil
+}
+func (v *virtualBigFS) Clean(p string) string { return p }
+func (v *virtualBigFS) Base(p string) string  { return "giant.log" }
+func (v *virtualBigFS) Dir(p string) string   { return "/" }
+func (v *virtualBigFS) Stat(p string) (vfs.Entry, error) {
+	return vfs.Entry{Name: "giant.log", Size: v.size}, nil
+}
+func (v *virtualBigFS) ReadRange(p string, off, n int64) ([]byte, error) {
+	if off >= v.size {
+		return nil, nil
+	}
+	if off+n > v.size {
+		n = v.size - off
+	}
+	const rec = "0123456789abcdef0123456789abcde\n" // 32 bytes
+	out := make([]byte, n)
+	for i := int64(0); i < n; i++ {
+		out[i] = rec[(off+i)%int64(len(rec))]
+	}
+	return out, nil
+}
+
+func TestLogViewMultiGBSparseSeekAndInstantOpen(t *testing.T) {
+	const fourGB = int64(4) << 30
+	if got := humanSize(fourGB); got != "4.0 GB" {
+		t.Fatalf("humanSize(4 GiB) = %q, want 4.0 GB", got)
+	}
+	if got := humanSize(int64(2) << 40); got != "2.0 TB" {
+		t.Fatalf("humanSize(2 TiB) = %q, want 2.0 TB", got)
+	}
+
+	fsys := &virtualBigFS{size: fourGB}
+	p := New(nil)
+	t0 := time.Now()
+	if err := p.OpenFileFS(fsys, "/giant.log", 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if elapsed := time.Since(t0); elapsed > 200*time.Millisecond {
+		t.Fatalf("4 GiB file open took %v, expected instant open (<200ms)", elapsed)
+	}
+	f := p.Active()
+	if f == nil || f.Kind != fileLog || f.Log == nil {
+		t.Fatalf("expected fileLog for 4 GiB file, got %+v", f)
+	}
+	lv := f.Log
+	waitLog(t, lv, func() bool { return len(lv.lines) > 0 }, "initial 4GB window")
+
+	// Seek to 50% (~2 GiB offset).
+	lv.jumpPercent(50)
+	waitLog(t, lv, func() bool { return lv.off >= (int64(2)<<30)-1024 && lv.off <= (int64(2)<<30)+1024 }, "50% seek")
+
+	// Seek to 100% (near 4 GiB end).
+	lv.jumpEnd()
+	waitLog(t, lv, func() bool { return lv.end >= fourGB-64 }, "end seek")
+}

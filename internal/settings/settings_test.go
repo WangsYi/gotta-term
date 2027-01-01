@@ -335,9 +335,13 @@ func TestRexParitySettingsDefaultsAndRoundTrip(t *testing.T) {
 
 func TestLSPSettingsDefaultsAndRoundTrip(t *testing.T) {
 	d := Default()
-	if !d.LSPEnabled || !d.LSPInlayHints || d.LSPFormatOnSave || !d.LSPAutoStart {
+	if d.LSPEnabled || d.LSPInlayHints || d.LSPFormatOnSave || d.LSPAutoStart {
 		t.Fatalf("unexpected LSP defaults: enabled=%v inlay=%v formatOnSave=%v autoStart=%v",
 			d.LSPEnabled, d.LSPInlayHints, d.LSPFormatOnSave, d.LSPAutoStart)
+	}
+
+	if got := d.EditorLargeFileMB; got != 4 {
+		t.Fatalf("default EditorLargeFileMB = %d, want 4", got)
 	}
 
 	dir := t.TempDir()
@@ -348,10 +352,11 @@ func TestLSPSettingsDefaultsAndRoundTrip(t *testing.T) {
 	defer close(s.stop)
 
 	s.Set(func(v *Values) {
-		v.LSPEnabled = false
-		v.LSPInlayHints = false
+		v.LSPEnabled = true
+		v.LSPInlayHints = true
 		v.LSPFormatOnSave = true
-		v.LSPAutoStart = false
+		v.LSPAutoStart = true
+		v.EditorLargeFileMB = 12
 	})
 
 	raw, err := os.ReadFile(filepath.Join(dir, "settings.toml"))
@@ -369,8 +374,50 @@ func TestLSPSettingsDefaultsAndRoundTrip(t *testing.T) {
 	defer close(s2.stop)
 
 	got := s2.Values()
-	if got.LSPEnabled || got.LSPInlayHints || !got.LSPFormatOnSave || got.LSPAutoStart {
+	if !got.LSPEnabled || !got.LSPInlayHints || !got.LSPFormatOnSave || !got.LSPAutoStart {
 		t.Fatalf("LSP settings roundtrip mismatch: enabled=%v inlay=%v formatOnSave=%v autoStart=%v",
 			got.LSPEnabled, got.LSPInlayHints, got.LSPFormatOnSave, got.LSPAutoStart)
+	}
+	if got.EditorLargeFileMB != 12 {
+		t.Fatalf("EditorLargeFileMB roundtrip = %d, want 12", got.EditorLargeFileMB)
+	}
+}
+
+func TestTextSmoothingDefaultsRoundTripAndNormalize(t *testing.T) {
+	if got := Default().TextSmoothing; got != "auto" {
+		t.Fatalf("default TextSmoothing = %q, want auto", got)
+	}
+	dir := t.TempDir()
+	s := &Store{subs: map[int]func(Values){}}
+	if err := s.Init(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer close(s.stop)
+
+	for _, mode := range []string{"grayscale", "cleartype", "system", "auto"} {
+		s.Set(func(v *Values) { v.TextSmoothing = mode })
+		s2 := &Store{subs: map[int]func(Values){}}
+		if err := s2.Init(dir); err != nil {
+			t.Fatal(err)
+		}
+		if got := s2.Values().TextSmoothing; got != mode {
+			close(s2.stop)
+			t.Fatalf("roundtrip TextSmoothing = %q, want %q", got, mode)
+		}
+		close(s2.stop)
+	}
+
+	// Unknown value normalizes back to "auto".
+	f := filepath.Join(dir, "settings.toml")
+	if err := os.WriteFile(f, []byte("[appearance.text]\nsmoothing = \"bogus\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	s3 := &Store{subs: map[int]func(Values){}}
+	if err := s3.Init(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer close(s3.stop)
+	if got := s3.Values().TextSmoothing; got != "auto" {
+		t.Fatalf("normalized TextSmoothing = %q, want auto", got)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -82,9 +83,11 @@ type AgentSessionPane struct {
 	virtFontSize         float32
 	virtChatWidth        float32
 	virtViewW            float32
+	virtViewH            float32
 	virtSkippedCount     int
 	expanded             map[string]bool
 	cycleOpen            map[string]bool
+	cycleShowAll         map[string]bool
 	subGroupOpen         map[string]bool
 	copiedNotice         string
 	showResumePicker     bool
@@ -144,6 +147,7 @@ type AgentSessionPane struct {
 	approvalConfirmID    string
 	approvalConfirmOptID string
 	approvalConfirmLabel string
+	questionDrafts       map[string]*questionDraft
 	dismissedPickerToken string
 	lastPickerPrompt     string
 	findOpen             bool
@@ -177,9 +181,21 @@ type AgentSessionPane struct {
 	prevNotifyErr    string
 	prevSessionID    string
 	composerHandle   ui.Handle
-	cachedSnapSess   *agentproto.Session
-	cachedSnapRev    uint64
-	cachedSnap       agentproto.Snapshot
+	cachedSnapSess    *agentproto.Session
+	cachedSnapRev     uint64
+	cachedSnap        agentproto.Snapshot
+	userEntryY        map[string]float32
+	railHoverIdx      int
+	railHoverY        float32
+	railOffset        int
+	railPinnedPreview bool // scenes-only helper to keep hover preview open for screenshots
+	railCacheSess     *agentproto.Session
+	railCacheRev      uint64
+	railCacheLen      int
+	railCacheSegs     []railSegment
+	lastActivityAt    time.Time
+	sleeping          bool
+	sleepSaved        *agentSleepState
 }
 
 // NewAgentSessionPane constructs a UI pane bound to a live agentproto.Session.
@@ -210,6 +226,9 @@ func NewAgentSessionPane(w *Workspace, sess *agentproto.Session, opts LaunchAgen
 		approvalEditBuf:  map[string]string{},
 		widgetFormVals:   map[string]map[string]string{},
 		widgetCollapsed:  map[string]bool{},
+		userEntryY:       map[string]float32{},
+		railHoverIdx:     -1,
+		lastActivityAt:   time.Now(),
 	}
 	for _, fp := range opts.DraftFiles {
 		p.attachLocalFiles([]string{fp})
@@ -253,6 +272,7 @@ func (p *AgentSessionPane) bindSessionEvents() {
 	p.Sess.OnChange(func() {
 		if p.W != nil {
 			p.W.post(func() {
+				p.touchActivity()
 				p.checkStateNotify()
 				p.W.changed()
 			})
@@ -273,6 +293,29 @@ func (p *AgentSessionPane) viewSnapshot() agentproto.Snapshot {
 	p.cachedSnapRev = rev
 	p.cachedSnap = snap
 	return snap
+}
+
+func (p *AgentSessionPane) releaseViewCaches() {
+	if p == nil {
+		return
+	}
+	p.cachedSnap = agentproto.Snapshot{}
+	p.cachedSnapSess = nil
+	p.cachedSnapRev = 0
+	p.cachedItems = nil
+	p.cachedItemsSess = nil
+	p.cachedItemsRev = 0
+	p.itemHnds = nil
+	p.fileRefCache = nil
+	p.atCache = nil
+	p.atCacheKey = ""
+	p.dirEntries = nil
+	p.dirEntriesCwd = ""
+	p.modelRoleCandidates = nil
+	p.cycleShowAll = nil
+	if p.imgCache != nil {
+		p.imgCache.Clear()
+	}
 }
 
 func isGenericAgentLabel(label, agentID, agentName string) bool {
@@ -674,7 +717,82 @@ func (p *AgentSessionPane) refreshDirEntries() {
 	}()
 }
 
+func (p *AgentSessionPane) isDisconnectedOrExited(snap agentproto.Snapshot) bool {
+	if p == nil {
+		return false
+	}
+	if p.sleeping {
+		return false
+	}
+	if p.Sess == nil {
+		return true
+	}
+	return p.Sess.Exited() || p.Sess.IsDisconnected() || snap.State == agentproto.StateExited || isDaemonDisconnectErrStr(snap.Err)
+}
+
+func (p *AgentSessionPane) reconnectSession() bool {
+	if p == nil || p.W == nil {
+		return false
+	}
+	w := p.W
+	var node *PaneNode
+	for _, tb := range w.Tabs {
+		if tb == nil {
+			continue
+		}
+		for _, n := range tb.Leaves() {
+			if n.Leaf == p {
+				node = n
+				break
+			}
+		}
+		if node != nil {
+			break
+		}
+	}
+	msg := i18n.T("gotta.composer.resuming")
+	isSSH := strings.HasPrefix(p.TargetID, "ssh:")
+	host := ""
+	if isSSH {
+		host = strings.TrimPrefix(p.TargetID, "ssh:")
+		msg = i18n.T("gotta.daemon.reconnecting_ssh", host)
+	}
+	if p.resuming || (node != nil && node.reattaching) {
+		p.queueErr = msg
+		w.say(msg)
+		w.changed()
+		return false
+	}
+	p.queueErr = ""
+	w.say(msg)
+	if isSSH {
+		liveCli := w.daemonClient(host)
+		if liveCli != nil && node != nil && node.DaemonAgentID != "" && p.Sess != nil && p.Sess.IsDaemonBacked() {
+			node.reattaching = true
+			p.pendingOp = "reconnect"
+			p.pendingLabel = msg
+			p.pendingSince = time.Now()
+			go w.reattachPendingAgentLeafOpt(host, liveCli, node, true)
+		} else if liveCli != nil {
+			w.RestartAgentSession(p)
+		} else {
+			p.pendingOp = "reconnect"
+			p.pendingLabel = msg
+			p.pendingSince = time.Now()
+			w.ReconnectRemoteDaemon(host)
+		}
+	} else {
+		w.RestartAgentSession(p)
+	}
+	w.changed()
+	return true
+}
+
 func (p *AgentSessionPane) retryLastTurn(snap agentproto.Snapshot) {
+	if p.isDisconnectedOrExited(snap) {
+		p.reconnectSession()
+		return
+	}
 	prompt := strings.TrimSpace(p.lastUserPrompt)
 	if prompt == "" {
 		for i := len(snap.Entries) - 1; i >= 0; i-- {
@@ -687,6 +805,9 @@ func (p *AgentSessionPane) retryLastTurn(snap agentproto.Snapshot) {
 	if prompt == "" || p.Sess == nil {
 		return
 	}
+	if p.W != nil && (p.TargetID == "" || p.TargetID == "local") && flag.Lookup("test.v") == nil {
+		p.W.StartGateway()
+	}
 	p.queueErr = ""
 	p.stickyBottom = true
 	p.needSnapBottom = true
@@ -696,6 +817,10 @@ func (p *AgentSessionPane) retryLastTurn(snap agentproto.Snapshot) {
 	go func() {
 		if err := sess.SendPromptWithOptions(context.Background(), prompt, nil, false); err != nil && w != nil {
 			w.post(func() {
+				if isDaemonSessionLostErr(err) {
+					p.reconnectSession()
+					return
+				}
 				p.setQueueOrSendErr(err)
 				w.say(err.Error())
 				w.changed()
@@ -788,25 +913,44 @@ func (p *AgentSessionPane) submitPrompt() {
 }
 
 func (p *AgentSessionPane) submitPromptWithSteer(wantSteer bool) {
+	if p.W != nil && (p.TargetID == "" || p.TargetID == "local") && flag.Lookup("test.v") == nil {
+		p.W.StartGateway()
+	}
 	txt := strings.TrimSpace(p.Prompt)
 	// Handle editing an existing queued prompt.
 	if p.queueEditingID != "" {
 		editID := p.queueEditingID
 		p.queueEditingID = ""
-		p.Prompt = ""
 		p.queueErr = ""
 		if p.Sess != nil && txt != "" {
-			if err := p.Sess.EditQueuedPrompt(editID, txt); err != nil {
+			err := p.Sess.EditQueuedPrompt(editID, txt)
+			if err == nil {
+				p.Prompt = ""
+				if p.W != nil {
+					p.W.changed()
+				}
+				return
+			}
+			if agentproto.IsQueuedPromptNotFound(err) {
+				// Queued prompt already flushed before the edit submitted;
+				// keep the user's edited text and fall through to send normally.
+				p.Prompt = txt
+			} else {
+				p.Prompt = ""
 				p.setQueueOrSendErr(err)
 				if p.W != nil {
 					p.W.say(err.Error())
+					p.W.changed()
 				}
+				return
 			}
+		} else {
+			p.Prompt = ""
+			if p.W != nil {
+				p.W.changed()
+			}
+			return
 		}
-		if p.W != nil {
-			p.W.changed()
-		}
-		return
 	}
 	imgs, refs, stillUploading, preflightErr := p.collectSubmitAttachmentsChecked(txt)
 	if preflightErr != nil {
@@ -862,6 +1006,24 @@ func (p *AgentSessionPane) submitPromptWithSteer(wantSteer bool) {
 			wireText = prefix
 		}
 	}
+	// If hibernated to save memory, wake transparently and auto-submit this prompt.
+	if p.sleeping && p.W != nil {
+		files := p.attachmentPaths()
+		p.Prompt = ""
+		p.queueErr = ""
+		p.historyIdx = -1
+		p.historyDraft = ""
+		p.attachments = nil
+		p.W.WakeAgentSession(p, wireText, files)
+		return
+	}
+	p.touchActivity()
+	// If disconnected, exited, or already reconnecting, preserve the draft and
+	// trigger/join recovery immediately instead of firing a doomed RPC.
+	if p.W != nil && p.Sess != nil && (p.resuming || p.pendingOp == "reconnect" || p.isDisconnectedOrExited(p.Sess.Snapshot())) {
+		p.reconnectSession()
+		return
+	}
 	// Snapshot draft & attachments before clearing so send errors never lose user work.
 	savedPrompt := p.Prompt
 	savedAttachments := append([]*composerAttachment(nil), p.attachments...)
@@ -888,54 +1050,9 @@ func (p *AgentSessionPane) submitPromptWithSteer(wantSteer bool) {
 					p.Prompt = savedPrompt
 					p.attachments = savedAttachments
 				}
-				closedErr := isSessionClosedErr(err)
-				sshErr := isSSHDisconnectedErr(err) && strings.HasPrefix(p.TargetID, "ssh:")
-				if w != nil && (sshErr || closedErr) {
-					var node *PaneNode
-					for _, tb := range w.Tabs {
-						if tb == nil {
-							continue
-						}
-						for _, n := range tb.Leaves() {
-							if n.Leaf == p {
-								node = n
-								break
-							}
-						}
-						if node != nil {
-							break
-						}
-					}
-					if p.resuming || (node != nil && node.reattaching) {
-						msg := i18n.T("gotta.composer.resuming")
-						if strings.HasPrefix(p.TargetID, "ssh:") {
-							msg = i18n.T("gotta.daemon.reconnecting_ssh", strings.TrimPrefix(p.TargetID, "ssh:"))
-						}
-						p.queueErr = msg
-						w.say(msg)
-					} else if strings.HasPrefix(p.TargetID, "ssh:") {
-						host := strings.TrimPrefix(p.TargetID, "ssh:")
-						msg := i18n.T("gotta.daemon.reconnecting_ssh", host)
-						p.queueErr = msg
-						w.say(msg)
-						liveCli := w.daemonClient(host)
-						if liveCli != nil && node != nil && node.DaemonAgentID != "" && p.Sess != nil && p.Sess.IsDaemonBacked() {
-							node.reattaching = true
-							p.pendingOp = "reconnect"
-							p.pendingLabel = msg
-							p.pendingSince = time.Now()
-							go w.reattachPendingAgentLeafOpt(host, liveCli, node, true)
-						} else if liveCli != nil && closedErr {
-							w.RestartAgentSession(p)
-						} else {
-							w.ReconnectRemoteDaemon(host)
-						}
-					} else if closedErr {
-						w.RestartAgentSession(p)
-					} else {
-						p.setQueueOrSendErr(err)
-						w.say(err.Error())
-					}
+				lostErr := isDaemonSessionLostErr(err)
+				if w != nil && lostErr {
+					p.reconnectSession()
 				} else {
 					p.setQueueOrSendErr(err)
 					if w != nil {
@@ -1090,7 +1207,7 @@ func (p *AgentSessionPane) View(c *ui.Context) ui.Element {
 	}
 
 	// Register approval keyboard shortcuts when an approval is pending (and no popup is active).
-	if snap.PendingApproval != nil && !snap.PendingApproval.Resolved && !p.hasActivePopup() && !p.findOpen {
+	if snap.PendingApproval != nil && !snap.PendingApproval.Resolved && len(snap.PendingApproval.Questions) == 0 && !p.hasActivePopup() && !p.findOpen {
 		ap := *snap.PendingApproval
 		risk, destructive := ap.RiskLevel, ap.Destructive
 		if risk == "" {
@@ -1118,19 +1235,24 @@ func (p *AgentSessionPane) View(c *ui.Context) ui.Element {
 		// 0b. In-chat timeline find bar (Ctrl+F / Ctrl+Shift+F)
 		p.renderFindBar(c, u, snap)
 
-		// 1. Scrollable Delta Document-Flow Timeline + floating Jump-to-Bottom pill
+		// 1. Scrollable Delta Document-Flow Timeline + floating Jump-to-Bottom pill + left Timeline Rail
+		showRail := p.timelineRailVisible(snap)
+		padL := float32(28)
+		if showRail {
+			padL = 34
+		}
 		ui.Box(c).Grow(1).FillWidth().Children(func() {
 			ui.Scroll(c).TrackScroll(&p.scroll).Fill().Bind(&p.timelineHnd).Children(func() {
 				ui.Column(c).FillWidth().AlignItems(ui.Center).Children(func() {
-					applyChatWidth(ui.Column(c).FillWidth(), chatMaxWidth()).Padding(16, 28, 18, 28).Gap(14).Children(func() {
+					applyChatWidth(ui.Column(c).FillWidth(), chatMaxWidth()).Padding(16, 28, 18, padL).Gap(14).Children(func() {
 						if len(snap.Entries) == 0 {
 							p.renderEmptyState(c, u, snap, brandCol)
 						} else {
 							p.renderTimelineBlocks(c, u, snap, brandCol)
 						}
 
-						// Session/turn error banner with Retry CTA
-						if strings.TrimSpace(snap.Err) != "" && len(snap.Entries) > 0 {
+						// Session/turn error banner with Retry/Reconnect CTA
+						if p.showErrorBanner(snap) {
 							p.renderErrorBanner(c, u, snap)
 						} else {
 							ui.Box(c).Size(0, 0)
@@ -1196,6 +1318,7 @@ func (p *AgentSessionPane) View(c *ui.Context) ui.Element {
 					ui.Icon(c, icons.JumpDown).Size(13, 13).TextColor(u.Text)
 				})
 			})
+			p.renderTimelineRail(c, u, snap)
 		})
 
 		// 2. Minimalist Delta x Kettu Composer
@@ -1243,10 +1366,49 @@ func (p *AgentSessionPane) renderPaneActionBar(c *ui.Context, u *ui.Theme, snap 
 		}
 
 		subCnt := 0
+		var swarmSnap *agentproto.SwarmState
 		if p.Sess != nil {
 			subCnt = p.Sess.SubagentCount()
+			swarmSnap = p.Sess.SwarmSnapshot()
 		}
-		if subCnt > 0 {
+		if swarmSnap != nil {
+			memberCnt := len(swarmSnap.Members)
+			workingCnt := 0
+			for _, m := range swarmSnap.Members {
+				if m.Status == "working" {
+					workingCnt++
+				}
+			}
+			lbl := "Swarm"
+			if memberCnt > 0 {
+				lbl = fmt.Sprintf("Swarm · %d", memberCnt)
+			} else if subCnt > 0 {
+				lbl = fmt.Sprintf("Swarm · %d", subCnt)
+			}
+			tip := i18n.T("gotta.swarm.open_panel")
+			if workingCnt > 0 {
+				tip += fmt.Sprintf(" (%d %s)", workingCnt, i18n.T("gotta.swarm.status_working"))
+			}
+			btn := ui.Row(c).Height(24).Padding(0, 7).Gap(4).Radius(st.ControlRadius).
+				Background(u.Accent.Alpha(0.12)).Border(1, u.Accent.Alpha(0.32)).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).Tooltip(tip)
+			if btn.Hovered() {
+				btn = btn.Background(u.Accent.Alpha(0.2))
+			}
+			btn.OnClick(func() {
+				if p.W != nil {
+					p.W.OpenSubagentsBoardPane(p, true)
+				}
+			}).Children(func() {
+				if workingCnt > 0 {
+					ui.Spinner(c).Size(10, 10).TextColor(u.Accent)
+				} else {
+					ui.Icon(c, icons.Activity).Size(12, 12).TextColor(u.Accent).Shrink(0)
+				}
+				ui.Text(c, lbl).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).
+					TextColor(u.Accent).SingleLine()
+			})
+		} else if subCnt > 0 {
 			cntStr := fmt.Sprintf("%d", subCnt)
 			tip := fmt.Sprintf("%s (%d)", i18n.T("gotta.activity.open_board"), subCnt)
 			btn := ui.Row(c).Height(24).Padding(0, 6).Gap(4).Radius(st.ControlRadius).
@@ -1265,6 +1427,8 @@ func (p *AgentSessionPane) renderPaneActionBar(c *ui.Context, u *ui.Theme, snap 
 				ui.Text(c, cntStr).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).FontWeight(600).
 					TextColor(u.TextMuted).SingleLine().ContentTransition(numericRollTransition())
 			})
+		} else {
+			ui.Box(c).Size(0, 0)
 		}
 		if caps := snap.EffectiveCapabilities(); caps.SideChat || caps.SideQuestion {
 			btwCnt := 0
@@ -1553,6 +1717,10 @@ func (p *AgentSessionPane) renderFindBar(c *ui.Context, u *ui.Theme, snap agentp
 	})
 }
 
+func (p *AgentSessionPane) showErrorBanner(snap agentproto.Snapshot) bool {
+	return strings.TrimSpace(snap.Err) != "" && len(snap.Entries) > 0 && p.pendingOp != "reconnect" && !p.resuming
+}
+
 func (p *AgentSessionPane) renderErrorBanner(c *ui.Context, u *ui.Theme, snap agentproto.Snapshot) {
 	errCol := theme.StatusError(u)
 	ui.Row(c).Key("chat-err-banner").FillWidth().Padding(10, 12).Gap(10).Radius(8).
@@ -1561,7 +1729,14 @@ func (p *AgentSessionPane) renderErrorBanner(c *ui.Context, u *ui.Theme, snap ag
 		ui.Icon(c, icons.Close).Size(13, 13).TextColor(errCol).Shrink(0)
 		ui.Text(c, strings.TrimSpace(snap.Err)).FontSize(fonts.Scale(fonts.SizeCaption)).
 			TextColor(errCol).Grow(1).MinWidth(0).Wrap()
-		if p.lastUserPrompt != "" || hasUserEntry(snap.Entries) {
+		lost := p.isDisconnectedOrExited(snap)
+		if lost || p.lastUserPrompt != "" || hasUserEntry(snap.Entries) {
+			btnLabel := i18n.T("gotta.agent.retry_turn")
+			onClick := func() { p.retryLastTurn(snap) }
+			if lost {
+				btnLabel = i18n.T("gotta.daemon.reconnect_session")
+				onClick = func() { p.reconnectSession() }
+			}
 			rBtn := ui.Row(c).Height(24).Padding(0, 10).Gap(4).Radius(6).
 				Border(1, errCol.Alpha(0.45)).
 				AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
@@ -1569,9 +1744,9 @@ func (p *AgentSessionPane) renderErrorBanner(c *ui.Context, u *ui.Theme, snap ag
 			if rBtn.Hovered() {
 				rBg = errCol.Alpha(0.26)
 			}
-			animPressScale(animHoverBg(rBtn, "bg", rBg), "sc", true).OnClick(func() { p.retryLastTurn(snap) }).Children(func() {
+			animPressScale(animHoverBg(rBtn, "bg", rBg), "sc", true).OnClick(onClick).Children(func() {
 				ui.Icon(c, icons.Refresh).Size(11, 11).TextColor(errCol).Shrink(0)
-				ui.Text(c, i18n.T("gotta.agent.retry_turn")).FontSize(fonts.Scale(fonts.SizeBadge)).
+				ui.Text(c, btnLabel).FontSize(fonts.Scale(fonts.SizeBadge)).
 					FontWeight(600).TextColor(errCol).SingleLine()
 			})
 		} else {
@@ -1611,7 +1786,14 @@ func (p *AgentSessionPane) renderEmptyState(c *ui.Context, u *ui.Theme, snap age
 			ui.Text(c, fmt.Sprintf("%s  ·  %s", shortProjectEnvLabel(p.TargetID), cwd)).
 				FontSize(fonts.Scale(fonts.SizeCaption)).TextColor(u.TextMuted).Wrap()
 		}
-		if snap.Err != "" {
+		if p.pendingOp == "reconnect" || p.resuming {
+			msg := firstNonEmpty(p.pendingLabel, i18n.T("gotta.composer.resuming"))
+			ui.Row(c).Gap(7).AlignItems(ui.Center).Children(func() {
+				ui.Spinner(c).Size(13, 13).TextColor(theme.StatusWorking(u)).Shrink(0)
+				ui.Text(c, msg).FontSize(fonts.Scale(fonts.SizeCaption)).
+					TextColor(u.TextMuted).Wrap()
+			})
+		} else if snap.Err != "" {
 			p.renderErrorBanner(c, u, snap)
 		} else if snap.State == agentproto.StateStarting {
 			msg := formatLiveActivity(snap.Activity, snap.State)
@@ -1686,10 +1868,71 @@ func formatLiveActivity(raw string, st agentproto.State) string {
 
 func isPermModeYolo(mode string) bool {
 	switch strings.ToLower(strings.TrimSpace(mode)) {
-	case "yolo", "bypasspermissions", "full-auto", "dontask":
+	case "yolo", "turbo", "always-proceed", "bypasspermissions", "full-auto", "dontask":
 		return true
 	}
 	return false
+}
+
+func localizedModeDisplay(agentID string, md agentproto.ModeOption) (name, desc string) {
+	if strings.EqualFold(agentID, "agy") {
+		switch strings.ToLower(strings.TrimSpace(md.ID)) {
+		case "default":
+			return i18n.T("gotta.agy.mode.default"), i18n.T("gotta.agy.mode.default_desc")
+		case "acceptedits", "accept-edits", "accept_edits":
+			return i18n.T("gotta.agy.mode.accept_edits"), i18n.T("gotta.agy.mode.accept_edits_desc")
+		case "auto":
+			return i18n.T("gotta.agy.mode.auto"), i18n.T("gotta.agy.mode.auto_desc")
+		case "yolo", "turbo", "always-proceed":
+			return i18n.T("gotta.agy.mode.yolo"), i18n.T("gotta.agy.mode.yolo_desc")
+		case "plan":
+			return i18n.T("gotta.agy.mode.plan"), i18n.T("gotta.agy.mode.plan_desc")
+		}
+	}
+	return md.DisplayName(), md.Description
+}
+
+func localizedModeLabel(agentID, mode string, modes []agentproto.ModeOption) string {
+	m := strings.TrimSpace(mode)
+	if m == "" {
+		return ""
+	}
+	for _, opt := range modes {
+		if strings.EqualFold(opt.ID, m) {
+			name, _ := localizedModeDisplay(agentID, opt)
+			return name
+		}
+	}
+	if strings.EqualFold(agentID, "agy") {
+		name, _ := localizedModeDisplay(agentID, agentproto.ModeOption{ID: m, Name: m})
+		return name
+	}
+	return m
+}
+
+func readAgyDefaultPermission(fsys vfs.FS, home string) (toolPermission, agentMode string) {
+	home = strings.TrimSpace(home)
+	if home == "" {
+		return "", ""
+	}
+	var data []byte
+	var err error
+	if fsys == nil || fsys.Local() {
+		data, err = os.ReadFile(filepath.Join(home, ".gemini", "antigravity-cli", "settings.json"))
+	} else {
+		data, err = fsys.Read(fsys.Join(home, ".gemini/antigravity-cli/settings.json"))
+	}
+	if err != nil || len(data) == 0 {
+		return "", ""
+	}
+	var parsed struct {
+		ToolPermission string `json:"toolPermission"`
+		AgentMode      string `json:"agentMode"`
+	}
+	if json.Unmarshal(data, &parsed) != nil {
+		return "", ""
+	}
+	return strings.TrimSpace(parsed.ToolPermission), strings.TrimSpace(parsed.AgentMode)
 }
 
 type workSubGroup struct {
@@ -1934,6 +2177,38 @@ func (p *AgentSessionPane) timelineItemKey(it timelineItem) (baseKey, heightKey 
 	return "", ""
 }
 
+func (p *AgentSessionPane) estimateTimelineItemHeight(it timelineItem, fontSize float32) float32 {
+	if it.cycle != nil {
+		open, set := p.cycleOpen[it.cycle.id]
+		if !set {
+			open = it.cycle.active
+		}
+		if !open {
+			return 28
+		}
+		return float32(32 + min(len(it.cycle.entries), 10)*28)
+	}
+	if it.entry != nil {
+		lines := 1 + len(it.entry.Text)/64 + strings.Count(it.entry.Text, "\n")
+		if lines < 1 {
+			lines = 1
+		} else if lines > 40 {
+			lines = 40
+		}
+		h := float32(48) + float32(lines)*fontSize*1.45
+		if len(it.entry.Images) > 0 {
+			h += 180
+		}
+		if h < 36 {
+			h = 36
+		} else if h > 900 {
+			h = 900
+		}
+		return h
+	}
+	return 64
+}
+
 func (p *AgentSessionPane) renderTimelineBlocks(c *ui.Context, u *ui.Theme, snap agentproto.Snapshot, brandCol ui.Color) {
 	items := p.timelineItemsFor(snap)
 	if len(items) == 0 {
@@ -1946,6 +2221,11 @@ func (p *AgentSessionPane) renderTimelineBlocks(c *ui.Context, u *ui.Theme, snap
 	if p.itemHnds == nil {
 		p.itemHnds = map[string]*ui.Handle{}
 	}
+	if p.userEntryY == nil {
+		p.userEntryY = map[string]float32{}
+	} else {
+		clear(p.userEntryY)
+	}
 	vp := p.timelineHnd.Bounds(c)
 	curFS := fonts.ChatFontSize()
 	curCW := chatMaxWidth()
@@ -1956,6 +2236,9 @@ func (p *AgentSessionPane) renderTimelineBlocks(c *ui.Context, u *ui.Theme, snap
 	}
 	if vp.W > 0 {
 		p.virtViewW = vp.W
+	}
+	if vp.H > 0 {
+		p.virtViewH = vp.H
 	}
 
 	// Harvest previously laid-out heights from mounted handles.
@@ -1990,13 +2273,20 @@ func (p *AgentSessionPane) renderTimelineBlocks(c *ui.Context, u *ui.Theme, snap
 	}
 
 	const (
-		virtThreshold = 24
+		virtThreshold = 10
 		timelineGap   = float32(14)
-		overscan      = float32(260)
+		overscan      = float32(160)
 	)
-	virtEnabled := len(items) > virtThreshold && vp.H > 0
+	virtEnabled := len(items) > virtThreshold
+	effH := vp.H
+	if effH <= 0 {
+		effH = p.virtViewH
+		if effH <= 0 {
+			effH = 900
+		}
+	}
 	winTop := p.scroll.Y - overscan
-	winBot := p.scroll.Y + vp.H + overscan
+	winBot := p.scroll.Y + effH + overscan
 	curY := float32(16)
 	skipped := 0
 	seenHKey := make(map[string]bool, len(items))
@@ -2013,6 +2303,9 @@ func (p *AgentSessionPane) renderTimelineBlocks(c *ui.Context, u *ui.Theme, snap
 		isJumpTarget := false
 		isFindHit := false
 		if it.entry != nil {
+			if it.entry.Kind == agentproto.EntryUser && it.entry.ID != "" {
+				p.userEntryY[it.entry.ID] = curY
+			}
 			if jumpID != "" && it.entry.ID == jumpID {
 				isJumpTarget = true
 			}
@@ -2030,11 +2323,21 @@ func (p *AgentSessionPane) renderTimelineBlocks(c *ui.Context, u *ui.Theme, snap
 				}
 			}
 		}
-		knownH, hasH := p.itemHeights[hKey]
-		keepLive := !virtEnabled || !hasH || isJumpTarget || i >= len(items)-4 || (curY+knownH >= winTop && curY <= winBot)
+		itemH, hasH := p.itemHeights[hKey]
+		if !hasH {
+			itemH = p.estimateTimelineItemHeight(it, curFS)
+		}
+		var tailKeep bool
+		if vp.H <= 0 && p.stickyBottom {
+			tailKeep = i >= len(items)-4
+		} else {
+			tailKeep = (p.stickyBottom && i >= len(items)-4) || i >= len(items)-2
+		}
+		inView := (vp.H > 0 || !p.stickyBottom) && curY+itemH >= winTop && curY <= winBot
+		keepLive := !virtEnabled || isJumpTarget || tailKeep || inView
 		if !keepLive {
-			ui.Box(c).Key(baseKey).FillWidth().Height(knownH)
-			curY += knownH + timelineGap
+			ui.Box(c).Key(baseKey).FillWidth().Height(itemH)
+			curY += itemH + timelineGap
 			skipped++
 			continue
 		}
@@ -2045,6 +2348,11 @@ func (p *AgentSessionPane) renderTimelineBlocks(c *ui.Context, u *ui.Theme, snap
 				hnd = &ui.Handle{}
 				p.itemHnds[hKey] = hnd
 			}
+		}
+		if i == len(items)-1 && p.showErrorBanner(snap) && it.entry != nil &&
+			it.entry.Kind == agentproto.EntrySystem &&
+			strings.TrimSpace(it.entry.Text) == strings.TrimSpace(snap.Err) {
+			continue
 		}
 		wrap := ui.Box(c).Key(baseKey).FillWidth()
 		if isJumpTarget {
@@ -2064,9 +2372,7 @@ func (p *AgentSessionPane) renderTimelineBlocks(c *ui.Context, u *ui.Theme, snap
 				p.renderEntry(c, u, *it.entry, brandCol)
 			}
 		})
-		if hasH {
-			curY += knownH + timelineGap
-		}
+		curY += itemH + timelineGap
 	}
 	if jumped {
 		p.jumpToEntryID = ""
@@ -2127,7 +2433,7 @@ func (p *AgentSessionPane) renderWorkCycleGroup(c *ui.Context, u *ui.Theme, cyc 
 		// Level 2: Collapsible sub-groups (multi-step) or direct trace (1-step)
 		ui.Column(c).Key(cid + ":body").FillWidth().Gap(4).Transition(collapsibleBodyTransition()).Children(func() {
 			if len(cyc.subGroups) == 0 {
-				p.renderCycleStepsWithRail(c, u, cyc.entries)
+				p.renderCycleStepsWithRail(c, u, cid, cyc.entries)
 				return
 			}
 			ui.Column(c).FillWidth().PaddingStart(8).Gap(4).Children(func() {
@@ -2183,7 +2489,7 @@ func (p *AgentSessionPane) renderWorkCycleGroup(c *ui.Context, u *ui.Theme, cyc 
 						})
 						if subOpen {
 							ui.Column(c).Key(sgID + ":body").FillWidth().Transition(collapsibleBodyTransition()).Children(func() {
-								p.renderCycleStepsWithRail(c, u, sg.entries)
+								p.renderCycleStepsWithRail(c, u, sgID, sg.entries)
 							})
 						}
 					})
@@ -2193,11 +2499,41 @@ func (p *AgentSessionPane) renderWorkCycleGroup(c *ui.Context, u *ui.Theme, cyc 
 	})
 }
 
-func (p *AgentSessionPane) renderCycleStepsWithRail(c *ui.Context, u *ui.Theme, entries []agentproto.Entry) {
+func (p *AgentSessionPane) renderCycleStepsWithRail(c *ui.Context, u *ui.Theme, scopeID string, entries []agentproto.Entry) {
+	const (
+		maxVisibleCycleSteps  = 20
+		tailVisibleCycleSteps = 12
+	)
+	visible := entries
+	hidden := 0
+	if len(entries) > maxVisibleCycleSteps && (p.cycleShowAll == nil || !p.cycleShowAll[scopeID]) {
+		hidden = len(entries) - tailVisibleCycleSteps
+		visible = entries[hidden:]
+	}
 	ui.Row(c).FillWidth().PaddingStart(8).Gap(10).Children(func() {
 		ui.Box(c).Width(2).FillHeight().Radius(1).Background(u.Text.Alpha(0.14))
 		ui.Column(c).Grow(1).MinWidth(0).Gap(4).Children(func() {
-			for _, ent := range entries {
+			if hidden > 0 {
+				more := ui.Row(c).Padding(2, 6).Gap(6).Radius(5).AlignItems(ui.Center).
+					Cursor(ui.CursorPointer).Unselectable()
+				if more.Hovered() {
+					more = more.Background(theme.PillHover(u))
+				}
+				more.OnClick(func() {
+					if p.cycleShowAll == nil {
+						p.cycleShowAll = map[string]bool{}
+					}
+					p.cycleShowAll[scopeID] = true
+					if p.W != nil {
+						p.W.changed()
+					}
+				}).Children(func() {
+					ui.Icon(c, icons.ChevDown).Size(10, 10).TextColor(u.Accent)
+					ui.Text(c, i18n.T("gotta.chat.expand_steps", hidden)).
+						FontSize(fonts.Scale(fonts.SizeBadge)).TextColor(u.Accent).SingleLine()
+				})
+			}
+			for _, ent := range visible {
 				p.renderNestedStep(c, u, ent)
 			}
 		})
@@ -2295,6 +2631,8 @@ func (p *AgentSessionPane) renderNestedStep(c *ui.Context, u *ui.Theme, ent agen
 					}
 					animHoverBg(fChip, "bg", fBg).OnClick(func() {
 						p.openChatFile(fileAbs, fileLine, fileCol)
+					}).ContextMenu(func(m *ui.Menu) {
+						p.chatFileChipMenu(m, fileAbs, fileLine, fileCol)
 					}).Children(func() {
 						ui.Icon(c, icons.File).Size(10, 10).TextColor(u.Accent).Shrink(0)
 						ui.Text(c, chipLbl).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
@@ -2559,6 +2897,8 @@ func (p *AgentSessionPane) renderEntry(c *ui.Context, u *ui.Theme, ent agentprot
 					}
 					fChip.OnClick(func() {
 						p.openChatFile(fileAbs, fileLine, fileCol)
+					}).ContextMenu(func(m *ui.Menu) {
+						p.chatFileChipMenu(m, fileAbs, fileLine, fileCol)
 					}).Children(func() {
 						ui.Icon(c, icons.File).Size(10, 10).TextColor(u.Accent).Shrink(0)
 						ui.Text(c, chipLbl).Font(fonts.Family).FontSize(fonts.ChatScale(fonts.SizeBadge - 1)).
@@ -2723,6 +3063,10 @@ func (p *AgentSessionPane) respondApproval(approvalID, optID, label string, allo
 }
 
 func (p *AgentSessionPane) renderApprovalCard(c *ui.Context, u *ui.Theme, ent agentproto.Entry) {
+	if len(ent.Questions) > 0 {
+		p.renderQuestionCard(c, u, ent)
+		return
+	}
 	risk, destructive := ent.RiskLevel, ent.Destructive
 	if risk == "" {
 		risk, destructive = agentproto.ClassifyApprovalRisk(ent.ToolName, ent.Text, ent.Command+"\n"+ent.ToolDetail)
@@ -3001,15 +3345,21 @@ func (p *AgentSessionPane) renderApprovalCard(c *ui.Context, u *ui.Theme, ent ag
 						continue
 					}
 					allow := opt.Kind != "reject"
-					// 100% localized button labels.
-					lbl := opt.Label
+					// Preserve custom option labels from drivers (e.g. ACP); only localize empty or generic English ones.
+					lbl := strings.TrimSpace(opt.Label)
 					switch opt.Kind {
 					case "allow_once":
-						lbl = i18n.T("gotta.agent.allow_once")
+						if isGenericAllowOnceLabel(lbl) {
+							lbl = i18n.T("gotta.agent.allow_once")
+						}
 					case "allow_always":
-						lbl = i18n.T("gotta.agent.always_allow_dir")
+						if isGenericAllowAlwaysLabel(lbl) {
+							lbl = i18n.T("gotta.agent.always_allow_dir")
+						}
 					case "reject":
-						lbl = i18n.T("gotta.agent.reject")
+						if isGenericRejectLabel(lbl) {
+							lbl = i18n.T("gotta.agent.reject")
+						}
 					}
 					btnBg := theme.InputBg(u)
 					btnFg := u.Text
@@ -3316,9 +3666,28 @@ func (p *AgentSessionPane) renderStatusStrip(c *ui.Context, u *ui.Theme, snap ag
 	compactStrip := stripW > 0 && stripW < 480
 	ui.Row(c).FillWidth().Height(28).Padding(0, 14).Gap(6).
 		Background(theme.ChromeBg(u)).AlignItems(ui.Center).Children(func() {
-		renderStatusDot(c, u, st)
-		ui.Text(c, agentStateLabel(st)).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
-			TextColor(u.Text).SingleLine().Shrink(0).ContentTransition(contentFadeTransition())
+		if p.sleeping {
+			pill := ui.Row(c).Height(20).Padding(0, 7).Gap(4).Radius(theme.CurrentStyle().BadgeRadius).
+				Background(theme.PillActive(u)).Border(1, theme.CardBorder(u)).
+				AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0).
+				Tooltip(i18n.T("gotta.agent.sleeping_tip")).Label(i18n.T("gotta.agent.wake")).
+				OnClick(func() {
+					if p.W != nil {
+						p.W.WakeAgentSession(p, "", nil)
+					}
+				})
+			pill.Children(func() {
+				ui.Icon(c, icons.Moon).Size(10, 10).TextColor(u.TextMuted).Shrink(0)
+				ui.Text(c, i18n.T("gotta.agent.sleeping_badge")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+					FontWeight(600).TextColor(u.TextMuted).SingleLine()
+			})
+		} else {
+			ui.Row(c).Gap(6).AlignItems(ui.Center).Shrink(0).Children(func() {
+				renderStatusDot(c, u, st)
+				ui.Text(c, agentStateLabel(st)).FontSize(fonts.Scale(fonts.SizeBadge)).FontWeight(600).
+					TextColor(u.Text).SingleLine().Shrink(0).ContentTransition(contentFadeTransition())
+			})
+		}
 
 		if cwd := shortHeaderPath(p.CWD()); cwd != "" && !compactStrip {
 			cwdBtn := ui.Row(c).Height(20).Padding(0, 5).Gap(4).Radius(4).
@@ -3785,6 +4154,18 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 
 		// 2c. Editing-queued-prompt indicator
 		if p.queueEditingID != "" {
+			stillQueued := false
+			for _, qp := range snap.QueuedPrompts {
+				if qp.ID == p.queueEditingID {
+					stillQueued = true
+					break
+				}
+			}
+			if !stillQueued {
+				p.queueEditingID = ""
+			}
+		}
+		if p.queueEditingID != "" {
 			applyChatWidth(ui.Row(c).FillWidth(), chatMaxWidth()).Padding(2, 8).Gap(6).AlignItems(ui.Center).Children(func() {
 				ui.Text(c, i18n.T("gotta.agent.queue_edit")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
 					FontWeight(600).TextColor(u.Accent).SingleLine()
@@ -4015,7 +4396,8 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 						}
 						// Empty-composer single-key Enter approves non-destructive pending approval.
 						if strings.TrimSpace(txt) == "" && len(p.attachments) == 0 &&
-							snap.PendingApproval != nil && !snap.PendingApproval.Resolved && !p.hasActivePopup() {
+							snap.PendingApproval != nil && !snap.PendingApproval.Resolved &&
+							len(snap.PendingApproval.Questions) == 0 && !p.hasActivePopup() {
 							ap := *snap.PendingApproval
 							if !isApprovalEntryDestructive(&ap) {
 								optID, lbl := resolveAllowOnceOption(ap)
@@ -4333,10 +4715,11 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 							m.Submenu(i18n.T("gotta.composer.mode"), func(sm *ui.Menu) {
 								for _, md := range snap.AvailableModes {
 									md := md
-									if sm.Item(md.DisplayName()).Checked(strings.EqualFold(snap.Mode, md.ID)).Chosen() && p.Sess != nil {
+									mdName, _ := localizedModeDisplay(p.AgentID, md)
+									if sm.Item(mdName).Checked(strings.EqualFold(snap.Mode, md.ID)).Chosen() && p.Sess != nil {
 										sess := p.Sess
 										mdID := md.ID
-										p.runSessionOp("mode", i18n.T("gotta.op.switching_mode", md.DisplayName()), func() error {
+										p.runSessionOp("mode", i18n.T("gotta.op.switching_mode", mdName), func() error {
 											return sess.SetMode(context.Background(), mdID)
 										})
 									}
@@ -4384,7 +4767,7 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 
 					// 5b + 6. Capability-mapped Mode & Permission Controls
 					if len(snap.AvailableModes) > 0 {
-						mdLbl := modeDisplayLabel(snap.Mode, snap.AvailableModes)
+						mdLbl := localizedModeLabel(p.AgentID, snap.Mode, snap.AvailableModes)
 						if mdLbl == "" {
 							mdLbl = i18n.T("gotta.composer.mode")
 						}
@@ -4404,14 +4787,15 @@ func (p *AgentSessionPane) renderComposer(c *ui.Context, u *ui.Theme, snap agent
 						mdBtn.PopoverMenuButton(func(m *ui.Menu) {
 							for _, md := range snap.AvailableModes {
 								md := md
-								lbl := md.DisplayName()
-								if desc := singleLinePreview(md.Description, 44); desc != "" {
+								mdName, mdDesc := localizedModeDisplay(p.AgentID, md)
+								lbl := mdName
+								if desc := singleLinePreview(mdDesc, 72); desc != "" {
 									lbl += "  ·  " + desc
 								}
 								if m.Item(lbl).Checked(strings.EqualFold(snap.Mode, md.ID)).Chosen() && p.Sess != nil {
 									sess := p.Sess
 									mdID := md.ID
-									p.runSessionOp("mode", i18n.T("gotta.op.switching_mode", md.DisplayName()), func() error {
+									p.runSessionOp("mode", i18n.T("gotta.op.switching_mode", mdName), func() error {
 										return sess.SetMode(context.Background(), mdID)
 									})
 								}
@@ -4672,6 +5056,13 @@ func (p *AgentSessionPane) renderQueuedPromptsStrip(c *ui.Context, u *ui.Theme, 
 					go func() {
 						if err := sess.SteerQueuedPrompt(qp.ID); err != nil && w != nil {
 							w.post(func() {
+								if agentproto.IsQueuedPromptNotFound(err) {
+									if p.queueErr != "" && agentproto.IsQueuedPromptNotFound(errors.New(p.queueErr)) {
+										p.queueErr = ""
+									}
+									w.changed()
+									return
+								}
 								p.setQueueOrSendErr(err)
 								w.say(err.Error())
 								w.changed()
@@ -6413,6 +6804,7 @@ func (p *AgentSessionPane) renderModelPickerPopover(c *ui.Context, u *ui.Theme, 
 					if len(snap.AvailableModes) > 0 {
 						for _, md := range snap.AvailableModes {
 							md := md
+							mdName, _ := localizedModeDisplay(p.AgentID, md)
 							active := strings.EqualFold(snap.Mode, md.ID)
 							chip := ui.Row(c).Height(22).Padding(0, 8).Radius(6).
 								AlignItems(ui.Center).Cursor(ui.CursorPointer).Shrink(0)
@@ -6428,12 +6820,12 @@ func (p *AgentSessionPane) renderModelPickerPopover(c *ui.Context, u *ui.Theme, 
 								if p.Sess != nil {
 									sess := p.Sess
 									mdID := md.ID
-									p.runSessionOp("mode", i18n.T("gotta.op.switching_mode", md.DisplayName()), func() error {
+									p.runSessionOp("mode", i18n.T("gotta.op.switching_mode", mdName), func() error {
 										return sess.SetMode(context.Background(), mdID)
 									})
 								}
 							}).Children(func() {
-								ui.Text(c, md.DisplayName()).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+								ui.Text(c, mdName).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
 									FontWeight(600).TextColor(fg).SingleLine()
 							})
 						}
@@ -7695,11 +8087,12 @@ func (p *AgentSessionPane) tryHostSlash(name string, args []string) bool {
 			}
 			if target != "" {
 				sess := p.Sess
-				p.runSessionOp("mode", i18n.T("gotta.op.switching_mode", modeDisplayLabel(target, snap.AvailableModes)), func() error {
+				tgtLbl := localizedModeLabel(p.AgentID, target, snap.AvailableModes)
+				p.runSessionOp("mode", i18n.T("gotta.op.switching_mode", tgtLbl), func() error {
 					return sess.SetMode(context.Background(), target)
 				})
 				if p.W != nil {
-					p.W.say(i18n.T("gotta.composer.mode_hint", modeDisplayLabel(target, snap.AvailableModes)))
+					p.W.say(i18n.T("gotta.composer.mode_hint", tgtLbl))
 				}
 			}
 		}
@@ -8768,6 +9161,12 @@ func resolveModelChoice(models []agentproto.ModelOption, query string) string {
 			return m.ID
 		}
 	}
+	qc := canonicalModelID(q)
+	for _, m := range models {
+		if canonicalModelID(m.ID) == qc {
+			return m.ID
+		}
+	}
 	for _, m := range models {
 		if _, after, ok := strings.Cut(m.ID, "/"); ok && strings.EqualFold(after, q) {
 			return m.ID
@@ -8828,6 +9227,18 @@ func (p *AgentSessionPane) targetAgents() (installed, missing []agentcli.Detecte
 // daemon entry if any), clears cached models for that target/agent, and spawns
 // a fresh replacement in-place so updated agent config files take effect.
 func (w *Workspace) RestartAgentSession(p *AgentSessionPane) {
+	w.restartAgentSession(p, "", false)
+}
+
+// RestartAgentSessionWithConfigModel restarts the session in-place using the
+// newly saved defaultModel from config (or letting the agent pick its config
+// default when configModel is empty) instead of restoring the previous stale
+// runtime model ID.
+func (w *Workspace) RestartAgentSessionWithConfigModel(p *AgentSessionPane, configModel string) {
+	w.restartAgentSession(p, configModel, true)
+}
+
+func (w *Workspace) restartAgentSession(p *AgentSessionPane, configModel string, useConfigDefault bool) {
 	if w == nil || p == nil || p.resuming {
 		return
 	}
@@ -8898,6 +9309,10 @@ func (w *Workspace) RestartAgentSession(p *AgentSessionPane) {
 	p.showResumePicker = false
 	w.say(i18n.T("gotta.agent.restarting", p.Title()))
 	w.changed()
+	model := prev.Usage.Model
+	if useConfigDefault {
+		model = strings.TrimSpace(configModel)
+	}
 	req := LaunchAgentRequest{
 		TargetID:                 targetID,
 		AgentID:                  agentID,
@@ -8906,7 +9321,7 @@ func (w *Workspace) RestartAgentSession(p *AgentSessionPane) {
 		Label:                    p.CustomLabel,
 		Yolo:                     prev.Yolo,
 		ResumeSessionID:          tok,
-		Model:                    prev.Usage.Model,
+		Model:                    model,
 		ThinkingLevel:            prev.ThinkingLevel,
 		PriorEntries:             prev.Entries,
 		HandoffContext:           handoff,
@@ -9121,6 +9536,7 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 	var targetTab *Tab
 	var targetNode *PaneNode
 	dir := DirH
+	splitFirst := false
 	switch req.Placement {
 	case "replace":
 		replaceTab = req.ReplaceTab
@@ -9131,13 +9547,9 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 				replaceNode = at.Focused
 			}
 		}
-	case "split-right", "split-below":
-		targetTab = w.ActiveTab()
-		if targetTab != nil {
-			targetNode = targetTab.Focused
-		}
-		if req.Placement == "split-below" {
-			dir = DirV
+	case "split-right", "split-below", "split-left", "split-above":
+		if st, sn, d, sf, ok := w.resolveLaunchSplit(req); ok {
+			targetTab, targetNode, dir, splitFirst = st, sn, d, sf
 		}
 	}
 
@@ -9153,6 +9565,7 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 		splitTab:    targetTab,
 		splitNode:   targetNode,
 		dir:         dir,
+		splitFirst:  splitFirst,
 	}
 
 	ns = nil
@@ -9310,6 +9723,34 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 		if cwd != "" {
 			reqCopy.Cwd = cwd
 		}
+		if strings.TrimSpace(reqCopy.Model) == "" &&
+			strings.TrimSpace(reqCopy.ResumeSessionID) == "" &&
+			!reqCopy.ContinueLatest &&
+			preset.ID == "minimax" {
+			if targetID == "local" || strings.HasPrefix(targetID, "wsl:") || sshStarter != nil {
+				if spec, ok := agentcfg.FindSpec("minimax"); ok {
+					if fsys, home, ferr := w.resolveTargetFSAndHome(targetID, homeDir); ferr == nil {
+						if doc, lerr := agentcfg.Load(fsys, targetID, home, spec); lerr == nil && doc != nil {
+							if dm := strings.TrimSpace(doc.DefaultModel); dm != "" {
+								reqCopy.Model = dm
+							}
+						}
+					}
+				}
+			}
+		}
+		if !reqCopy.Yolo &&
+			strings.TrimSpace(reqCopy.ResumeSessionID) == "" &&
+			!reqCopy.ContinueLatest &&
+			preset.ID == "agy" {
+			if targetID == "local" || strings.HasPrefix(targetID, "wsl:") || sshStarter != nil {
+				if fsys, home, ferr := w.resolveTargetFSAndHome(targetID, homeDir); ferr == nil {
+					if toolPerm, _ := readAgyDefaultPermission(fsys, home); strings.EqualFold(toolPerm, "always-proceed") || strings.EqualFold(toolPerm, "turbo") {
+						reqCopy.Yolo = true
+					}
+				}
+			}
+		}
 
 		if oldID := strings.TrimSpace(req.ReplaceKillDaemonAgentID); oldID != "" {
 			kHost := strings.TrimSpace(req.ReplaceKillDaemonHost)
@@ -9321,6 +9762,15 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 				_ = killCli.KillAgent(kCtx, oldID)
 				kCancel()
 			}
+		}
+
+		// Auto-upgrade local MiniMax Code config so custom_provider models expose
+		// thinking.effortOptions and reasoning: true in ACP.
+		if targetID == "local" && strings.EqualFold(preset.ID, "minimax") {
+			_, _ = agentcfg.EnsureMiniMaxCustomThinkingEffort(vfs.Local)
+		}
+		if targetID == "local" && flag.Lookup("test.v") == nil {
+			w.StartGateway()
 		}
 
 		// Try launching via persistent gotta-daemon when enabled (local, WSL, or SSH),
@@ -9356,19 +9806,19 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 				dCancel()
 			}
 			if dCli != nil {
-				cCtx, cCancel := context.WithTimeout(context.Background(), 15*time.Second)
+				cCtx, cCancel := context.WithTimeout(context.Background(), 30*time.Second)
 				createReq := daemon.CreateAgentRequest{
 					Label:           label,
 					AgentID:         preset.ID,
 					BinaryPath:      bin,
 					TargetID:        dTarget,
 					Cwd:             cwd,
-					Yolo:            req.Yolo,
+					Yolo:            reqCopy.Yolo,
 					InitialPrompt:   req.Prompt,
 					InitialTitle:    req.InitialTitle,
 					ResumeSessionID: req.ResumeSessionID,
 					ContinueLatest:  req.ContinueLatest,
-					Model:           req.Model,
+					Model:           reqCopy.Model,
 					ThinkingLevel:   req.ThinkingLevel,
 					ParentSessionID: req.ParentSessionID,
 					PriorEntries:    req.PriorEntries,
@@ -9379,6 +9829,16 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 					ExtraEnv:        extraEnv,
 				}
 				created, cerr := dCli.CreateAgent(cCtx, createReq)
+				if cerr != nil && dHost != "local" && isSSHDisconnectedErr(cerr) {
+					rCtx, rCancel := context.WithTimeout(context.Background(), 20*time.Second)
+					if newCli := w.waitOrReconnectRemoteDaemon(rCtx, dHost, true); newCli != nil {
+						dCli = newCli
+						cCancel()
+						cCtx, cCancel = context.WithTimeout(context.Background(), 30*time.Second)
+						created, cerr = dCli.CreateAgent(cCtx, createReq)
+					}
+					rCancel()
+				}
 				if cerr != nil && req.FallbackFreshOnResumeErr && strings.TrimSpace(createReq.ResumeSessionID) != "" {
 					// Recovery resume failed (e.g. session file not yet created after /clear):
 					// retry fresh on the same daemon carrying prior entries + handoff context.
@@ -9397,11 +9857,13 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 					}
 					created, cerr = dCli.CreateAgent(cCtx, fallbackReq)
 				}
+				cCancel()
 				if cerr == nil && created != nil {
-					attached, _, aerr := dCli.AttachAgent(cCtx, created.Info.ID)
+					aCtx, aCancel := context.WithTimeout(context.Background(), 10*time.Second)
+					attached, _, aerr := dCli.AttachAgent(aCtx, created.Info.ID)
 					if aerr != nil {
 						if curCli := w.daemonClient(dHost); curCli != nil && curCli != dCli {
-							attached, _, aerr = curCli.AttachAgent(cCtx, created.Info.ID)
+							attached, _, aerr = curCli.AttachAgent(aCtx, created.Info.ID)
 							if aerr == nil && attached != nil {
 								dCli = curCli
 							}
@@ -9416,10 +9878,10 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 						if killCli == nil {
 							killCli = dCli
 						}
-						_ = killCli.KillAgent(cCtx, created.Info.ID)
+						_ = killCli.KillAgent(aCtx, created.Info.ID)
 					}
+					aCancel()
 				}
-				cCancel()
 			}
 		}
 
@@ -9430,12 +9892,12 @@ func (w *Workspace) LaunchStructuredAgent(req LaunchAgentRequest) {
 				BinaryPath:      bin,
 				TargetID:        targetID,
 				Cwd:             cwd,
-				Yolo:            req.Yolo,
+				Yolo:            reqCopy.Yolo,
 				InitialPrompt:   req.Prompt,
 				InitialTitle:    req.InitialTitle,
 				ResumeSessionID: req.ResumeSessionID,
 				ContinueLatest:  req.ContinueLatest,
-				Model:           req.Model,
+				Model:           reqCopy.Model,
 				ThinkingLevel:   req.ThinkingLevel,
 				PriorEntries:    req.PriorEntries,
 				HandoffContext:  req.HandoffContext,
@@ -10129,7 +10591,36 @@ type resolvedFileRef struct {
 	ok  bool
 }
 
+func (p *AgentSessionPane) isLocalFileTarget() bool {
+	return !strings.HasPrefix(p.TargetID, "ssh:")
+}
+
+func (p *AgentSessionPane) chatFileChipMenu(m *ui.Menu, fileAbs string, fileLine, fileCol int) {
+	if m.Item(i18n.T("gotta.chat.open_file")).Chosen() {
+		p.openChatFile(fileAbs, fileLine, fileCol)
+	}
+	if p.W != nil && m.Item(i18n.T("gotta.chat.locate_in_files")).Chosen() {
+		p.W.RevealPathInExplorer(p.TargetID, fileAbs)
+	}
+	if p.isLocalFileTarget() && p.W != nil {
+		if m.Item(i18n.T("gotta.chat.open_path")).Chosen() {
+			p.W.revealLocalPath(fileAbs)
+		}
+	}
+	if m.Item(i18n.T("gotta.chat.copy_path")).Chosen() {
+		p.copyText(fileAbs)
+	}
+}
+
 func (p *AgentSessionPane) mdCallbacks() mdCallbacks {
+	var revealPathFn func(string)
+	if p.isLocalFileTarget() {
+		revealPathFn = func(abs string) {
+			if p.W != nil {
+				p.W.revealLocalPath(abs)
+			}
+		}
+	}
 	return mdCallbacks{
 		cwd:       p.CWD(),
 		copyText:  p.copyText,
@@ -10139,7 +10630,13 @@ func (p *AgentSessionPane) mdCallbacks() mdCallbacks {
 				p.W.openExternalURL(u)
 			}
 		},
-		openFile:   p.openChatFile,
+		openFile: p.openChatFile,
+		locateInFiles: func(abs string) {
+			if p.W != nil {
+				p.W.RevealPathInExplorer(p.TargetID, abs)
+			}
+		},
+		revealPath: revealPathFn,
 		openImage:  p.openLightbox,
 		resolveRef: p.resolveChatFileRef,
 		w:          p.W,
@@ -10495,7 +10992,7 @@ func (p *AgentSessionPane) resolveChatFileRef(raw string) (absPath string, line,
 		} else if cwd != "" {
 			cand = vfs.Posix.Join(cwd, cand)
 		}
-		if fi, err := vfs.Posix.Stat(cand); err == nil && !fi.Dir {
+		if _, err := vfs.Posix.Stat(cand); err == nil {
 			res.abs = cand
 			res.ok = true
 		}
@@ -10508,7 +11005,7 @@ func (p *AgentSessionPane) resolveChatFileRef(raw string) (absPath string, line,
 				cand = filepath.Clean(cand)
 			}
 		}
-		if fi, err := os.Stat(cand); err == nil && !fi.IsDir() {
+		if _, err := os.Stat(cand); err == nil {
 			res.abs = filepath.Clean(cand)
 			res.ok = true
 		} else if !strings.ContainsAny(rel, `/\`) && p.W != nil {

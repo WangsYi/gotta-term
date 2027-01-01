@@ -215,6 +215,10 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 		ws.OpenOverviewRichDemo()
 	case a == "acp-demo":
 		ws.OpenAgentDemo()
+	case a == "question-card-demo":
+		ws.OpenQuestionCardDemo()
+	case a == "mem-diag-demo":
+		ws.OpenMemoryDiagnostics()
 	case strings.HasPrefix(a, "model-picker-roles-demo:"):
 		rest := strings.TrimPrefix(a, "model-picker-roles-demo:")
 		agID, role := rest, ""
@@ -700,6 +704,137 @@ func runSceneAction(ws *workspace.Workspace, a string) {
 	case a == "project-explorer-demo":
 		demoDir := prepareProjectExplorerDemoDir()
 		ws.OpenProjectExplorerDemo(demoDir, "OrderService")
+	case a == "split-agents-demo":
+		tb := ws.ActiveTab()
+		if tb != nil {
+			a1 := workspace.NewAgentSessionPane(ws, agentproto.NewDemoSession(agentproto.Snapshot{
+				AgentID:   "codex",
+				AgentName: "Codex CLI",
+				Title:     "Refactor split tree",
+				Protocol:  "app-server",
+				TargetID:  "local",
+				Cwd:       `e:\work\warp-go`,
+				State:     agentproto.StateIdle,
+				Entries: []agentproto.Entry{
+					{ID: "u1", Kind: agentproto.EntryUser, Text: "Split Codex and Pi side by side"},
+					{ID: "a1", Kind: agentproto.EntryAssistant, Text: "Ready. You can drag either tab to combine or pull up to the tab bar to separate."},
+				},
+			}), workspace.LaunchAgentRequest{TargetID: "local", AgentID: "codex", Cwd: `e:\work\warp-go`})
+			a2 := workspace.NewAgentSessionPane(ws, agentproto.NewDemoSession(agentproto.Snapshot{
+				AgentID:   "pi",
+				AgentName: "Pi",
+				Title:     "Verify drag zones",
+				Protocol:  "rpc",
+				TargetID:  "local",
+				Cwd:       `e:\work\warp-go`,
+				State:     agentproto.StateIdle,
+				Entries: []agentproto.Entry{
+					{ID: "u2", Kind: agentproto.EntryUser, Text: "Check split picker and pull-tab"},
+					{ID: "a2", Kind: agentproto.EntryAssistant, Text: "All drop zones and separate-to-tab actions are mounted cleanly."},
+				},
+			}), workspace.LaunchAgentRequest{TargetID: "local", AgentID: "pi", Cwd: `e:\work\warp-go`})
+			n1 := &workspace.PaneNode{Leaf: a1, TargetID: "local"}
+			n2 := &workspace.PaneNode{Leaf: a2, TargetID: "local"}
+			tb.Root = &workspace.PaneNode{Dir: workspace.DirH, Percent: 50, Ch: [2]*workspace.PaneNode{n1, n2}}
+			tb.Focused = n2
+		}
+	case a == "timeline-rail-demo":
+		tb := ws.ActiveTab()
+		if tb != nil {
+			base := time.Date(2026, 12, 27, 19, 4, 0, 0, time.Local)
+			prompts := []struct {
+				min int
+				txt string
+			}{
+				{0, "你又卡了几个小时了"},
+				{2, "能直接一键安装配置对应lsp么"},
+				{5, "是"},
+				{67, "发"},
+				{126, "远程时点击文件链接报错"},
+				{139, "我们测试下遥控器的语音，看看为什么识别慢"},
+				{165, "发"},
+				{201, "支持lsp后应该有完善的代码查看功能"},
+				{260, "暂时禁用lsp相关的代码吧"},
+				{275, "左侧session名和tab标题不一致"},
+				{290, "远端重启daemon时会话重连修复"},
+				{310, "markdown预览右上角切图标"},
+				{320, "本地文件链接点击直接打开"},
+				{332, "支持csv预览及表格式编辑"},
+				{345, "大文件流式加载秒开"},
+				{360, "新建分屏时提示新建的类型"},
+				{375, "自由拖动agent tab组合分屏"},
+				{385, "支持类似这种的时间线"},
+			}
+			var ents []agentproto.Entry
+			for i, pr := range prompts {
+				ts := base.Add(time.Duration(pr.min) * time.Minute)
+				ents = append(ents,
+					agentproto.Entry{ID: fmt.Sprintf("u-%d", i+1), Kind: agentproto.EntryUser, Timestamp: ts, Text: pr.txt},
+					agentproto.Entry{ID: fmt.Sprintf("a-%d", i+1), Kind: agentproto.EntryAssistant, Timestamp: ts.Add(20 * time.Second), Text: "已完成对应修改并通过测试验证。"},
+				)
+			}
+			ap := workspace.NewAgentSessionPane(ws, agentproto.NewDemoSession(agentproto.Snapshot{
+				AgentID:   "codex",
+				AgentName: "Codex CLI",
+				Title:     "Adding LSP support and remote fixes",
+				Protocol:  "app-server",
+				TargetID:  "local",
+				Cwd:       `e:\work\warp-go`,
+				State:     agentproto.StateIdle,
+				Entries:   ents,
+			}), workspace.LaunchAgentRequest{TargetID: "local", AgentID: "codex", Cwd: `e:\work\warp-go`})
+			ap.PinTimelineRailPreview(0)
+			tb.Root = &workspace.PaneNode{Leaf: ap, TargetID: "local"}
+			tb.Focused = tb.Root
+		}
+	case a == "html-preview-demo":
+		dir := filepath.Join(os.TempDir(), "gotta-html-demo")
+		_ = os.MkdirAll(dir, 0o755)
+		p := filepath.Join(dir, "dashboard.html")
+		html := `<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<style>
+  body { margin: 0; font-family: system-ui, sans-serif; background: #12100e; color: #f5f2eb; padding: 36px; }
+  .card { background: #1d1916; border: 1px solid #322d29; border-radius: 12px; padding: 24px; max-width: 680px; }
+  h1 { margin: 0 0 8px; font-size: 22px; color: #e8b84b; }
+  p { margin: 0; color: #b8b0a4; line-height: 1.6; }
+  .badge { display: inline-block; margin-top: 14px; padding: 4px 10px; border-radius: 999px; background: rgba(232,184,75,0.16); color: #e8b84b; font-size: 12px; }
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Gotta 内置 HTML 实时预览</h1>
+    <p>打开 .html / .htm / .xhtml 自动进入内置预览；点击右上角代码图标可切回源码编辑，点击外链图标可用默认浏览器打开或下载远程文件。</p>
+    <span class="badge">Live WebView2 Preview</span>
+  </div>
+</body>
+</html>`
+		_ = os.WriteFile(p, []byte(html), 0o644)
+		_ = ws.OpenPathPreviewFS(vfs.Local, p)
+	case a == "agent-sleep-demo":
+		tb := ws.ActiveTab()
+		if tb != nil {
+			ap := workspace.NewAgentSessionPane(ws, agentproto.NewDemoSession(agentproto.Snapshot{
+				AgentID:   "opencode",
+				AgentName: "OpenCode",
+				Title:     "Memory audit",
+				Protocol:  "acp",
+				TargetID:  "local",
+				Cwd:       `e:\work\warp-go`,
+				SessionID: "oc-demo-1",
+				State:     agentproto.StateIdle,
+				Usage:     agentproto.Usage{Model: "claude-sonnet-4"},
+				Entries: []agentproto.Entry{
+					{ID: "u-1", Kind: agentproto.EntryUser, Text: "为什么内存占用这么高"},
+					{ID: "a-1", Kind: agentproto.EntryAssistant, Text: "已释放后台 OpenCode 进程并保留完整对话记录。下次发消息或点击底部「休眠中」即可自动恢复。"},
+				},
+			}), workspace.LaunchAgentRequest{TargetID: "local", AgentID: "opencode", Cwd: `e:\work\warp-go`})
+			tb.Root = &workspace.PaneNode{Leaf: ap, TargetID: "local"}
+			tb.Focused = tb.Root
+			ws.SleepAgentSession(ap)
+		}
 	case strings.HasPrefix(a, "set:"):
 		kv := strings.TrimPrefix(a, "set:")
 		if k, v, ok := strings.Cut(kv, "="); ok {

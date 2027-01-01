@@ -23,6 +23,7 @@ import (
 	"gotta/internal/editorpane"
 	"gotta/internal/i18n"
 	"gotta/internal/settings"
+	"gotta/internal/theme"
 )
 
 func TestUnifiedModelPickerPopoverAndThinkingSlider(t *testing.T) {
@@ -227,6 +228,18 @@ func TestChatMarkdownLinksFileRefsAndImageLightbox(t *testing.T) {
 	}
 	if _, _, _, ok := parseFileRef("--verbose"); ok {
 		t.Fatalf("parseFileRef must reject CLI flags")
+	}
+	if p, _, _, ok := parseFileRef("</xx/xx/xx.html>"); !ok || p != "/xx/xx/xx.html" {
+		t.Fatalf("parseFileRef angle posix failed: path=%q ok=%v", p, ok)
+	}
+	if p, _, _, ok := parseFileRef("</home/user/my docs/report (1).html>"); !ok || p != "/home/user/my docs/report (1).html" {
+		t.Fatalf("parseFileRef angle spaces/parens failed: path=%q ok=%v", p, ok)
+	}
+	if p, _, _, ok := parseFileRef("</E:/work/warp-go/demo.html>"); !ok || p != "E:/work/warp-go/demo.html" {
+		t.Fatalf("parseFileRef angle windows drive failed: path=%q ok=%v", p, ok)
+	}
+	if _, _, _, ok := parseFileRef("hello world.txt"); ok {
+		t.Fatalf("parseFileRef must still reject bare strings containing spaces")
 	}
 
 	// 2. End-to-end UI interactions in Workspace: file click -> EditorPane, URL click -> openExternalURL, image click -> Lightbox.
@@ -1328,5 +1341,114 @@ func TestComposerIMEGuardSlashCaretOverlayAndDraftPreservation(t *testing.T) {
 	tt.Frame()
 	if startPane.Prompt != "overflow draft" || startPane.queueErr == "" {
 		t.Fatalf("expected draft preserved and queueErr set on full queue; prompt=%q err=%q", startPane.Prompt, startPane.queueErr)
+	}
+}
+
+func TestParseInlineRunsAngleBracketAndNestedLinks(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want []inlineRun
+	}{
+		{
+			name: "plain angle-bracket html link",
+			in:   "[xxx](</xx/xx/xx.html>)",
+			want: []inlineRun{{text: "xxx", url: "/xx/xx/xx.html"}},
+		},
+		{
+			name: "bold wrapping angle-bracket link",
+			in:   "**[xxx](</xx/xx/xx.html>)**",
+			want: []inlineRun{{text: "xxx", url: "/xx/xx/xx.html", bold: true}},
+		},
+		{
+			name: "italic wrapping angle-bracket link",
+			in:   "*[xxx](</xx/xx/xx.html>)*",
+			want: []inlineRun{{text: "xxx", url: "/xx/xx/xx.html", italic: true}},
+		},
+		{
+			name: "code label inside angle-bracket link",
+			in:   "[`xxx`](</xx/xx/xx.html>)",
+			want: []inlineRun{{text: "xxx", url: "/xx/xx/xx.html", code: true}},
+		},
+		{
+			name: "earlier bracket does not swallow link",
+			in:   "[Step 1] 查看 [xxx](</xx/xx/xx.html>)",
+			want: []inlineRun{
+				{text: "[Step 1] 查看 "},
+				{text: "xxx", url: "/xx/xx/xx.html"},
+			},
+		},
+		{
+			name: "stray math asterisks and parens inside angle brackets",
+			in:   "结果 * 2，见 [xxx](</xx/xx/foo (1).html>)，其他 * 3",
+			want: []inlineRun{
+				{text: "结果 * 2，见 "},
+				{text: "xxx", url: "/xx/xx/foo (1).html"},
+				{text: "，其他 * 3"},
+			},
+		},
+		{
+			name: "angle-bracket web url with space",
+			in:   "[docs](<https://example.com/a b>)",
+			want: []inlineRun{{text: "docs", url: "https://example.com/a b"}},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := parseInlineRuns(tc.in)
+			if len(got) != len(tc.want) {
+				t.Fatalf("parseInlineRuns(%q) got %d runs %+v, want %d runs %+v", tc.in, len(got), got, len(tc.want), tc.want)
+			}
+			for i := range tc.want {
+				if got[i] != tc.want[i] {
+					t.Fatalf("run[%d] = %+v, want %+v", i, got[i], tc.want[i])
+				}
+			}
+		})
+	}
+}
+
+func TestRenderMarkdownAngleBracketLinkClickableInChat(t *testing.T) {
+	var opened []string
+	cb := mdCallbacks{
+		resolveRef: func(raw string) (string, int, int, bool) {
+			p, ln, col, ok := parseFileRef(raw)
+			return p, ln, col, ok
+		},
+		openFile: func(abs string, ln, col int) {
+			opened = append(opened, abs)
+		},
+	}
+	md := "**[report.html](</srv/out/report.html>)**\n\n[Step 1] 查看 [demo.html](</srv/out/my dir/demo (1).html>)"
+	tt := ui.NewTester(func(c *ui.Context) {
+		renderMarkdown(c, theme.Dark.UI(), md, nil, cb)
+	}, 900, 300)
+	tt.Frame()
+
+	for _, txt := range tt.Texts() {
+		if strings.Contains(txt, "](") {
+			t.Fatalf("found unparsed raw markdown link syntax %q in %v", txt, tt.Texts())
+		}
+	}
+	if !tt.HasText("report.html") || !tt.HasText("demo.html") {
+		t.Fatalf("expected clean link labels in rendered texts: %v", tt.Texts())
+	}
+	r1, ok1 := tt.Find("report.html")
+	if !ok1 {
+		t.Fatalf("missing report.html bounds")
+	}
+	// A single-link line's RichText container spans the full row width and shares
+	// the child's accessible name, so click on the actual link text position.
+	tt.ClickAt(r1.X+20, r1.Y+r1.H/2)
+	tt.Frame()
+	r2, ok2 := tt.Find("demo.html")
+	if !ok2 {
+		t.Fatalf("missing demo.html bounds")
+	}
+	tt.ClickAt(r2.X+r2.W/2, r2.Y+r2.H/2)
+	tt.Frame()
+	if len(opened) != 2 || opened[0] != "/srv/out/report.html" || opened[1] != "/srv/out/my dir/demo (1).html" {
+		t.Fatalf("opened files = %v (r1=%+v r2=%+v), want [/srv/out/report.html, /srv/out/my dir/demo (1).html]", opened, r1, r2)
 	}
 }

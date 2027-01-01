@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
@@ -880,6 +881,26 @@ func (a *AgentsPane) renderHubAgentInspector(
 			} else {
 				// Show synced provider/model chips clearly so users can verify active models at a glance.
 				syncedModels := pool.AllModelIDs()
+				activeMain := pool.DefaultModel
+				var activeRoles map[string]string
+				if a.cfg.doc != nil && strings.EqualFold(a.cfg.doc.Spec.AgentID, spec.AgentID) {
+					if dm := strings.TrimSpace(a.cfg.doc.DefaultModel); dm != "" {
+						activeMain = strings.TrimPrefix(dm, "gotta-gateway/")
+					}
+					activeRoles = a.cfg.doc.RoleModels
+				}
+				isDocRoleModel := func(mid string) bool {
+					if len(activeRoles) == 0 {
+						return isPoolRoleModel(pool, mid)
+					}
+					for _, rm := range activeRoles {
+						r := strings.TrimPrefix(strings.TrimSpace(rm), "gotta-gateway/")
+						if r != "" && (r == mid || strings.TrimSpace(rm) == mid) {
+							return true
+						}
+					}
+					return false
+				}
 				if len(syncedModels) > 0 {
 					ui.Scroll(c).FillWidth().MaxHeight(110).Children(func() {
 						ui.Column(c).FillWidth().Padding(0, 8, 0, 0).Gap(4).Children(func() {
@@ -890,9 +911,9 @@ func (a *AgentsPane) renderHubAgentInspector(
 								ui.Row(c).FillWidth().Gap(5).AlignItems(ui.Center).Children(func() {
 									for _, mid := range syncedModels[off:end] {
 										bg, bd, fg := theme.InputBg(u), theme.ChromeDivider(u), u.TextMuted
-										if mid == pool.DefaultModel {
+										if mid == activeMain || (a.cfg.doc != nil && mid == strings.TrimSpace(a.cfg.doc.DefaultModel)) {
 											bg, bd, fg = u.Accent.Alpha(0.14), u.Accent.Alpha(0.5), u.Accent
-										} else if isPoolRoleModel(pool, mid) {
+										} else if isDocRoleModel(mid) {
 											sc := theme.StatusDone(u)
 											bg, bd, fg = sc.Alpha(0.13), sc.Alpha(0.5), sc
 										}
@@ -1294,6 +1315,7 @@ func (a *AgentsPane) renderHubPoolTab(
 	sel envTarget,
 	pool *agentcfg.PoolConfig,
 ) {
+	a.maybeAutoRefreshQuotas(pool)
 	_, _, totalPresets := agentcfg.CatalogMeta()
 	managedCnt := countManagedAgents(pool)
 	poolOpts := pool.ModelOptionsGrouped()
@@ -1496,6 +1518,18 @@ func (a *AgentsPane) renderHubPoolTab(
 							ui.Text(c, pr.ID+" · "+api).Font(fonts.Family).
 								FontSize(fonts.Scale(fonts.SizeBadge - 2)).TextColor(u.TextMuted).SingleLine().Ellipsis("…")
 						})
+						if q, ok := a.poolUI.quotas[strings.ToLower(strings.TrimSpace(pr.ID))]; ok && q.Supported && q.Error == "" && q.Summary != "" {
+							qCol := theme.StatusDone(u)
+							if !q.Available {
+								qCol = theme.StatusError(u)
+							}
+							ui.Row(c).Height(18).Padding(0, 5).Radius(4).Background(qCol.Alpha(0.12)).Center().Shrink(0).Children(func() {
+								ui.Text(c, q.Summary).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 2)).
+									FontWeight(600).TextColor(qCol).MaxWidth(76).SingleLine().Ellipsis("…")
+							})
+						} else {
+							ui.Box(c).Size(0, 0)
+						}
 						ui.Row(c).Height(18).Padding(0, 6).Radius(4).Background(u.Accent.Alpha(0.12)).Center().Shrink(0).Children(func() {
 							ui.Text(c, fmt.Sprintf("%d", len(pr.Models))).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
 								FontWeight(600).TextColor(u.Accent).SingleLine()
@@ -1626,6 +1660,17 @@ func (a *AgentsPane) renderHubPoolProviderDetail(
 			ui.Box(c).Size(0, 0)
 		}
 	})
+
+	// Compact quota summary card inside the provider detail view.
+	if q, ok := a.poolUI.quotas[strings.ToLower(strings.TrimSpace(pc.ID))]; ok && (q.Supported || q.Error != "") {
+		qCard := ui.Column(c).FillWidth().Padding(10, 14).Gap(6)
+		qCard = applyCardChrome(qCard, u, st, u.Surface)
+		qCard.Children(func() {
+			a.renderQuotaRowBody(c, u, pc.Name, pc.ID, q, true)
+		})
+	} else {
+		ui.Box(c).Size(0, 0)
+	}
 
 	// Inline Searchable Model Manager Card (replaces cramped OS popup menu!)
 	modCard := ui.Column(c).FillWidth().Padding(14, 16).Gap(10)
@@ -1884,6 +1929,7 @@ func (a *AgentsPane) renderHubGatewayTab(
 	pool *agentcfg.PoolConfig,
 	snap gateway.Snapshot,
 ) {
+	a.maybeAutoRefreshQuotas(pool)
 	ui.Scroll(c).FillWidth().Grow(1).Shrink(1).MinWidth(0).MinHeight(0).Children(func() {
 		ui.Column(c).FillWidth().Padding(0, 10, 16, 0).Gap(14).Children(func() {
 			// 1. Hero status + endpoint + port + virtual token + KPIs
@@ -1945,13 +1991,14 @@ func (a *AgentsPane) renderHubGatewayTab(
 					ui.Box(c).Size(0, 0)
 				}
 
-				// Endpoint + Port
-				ep := pool.Gateway.Origin() + "/v1"
+				// Dual Endpoints (OpenAI + Claude/Anthropic) + Port
+				origin := pool.Gateway.Origin()
 				if snap.Running && snap.Origin != "" {
-					ep = snap.Origin + "/v1"
+					origin = snap.Origin
 				}
+				ep := origin + "/v1"
 				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
-					ui.Text(c, i18n.T("gotta.hub.gw_endpoint")).Width(74).FontSize(fonts.Scale(fonts.SizeBadge)).
+					ui.Text(c, i18n.T("gotta.hub.gw_endpoint_openai")).Width(74).FontSize(fonts.Scale(fonts.SizeBadge)).
 						TextColor(u.TextMuted).Shrink(0)
 					ui.Row(c).Grow(1).MinWidth(140).Height(28).Padding(0, 10).Radius(6).
 						Background(theme.InputBg(u)).Border(1, theme.ChromeDivider(u)).
@@ -1987,6 +2034,24 @@ func (a *AgentsPane) renderHubGatewayTab(
 							a.poolUI.statusMsg = i18n.T("gotta.pool.saved")
 						}
 						a.W.changed()
+					})
+				})
+				ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Text(c, i18n.T("gotta.hub.gw_endpoint_claude")).Width(74).FontSize(fonts.Scale(fonts.SizeBadge)).
+						TextColor(u.TextMuted).Shrink(0).Tooltip(i18n.T("gotta.hub.gw_endpoint_claude_tip"))
+					ui.Row(c).Grow(1).MinWidth(140).Height(28).Padding(0, 10).Radius(6).
+						Background(theme.InputBg(u)).Border(1, theme.ChromeDivider(u)).
+						AlignItems(ui.Center).Tooltip(i18n.T("gotta.hub.gw_endpoint_claude_tip")).Children(func() {
+						ui.Text(c, origin).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+							TextColor(u.Text).SingleLine().Grow(1)
+						cp := ui.Box(c).Size(22, 22).Radius(4).Center().Cursor(ui.CursorPointer).Tooltip(i18n.T("gotta.proto.copy"))
+						cp.OnClick(func() {
+							a.W.svc.WriteClipboard(origin)
+							a.poolUI.statusMsg = i18n.T("gotta.pool.gateway_copied")
+							a.W.changed()
+						}).Children(func() {
+							ui.Icon(c, icons.Copy).Size(12, 12).TextColor(u.TextMuted)
+						})
 					})
 				})
 
@@ -2058,7 +2123,10 @@ func (a *AgentsPane) renderHubGatewayTab(
 				})
 			})
 
-			// 2. Installed Agent Routing Matrix
+			// 2. Provider Quotas Card
+			a.renderHubQuotasCard(c, u, st, pool)
+
+			// 3. Installed Agent Routing Matrix
 			matCard := ui.Column(c).FillWidth().Padding(14, 16).Gap(10)
 			matCard = applyCardChrome(matCard, u, st, u.Surface)
 			matCard.Children(func() {
@@ -2171,4 +2239,231 @@ func (a *AgentsPane) renderHubGatewayTab(
 			})
 		})
 	})
+}
+
+func (a *AgentsPane) renderHubQuotasCard(c *ui.Context, u *ui.Theme, st theme.Style, pool *agentcfg.PoolConfig) {
+	qCard := ui.Column(c).FillWidth().Padding(14, 16).Gap(10)
+	qCard = applyCardChrome(qCard, u, st, u.Surface)
+	qCard.Children(func() {
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, i18n.T("gotta.hub.gw_quotas_title")).FontSize(fonts.Scale(fonts.SizeItem)).
+				FontWeight(600).TextColor(u.Text).SingleLine()
+			if !a.poolUI.quotasFetchedAt.IsZero() {
+				ui.Text(c, i18n.T("gotta.hub.gw_quotas_updated", a.poolUI.quotasFetchedAt.Format("15:04:05"))).
+					FontSize(fonts.Scale(fonts.SizeBadge - 1)).TextColor(u.TextMuted).SingleLine()
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
+			ui.Spacer(c)
+			refBtn := ui.Row(c).Size(24, 24).Radius(6).Justify(ui.Center).AlignItems(ui.Center).
+				Cursor(ui.CursorPointer).Shrink(0).
+				Tooltip(i18n.T("gotta.hub.gw_quotas_refresh")).Label(i18n.T("gotta.hub.gw_quotas_refresh"))
+			if refBtn.Hovered() && !a.poolUI.quotasLoading {
+				refBtn = refBtn.Background(theme.PillHover(u))
+			}
+			refBtn.OnClick(func() {
+				a.refreshPoolQuotas(true)
+			}).Children(func() {
+				if a.poolUI.quotasLoading {
+					ui.Spinner(c).Size(12, 12).TextColor(u.Accent)
+				} else {
+					ui.Icon(c, icons.Refresh).Size(12, 12).TextColor(u.TextMuted)
+				}
+			})
+		})
+
+		if len(pool.Providers) == 0 {
+			ui.Text(c, i18n.T("gotta.hub.gw_quotas_empty")).FontSize(fonts.Scale(fonts.SizeCaption)).
+				TextColor(u.TextMuted)
+			return
+		}
+
+		for _, pr := range pool.Providers {
+			q, hasQ := a.poolUI.quotas[strings.ToLower(strings.TrimSpace(pr.ID))]
+			if !hasQ {
+				q = gateway.ProviderQuota{
+					ProviderID:   pr.ID,
+					ProviderName: pr.Name,
+					Adapter:      gateway.DetectQuotaAdapter(pr),
+					Supported:    gateway.DetectQuotaAdapter(pr) != "",
+				}
+			}
+			ui.Column(c).Key("gw-quota:"+pr.ID).FillWidth().Padding(8, 10).Gap(6).Radius(7).
+				Background(theme.InputBg(u)).Border(1, theme.ChromeDivider(u)).Children(func() {
+				a.renderQuotaRowBody(c, u, pr.Name, pr.ID, q, false)
+			})
+		}
+	})
+}
+
+func (a *AgentsPane) renderQuotaRowBody(c *ui.Context, u *ui.Theme, name, id string, q gateway.ProviderQuota, showRefresh bool) {
+	title := strings.TrimSpace(name)
+	if title == "" {
+		title = strings.TrimSpace(id)
+	}
+	ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+		ui.Text(c, title).FontSize(fonts.Scale(fonts.SizeBadge + 0.5)).
+			FontWeight(600).TextColor(u.Text).SingleLine().Ellipsis("…").Shrink(1).MinWidth(48)
+		if q.Plan != "" {
+			ui.Row(c).Height(17).Padding(0, 6).Radius(4).Background(u.Accent.Alpha(0.12)).Center().Shrink(0).Children(func() {
+				ui.Text(c, q.Plan).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 2)).
+					FontWeight(600).TextColor(u.Accent).SingleLine()
+			})
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
+		ui.Spacer(c)
+
+		switch {
+		case q.FetchedAt.IsZero() && a.poolUI.quotasLoading:
+			ui.Row(c).Gap(5).AlignItems(ui.Center).Shrink(0).Children(func() {
+				ui.Spinner(c).Size(10, 10).TextColor(u.TextMuted)
+				ui.Text(c, i18n.T("gotta.hub.gw_quotas_loading")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+					TextColor(u.TextMuted).SingleLine()
+			})
+		case !q.FetchedAt.IsZero() && !q.Supported:
+			ui.Text(c, i18n.T("gotta.hub.gw_quotas_unsupported")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+				TextColor(u.TextMuted).SingleLine().Shrink(0)
+		case q.Error != "":
+			errTxt := q.Error
+			if errTxt == "API key not set" {
+				errTxt = i18n.T("gotta.hub.gw_quotas_no_key")
+			}
+			ui.Text(c, errTxt).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+				TextColor(theme.StatusError(u)).MaxWidth(240).SingleLine().Ellipsis("…").Tooltip(errTxt).Shrink(1)
+		case q.Unlimited:
+			lbl := i18n.T("gotta.hub.gw_quotas_unlimited")
+			if q.TotalUsed != nil {
+				lbl += " · " + i18n.T("gotta.hub.gw_quotas_used") + " " + gateway.FormatQuotaAmount(*q.TotalUsed, q.Currency)
+			}
+			ui.Text(c, lbl).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+				FontWeight(600).TextColor(theme.StatusDone(u)).SingleLine().Shrink(0)
+		case q.Balance != nil || q.Summary != "":
+			val := q.Summary
+			if q.Balance != nil {
+				val = gateway.FormatQuotaAmount(*q.Balance, q.Currency)
+			}
+			col := theme.StatusDone(u)
+			if !q.Available {
+				col = theme.StatusError(u)
+			}
+			ui.Text(c, val).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge)).
+				FontWeight(700).TextColor(col).SingleLine().Shrink(0)
+		default:
+			ui.Text(c, i18n.T("gotta.hub.gw_quotas_unsupported")).FontSize(fonts.Scale(fonts.SizeBadge - 1)).
+				TextColor(u.TextMuted).SingleLine().Shrink(0)
+		}
+
+		if showRefresh {
+			refBtn := ui.Row(c).Size(22, 22).Radius(5).Justify(ui.Center).AlignItems(ui.Center).
+				Cursor(ui.CursorPointer).Shrink(0).
+				Tooltip(i18n.T("gotta.hub.gw_quotas_refresh")).Label(i18n.T("gotta.hub.gw_quotas_refresh"))
+			if refBtn.Hovered() && !a.poolUI.quotasLoading {
+				refBtn = refBtn.Background(theme.PillHover(u))
+			}
+			refBtn.OnClick(func() {
+				a.refreshPoolQuotas(true)
+			}).Children(func() {
+				if a.poolUI.quotasLoading {
+					ui.Spinner(c).Size(10, 10).TextColor(u.Accent)
+				} else {
+					ui.Icon(c, icons.Refresh).Size(11, 11).TextColor(u.TextMuted)
+				}
+			})
+		} else {
+			ui.Box(c).Size(0, 0)
+		}
+	})
+
+	for _, w := range q.Windows {
+		pct := float32(w.UsedPercent)
+		if pct < 0 {
+			pct = 0
+		}
+		if pct > 100 {
+			pct = 100
+		}
+		fillCol := theme.StatusDone(u)
+		if w.Exceeded || pct >= 90 {
+			fillCol = theme.StatusError(u)
+		} else if pct >= 70 {
+			fillCol = theme.StatusBlocked(u)
+		}
+		lbl := localizedQuotaWindowLabel(w.Label)
+		var metric string
+		switch {
+		case w.Unit == "%":
+			metric = fmt.Sprintf("%s %.0f%%", i18n.T("gotta.hub.gw_quotas_remaining"), 100-pct)
+		case w.Limit > 0:
+			metric = fmt.Sprintf("%.2f / %.2f", w.Used, w.Limit)
+		default:
+			metric = fmt.Sprintf("%.0f%%", pct)
+		}
+		resetStr := ""
+		if !w.ResetAt.IsZero() {
+			if rem := time.Until(w.ResetAt); rem > 0 {
+				resetStr = i18n.T("gotta.hub.gw_quotas_reset_in", formatResetDuration(rem))
+			}
+		}
+		ui.Row(c).FillWidth().Gap(8).AlignItems(ui.Center).Children(func() {
+			ui.Text(c, lbl).Width(56).FontSize(fonts.Scale(fonts.SizeBadge - 1.5)).
+				TextColor(u.TextMuted).SingleLine().Shrink(0)
+			ui.Box(c).Grow(1).Height(5).Radius(3).Background(u.Text.Alpha(0.10)).Clip().Children(func() {
+				ui.Row(c).Fill().Gap(0).Children(func() {
+					if pct > 0 {
+						ui.Box(c).Grow(pct).FillHeight().Radius(3).Background(fillCol)
+					} else {
+						ui.Box(c).Size(0, 0)
+					}
+					if pct < 100 {
+						ui.Box(c).Grow(100 - pct).FillHeight()
+					} else {
+						ui.Box(c).Size(0, 0)
+					}
+				})
+			})
+			ui.Text(c, metric).Font(fonts.Family).FontSize(fonts.Scale(fonts.SizeBadge - 1.5)).
+				TextColor(u.Text).SingleLine().Shrink(0)
+			if resetStr != "" {
+				ui.Text(c, resetStr).FontSize(fonts.Scale(fonts.SizeBadge - 2)).
+					TextColor(u.TextMuted).SingleLine().Shrink(0)
+			} else {
+				ui.Box(c).Size(0, 0)
+			}
+		})
+	}
+}
+
+func localizedQuotaWindowLabel(lbl string) string {
+	switch strings.ToLower(strings.TrimSpace(lbl)) {
+	case "5h":
+		return i18n.T("gotta.hub.gw_quotas_window_5h")
+	case "weekly":
+		return i18n.T("gotta.hub.gw_quotas_window_weekly")
+	case "monthly":
+		return i18n.T("gotta.hub.gw_quotas_window_monthly")
+	case "daily":
+		return i18n.T("gotta.hub.gw_quotas_window_daily")
+	default:
+		return lbl
+	}
+}
+
+func formatResetDuration(d time.Duration) string {
+	if d < time.Minute {
+		return "<1m"
+	}
+	mins := int(d.Minutes())
+	days := mins / (24 * 60)
+	mins %= 24 * 60
+	hrs := mins / 60
+	mins %= 60
+	switch {
+	case days > 0:
+		return fmt.Sprintf("%dd %dh", days, hrs)
+	case hrs > 0:
+		return fmt.Sprintf("%dh %dm", hrs, mins)
+	default:
+		return fmt.Sprintf("%dm", mins)
+	}
 }

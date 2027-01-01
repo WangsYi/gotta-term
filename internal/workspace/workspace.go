@@ -76,7 +76,9 @@ type PaneNode struct {
 	pendingRestore *NodeState
 	reattaching    bool
 	detachOnly     bool   // internal flag: DetachPaneToBackground skips KillPane
-	menuOpen     bool
+	menuOpen       bool
+	splitRMenuOpen bool
+	splitDMenuOpen bool
 	split        splitState
 	hnd          ui.Handle // the leaf's element, for bounds/focus
 	dragH        ui.Handle // the pane-move strip's element
@@ -104,6 +106,7 @@ type Tab struct {
 	lastZoom  float32               // UI zoom at last width jump
 	bounds    map[*PaneNode]ui.Rect // leaf bounds of the last frame
 	stripBounds ui.Rect               // tab row's rect, for drag-over hit tests
+	navBounds   ui.Rect               // sidebar session row's rect, for tab-drag combine
 }
 
 // Workspace is one window's state.
@@ -179,8 +182,9 @@ type Workspace struct {
 	// tabScrollFor is the active tab the window was last synced to.
 	tabScroll    int
 	tabScrollFor int
-	tabStripHnd  ui.Handle
-	topBarHnd    ui.Handle
+	tabStripHnd    ui.Handle
+	tabStripBounds ui.Rect
+	topBarHnd      ui.Handle
 
 	// explorerOpen tracks whether the left Navigator sidebar is expanded;
 	// explorer holds the file-tree state and left sidebar split width.
@@ -276,9 +280,10 @@ type Workspace struct {
 	mcpMu    sync.Mutex
 	mcpStore *mcphub.Store
 	mcpHub   *mcphub.Server
-	gwMu     sync.Mutex
-	gwPool   *agentcfg.PoolConfig
-	gwSrv    *gateway.Server
+	gwMu        sync.Mutex
+	gwPool      *agentcfg.PoolConfig
+	gwSrv       *gateway.Server
+	gwRetryStop chan struct{}
 
 	// Multi-workspace LSP engine & VFS-backed Project Manager (lazy-init).
 	lspMu           sync.Mutex
@@ -309,10 +314,23 @@ type Workspace struct {
 	saveMu          sync.Mutex
 	saveTimer       *time.Timer
 	// Test seams.
-	onOpenURL       func(string)
-	resumeAgentHook func(LaunchAgentRequest)
+	onOpenURL         func(string)
+	onOpenLocalFile   func(string)
+	onRevealLocalPath func(string)
+	resumeAgentHook   func(LaunchAgentRequest)
 	forkAgentHook   func(LaunchAgentRequest)
 	winFocusedFn    func() bool
+
+	// Idle agent auto-sleep ticker.
+	sleepOnce      sync.Once
+	sleepMu        sync.Mutex
+	sleepStop      chan struct{}
+	lastIdleFreeAt time.Time
+
+	// Built-in memory diagnostics modal state.
+	memDiagOpen   bool
+	memDiagReport MemoryReport
+	memDiagNote   string
 }
 
 func (w *Workspace) markStateDirty() {
@@ -333,14 +351,16 @@ func (w *Workspace) markStateDirty() {
 	w.saveMu.Unlock()
 }
 
+// NewEmpty returns a workspace configured for the main window without
+// spawning an initial shell tab (callers restore saved tabs or call AddTab).
+func NewEmpty(newPane NewPaneFunc) *Workspace {
+	return &Workspace{NewPane: newPane, Active: -1, rightWidth: 26, sideView: sideOutline, explorerOpen: true}
+}
+
 // New returns a workspace with one tab on the default shell in dir.
 // New is a workspace with one tab in dir, as the app opens a window.
 func New(newPane NewPaneFunc, dir string) (*Workspace, error) {
-	w := &Workspace{NewPane: newPane, Active: -1, rightWidth: 26}
-	// The outline is the window's navigator — its spaces drive the tab
-	// group — so a fresh window opens on it, first item on the rail.
-	w.sideView = sideOutline
-	w.explorerOpen = true
+	w := NewEmpty(newPane)
 	if err := w.AddTab(dir); err != nil {
 		return nil, err
 	}
@@ -1051,6 +1071,12 @@ func (w *Workspace) blankPaneMenu(m *ui.Menu) {
 		w.changed()
 	}
 	m.Separator()
+	if t.LeafCount() > 1 && t.Focused != nil {
+		if m.Item(i18n.T("gotta.pane.separate_to_tab")).Chosen() {
+			w.DetachPaneToTab(t.Focused)
+		}
+		m.Separator()
+	}
 	if m.Item(i18n.T("terminal.menu.close_pane")).Chosen() {
 		w.closePaneAction(t)
 	}
@@ -1076,6 +1102,11 @@ func (w *Workspace) editorPaneMenu(m *ui.Menu, t *Tab, n *PaneNode, ep *editorpa
 	w.localPaneSplitItems(m, t)
 	w.splitEnvMenu(m, t, n)
 	m.Separator()
+	if t.LeafCount() > 1 {
+		if m.Item(i18n.T("gotta.pane.separate_to_tab")).Chosen() {
+			w.DetachPaneToTab(n)
+		}
+	}
 	if m.Item(i18n.T("gotta.editor.move_to_window")).Chosen() {
 		w.DetachEditor(ep)
 	}
@@ -1146,6 +1177,12 @@ func (w *Workspace) Activate(i int) {
 	}
 	w.Active = i
 	w.Tabs[i].Unread = false
+	w.materializeLazyTab(w.Tabs[i])
+	for _, n := range w.Tabs[i].Leaves() {
+		if ap, ok := n.Leaf.(*AgentSessionPane); ok {
+			ap.touchActivity()
+		}
+	}
 	w.rememberSpaceTab(w.Tabs[i])
 	w.recordNavVisit(w.Tabs[i])
 	w.markStateDirty()
@@ -1188,6 +1225,7 @@ func (w *Workspace) ActivateLast() {
 
 // CloseSources closes pooled SSH clients, LSP servers, and Loopback MCP hub when the window closes.
 func (w *Workspace) CloseSources() {
+	w.stopIdleSleepTicker()
 	w.closeLSPManager()
 	if w.voice != nil {
 		w.voice.Close()
@@ -1204,6 +1242,10 @@ func (w *Workspace) CloseSources() {
 		_ = hub.Close()
 	}
 	w.gwMu.Lock()
+	if w.gwRetryStop != nil {
+		close(w.gwRetryStop)
+		w.gwRetryStop = nil
+	}
 	gw := w.gwSrv
 	w.gwSrv = nil
 	w.gwMu.Unlock()
@@ -1768,9 +1810,19 @@ func (t *Tab) LeafCount() int { return len(t.Leaves()) }
 // name a person reads.
 func (t *Tab) Title() string {
 	if t.Rename != "" {
+		if !t.named && t.Focused != nil {
+			if ap, ok := t.Focused.Leaf.(*AgentSessionPane); ok && ap != nil && isGenericAgentLabel(t.Rename, ap.AgentID, ap.agentDisplayName()) {
+				if title := strings.TrimSpace(ap.Title()); title != "" {
+					return title
+				}
+			}
+		}
 		return t.Rename
 	}
 	if t.Focused != nil {
+		if ap, ok := t.Focused.Leaf.(*AgentSessionPane); ok && ap != nil {
+			return strings.TrimSpace(ap.Title())
+		}
 		return tabTitle(t.Focused.paneLabel())
 	}
 	return ""

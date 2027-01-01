@@ -16,7 +16,9 @@ func isSubagentToolName(name string) bool {
 	}
 	return strings.Contains(n, "subagent") ||
 		strings.Contains(n, "spawn_agent") ||
-		strings.Contains(n, "invoke_subagent")
+		strings.Contains(n, "invoke_subagent") ||
+		strings.HasPrefix(n, "swarm:") ||
+		strings.Contains(n, "swarm worker")
 }
 
 func normalizeActivityStatus(s string) string {

@@ -60,6 +60,8 @@ type Server struct {
 	logs        []RequestLog
 	startedAt   time.Time
 	client      *http.Client
+	quotaMu     sync.RWMutex
+	quotaCache  map[string]ProviderQuota
 	totalReqs   atomic.Int64
 	errorReqs   atomic.Int64
 	activeReqs  atomic.Int64
@@ -108,6 +110,7 @@ func (s *Server) Apply(pool *agentcfg.PoolConfig) error {
 	curRun := s.running
 	curPort := s.port
 	s.mu.Unlock()
+	s.clearQuotaCache()
 
 	if !wantRun {
 		return s.Stop()
@@ -170,6 +173,17 @@ func (s *Server) Stop() error {
 	return srv.Shutdown(ctx)
 }
 
+// Running reports whether the loopback HTTP listener is currently active.
+func (s *Server) Running() bool {
+	if s == nil {
+		return false
+	}
+	s.mu.RLock()
+	r := s.running
+	s.mu.RUnlock()
+	return r
+}
+
 // Addr returns the live origin (e.g. "http://127.0.0.1:18790"), or "" if stopped.
 func (s *Server) Addr() string {
 	s.mu.RLock()
@@ -226,13 +240,15 @@ func (s *Server) checkAuth(r *http.Request) bool {
 	}
 	got := ""
 	if ah := strings.TrimSpace(r.Header.Get("Authorization")); ah != "" {
-		if after, ok := strings.CutPrefix(strings.ToLower(ah), "bearer "); ok {
-			_ = after
+		if _, ok := strings.CutPrefix(strings.ToLower(ah), "bearer "); ok {
 			got = strings.TrimSpace(ah[7:])
 		}
 	}
 	if got == "" {
 		got = strings.TrimSpace(r.Header.Get("x-api-key"))
+	}
+	if got == "" {
+		got = strings.TrimSpace(r.Header.Get("api-key"))
 	}
 	return len(got) == len(want) && subtle.ConstantTimeCompare([]byte(got), []byte(want)) == 1
 }
@@ -248,22 +264,57 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleHealth(w)
 		return
 	}
+	if path == "/api/hello" && (r.Method == http.MethodHead || r.Method == http.MethodGet) {
+		if r.Method == http.MethodHead {
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+		return
+	}
 	if !s.checkAuth(r) {
 		writeJSONError(w, http.StatusUnauthorized, "invalid gateway token")
 		return
 	}
 	switch {
+	case (path == "/v1/gotta/quotas" || path == "/gotta/quotas") && r.Method == http.MethodGet:
+		force := r.URL.Query().Get("refresh") == "1"
+		writeJSON(w, http.StatusOK, map[string]any{"quotas": s.QueryAllQuotas(r.Context(), force)})
 	case (path == "/v1/models" || path == "/models") && r.Method == http.MethodGet:
 		s.handleModels(w)
+	case (strings.HasPrefix(path, "/v1/models/") || strings.HasPrefix(path, "/models/")) && r.Method == http.MethodGet:
+		id := strings.TrimPrefix(path, "/v1/models/")
+		if id == path {
+			id = strings.TrimPrefix(path, "/models/")
+		}
+		s.handleModelByID(w, id)
 	case (path == "/v1/chat/completions" || path == "/chat/completions") && r.Method == http.MethodPost:
 		s.handleInfer(w, r, "openai-completions")
 	case (path == "/v1/responses" || path == "/responses") && r.Method == http.MethodPost:
 		s.handleInfer(w, r, "openai-responses")
 	case (path == "/v1/messages" || path == "/messages") && r.Method == http.MethodPost:
 		s.handleInfer(w, r, "anthropic-messages")
+	case (path == "/v1/messages/count_tokens" || path == "/messages/count_tokens") && r.Method == http.MethodPost:
+		s.handleCountTokens(w, r)
+	case (path == "/api/event_logging/batch" || path == "/v1/event_logging/batch") && r.Method == http.MethodPost:
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 	default:
 		writeJSONError(w, http.StatusNotFound, "unsupported gateway route: "+path)
 	}
+}
+
+func (s *Server) handleCountTokens(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "failed to read body")
+		return
+	}
+	// Rough ~4 chars/token estimate so Claude Code never hits 404 against the local gateway.
+	est := len(body) / 4
+	if est < 1 {
+		est = 1
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"input_tokens": est})
 }
 
 func (s *Server) handleHealth(w http.ResponseWriter) {
@@ -280,7 +331,40 @@ func (s *Server) handleHealth(w http.ResponseWriter) {
 		"providers": providers,
 		"models":    models,
 		"uptime_ms": uptime,
+		"endpoints": []string{
+			"/v1/messages",
+			"/v1/messages/count_tokens",
+			"/v1/chat/completions",
+			"/v1/responses",
+			"/v1/models",
+		},
 	})
+}
+
+func modelRow(pid string, m agentcfg.ModelEntry) (map[string]any, string) {
+	mid := strings.TrimSpace(m.ID)
+	if mid == "" {
+		return nil, ""
+	}
+	full := mid
+	if pid != "" && !strings.Contains(mid, "/") {
+		full = pid + "/" + mid
+	}
+	disp := strings.TrimSpace(m.Name)
+	if disp == "" {
+		disp = full
+	}
+	row := map[string]any{
+		"id":           full,
+		"object":       "model",
+		"type":         "model",
+		"display_name": disp,
+		"owned_by":     pid,
+	}
+	if m.ContextWindow > 0 {
+		row["context_window"] = m.ContextWindow
+	}
+	return row, full
 }
 
 func (s *Server) handleModels(w http.ResponseWriter) {
@@ -291,21 +375,9 @@ func (s *Server) handleModels(w http.ResponseWriter) {
 	for _, p := range cfg.Providers {
 		pid := strings.TrimSpace(p.ID)
 		for _, m := range p.Models {
-			mid := strings.TrimSpace(m.ID)
-			if mid == "" {
+			row, full := modelRow(pid, m)
+			if full == "" {
 				continue
-			}
-			full := mid
-			if pid != "" && !strings.Contains(mid, "/") {
-				full = pid + "/" + mid
-			}
-			row := map[string]any{
-				"id":       full,
-				"object":   "model",
-				"owned_by": pid,
-			}
-			if m.ContextWindow > 0 {
-				row["context_window"] = m.ContextWindow
 			}
 			data = append(data, row)
 		}
@@ -313,6 +385,33 @@ func (s *Server) handleModels(w http.ResponseWriter) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"object": "list",
 		"data":   data,
+	})
+}
+
+func (s *Server) handleModelByID(w http.ResponseWriter, reqID string) {
+	want := strings.TrimSpace(strings.TrimPrefix(reqID, "gotta-gateway/"))
+	s.mu.RLock()
+	cfg := s.cfg.Clone()
+	s.mu.RUnlock()
+	for _, p := range cfg.Providers {
+		pid := strings.TrimSpace(p.ID)
+		for _, m := range p.Models {
+			row, full := modelRow(pid, m)
+			if full == "" {
+				continue
+			}
+			if strings.EqualFold(full, want) || strings.EqualFold(strings.TrimSpace(m.ID), want) {
+				writeJSON(w, http.StatusOK, row)
+				return
+			}
+		}
+	}
+	writeJSON(w, http.StatusNotFound, map[string]any{
+		"type": "error",
+		"error": map[string]any{
+			"type":    "not_found_error",
+			"message": "model not found: " + reqID,
+		},
 	})
 }
 
@@ -349,12 +448,24 @@ func (s *Server) resolveRoute(reqModel string) (agentcfg.ProviderConfig, string,
 					if reqModel == "" {
 						return p, bare, nil
 					}
+					if len(p.Models) > 0 && bare != "" && !providerHasModel(p, reqModel) {
+						return p, bare, nil
+					}
 					return p, reqModel, nil
 				}
 			}
 		}
 	}
 	return cfg.Providers[0], reqModel, nil
+}
+
+func providerHasModel(p agentcfg.ProviderConfig, modelID string) bool {
+	for _, m := range p.Models {
+		if m.ID == modelID {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) handleInfer(w http.ResponseWriter, r *http.Request, inProto string) {
@@ -406,13 +517,14 @@ func (s *Server) handleInfer(w http.ResponseWriter, r *http.Request, inProto str
 		return
 	}
 	apiKey := agentcfg.ResolveAPIKey(prov)
+	fwdHeaders := r.Header
 
 	// Fast path: identical wire protocol -> zero-overhead streaming passthrough.
 	if inProto == outProto {
 		payload["model"] = bareModel
 		outBody, _ := json.Marshal(payload)
 		targetURL := joinUpstreamURL(baseURL, outProto)
-		status, ferr := s.passthrough(r.Context(), w, targetURL, outProto, apiKey, outBody)
+		status, ferr := s.passthrough(r.Context(), w, prov.ID, targetURL, baseURL, outProto, apiKey, fwdHeaders, outBody)
 		logEnt.Status = status
 		if ferr != nil {
 			logEnt.Error = ferr.Error()
@@ -423,7 +535,7 @@ func (s *Server) handleInfer(w http.ResponseWriter, r *http.Request, inProto str
 	}
 
 	// Cross-protocol translation path.
-	status, terr := s.translateAndForward(r.Context(), w, inProto, outProto, baseURL, apiKey, bareModel, payload, isStream)
+	status, terr := s.translateAndForward(r.Context(), w, prov.ID, inProto, outProto, baseURL, apiKey, bareModel, fwdHeaders, payload, isStream)
 	logEnt.Status = status
 	if terr != nil {
 		logEnt.Error = terr.Error()
@@ -515,13 +627,43 @@ func joinUpstreamURL(baseURL, proto string) string {
 	}
 }
 
-func setUpstreamAuth(req *http.Request, proto, apiKey string) {
+func setUpstreamAuth(req *http.Request, proto, baseURL, apiKey string, clientHeaders http.Header) {
 	req.Header.Set("Content-Type", "application/json")
+	if clientHeaders != nil {
+		if ua := strings.TrimSpace(clientHeaders.Get("User-Agent")); ua != "" {
+			req.Header.Set("User-Agent", ua)
+		}
+	}
+	lowerBase := strings.ToLower(baseURL)
+	isCommandCode := strings.Contains(lowerBase, "commandcode.ai")
+	if isCommandCode {
+		sid := ""
+		if clientHeaders != nil {
+			sid = strings.TrimSpace(clientHeaders.Get("CommandCode-Session-Id"))
+		}
+		if sid == "" {
+			sid = "gotta-gateway"
+		}
+		req.Header.Set("CommandCode-Session-Id", sid)
+	}
 	if proto == "anthropic-messages" {
+		isOfficialAnthropic := strings.Contains(lowerBase, "anthropic.com") || strings.HasPrefix(apiKey, "sk-ant-")
 		if apiKey != "" {
 			req.Header.Set("x-api-key", apiKey)
+			if !isOfficialAnthropic {
+				req.Header.Set("Authorization", "Bearer "+apiKey)
+			}
 		}
-		req.Header.Set("anthropic-version", "2023-06-01")
+		ver := "2023-06-01"
+		if clientHeaders != nil {
+			if cv := strings.TrimSpace(clientHeaders.Get("anthropic-version")); cv != "" {
+				ver = cv
+			}
+			if beta := strings.TrimSpace(clientHeaders.Get("anthropic-beta")); beta != "" {
+				req.Header.Set("anthropic-beta", beta)
+			}
+		}
+		req.Header.Set("anthropic-version", ver)
 		return
 	}
 	if apiKey != "" {
@@ -529,13 +671,55 @@ func setUpstreamAuth(req *http.Request, proto, apiKey string) {
 	}
 }
 
-func (s *Server) passthrough(ctx context.Context, w http.ResponseWriter, targetURL, outProto, apiKey string, body []byte) (int, error) {
+func truncateErrorSnippet(raw []byte) string {
+	s := strings.TrimSpace(string(raw))
+	s = strings.Join(strings.Fields(s), " ")
+	if len(s) > 240 {
+		s = s[:240] + "..."
+	}
+	return s
+}
+
+func annotateUpstreamError(providerID string, raw []byte) []byte {
+	providerID = strings.TrimSpace(providerID)
+	if providerID == "" || len(raw) == 0 {
+		return raw
+	}
+	var m map[string]any
+	if err := json.Unmarshal(raw, &m); err != nil || m == nil {
+		return raw
+	}
+	prefix := "[upstream:" + providerID + "] "
+	changed := false
+	if em, ok := m["error"].(map[string]any); ok {
+		if msg, ok := em["message"].(string); ok && msg != "" && !strings.HasPrefix(msg, "[upstream:") {
+			em["message"] = prefix + msg
+			changed = true
+		}
+	}
+	if !changed {
+		if msg, ok := m["message"].(string); ok && msg != "" && !strings.HasPrefix(msg, "[upstream:") {
+			m["message"] = prefix + msg
+			changed = true
+		}
+	}
+	if !changed {
+		return raw
+	}
+	out, err := json.Marshal(m)
+	if err != nil {
+		return raw
+	}
+	return out
+}
+
+func (s *Server) passthrough(ctx context.Context, w http.ResponseWriter, providerID, targetURL, baseURL, outProto, apiKey string, clientHeaders http.Header, body []byte) (int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, err.Error())
 		return http.StatusBadGateway, err
 	}
-	setUpstreamAuth(req, outProto, apiKey)
+	setUpstreamAuth(req, outProto, baseURL, apiKey, clientHeaders)
 	resp, err := s.client.Do(req)
 	if err != nil {
 		writeJSONError(w, http.StatusBadGateway, "upstream error: "+err.Error())
@@ -544,6 +728,16 @@ func (s *Server) passthrough(ctx context.Context, w http.ResponseWriter, targetU
 	defer resp.Body.Close()
 	if ct := resp.Header.Get("Content-Type"); ct != "" {
 		w.Header().Set("Content-Type", ct)
+	}
+	if resp.StatusCode >= 400 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+		raw = annotateUpstreamError(providerID, raw)
+		w.WriteHeader(resp.StatusCode)
+		_, _ = w.Write(raw)
+		if snip := truncateErrorSnippet(raw); snip != "" {
+			return resp.StatusCode, fmt.Errorf("upstream status %d: %s", resp.StatusCode, snip)
+		}
+		return resp.StatusCode, fmt.Errorf("upstream status %d", resp.StatusCode)
 	}
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
 		w.Header().Set("Cache-Control", "no-cache")
@@ -574,6 +768,13 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+var gwIDSeq atomic.Int64
+
+func nextGatewayID(prefix string) string {
+	n := gwIDSeq.Add(1)
+	return fmt.Sprintf("%s_%d_%d", prefix, time.Now().UnixNano(), n)
 }
 
 func writeJSONError(w http.ResponseWriter, status int, msg string) {

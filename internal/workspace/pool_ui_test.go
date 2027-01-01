@@ -1,19 +1,25 @@
 package workspace
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/egoist/mygo/ui"
 
 	"gotta/internal/agentcfg"
 	"gotta/internal/agentcli"
 	"gotta/internal/agentproto"
+	"gotta/internal/daemon"
 	"gotta/internal/i18n"
 )
 
@@ -655,5 +661,362 @@ func TestComposerModelPickerAudit(t *testing.T) {
 		if !strings.Contains(joined, want) {
 			t.Fatalf("composer model picker missing %q: %s", want, joined)
 		}
+	}
+}
+
+func TestSaveAgentCfgAppliesDefaultModelToLivePaneAndRestartUsesNewConfigModel(t *testing.T) {
+	testStore(t)
+	home := t.TempDir()
+	w := newWS(t)
+	defer w.CloseSources()
+
+	const wireDeepSeek = "custom_provider:gotta-gateway/deepseek/deepseek-v4.1-flash"
+	pane := &AgentSessionPane{
+		W:        w,
+		AgentID:  "minimax",
+		TargetID: "local",
+		Sess: agentproto.NewDemoSession(agentproto.Snapshot{
+			AgentID:   "minimax",
+			AgentName: "MiniMax Code",
+			Protocol:  "acp",
+			TargetID:  "local",
+			Cwd:       home,
+			State:     agentproto.StateIdle,
+			Usage:     agentproto.Usage{Model: "minimax/MiniMax-M4"},
+			AvailableModels: []agentproto.ModelOption{
+				{ID: "minimax/MiniMax-M4", Name: "M4"},
+				{ID: wireDeepSeek, Name: "deepseek/deepseek-v4.1-flash"},
+			},
+		}),
+	}
+	w.ActiveTab().Focused.Leaf = pane
+
+	// 1. notifyAgentConfigUpdated with saved defaultModel updates live idle pane immediately.
+	w.notifyAgentConfigUpdated("local", "minimax", []agentproto.ModelOption{
+		{ID: "gotta-gateway/deepseek/deepseek-v4.1-flash", Name: "deepseek/deepseek-v4.1-flash", Provider: "Gotta Gateway"},
+	}, "gotta-gateway/deepseek/deepseek-v4.1-flash")
+
+	waitCond(t, 2*time.Second, func() bool {
+		w.drainWork()
+		return pane.Sess.Snapshot().Usage.Model == wireDeepSeek
+	}, "live minimax pane did not update active model from saved defaultModel")
+
+	snap := pane.Sess.Snapshot()
+	if got := shortModelLabel(snap.Usage.Model, snap.AvailableModels); got != "deepseek/deepseek-v4.1-flash" {
+		t.Fatalf("shortModelLabel = %q, want deepseek/deepseek-v4.1-flash", got)
+	}
+
+	// 2. restartMatchingSessions uses the newly saved doc.DefaultModel instead of stale runtime model.
+	spec, _ := agentcfg.FindSpec("minimax")
+	w.OpenSettingsPage("Machines")
+	ap := w.settingsPane.ensureAgentsPane("")
+	ap.cfg.doc = &agentcfg.Doc{
+		Spec:         spec,
+		TargetID:     "local",
+		DefaultModel: "gotta-gateway/deepseek/deepseek-v4.1-flash",
+	}
+	// Reset pane model to M4 to prove restart does not copy stale prev.Usage.Model.
+	if err := pane.Sess.SetModel(context.Background(), "minimax/MiniMax-M4"); err != nil {
+		t.Fatal(err)
+	}
+	var gotReq LaunchAgentRequest
+	var hooked bool
+	w.resumeAgentHook = func(req LaunchAgentRequest) {
+		gotReq = req
+		hooked = true
+	}
+	ap.restartMatchingSessions(envTarget{ID: "local"}, "minimax")
+	if !hooked {
+		t.Fatal("expected restartMatchingSessions to invoke resumeAgentHook")
+	}
+	if gotReq.Model != "gotta-gateway/deepseek/deepseek-v4.1-flash" {
+		t.Fatalf("restart req.Model = %q, want gotta-gateway/deepseek/deepseek-v4.1-flash", gotReq.Model)
+	}
+}
+
+func TestLaunchStructuredAgentMiniMaxUsesConfigDefaultModel(t *testing.T) {
+	testStore(t)
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+	mmDir := filepath.Join(home, ".minimax")
+	if err := os.MkdirAll(mmDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgYAML := "defaultModel: gotta-gateway/deepseek/deepseek-v4.1-flash\n"
+	if err := os.WriteFile(filepath.Join(mmDir, "config.yaml"), []byte(cfgYAML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	w := newWS(t)
+	defer w.CloseSources()
+	ctx := context.Background()
+	srv, err := daemon.NewServer(daemon.Options{StateDir: t.TempDir(), Host: "local", Version: "0.2.43"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	var mu sync.Mutex
+	var gotOpts agentproto.SessionOpts
+	var called bool
+	srv.SetAgentSessionFactory(func(ctx context.Context, opts agentproto.SessionOpts) (*agentproto.Session, error) {
+		mu.Lock()
+		gotOpts = opts
+		called = true
+		mu.Unlock()
+		pp := agentproto.NewPipePair()
+		return agentproto.NewSessionWithTransport(ctx, pp.Client, opts)
+	})
+	cli, err := daemon.Dial(ctx, srv.Addr(), srv.Token())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.AttachDaemonClient("local", cli)
+
+	w.LaunchStructuredAgent(LaunchAgentRequest{
+		TargetID:   "local",
+		AgentID:    "minimax",
+		BinaryPath: "mcode",
+		Cwd:        home,
+		Placement:  "tab",
+	})
+	waitCond(t, 5*time.Second, func() bool {
+		w.drainWork()
+		mu.Lock()
+		defer mu.Unlock()
+		return called
+	}, "expected daemon factory to be called for fresh minimax launch")
+
+	mu.Lock()
+	defer mu.Unlock()
+	if gotOpts.Model != "gotta-gateway/deepseek/deepseek-v4.1-flash" {
+		t.Fatalf("fresh minimax launch got Model=%q, want gotta-gateway/deepseek/deepseek-v4.1-flash", gotOpts.Model)
+	}
+}
+
+func TestLaunchStructuredAgentAgyHonorsAlwaysProceedAndLocalizedModes(t *testing.T) {
+	testStore(t)
+	home := t.TempDir()
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("HOME", home)
+	agyDir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(agyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(agyDir, "settings.json"), []byte(`{"toolPermission":"always-proceed"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	w := newWS(t)
+	defer w.CloseSources()
+	ctx := context.Background()
+	srv, err := daemon.NewServer(daemon.Options{StateDir: t.TempDir(), Host: "local", Version: "0.2.43"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	var mu sync.Mutex
+	var gotOpts agentproto.SessionOpts
+	var called bool
+	srv.SetAgentSessionFactory(func(ctx context.Context, opts agentproto.SessionOpts) (*agentproto.Session, error) {
+		mu.Lock()
+		gotOpts = opts
+		called = true
+		mu.Unlock()
+		pp := agentproto.NewPipePair()
+		return agentproto.NewSessionWithTransport(ctx, pp.Client, opts)
+	})
+	cli, err := daemon.Dial(ctx, srv.Addr(), srv.Token())
+	if err != nil {
+		t.Fatal(err)
+	}
+	w.AttachDaemonClient("local", cli)
+
+	w.LaunchStructuredAgent(LaunchAgentRequest{
+		TargetID:   "local",
+		AgentID:    "agy",
+		BinaryPath: "agy",
+		Cwd:        home,
+		Placement:  "tab",
+	})
+	waitCond(t, 5*time.Second, func() bool {
+		w.drainWork()
+		mu.Lock()
+		defer mu.Unlock()
+		return called
+	}, "expected daemon factory to be called for fresh agy launch")
+
+	mu.Lock()
+	yolo := gotOpts.Yolo
+	mu.Unlock()
+	if !yolo {
+		t.Fatal("fresh agy launch with toolPermission=always-proceed did not set Yolo=true")
+	}
+
+	prevLang := i18n.Current()
+	defer i18n.Set(prevLang)
+
+	i18n.Set(i18n.LangZH)
+	zhChecks := map[string]string{
+		"default":     "请求审查",
+		"acceptEdits": "自动编辑",
+		"auto":        "自动",
+		"yolo":        "极速",
+		"plan":        "规划",
+	}
+	for id, want := range zhChecks {
+		name, desc := localizedModeDisplay("agy", agentproto.ModeOption{ID: id, Name: id})
+		if name != want || strings.TrimSpace(desc) == "" {
+			t.Fatalf("zh localizedModeDisplay(%q) = (%q, %q), want name=%q and non-empty desc", id, name, desc, want)
+		}
+	}
+
+	i18n.Set(i18n.LangEN)
+	enChecks := map[string]string{
+		"default":     "Request Review",
+		"acceptEdits": "Accept Edits",
+		"auto":        "Auto",
+		"yolo":        "Turbo",
+		"plan":        "Plan",
+	}
+	for id, want := range enChecks {
+		name, desc := localizedModeDisplay("agy", agentproto.ModeOption{ID: id, Name: id})
+		if name != want || strings.TrimSpace(desc) == "" {
+			t.Fatalf("en localizedModeDisplay(%q) = (%q, %q), want name=%q and non-empty desc", id, name, desc, want)
+		}
+	}
+}
+
+func TestStartGatewayAutoStartsAndRetriesPortConflict(t *testing.T) {
+	testStore(t)
+	cfgDir := t.TempDir()
+	t.Setenv("GOTTA_CONFIG_DIR", cfgDir)
+
+	// Hold an ephemeral loopback port to simulate an exiting previous Gotta instance.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+
+	pool := &agentcfg.PoolConfig{
+		Gateway: agentcfg.GatewaySettings{
+			Enabled: true,
+			Port:    port,
+			Token:   "tok-test-retry",
+		},
+	}
+	if err := agentcfg.SavePool(pool); err != nil {
+		ln.Close()
+		t.Fatal(err)
+	}
+
+	w := newWS(t)
+	defer w.CloseSources()
+
+	// Port is still occupied when StartGateway is called -> not yet running.
+	w.StartGateway()
+	if w.gatewaySnapshot().Running {
+		ln.Close()
+		t.Fatal("expected gateway not running while port is occupied")
+	}
+
+	// Release the port shortly after; retry loop should bind automatically.
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		_ = ln.Close()
+	}()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		if w.gatewaySnapshot().Running {
+			break
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if !w.gatewaySnapshot().Running {
+		t.Fatal("expected StartGateway retry loop to bind once port was released")
+	}
+
+	// Calling StartGateway again while running is a safe no-op.
+	w.StartGateway()
+	if snap := w.gatewaySnapshot(); !snap.Running || snap.Port != port {
+		t.Fatalf("unexpected gateway snapshot after idempotent StartGateway: %+v", snap)
+	}
+
+	// StopGateway stops the listener cleanly.
+	w.StopGateway()
+	if w.gatewaySnapshot().Running {
+		t.Fatal("expected gateway stopped after StopGateway")
+	}
+}
+
+func TestGatewayHubRendersProviderQuotas(t *testing.T) {
+	testStore(t)
+	cfgDir := t.TempDir()
+	t.Setenv("GOTTA_CONFIG_DIR", cfgDir)
+	home := t.TempDir()
+
+	ccSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"credits":{"monthlyCredits":66.73,"purchasedCredits":0,"freeCredits":0},"windowLimits":{"fiveHour":{"used":2.5,"cap":14,"exceeded":false,"resetAt":1899999999000},"weekly":{"used":3.5,"cap":35,"exceeded":false,"resetAt":1900500000000}}}`))
+	}))
+	defer ccSrv.Close()
+	kimiSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"user":{"membership":{"level":"LEVEL_ADVANCED"}},"usage":{"limit":"100","remaining":"95"},"limits":[{"window":{"duration":300,"timeUnit":"TIME_UNIT_MINUTE"},"detail":{"limit":"100","remaining":"88"}}]}`))
+	}))
+	defer kimiSrv.Close()
+
+	pool := &agentcfg.PoolConfig{
+		Gateway: agentcfg.GatewaySettings{Enabled: false, Port: 19459, Token: "tok-ui"},
+		Providers: []agentcfg.ProviderConfig{
+			{ID: "commandcode", Name: "CommandCode", BaseURL: ccSrv.URL + "/provider/v1", APIKey: "cc-test"},
+			{ID: "kimi-code-plan-cn", Name: "Kimi Coding", BaseURL: kimiSrv.URL + "/coding/v1", APIKey: "kimi-test"},
+			{ID: "openai", Name: "OpenAI", BaseURL: "https://api.openai.com/v1", APIKey: "oa-test"},
+		},
+	}
+	if err := agentcfg.SavePool(pool); err != nil {
+		t.Fatal(err)
+	}
+
+	w := newWS(t)
+	defer w.CloseSources()
+	dm := w.daemonMgrFor()
+	dm.envProbes["local"] = agentcli.EnvProbeResult{
+		TargetID: "local",
+		HomeDir:  home,
+	}
+	w.OpenSettingsPage("Machines")
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 960)
+	waitFor(t, tt, func() bool {
+		return w.settingsPane != nil && w.settingsPane.agentsPane != nil
+	}, "agentsPane ready")
+	ap := w.settingsPane.agentsPane
+	ap.hubTab = hubTabGateway
+	ap.refreshPoolQuotas(true)
+	waitFor(t, tt, func() bool {
+		return !ap.poolUI.quotasLoading && len(ap.poolUI.quotas) == 3
+	}, "quotas loaded")
+	tt.Frame()
+
+	texts := strings.Join(tt.Texts(), " | ")
+	for _, want := range []string{
+		i18n.T("gotta.hub.gw_quotas_title"),
+		"66.73 cr",
+		"LEVEL_ADVANCED",
+		"5h 88% · Weekly 95%",
+		i18n.T("gotta.hub.gw_quotas_unsupported"),
+	} {
+		if !strings.Contains(texts, want) {
+			t.Fatalf("gateway tab missing %q in %s", want, texts)
+		}
+	}
+
+	// Also verify Provider Pool tab renders compact quota badge + detail card cleanly.
+	ap.hubTab = hubTabPool
+	tt.Frame()
+	poolTexts := strings.Join(tt.Texts(), " | ")
+	if !strings.Contains(poolTexts, "66.73 cr") {
+		t.Fatalf("pool tab missing CommandCode quota badge in %s", poolTexts)
 	}
 }

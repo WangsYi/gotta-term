@@ -162,6 +162,7 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 	// text scale. Terminal glyphs keep FontSize.
 	fonts.SetTextScale(effectiveTextScale(c, sv.UITextScale))
 	fonts.SetChatFontSize(sv.ChatFontSize)
+	w.ensureIdleSleepTicker()
 	// One zoom for the whole window, browser-style: SetZoom rebuilds
 	// this frame at the new size before showing it. Unlike the text
 	// scale, this also enlarges icons, spacing and the terminal grid.
@@ -183,7 +184,14 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 	for _, tab := range w.Tabs {
 		if tab != nil {
 			tab.stripBounds = ui.Rect{}
+			tab.navBounds = ui.Rect{}
 		}
+	}
+	if w.paneDrag != nil && !w.paneDrag.ended {
+		w.paneDrag.dropLeaf = nil
+	}
+	if w.tabDrag != nil && !w.tabDrag.ended {
+		w.tabDrag.dropLeaf = nil
 	}
 	root := ui.Column(c).Fill().Background(u.Background).Children(func() {
 		// Kettu workstation: collapsible Left Project Sidebar + Canvas holding
@@ -206,6 +214,7 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 		w.textDialog(c)
 		w.updateDialog(c)
 		w.remoteDaemonDialog(c)
+		w.memDiagDialog(c)
 	})
 	// A live pane drag tracks the pointer from the root — the source
 	// leaf's own handlers die when a tab switch unmounts it mid-drag,
@@ -245,6 +254,9 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 	// the OS, and a ghost chip names the tab being torn out.
 	if d := w.tabDrag; d != nil {
 		px, py, over := root.PointerPosition()
+		if px != d.x || py != d.y {
+			d.t0 = time.Now()
+		}
 		d.x, d.y = px, py
 		d.over = over
 		if inside, ok := pollCursorInside(w.hwnd()); ok {
@@ -255,6 +267,22 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 			if dx*dx+dy*dy > 16 {
 				d.pending = false
 			}
+		}
+		if !d.pending {
+			// When dragging an inactive tab down from the top strip into the
+			// pane area, flip back to the tab that was visible before press so
+			// its drop zones take over for combining into a split.
+			if w.tabDragSrc == "topTabPill" && !d.switchedBack &&
+				d.prevTab != nil && d.prevTab != d.tab &&
+				w.ActiveTab() == d.tab && w.tabStripBounds.H > 0 &&
+				py > w.tabStripBounds.Y+w.tabStripBounds.H+6 {
+				d.switchedBack = true
+				if prevIdx := indexOf(w.Tabs, d.prevTab); prevIdx >= 0 {
+					w.Activate(prevIdx)
+					d.dropLeaf = nil
+				}
+			}
+			w.tabDragHoverTab(px, py)
 		}
 		down := pointerDown()
 		if down {
@@ -267,7 +295,7 @@ func (w *Workspace) View(c *ui.Context) ui.Element {
 		// timeout that just drops the drag.
 		if d.ended || d.armed && !down {
 			w.finishTabDrag()
-		} else if !down && time.Since(d.t0) > 2*time.Second {
+		} else if w.Win != nil && !down && time.Since(d.t0) > 2*time.Second {
 			w.tabDrag = nil // synthetic or lost press — stop pinning frames
 			dragChipHide()
 		}
@@ -549,6 +577,7 @@ func (w *Workspace) leafView(c *ui.Context, th *theme.Theme, t *Tab, n *PaneNode
 		ep.ApplyTheme(th)
 		ep.ApplyFont(edFontFamily(v), v.EditorFontSize, v.EditorLineHeight)
 		ep.ApplyOptions(v.EditorTabSize, v.EditorSoftWrap, v.EditorLineNumbers)
+		ep.SetLargeFileLimit(int64(max(v.EditorLargeFileMB, 1)) << 20)
 		w.syncEditorLSPConfig(ep, v)
 	}
 	u := th.UI()
@@ -639,7 +668,20 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 		// Left cluster: expand-sidebar toggle + multi-tab strip + new tab (+) button.
 		stripRow := ui.Row(c).Grow(1).Shrink(1).MinWidth(0).Height(barH).Padding(0, stripPadEnd, 0, stripPadStart).Gap(stripGap).
 			AlignItems(ui.Center).Clip().Bind(&w.tabStripHnd)
-		stripW := w.tabStripHnd.Bounds(c).W
+		w.tabStripBounds = w.tabStripHnd.Bounds(c)
+		if d := w.paneDrag; d != nil && !d.pending {
+			home := w.tabOf(d.src)
+			overStrip := rectContains(w.tabStripBounds, d.x, d.y)
+			overTab := w.tabUnder(d.x, d.y)
+			if home != nil && home.LeafCount() > 1 && overStrip && (overTab == nil || overTab == home) {
+				d.detachToTab = true
+				stripRow = stripRow.Background(u.Accent.Alpha(0.10)).Border(1, u.Accent.Alpha(0.65)).Radius(6).
+					Tooltip(i18n.T("gotta.pane.drop_to_new_tab"))
+			} else {
+				d.detachToTab = false
+			}
+		}
+		stripW := w.tabStripBounds.W
 		if stripW <= 0 {
 			if barW > 0 {
 				estRight := float32(260)
@@ -785,18 +827,18 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 						splitBg = theme.PillHover(u)
 					}
 					splitBtn = animHoverBg(splitBtn.Cursor(ui.CursorPointer), "bg", splitBg).Menu(func(m *ui.Menu) {
-						if m.Item(i18n.T("terminal.menu.split_pane_right")).Chosen() {
-							_ = at.Split(w, DirH, true)
-						}
-						if m.Item(i18n.T("terminal.menu.split_pane_down")).Chosen() {
-							_ = at.Split(w, DirV, true)
-						}
-						if m.Item(i18n.T("terminal.menu.split_pane_left")).Chosen() {
-							_ = at.Split(w, DirH, false)
-						}
-						if m.Item(i18n.T("terminal.menu.split_pane_up")).Chosen() {
-							_ = at.Split(w, DirV, false)
-						}
+						m.Submenu(i18n.T("terminal.menu.split_pane_right"), func(sm *ui.Menu) {
+							w.splitCreateMenu(sm, at, at.Focused, DirH, true)
+						})
+						m.Submenu(i18n.T("terminal.menu.split_pane_down"), func(sm *ui.Menu) {
+							w.splitCreateMenu(sm, at, at.Focused, DirV, true)
+						})
+						m.Submenu(i18n.T("terminal.menu.split_pane_left"), func(sm *ui.Menu) {
+							w.splitCreateMenu(sm, at, at.Focused, DirH, false)
+						})
+						m.Submenu(i18n.T("terminal.menu.split_pane_up"), func(sm *ui.Menu) {
+							w.splitCreateMenu(sm, at, at.Focused, DirV, false)
+						})
 					})
 				} else {
 					splitBtn = splitBtn.Opacity(0.30)
@@ -813,9 +855,8 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 					if splitR.Hovered() {
 						splitRBg = theme.PillHover(u)
 					}
-					splitR = animHoverBg(splitR.Cursor(ui.CursorPointer), "bg", splitRBg)
-					splitR.OnClick(func() {
-						_ = at.Split(w, DirH, true)
+					splitR = animHoverBg(splitR.Cursor(ui.CursorPointer), "bg", splitRBg).Menu(func(m *ui.Menu) {
+						w.splitCreateMenu(m, at, at.Focused, DirH, true)
 					})
 				} else {
 					splitR = splitR.Opacity(0.30)
@@ -832,9 +873,8 @@ func (w *Workspace) workspaceTopBar(c *ui.Context, th *theme.Theme) {
 					if splitD.Hovered() {
 						splitDBg = theme.PillHover(u)
 					}
-					splitD = animHoverBg(splitD.Cursor(ui.CursorPointer), "bg", splitDBg)
-					splitD.OnClick(func() {
-						_ = at.Split(w, DirV, true)
+					splitD = animHoverBg(splitD.Cursor(ui.CursorPointer), "bg", splitDBg).Menu(func(m *ui.Menu) {
+						w.splitCreateMenu(m, at, at.Focused, DirV, true)
 					})
 				} else {
 					splitD = splitD.Opacity(0.30)
@@ -976,8 +1016,10 @@ func (w *Workspace) topTabPill(c *ui.Context, th *theme.Theme, i int, width floa
 	pillBounds := b
 	tab.stripBounds = b
 	if d := w.paneDrag; d != nil && !d.pending && i != w.Active &&
-		d.x >= tab.stripBounds.X && d.x < tab.stripBounds.X+tab.stripBounds.W &&
-		d.y >= tab.stripBounds.Y && d.y < tab.stripBounds.Y+tab.stripBounds.H {
+		rectContains(tab.stripBounds, d.x, d.y) {
+		el = el.Background(t.Accent.Alpha(0.24))
+	} else if d := w.tabDrag; d != nil && !d.pending && d.tab != tab && d.switchedBack &&
+		rectContains(tab.stripBounds, d.x, d.y) {
 		el = el.Background(t.Accent.Alpha(0.24))
 	}
 	hov := el.Hovered()
@@ -1121,7 +1163,8 @@ func (w *Workspace) topTabPill(c *ui.Context, th *theme.Theme, i int, width floa
 	el.HandleInput(func(ev ui.InputEvent) bool {
 		if ev.Kind == ui.InputPointerDown && ev.Button == 0 {
 			px, py := pillBounds.X+ev.X, pillBounds.Y+ev.Y
-			w.tabDrag = &tabDrag{tab: tab, x: px, y: py, pressX: px, pressY: py, t0: time.Now(), pending: true, over: true}
+			prev := w.ActiveTab()
+			w.tabDrag = &tabDrag{tab: tab, prevTab: prev, x: px, y: py, pressX: px, pressY: py, t0: time.Now(), pending: true, over: true, hoverTab: -1}
 			w.tabDragSrc = "topTabPill"
 			w.watchRelease(120*time.Millisecond, func() {
 				if w.tabDrag != nil {
@@ -1178,8 +1221,10 @@ func (w *Workspace) tabItem(c *ui.Context, th *theme.Theme, i int, width float32
 	}
 	tab.stripBounds = el.Bounds() // pane-drag tab-switch hit rect
 	if d := w.paneDrag; d != nil && !d.pending && i != w.Active &&
-		d.x >= tab.stripBounds.X && d.x < tab.stripBounds.X+tab.stripBounds.W &&
-		d.y >= tab.stripBounds.Y && d.y < tab.stripBounds.Y+tab.stripBounds.H {
+		rectContains(tab.stripBounds, d.x, d.y) {
+		el = el.Background(t.Accent.Alpha(0.24))
+	} else if d := w.tabDrag; d != nil && !d.pending && d.tab != tab && d.switchedBack &&
+		rectContains(tab.stripBounds, d.x, d.y) {
 		el = el.Background(t.Accent.Alpha(0.24))
 	}
 	hov := el.Hovered()
@@ -1438,11 +1483,21 @@ func (w *Workspace) tabMenu(m *ui.Menu, i int) {
 	m.Separator()
 	if t.Focused != nil {
 		if ap, ok := t.Focused.Leaf.(*AgentSessionPane); ok {
-			if ap.Sess != nil {
+			if ap.IsSleeping() {
+				if m.Item(i18n.T("gotta.agent.wake")).Chosen() {
+					w.WakeAgentSession(ap, "", nil)
+				}
+			} else if ap.Sess != nil {
 				st := ap.Sess.Meta().State
 				if st == agentproto.StateWorking || st == agentproto.StateBlocked || st == agentproto.StateStarting {
 					if m.Item(i18n.T("gotta.proto.stop")).Chosen() {
 						w.stopLeafSession(t.Focused)
+					}
+				} else if st == agentproto.StateIdle || st == agentproto.StateDone {
+					if m.Item(i18n.T("gotta.agent.sleep")).Chosen() {
+						if w.SleepAgentSession(ap) {
+							w.say(i18n.T("gotta.agent.slept_notice", ap.Title()))
+						}
 					}
 				}
 				if m.Item(i18n.T("gotta.agent.fork")).Chosen() {
@@ -1872,6 +1927,8 @@ func (w *Workspace) Run(action string) {
 		w.OpenSettingsPage("Appearance")
 	case "app:check-updates":
 		w.CheckForUpdates()
+	case "app:memory-diagnostics":
+		w.OpenMemoryDiagnostics()
 	case "explorer:toggle":
 		w.ToggleExplorer()
 	case "git:toggle":
@@ -1895,7 +1952,9 @@ func (w *Workspace) Run(action string) {
 	case "project:refresh":
 		w.RefreshActiveProject()
 	case "lsp:open-config":
-		w.OpenLSPConfig()
+		if lspFeatureEnabled {
+			w.OpenLSPConfig()
+		}
 	case "editor:workspace-symbols":
 		w.OpenWorkspaceSymbolsPalette()
 	case "browser:open":

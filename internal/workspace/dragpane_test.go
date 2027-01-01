@@ -5,6 +5,7 @@ import (
 
 	"github.com/egoist/mygo/ui"
 
+	"gotta/internal/agentproto"
 	"gotta/internal/i18n"
 )
 
@@ -293,5 +294,63 @@ func TestLonePaneDragsIntoAnotherTab(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("the dragged pane is not in the target tab")
+	}
+}
+
+func TestSplitAgentPaneDragsToTabBarToSeparate(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	defer w.CloseSources()
+
+	a1 := NewAgentSessionPane(w, agentproto.NewDemoSession(agentproto.Snapshot{AgentID: "codex", AgentName: "Codex CLI", State: agentproto.StateIdle}), LaunchAgentRequest{TargetID: "local", AgentID: "codex"})
+	a2 := NewAgentSessionPane(w, agentproto.NewDemoSession(agentproto.Snapshot{AgentID: "pi", AgentName: "Pi", State: agentproto.StateIdle}), LaunchAgentRequest{TargetID: "local", AgentID: "pi"})
+	n1 := &PaneNode{Leaf: a1, TargetID: "local", DaemonAgentID: "ag-codex"}
+	n2 := &PaneNode{Leaf: a2, TargetID: "local", DaemonAgentID: "ag-pi"}
+	tb := w.ActiveTab()
+	tb.Root = &PaneNode{Dir: DirH, Percent: 50, Ch: [2]*PaneNode{n1, n2}}
+	tb.Focused = n2
+
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 760)
+	tt.Frame()
+	tt.Frame()
+
+	// Hover right agent pane's grip cue and drag up into empty tab strip area.
+	r2 := leafRect(t, tb, n2)
+	gx, gy := r2.X+r2.W/2, r2.Y+6
+	tt.Move(r2.X+r2.W/2, r2.Y+r2.H/2)
+	tt.Frame()
+	tt.Move(gx, gy)
+	tt.Frame()
+
+	strip := w.tabStripBounds
+	if strip.W == 0 {
+		t.Fatal("tabStripBounds is empty")
+	}
+	tx, ty := strip.X+strip.W-60, strip.Y+strip.H/2
+
+	tt.Press(gx, gy)
+	tt.Frame()
+	for i := 1; i <= 6; i++ {
+		tt.Move(gx+float32(i)*(tx-gx)/6, gy+float32(i)*(ty-gy)/6)
+		tt.Frame()
+	}
+	if w.paneDrag == nil || !w.paneDrag.detachToTab {
+		t.Fatalf("expected paneDrag.detachToTab=true over tab strip, got %+v", w.paneDrag)
+	}
+	w.paneDrag.armed = true
+	tt.Release(tx, ty)
+	tt.Frame()
+
+	if len(w.Tabs) != 2 {
+		t.Fatalf("expected 2 tabs after dragging split agent pane to strip, got %d", len(w.Tabs))
+	}
+	if w.Tabs[0].LeafCount() != 1 || w.Tabs[0].Root.Leaf != a1 || w.Tabs[0].Root.DaemonAgentID != "ag-codex" {
+		t.Fatalf("remaining tab lost codex state: leaves=%d daemon=%q", w.Tabs[0].LeafCount(), w.Tabs[0].Root.DaemonAgentID)
+	}
+	if w.Tabs[1].LeafCount() != 1 || w.Tabs[1].Root.Leaf != a2 || w.Tabs[1].Root.DaemonAgentID != "ag-pi" {
+		t.Fatalf("separated tab lost pi state: leaves=%d daemon=%q", w.Tabs[1].LeafCount(), w.Tabs[1].Root.DaemonAgentID)
+	}
+	if w.Active != 1 {
+		t.Fatalf("expected separated tab active (1), got %d", w.Active)
 	}
 }

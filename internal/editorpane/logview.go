@@ -7,6 +7,8 @@ package editorpane
 
 import (
 	"bytes"
+	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -19,10 +21,12 @@ import (
 )
 
 const (
-	logChunk   = 256 << 10  // bytes per extend
-	logPrepend = 64 << 10   // smaller steps keep List's key search in range
-	logWinMax  = 1536 << 10 // resident window cap
-	scanChunk  = 512 << 10  // bytes per search-scan read
+	logChunk        = 256 << 10  // bytes per extend
+	logPrepend      = 64 << 10   // smaller steps keep List's key search in range
+	logWinMax       = 1536 << 10 // resident window cap
+	scanChunk       = 512 << 10  // bytes per remote search-scan read
+	localScanChunk  = 4 << 20    // bytes per local search-scan read
+	maxLogLineBytes = 64 << 10   // split ultra-long/minified lines on UTF-8 boundaries
 )
 
 const (
@@ -51,8 +55,18 @@ type logHit struct {
 	err   error
 }
 
+type logScanProg struct {
+	seq int64
+	pct int
+}
+
 type logStat struct {
 	size int64
+}
+
+type logCSVHead struct {
+	delim   rune
+	headers []string
 }
 
 // logView pages one huge file. The window's invariants: off is 0 or
@@ -94,20 +108,53 @@ type logView struct {
 	scrollTo  ui.Align
 
 	seq     atomic.Int64 // bumped on every request; stale results drop
-	results chan any      // logLoad | logHit | logStat
+	results chan any     // logLoad | logHit | logScanProg | logStat | logCSVHead
 	onDirty func()
+
+	// Cached CSV header & current-window parsed rows for streaming table view.
+	csvDelim    rune
+	csvHeader   []string
+	csvRows     [][]string
+	csvCols     []ui.TableColumn
+	csvCacheOff int64
+	csvCacheEnd int64
+	csvCacheLen int
 }
 
 func newLogView(fsys vfs.FS, path string, size int64, onDirty func()) *logView {
 	lv := &logView{
 		fsys: fsys, path: path, size: size,
 		cur: -1, curRow: -1, scrollRow: -1,
-		results: make(chan any, 16),
-		onDirty: onDirty,
+		csvCacheOff: -1,
+		results:     make(chan any, 16),
+		onDirty:     onDirty,
 	}
 	lv.line0 = 0
+	if isCSV(path) {
+		go lv.fetchCSVHeader()
+	}
 	lv.request(loadReplace, 0, 0)
 	return lv
+}
+
+func (lv *logView) fetchCSVHeader() {
+	n := min(int64(probeLen), lv.size)
+	if n <= 0 {
+		return
+	}
+	b, err := lv.fsys.ReadRange(lv.path, 0, n)
+	if err != nil && len(b) == 0 {
+		return
+	}
+	line := string(b)
+	if idx := strings.IndexByte(line, '\n'); idx >= 0 {
+		line = line[:idx]
+	}
+	line = strings.TrimSuffix(line, "\r")
+	delim := detectCSVDelimiter(lv.path, line)
+	headers := parseCSVLine(line, delim)
+	lv.results <- logCSVHead{delim: delim, headers: headers}
+	lv.poke()
 }
 
 // Status is the find bar's transient note ("searching…", "no match"),
@@ -160,9 +207,11 @@ func (lv *logView) fire(kind int, off, target int64) {
 			lv.poke()
 			return
 		}
-		if off > 0 { // align to the first full line
-			skip := bytes.IndexByte(data, '\n') + 1
-			data, off = data[skip:], off+int64(skip)
+		if off > 0 { // align to the first full line unless line exceeds maxLogLineBytes
+			skip := bytes.IndexByte(data, '\n')
+			if skip >= 0 && skip < maxLogLineBytes {
+				data, off = data[skip+1:], off+int64(skip+1)
+			}
 		}
 		atEOF := off+int64(len(data)) >= size
 		ls, os, end := decodeLog(data, off, atEOF)
@@ -172,23 +221,53 @@ func (lv *logView) fire(kind int, off, target int64) {
 }
 
 // decodeLog splits a chunk into full lines with their byte offsets.
-// Trailing bytes without a newline are cut unless atEOF — end is where
-// the last complete line finished, so an append re-reads the partial.
+// Segments longer than maxLogLineBytes are split on UTF-8 rune boundaries so
+// single-line multi-GB minified/JSON files display immediately. Trailing bytes
+// without a newline are cut unless atEOF or the line exceeds maxLogLineBytes.
 func decodeLog(b []byte, base int64, atEOF bool) (lines []string, offs []int64, end int64) {
+	emitLong := func(seg []byte, segBase int64, flushTail bool) int {
+		pos := 0
+		for len(seg)-pos > maxLogLineBytes {
+			cut := pos + maxLogLineBytes
+			for cut > pos && !utf8.RuneStart(seg[cut]) {
+				cut--
+			}
+			if cut == pos {
+				cut = pos + maxLogLineBytes
+			}
+			lines = append(lines, string(seg[pos:cut]))
+			offs = append(offs, segBase+int64(pos))
+			pos = cut
+		}
+		if flushTail && pos < len(seg) {
+			lines = append(lines, string(bytes.TrimSuffix(seg[pos:], []byte{'\r'})))
+			offs = append(offs, segBase+int64(pos))
+			return len(seg)
+		}
+		return pos
+	}
+
 	start := 0
 	for i := 0; i < len(b); i++ {
 		if b[i] != '\n' {
 			continue
 		}
-		lines = append(lines, string(bytes.TrimSuffix(b[start:i], []byte{'\r'})))
-		offs = append(offs, base+int64(start))
+		seg := bytes.TrimSuffix(b[start:i], []byte{'\r'})
+		if len(seg) > maxLogLineBytes {
+			emitLong(seg, base+int64(start), true)
+		} else {
+			lines = append(lines, string(seg))
+			offs = append(offs, base+int64(start))
+		}
 		start = i + 1
 	}
 	end = base + int64(start)
-	if atEOF && start < len(b) {
-		lines = append(lines, string(bytes.TrimSuffix(b[start:], []byte{'\r'})))
-		offs = append(offs, base+int64(start))
-		end = base + int64(len(b))
+	if start < len(b) {
+		rem := b[start:]
+		if atEOF || len(rem) > maxLogLineBytes {
+			consumed := emitLong(rem, base+int64(start), atEOF)
+			end = base + int64(start+consumed)
+		}
 	}
 	return lines, offs, end
 }
@@ -269,6 +348,16 @@ func (lv *logView) apply(r any) {
 			lv.cur = r.off
 			lv.status = ""
 			lv.jumpReveal(r.off)
+		}
+	case logScanProg:
+		if r.seq == lv.seq.Load() && lv.scan {
+			lv.status = fmt.Sprintf("%s %d%%", i18n.T("gotta.log.searching"), r.pct)
+		}
+	case logCSVHead:
+		if len(lv.csvHeader) == 0 && len(r.headers) > 0 {
+			lv.csvDelim = r.delim
+			lv.csvHeader = r.headers
+			lv.csvCacheOff = -1
 		}
 	case logStat:
 		// A bare size can't go stale — dropping it would only lose a
@@ -354,8 +443,38 @@ func (lv *logView) jumpTop() {
 
 func (lv *logView) jumpEnd() {
 	lv.cur = -1
-	lv.request(loadReplace, max(0, lv.size-logChunk), lv.size-1)
+	lv.request(loadReplace, max(0, lv.size-logChunk), max(0, lv.size-1))
 	lv.scrollTo = ui.End
+}
+
+// jumpPercent seeks straight to a byte offset proportional to pct (0..100).
+func (lv *logView) jumpPercent(pct float64) {
+	if lv.size <= 0 {
+		return
+	}
+	if pct <= 0 {
+		lv.jumpTop()
+		return
+	}
+	if pct >= 100 {
+		lv.jumpEnd()
+		return
+	}
+	lv.cur = -1
+	off := int64(pct / 100.0 * float64(lv.size))
+	off = min(max(off, 0), max(0, lv.size-1))
+	lv.request(loadReplace, off, off)
+	lv.scrollTo = ui.Start
+}
+
+// cancelSearch aborts any running background scan worker.
+func (lv *logView) cancelSearch() {
+	if !lv.scan {
+		return
+	}
+	lv.seq.Add(1)
+	lv.scan = false
+	lv.status = ""
 }
 
 // jumpReveal centers a byte offset: a replace whose target it is.
@@ -433,9 +552,22 @@ func (lv *logView) search(start int64, fwd bool) {
 	lv.status = i18n.T("gotta.log.searching")
 	fsys, path, size := lv.fsys, lv.path, lv.size
 	go func() {
-		off, found, err := scanLog(fsys, path, size, pat, insens, start, fwd, func() bool {
+		var lastProg time.Time
+		prog := func(pos int64) {
+			if size <= 0 || time.Since(lastProg) < 120*time.Millisecond {
+				return
+			}
+			lastProg = time.Now()
+			pct := int(min(max(pos*100/size, 0), 100))
+			select {
+			case lv.results <- logScanProg{seq: seq, pct: pct}:
+				lv.poke()
+			default:
+			}
+		}
+		off, found, err := scanLogProgress(fsys, path, size, pat, insens, start, fwd, func() bool {
 			return lv.seq.Load() == seq
-		})
+		}, prog)
 		lv.results <- logHit{seq: seq, off: off, found: found, err: err}
 		lv.poke()
 	}()
@@ -446,16 +578,44 @@ func (lv *logView) search(start int64, fwd bool) {
 // scan returns the LAST match before start. alive lets a stale search
 // stop early instead of reading the rest of the file.
 func scanLog(fsys vfs.FS, path string, size int64, pat []byte, insens bool, start int64, fwd bool, alive func() bool) (int64, bool, error) {
+	return scanLogProgress(fsys, path, size, pat, insens, start, fwd, alive, nil)
+}
+
+func scanLogProgress(fsys vfs.FS, path string, size int64, pat []byte, insens bool, start int64, fwd bool, alive func() bool, onProg func(int64)) (int64, bool, error) {
 	fold := func(b []byte) []byte {
 		if !insens {
 			return b
 		}
 		return bytes.ToLower(b)
 	}
+	chunk := int64(scanChunk)
+	var reader func(off, n int64) ([]byte, error)
+	if fsys.Local() {
+		if f, err := os.Open(path); err == nil {
+			defer f.Close()
+			chunk = localScanChunk
+			buf := make([]byte, chunk)
+			reader = func(off, n int64) ([]byte, error) {
+				if n > int64(len(buf)) {
+					buf = make([]byte, n)
+				}
+				m, rerr := f.ReadAt(buf[:n], off)
+				return buf[:m], rerr
+			}
+		}
+	}
+	if reader == nil {
+		reader = func(off, n int64) ([]byte, error) {
+			return fsys.ReadRange(path, off, n)
+		}
+	}
 	if fwd {
 		pos := max(start, 0)
 		for pos < size && alive() {
-			b, err := fsys.ReadRange(path, pos, min(scanChunk, size-pos))
+			if onProg != nil {
+				onProg(pos)
+			}
+			b, err := reader(pos, min(chunk, size-pos))
 			if len(b) == 0 {
 				return 0, false, err
 			}
@@ -472,8 +632,11 @@ func scanLog(fsys vfs.FS, path string, size int64, pat []byte, insens bool, star
 	}
 	end := min(start, size)
 	for end > 0 && alive() {
-		s := max(0, end-scanChunk)
-		b, err := fsys.ReadRange(path, s, end-s)
+		if onProg != nil {
+			onProg(end)
+		}
+		s := max(0, end-chunk)
+		b, err := reader(s, end-s)
 		if len(b) == 0 {
 			return 0, false, err
 		}

@@ -78,15 +78,13 @@ func sheetTransition() ui.ElementTransition {
 
 // collapsibleBodyTransition animates user-toggled disclosure bodies (work-cycle
 // traces, tool details, reasoning traces, plan steps, diff summary drawer) with
-// a crisp slide + fade on toggle while keeping frame-0 clickability intact and
-// live height updates instantaneous during active streaming.
+// a crisp slide + fade on enter. Enter-only avoids forcing mygo to retain a
+// duplicate full UI node arena (c.spare) on every steady-state frame.
 func collapsibleBodyTransition() ui.ElementTransition {
 	return ui.ElementTransition{
-		Animation:    &animPop,
-		ExitDuration: 130 * time.Millisecond,
-		Colors:       true,
-		Enter:        &ui.Motion{Opacity: 0, Y: -6},
-		Exit:         &ui.Motion{Opacity: 0, Y: -4},
+		Animation: &animPop,
+		Colors:    true,
+		Enter:     &ui.Motion{Opacity: 0, Y: -6},
 	}
 }
 
@@ -103,14 +101,13 @@ func popSheetTransition() ui.ElementTransition {
 }
 
 // floatingPillTransition animates transient floating pills & chips (jump-to-
-// bottom pill, pending-op pill, goal chip, notice footer).
+// bottom pill, pending-op pill, goal chip, notice footer). Enter-only avoids
+// retaining mygo's duplicate c.spare node arena while persistent pills stay mounted.
 func floatingPillTransition() ui.ElementTransition {
 	return ui.ElementTransition{
-		Animation:    &animPop,
-		ExitDuration: 120 * time.Millisecond,
-		Colors:       true,
-		Enter:        &ui.Motion{Y: 8, Opacity: 0, Scale: 0.92},
-		Exit:         &ui.Motion{Y: 8, Opacity: 0, Scale: 0.92},
+		Animation: &animPop,
+		Colors:    true,
+		Enter:     &ui.Motion{Y: 8, Opacity: 0, Scale: 0.92},
 	}
 }
 

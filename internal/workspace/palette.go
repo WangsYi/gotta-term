@@ -79,14 +79,14 @@ func Palette(c *ui.Context, w *Workspace, th *theme.Theme) {
 	// Typing "#" in the default command palette transparently switches to
 	// Workspace Symbol search (VS Code / Zed convention).
 	hashQuery := ""
-	isHashMode := st.mode != "theme" && strings.HasPrefix(strings.TrimSpace(query), "#")
+	isHashMode := lspFeatureEnabled && st.mode != "theme" && strings.HasPrefix(strings.TrimSpace(query), "#")
 	if isHashMode {
 		hashQuery = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(query), "#"))
 	}
 	switch {
 	case st.mode == "theme":
 		st.items = themeSearchItems(query)
-	case st.mode == "symbols" || st.tab == palTabSymbols || isHashMode:
+	case lspFeatureEnabled && (st.mode == "symbols" || st.tab == palTabSymbols || isHashMode):
 		sq := query
 		if isHashMode {
 			sq = hashQuery
@@ -169,7 +169,12 @@ func Palette(c *ui.Context, w *Workspace, th *theme.Theme) {
 								{palTabWorkspaces, "gotta.palette.tab_workspaces"},
 								{palTabActions, "gotta.palette.tab_actions"},
 								{palTabFiles, "gotta.palette.tab_files"},
-								{palTabSymbols, "gotta.palette.tab_symbols"},
+							}
+							if lspFeatureEnabled {
+								tabs = append(tabs, struct {
+									id  int
+									key string
+								}{palTabSymbols, "gotta.palette.tab_symbols"})
 							}
 							for _, tb := range tabs {
 								tb := tb
@@ -368,7 +373,11 @@ func (w *Workspace) paletteKeys(c *ui.Context) {
 	c.OnShortcut(0, ui.KeyEnter, w.paletteEnter)
 	c.OnShortcut(0, ui.KeyTab, func() {
 		if st.mode != "theme" {
-			st.tab = (st.tab + 1) % 6
+			n := 5
+			if lspFeatureEnabled {
+				n = 6
+			}
+			st.tab = (st.tab + 1) % n
 			st.idx = 0
 			switch st.tab {
 			case palTabFiles:
@@ -386,7 +395,11 @@ func (w *Workspace) paletteKeys(c *ui.Context) {
 	})
 	c.OnShortcut(ui.Shift, ui.KeyTab, func() {
 		if st.mode != "theme" {
-			st.tab = (st.tab + 5) % 6
+			n := 5
+			if lspFeatureEnabled {
+				n = 6
+			}
+			st.tab = (st.tab + n - 1) % n
 			st.idx = 0
 			switch st.tab {
 			case palTabFiles:
@@ -497,6 +510,9 @@ func (w *Workspace) OpenGoToPalette() {
 // OpenWorkspaceSymbolsPalette opens the Unified Palette directly in Workspace
 // Symbol search mode (Ctrl+T), querying active LSP servers + open buffers.
 func (w *Workspace) OpenWorkspaceSymbolsPalette() {
+	if !lspFeatureEnabled {
+		return
+	}
 	w.pal = paletteState{wantFocus: true, mode: "symbols", tab: palTabSymbols}
 	w.paletteOpen = true
 	w.ensureWorkspaceSymbolSearch("")
@@ -852,6 +868,9 @@ func paletteItems(w *Workspace) []paletteItem {
 		if b.Action == "terminal:copy" {
 			continue // no selection API to copy through; Ctrl+C does it
 		}
+		if !lspFeatureEnabled && isLSPOnlyAction(b.Action) {
+			continue
+		}
 		seenAction[b.Action] = true
 		items = append(items, paletteItem{
 			ID: b.Action, Title: b.Label(), Hint: keymap.Display(w.EffectiveChord(b.Action)),
@@ -947,6 +966,10 @@ func paletteItems(w *Workspace) []paletteItem {
 			run: func(w *Workspace) { w.paletteOpen = false; w.OpenSettingsPage("MCP") },
 		},
 		paletteItem{
+			ID: "app:memory-diagnostics", Title: i18n.T("gotta.memdiag.title"),
+			run: func(w *Workspace) { w.paletteOpen = false; w.OpenMemoryDiagnostics() },
+		},
+		paletteItem{
 			ID: "agents:manage", Title: i18n.T("gotta.palette.agents_manage"),
 			run: func(w *Workspace) { w.paletteOpen = false; w.OpenMachinesSettings("") },
 		},
@@ -988,20 +1011,6 @@ func paletteItems(w *Workspace) []paletteItem {
 			},
 		},
 		paletteItem{
-			ID: "editor:install-lsp", Title: i18n.T("gotta.editor.install_lsp"),
-			run: func(w *Workspace) {
-				w.paletteOpen = false
-				w.Run("editor:install-lsp")
-			},
-		},
-		paletteItem{
-			ID: "lsp:open-config", Title: i18n.T("gotta.lsp.open_config"),
-			run: func(w *Workspace) {
-				w.paletteOpen = false
-				w.OpenLSPConfig()
-			},
-		},
-		paletteItem{
 			ID: "project:refresh", Title: i18n.T("gotta.project.refresh"),
 			run: func(w *Workspace) {
 				w.paletteOpen = false
@@ -1009,6 +1018,24 @@ func paletteItems(w *Workspace) []paletteItem {
 			},
 		},
 	)
+	if lspFeatureEnabled {
+		items = append(items,
+			paletteItem{
+				ID: "editor:install-lsp", Title: i18n.T("gotta.editor.install_lsp"),
+				run: func(w *Workspace) {
+					w.paletteOpen = false
+					w.Run("editor:install-lsp")
+				},
+			},
+			paletteItem{
+				ID: "lsp:open-config", Title: i18n.T("gotta.lsp.open_config"),
+				run: func(w *Workspace) {
+					w.paletteOpen = false
+					w.OpenLSPConfig()
+				},
+			},
+		)
+	}
 	if proj := w.ActiveProject(); proj != nil {
 		for _, tk := range w.orderedProjectTasks(proj) {
 			tk := tk
@@ -1086,7 +1113,7 @@ func agentSearchItems(w *Workspace, query string) []paletteItem {
 	var out []paletteItem
 	for idx, r := range entries {
 		r := r
-		title := stripInlineBackticks(navAgentTitle(r.msg, "", r.name))
+		title := navAgentRowTitle(r)
 		hay := title + " " + r.name + " " + r.state + " " + r.where + " " + r.msg
 		if query != "" && fuzzyScore(query, hay) < 0 {
 			continue

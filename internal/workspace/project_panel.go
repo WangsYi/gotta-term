@@ -298,15 +298,15 @@ func (w *Workspace) explorerProjectStrip(c *ui.Context, u *ui.Theme, e *explorer
 			ui.Icon(c, icons.ChevDown).Size(10, 10).TextColor(u.TextMuted.Alpha(0.7)).Shrink(0)
 		})
 
-		// Right-1: Project/Solution list toggle (shown when project has solutions or multiple sub-projects)
+		// Right-1: Project/Solution list toggle (shown when LSP is enabled and project has solutions or multiple sub-projects)
 		targetCount := 0
-		if proj != nil {
+		if lspFeatureEnabled && proj != nil {
 			targetCount = len(proj.Solutions)
 			if len(proj.SubProjects) > 1 {
 				targetCount += len(proj.SubProjects)
 			}
 		}
-		if proj != nil && (len(proj.Solutions) > 0 || len(proj.SubProjects) > 1) {
+		if lspFeatureEnabled && proj != nil && (len(proj.Solutions) > 0 || len(proj.SubProjects) > 1) {
 			if ps.targetsAutoSet != proj.ID {
 				ps.targetsAutoSet = proj.ID
 				if proj.Kind == project.KindCSharp && (len(proj.Solutions) > 0 || len(proj.SubProjects) > 1) {
@@ -497,7 +497,7 @@ func (w *Workspace) LoadProjectTarget(e *explorer, proj *project.Project, target
 // projectTargetLSPState returns the live LSP ServerState and ActiveTarget for
 // proj's C# language server (if any).
 func (w *Workspace) projectTargetLSPState(proj *project.Project) (lsp.ServerStatus, bool) {
-	if proj == nil || proj.TargetID != project.TargetLocal {
+	if !lspFeatureEnabled || proj == nil || proj.TargetID != project.TargetLocal {
 		return lsp.ServerStatus{}, false
 	}
 	wantNorm := lsp.NormalizePath(proj.RootPath)
@@ -514,7 +514,7 @@ func (w *Workspace) projectTargetLSPState(proj *project.Project) (lsp.ServerStat
 // which target to load into LSP for code navigation (clicking opens in LSP,
 // trailing file icon opens the raw file in the editor).
 func (w *Workspace) explorerProjectTargetsSection(c *ui.Context, u *ui.Theme, e *explorer) {
-	if e == nil || e.tree == nil || e.root == "" {
+	if !lspFeatureEnabled || e == nil || e.tree == nil || e.root == "" {
 		ui.Box(c).Size(0, 0)
 		return
 	}
@@ -698,7 +698,7 @@ func (w *Workspace) explorerProjectMenu(m *ui.Menu, e *explorer, proj *project.P
 	mgr := w.projectManager()
 	fsys := e.fs()
 
-	// All detected solutions (.sln / .slnx): clicking loads into LSP!
+	// All detected solutions (.sln / .slnx): load into LSP when enabled, else open directly in editor.
 	if len(proj.Solutions) > 0 {
 		m.Item(i18n.T("gotta.project.solutions_section")).Disabled(true)
 		for _, solRel := range proj.Solutions {
@@ -708,12 +708,20 @@ func (w *Workspace) explorerProjectMenu(m *ui.Menu, e *explorer, proj *project.P
 				lbl = "✓ " + lbl
 			}
 			if m.Item(lbl).Chosen() {
-				w.LoadProjectTarget(e, proj, solRel)
+				if lspFeatureEnabled {
+					w.LoadProjectTarget(e, proj, solRel)
+				} else {
+					_ = w.OpenPathFS(fsys, joinProjectPath(fsys, proj.RootPath, solRel), 1, 1)
+				}
 			}
 		}
 	} else if proj.SolutionFile != "" {
 		if m.Item("✓ " + proj.SolutionFile).Chosen() {
-			w.LoadProjectTarget(e, proj, proj.SolutionFile)
+			if lspFeatureEnabled {
+				w.LoadProjectTarget(e, proj, proj.SolutionFile)
+			} else {
+				_ = w.OpenPathFS(fsys, joinProjectPath(fsys, proj.RootPath, proj.SolutionFile), 1, 1)
+			}
 		}
 	}
 
@@ -742,7 +750,7 @@ func (w *Workspace) explorerProjectMenu(m *ui.Menu, e *explorer, proj *project.P
 			}
 			if m.Item(lbl).Chosen() {
 				manifestRel := subProjectManifestPath(sp)
-				if strings.HasSuffix(strings.ToLower(manifestRel), ".csproj") {
+				if lspFeatureEnabled && strings.HasSuffix(strings.ToLower(manifestRel), ".csproj") {
 					w.LoadProjectTarget(e, proj, manifestRel)
 				} else if err := mgr.SetActiveSubProject(proj.ID, sp.ID); err == nil {
 					if updated, ok := mgr.Get(proj.ID); ok {

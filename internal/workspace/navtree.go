@@ -472,7 +472,10 @@ func (w *Workspace) navTab(c *ui.Context, u *ui.Theme, tint ui.Color, i int, q s
 					if !active {
 						agCol = agCol.Alpha(0.75)
 					}
-					rowTitle := navAgentTitle(a.msg, title, a.name)
+					rowTitle := agentLeafSessionTitle(t, sole)
+					if rowTitle == "" {
+						rowTitle = navAgentTitle(a.msg, title, a.name)
+					}
 					navAgentIcon(c, a.name, rowTitle, 14, agCol)
 					ui.Text(c, rowTitle).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(600).
 						TextColor(agCol).SingleLine().Ellipsis("…").Grow(1).Shrink(0.2).MinWidth(64)
@@ -680,7 +683,10 @@ func (w *Workspace) navPane(c *ui.Context, u *ui.Theme, tint ui.Color, ti int, t
 				if dim {
 					col = col.Alpha(0.62)
 				}
-				title := navAgentTitle(a.msg, n.paneLabel(), a.name)
+				title := agentLeafSessionTitle(t, n)
+				if title == "" {
+					title = navAgentTitle(a.msg, n.paneLabel(), a.name)
+				}
 				navAgentIcon(c, a.name, title, 14, col)
 				ui.Text(c, title).FontSize(fonts.Scale(fonts.SizeItem)).FontWeight(500).
 					TextColor(col).SingleLine().Ellipsis("…").Grow(1).

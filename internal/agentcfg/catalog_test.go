@@ -2,6 +2,7 @@ package agentcfg
 
 import (
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -70,5 +71,57 @@ func TestEmbeddedProviderCatalog(t *testing.T) {
 	ds, ok := FindProviderPreset("deepseek")
 	if !ok || len(ds.Models) == 0 {
 		t.Fatalf("expected deepseek models bundled, got ok=%v len=%d", ok, len(ds.Models))
+	}
+}
+
+func TestCatalogReleaseAndReload(t *testing.T) {
+	// Reset meta so this test can verify both cold load and post-release scalar cache.
+	catalogMu.Lock()
+	catalogMetaLoaded = false
+	catalogMu.Unlock()
+	ReleaseCatalogCache()
+	if CatalogLoaded() {
+		t.Fatal("expected catalog unloaded after ReleaseCatalogCache")
+	}
+	src, fetched, count := CatalogMeta()
+	if count <= 0 || src == "" || fetched == "" {
+		t.Fatalf("unexpected catalog metadata: src=%q fetched=%q count=%d", src, fetched, count)
+	}
+	if !CatalogLoaded() {
+		t.Fatal("expected catalog loaded after initial CatalogMeta")
+	}
+
+	ReleaseCatalogCache()
+	if CatalogLoaded() {
+		t.Fatal("expected catalog unloaded after second ReleaseCatalogCache")
+	}
+	// CatalogMeta must still answer from cached scalars without reloading.
+	_, _, count2 := CatalogMeta()
+	if count2 != count {
+		t.Fatalf("CatalogMeta count after release = %d, want %d", count2, count)
+	}
+	if CatalogLoaded() {
+		t.Fatal("expected CatalogMeta after release not to reload full catalog")
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			if i%2 == 0 {
+				_ = FilterProviderPresets("openai")
+			} else {
+				_, _ = FindProviderPreset("deepseek")
+			}
+		}(i)
+	}
+	wg.Wait()
+	if !CatalogLoaded() {
+		t.Fatal("expected catalog transparently reloaded on lookup")
+	}
+	list := FilterProviderPresets("")
+	if len(list) != count {
+		t.Fatalf("FilterProviderPresets len = %d, want %d", len(list), count)
 	}
 }

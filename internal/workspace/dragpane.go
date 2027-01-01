@@ -25,32 +25,74 @@ const (
 // paneDrag tracks a live pane drag: the source leaf and the pointer's
 // position in window coordinates, for painting the drop preview.
 type paneDrag struct {
-	src      *PaneNode
-	x, y     float32
-	pressX   float32
-	pressY   float32
-	pending  bool // still under the drag threshold: no preview yet
-	ended    bool // the pointer released; cleared next build
-	hoverTab int  // tab row the pointer rests on (-1 none)
-	hoverAt  time.Time
-	dropLeaf *PaneNode // leaf under the pointer right now (preview + commit)
-	dropZone int       // the zone it would take
-	armed    bool // a frame saw the button held — only then a poll-release counts
-	over     bool // pointer is over the window — false means a release off-window
+	src         *PaneNode
+	x, y        float32
+	pressX      float32
+	pressY      float32
+	pending     bool // still under the drag threshold: no preview yet
+	ended       bool // the pointer released; cleared next build
+	hoverTab    int  // tab row the pointer rests on (-1 none)
+	hoverAt     time.Time
+	dropLeaf    *PaneNode // leaf under the pointer right now (preview + commit)
+	dropZone    int       // the zone it would take
+	detachToTab bool      // released over own tab strip: pop out into standalone tab
+	armed       bool      // a frame saw the button held — only then a poll-release counts
+	over        bool      // pointer is over the window — false means a release off-window
 }
 
 // tabDrag tracks a drag begun on a tab row: a release off the window
-// (or well below the strip) tears the tab into its own window — the
-// Windows Terminal gesture — while an in-strip release still reorders.
+// tears the tab into its own window, a release over another tab's pane area
+// or sidebar row combines it into a split, and an in-strip release reorders.
 type tabDrag struct {
-	tab              *Tab
-	x, y             float32
-	pressX, pressY   float32
-	t0               time.Time
-	pending          bool // below the move threshold — still a click
-	armed            bool
-	over             bool
-	ended            bool // the engine drag released; commit in the View poll
+	tab            *Tab
+	prevTab        *Tab // active tab before press (topTabPill flip-back on drag down)
+	x, y           float32
+	pressX, pressY float32
+	t0             time.Time
+	pending        bool // below the move threshold — still a click
+	armed          bool
+	over           bool
+	ended          bool // the engine drag released; commit in the View poll
+	switchedBack   bool
+	hoverTab       int
+	hoverAt        time.Time
+	dropLeaf       *PaneNode
+	dropZone       int
+}
+
+func rectContains(b ui.Rect, x, y float32) bool {
+	return b.W > 0 && b.H > 0 && x >= b.X && x < b.X+b.W && y >= b.Y && y < b.Y+b.H
+}
+
+func subtreeLeaves(n *PaneNode) []*PaneNode {
+	if n == nil {
+		return nil
+	}
+	if n.Leaf != nil {
+		return []*PaneNode{n}
+	}
+	var out []*PaneNode
+	out = append(out, subtreeLeaves(n.Ch[0])...)
+	out = append(out, subtreeLeaves(n.Ch[1])...)
+	return out
+}
+
+func dropZoneInRect(r ui.Rect, x, y float32, allowCenter bool) (px, py, pw, ph float32, zone int) {
+	nx, ny := (x-r.X)/r.W, (y-r.Y)/r.H
+	switch {
+	case nx < .26:
+		return 0, 0, .5, 1, dropLeft
+	case nx > .74:
+		return .5, 0, .5, 1, dropRight
+	case ny < .26:
+		return 0, 0, 1, .5, dropTop
+	case ny > .74:
+		return 0, .5, 1, .5, dropBottom
+	case allowCenter:
+		return 0, 0, 1, 1, dropCenter
+	default:
+		return .5, 0, .5, 1, dropRight
+	}
 }
 
 func (w *Workspace) hwnd() uintptr {
@@ -131,6 +173,27 @@ func (w *Workspace) finishTabDrag() {
 		inside, sx, sy = pt.inside, pt.sx, pt.sy
 	}
 	if inside {
+		if d.dropLeaf != nil && w.tabOf(d.dropLeaf) != nil && w.tabOf(d.dropLeaf) != d.tab {
+			debugf("tabdrag: combining tab %d into dropLeaf zone %d", idx, d.dropZone)
+			w.dropTabIntoLeaf(d.tab, d.dropLeaf, d.dropZone)
+			return
+		}
+		if leaf, zone := w.tabDropTargetAt(d.tab, d.x, d.y); leaf != nil {
+			debugf("tabdrag: combining tab %d into leaf at %g,%g zone %d", idx, d.x, d.y, zone)
+			w.dropTabIntoLeaf(d.tab, leaf, zone)
+			return
+		}
+		if overNav := w.navTabUnder(d.x, d.y); overNav != nil && overNav != d.tab {
+			target := overNav.Focused
+			if target == nil && overNav.Root != nil {
+				target = firstLeaf(overNav.Root)
+			}
+			if target != nil {
+				debugf("tabdrag: combining tab %d onto sidebar row", idx)
+				w.dropTabIntoLeaf(d.tab, target, dropRight)
+				return
+			}
+		}
 		debugf("tabdrag: released in the strip — reorder only")
 		return
 	}
@@ -189,7 +252,7 @@ func (w *Workspace) paneTools(c *ui.Context, t *Tab, n *PaneNode, paneHov, dragg
 	ui.Row(c).Key("pane-tools").Absolute().Top(0).Left(0).Right(0).Justify(ui.Center).PassThrough().Children(func() {
 		chip := ui.Row(c).Key("pane-chip").AlignItems(ui.Center)
 		chipHov := chip.Hovered()
-		expanded := chipHov || dragging || menuOpen
+		expanded := chipHov || dragging || menuOpen || n.splitRMenuOpen || n.splitDMenuOpen
 		if expanded {
 			shadowA := float32(0.24)
 			if !th.Dark {
@@ -202,11 +265,7 @@ func (w *Workspace) paneTools(c *ui.Context, t *Tab, n *PaneNode, paneHov, dragg
 			chip = chip.Height(16).Padding(0, 10)
 		}
 		chip.Children(func() {
-			split := func(dir int) {
-				t.Focused = n
-				_ = t.Split(w, dir, true)
-			}
-			toolBtn := func(key string, ic *ui.SVG, label string, danger bool, onClick func(), menu func(*ui.Menu)) {
+			toolBtn := func(key string, ic *ui.SVG, label string, danger bool, onClick func()) {
 				btn := ui.Box(c).Key(key).Padding(4).Radius(4).Cursor(ui.CursorPointer).
 					Label(label).Tooltip(label)
 				icCol := th.TextMuted
@@ -219,18 +278,39 @@ func (w *Workspace) paneTools(c *ui.Context, t *Tab, n *PaneNode, paneHov, dragg
 						icCol = th.Text
 					}
 				}
-				if menu != nil {
-					btn.ContextMenu(menu)
-				}
 				btn.Children(func() {
 					ui.Icon(c, ic).Size(14, 14).TextColor(icCol)
 				}).OnClick(onClick)
 			}
+			splitMenuBtn := func(key string, ic *ui.SVG, label string, dir int, open *bool) {
+				btn := ui.Box(c).Key(key).Padding(4).Radius(4).Cursor(ui.CursorPointer).
+					Label(label).Tooltip(label)
+				icCol := th.TextMuted
+				if btn.Hovered() || *open {
+					btn = btn.Background(th.Text.Alpha(0.10))
+					icCol = th.Text
+				}
+				btn.Children(func() {
+					ui.Icon(c, ic).Size(14, 14).TextColor(icCol)
+				}).PopoverMenuButton(func(m *ui.Menu) {
+					w.splitCreateMenu(m, t, n, dir, true)
+				}, ui.PopoverMenuButtonOptions{Open: open})
+			}
 			if expanded {
-				toolBtn("pane-split-right", icons.PanelRight, i18n.T("terminal.menu.split_pane_right"), false,
-					func() { split(DirH) }, func(m *ui.Menu) { w.splitEnvTargetsMenu(m, t, n, DirH) })
-				toolBtn("pane-split-down", icons.PanelBottom, i18n.T("terminal.menu.split_pane_down"), false,
-					func() { split(DirV) }, func(m *ui.Menu) { w.splitEnvTargetsMenu(m, t, n, DirV) })
+				if t.LeafCount() > 1 {
+					maxTip := i18n.T("gotta.pane.maximize")
+					if t.Maxed {
+						maxTip = i18n.T("gotta.pane.restore")
+					}
+					toolBtn("pane-max", icons.PiP, maxTip, false, func() {
+						t.Focused = n
+						w.ToggleMaximize()
+					})
+				} else {
+					ui.Box(c).Key("pane-max").Size(0, 0)
+				}
+				splitMenuBtn("pane-split-right", icons.PanelRight, i18n.T("terminal.menu.split_pane_right"), DirH, &n.splitRMenuOpen)
+				splitMenuBtn("pane-split-down", icons.PanelBottom, i18n.T("terminal.menu.split_pane_down"), DirV, &n.splitDMenuOpen)
 				ui.Box(c).Key("pane-div-l").Size(1, 12).Margin(0, 1).Background(th.Border)
 			}
 			gripCursor := ui.CursorGrab
@@ -250,7 +330,13 @@ func (w *Workspace) paneTools(c *ui.Context, t *Tab, n *PaneNode, paneHov, dragg
 			} else {
 				el = el.Padding(0, 2)
 				if paneHov {
-					gripCol = th.TextMuted.Alpha(0.75)
+					alpha := float32(0.75)
+					if t.LeafCount() > 1 {
+						alpha = 0.85
+					}
+					gripCol = th.TextMuted.Alpha(alpha)
+				} else if t.LeafCount() > 1 {
+					gripCol = th.TextMuted.Alpha(0.45)
 				} else {
 					gripCol = th.TextMuted.Alpha(0)
 				}
@@ -305,6 +391,13 @@ func (w *Workspace) paneTools(c *ui.Context, t *Tab, n *PaneNode, paneHov, dragg
 			}
 			if expanded {
 				ui.Box(c).Key("pane-div-r").Size(1, 12).Margin(0, 1).Background(th.Border)
+				if t.LeafCount() > 1 {
+					toolBtn("pane-separate", icons.PanelTop, i18n.T("gotta.pane.separate_to_tab"), false, func() {
+						w.DetachPaneToTab(n)
+					})
+				} else {
+					ui.Box(c).Key("pane-separate").Size(0, 0)
+				}
 				moreBtn := ui.Box(c).Key("pane-more").Padding(4).Radius(4).Cursor(ui.CursorPointer).
 					Label(i18n.T("gotta.pane.menu")).Tooltip(i18n.T("gotta.pane.menu"))
 				moreCol := th.TextMuted
@@ -323,7 +416,7 @@ func (w *Workspace) paneTools(c *ui.Context, t *Tab, n *PaneNode, paneHov, dragg
 					// kind of tab holds it.
 					t.Focused = n
 					w.closePaneAction(t)
-				}, nil)
+				})
 			}
 		})
 	})
@@ -338,54 +431,75 @@ func (w *Workspace) dropZones(c *ui.Context, n *PaneNode) {
 	// mid-gesture reshuffles a leaf's element ids, which would kill
 	// the pressed drag strip on the source side. An ended drag stays
 	// mounted for the drop frame so ui.Drop can read droppedValue.
-	d := w.paneDrag
-	if d == nil || d.pending || n == d.src {
+	if d := w.paneDrag; d != nil && !d.pending && n != d.src {
+		t := c.Theme()
+		r := n.hnd.Bounds(c)
+		if r.W < 40 || r.H < 40 {
+			return
+		}
+		zones := []struct {
+			x, y, zw, zh float32 // hit strip, fractions of the leaf
+			zone         int
+		}{
+			{0, 0, .26, 1, dropLeft},
+			{.74, 0, .26, 1, dropRight},
+			{.26, 0, .48, .26, dropTop},
+			{.26, .74, .48, .26, dropBottom},
+			{.26, .26, .48, .48, dropCenter},
+		}
+		for _, zn := range zones {
+			z := ui.Box(c).Absolute().Left(r.W * zn.x).Top(r.H * zn.y).Width(r.W * zn.zw).Height(r.H * zn.zh)
+			if src, ok := ui.Drop[*PaneNode](z); ok {
+				w.dropPane(src, n, zn.zone)
+			}
+			ui.DragOver[*PaneNode](z) // marks the zone as a live target
+		}
+		// Preview the layout a release would commit, hit-tested from the
+		// tracked pointer so it works even when the engine's DragOver lags.
+		if rectContains(r, d.x, d.y) {
+			px, py, pw, ph, zone := dropZoneInRect(r, d.x, d.y, true)
+			d.dropLeaf, d.dropZone = n, zone
+			ui.Box(c).Absolute().Left(r.W*px).Top(r.H*py).Width(r.W*pw).Height(r.H*ph).
+				Border(1.5, t.Accent).Background(t.Accent.Alpha(0.22)).PassThrough()
+		}
 		return
 	}
-	t := c.Theme()
-	r := n.hnd.Bounds(c)
-	if r.W < 40 || r.H < 40 {
-		return
-	}
-	zones := []struct {
-		x, y, zw, zh   float32 // hit strip, fractions of the leaf
-		px, py, pw, ph float32 // preview region it commits
-		zone           int
-	}{
-		{0, 0, .26, 1, 0, 0, .5, 1, dropLeft},
-		{.74, 0, .26, 1, .5, 0, .5, 1, dropRight},
-		{.26, 0, .48, .26, 0, 0, 1, .5, dropTop},
-		{.26, .74, .48, .26, 0, .5, 1, .5, dropBottom},
-		{.26, .26, .48, .48, 0, 0, 1, 1, dropCenter},
-	}
-	for _, zn := range zones {
-		z := ui.Box(c).Absolute().Left(r.W * zn.x).Top(r.H * zn.y).Width(r.W * zn.zw).Height(r.H * zn.zh)
-		if src, ok := ui.Drop[*PaneNode](z); ok {
-			w.dropPane(src, n, zn.zone)
+	if td := w.tabDrag; td != nil && !td.pending && td.tab != nil && w.tabOf(n) != td.tab {
+		t := c.Theme()
+		r := n.hnd.Bounds(c)
+		if r.W < 40 || r.H < 40 {
+			return
 		}
-		ui.DragOver[*PaneNode](z) // marks the zone as a live target
-	}
-	// Preview the layout a release would commit, hit-tested from the
-	// tracked pointer so it works even when the engine's DragOver lags.
-	if d.x >= r.X && d.x < r.X+r.W && d.y >= r.Y && d.y < r.Y+r.H {
-		nx, ny := (d.x-r.X)/r.W, (d.y-r.Y)/r.H
-		var px, py, pw, ph float32
-		zone := dropCenter
-		switch {
-		case nx < .26:
-			px, py, pw, ph, zone = 0, 0, .5, 1, dropLeft
-		case nx > .74:
-			px, py, pw, ph, zone = .5, 0, .5, 1, dropRight
-		case ny < .26:
-			px, py, pw, ph, zone = 0, 0, 1, .5, dropTop
-		case ny > .74:
-			px, py, pw, ph, zone = 0, .5, 1, .5, dropBottom
-		default:
-			px, py, pw, ph = 0, 0, 1, 1
+		zones := []struct {
+			x, y, zw, zh float32
+			zone         int
+		}{
+			{0, 0, .26, 1, dropLeft},
+			{.74, 0, .26, 1, dropRight},
+			{.26, 0, .48, .26, dropTop},
+			{.26, .74, .48, .26, dropBottom},
+			{.26, .26, .48, .48, dropRight},
 		}
-		d.dropLeaf, d.dropZone = n, zone
-		ui.Box(c).Absolute().Left(r.W*px).Top(r.H*py).Width(r.W*pw).Height(r.H*ph).
-			Border(1.5, t.Accent).Background(t.Accent.Alpha(0.22)).PassThrough()
+		for _, zn := range zones {
+			z := ui.Box(c).Absolute().Left(r.W * zn.x).Top(r.H * zn.y).Width(r.W * zn.zw).Height(r.H * zn.zh)
+			if fromIdx, ok := ui.Drop[int](z); ok {
+				srcTab := td.tab
+				if srcTab == nil && fromIdx >= 0 && fromIdx < len(w.Tabs) {
+					srcTab = w.Tabs[fromIdx]
+				}
+				w.tabDrag = nil
+				dragChipHide()
+				w.dropTabIntoLeaf(srcTab, n, zn.zone)
+				return
+			}
+			ui.DragOver[int](z)
+		}
+		if rectContains(r, td.x, td.y) {
+			px, py, pw, ph, zone := dropZoneInRect(r, td.x, td.y, false)
+			td.dropLeaf, td.dropZone = n, zone
+			ui.Box(c).Absolute().Left(r.W*px).Top(r.H*py).Width(r.W*pw).Height(r.H*ph).
+				Border(1.5, t.Accent).Background(t.Accent.Alpha(0.22)).PassThrough()
+		}
 	}
 }
 
@@ -426,8 +540,7 @@ func (w *Workspace) dragHoverTab(x, y float32) {
 		if t == nil {
 			continue
 		}
-		b := t.stripBounds
-		if b.W > 0 && x >= b.X && x < b.X+b.W && y >= b.Y && y < b.Y+b.H {
+		if rectContains(t.stripBounds, x, y) || rectContains(t.navBounds, x, y) {
 			if d.hoverTab != i {
 				d.hoverTab, d.hoverAt = i, time.Now()
 			} else if i != w.Active && time.Since(d.hoverAt) > 300*time.Millisecond {
@@ -437,6 +550,32 @@ func (w *Workspace) dragHoverTab(x, y float32) {
 			return
 		}
 	}
+	d.hoverTab = -1
+}
+
+// tabDragHoverTab activates a foreign tab when a dragged tab hovers over its
+// strip pill or sidebar row for >= 260ms, exposing its drop zones.
+func (w *Workspace) tabDragHoverTab(x, y float32) {
+	d := w.tabDrag
+	if d == nil || d.pending || d.tab == nil {
+		return
+	}
+	for i, t := range w.Tabs {
+		if t == nil || t == d.tab {
+			continue
+		}
+		if rectContains(t.stripBounds, x, y) || rectContains(t.navBounds, x, y) {
+			if d.hoverTab != i {
+				d.hoverTab, d.hoverAt = i, time.Now()
+			} else if i != w.Active && time.Since(d.hoverAt) > 260*time.Millisecond {
+				w.Activate(i)
+				d.switchedBack = true
+				d.dropLeaf = nil
+			}
+			return
+		}
+	}
+	d.hoverTab = -1
 }
 
 // tabUnder returns the tab whose strip/sidebar row contains the point, or nil.
@@ -445,18 +584,102 @@ func (w *Workspace) tabUnder(x, y float32) *Tab {
 		if t == nil {
 			continue
 		}
-		b := t.stripBounds
-		if b.W > 0 && x >= b.X && x < b.X+b.W && y >= b.Y && y < b.Y+b.H {
+		if rectContains(t.stripBounds, x, y) || rectContains(t.navBounds, x, y) {
 			return t
 		}
 	}
 	return nil
 }
 
+// navTabUnder returns the tab whose sidebar session row contains (x, y).
+func (w *Workspace) navTabUnder(x, y float32) *Tab {
+	for _, t := range w.Tabs {
+		if t == nil {
+			continue
+		}
+		if rectContains(t.navBounds, x, y) {
+			return t
+		}
+	}
+	return nil
+}
+
+// tabDropTargetAt resolves the active tab's leaf and split zone under (x, y)
+// when dragging srcTab into the pane area.
+func (w *Workspace) tabDropTargetAt(srcTab *Tab, x, y float32) (*PaneNode, int) {
+	at := w.ActiveTab()
+	if at == nil || at == srcTab {
+		return nil, dropRight
+	}
+	for n, r := range at.bounds {
+		if n == nil || n.Leaf == nil {
+			continue
+		}
+		if rectContains(r, x, y) {
+			_, _, _, _, zone := dropZoneInRect(r, x, y, false)
+			return n, zone
+		}
+	}
+	return nil, dropRight
+}
+
+// dropTabIntoLeaf grafts srcTab's entire pane tree beside target inside
+// target's tab at zone, preserving live sessions and daemon metadata, then
+// closes the now-empty srcTab.
+func (w *Workspace) dropTabIntoLeaf(srcTab *Tab, target *PaneNode, zone int) {
+	if w == nil || srcTab == nil || srcTab.Root == nil || target == nil || target.Leaf == nil {
+		return
+	}
+	dest := w.tabOf(target)
+	if dest == nil || dest == srcTab {
+		return
+	}
+	dir, second := DirH, true
+	switch zone {
+	case dropLeft:
+		dir, second = DirH, false
+	case dropTop:
+		dir, second = DirV, false
+	case dropBottom:
+		dir, second = DirV, true
+	}
+	srcRoot := srcTab.Root
+	srcFocus := srcTab.Focused
+	srcTab.Root = nil
+	srcTab.Focused = nil
+
+	mine := *target
+	mine.hnd, mine.dragH, mine.confKey = ui.Handle{}, ui.Handle{}, ""
+	*target = PaneNode{Dir: dir, Percent: 50}
+	if second {
+		target.Ch[0], target.Ch[1] = &mine, srcRoot
+	} else {
+		target.Ch[0], target.Ch[1] = srcRoot, &mine
+	}
+	w.swapNodeMeta(target, &mine)
+	w.wireLeaf(dest, &mine)
+	for _, lf := range subtreeLeaves(srcRoot) {
+		w.wireLeaf(dest, lf)
+	}
+	if srcFocus != nil && srcRoot != nil && dest.rootHas(srcFocus) && srcFocus.Leaf != nil {
+		dest.Focused = srcFocus
+	} else {
+		dest.Focused = firstLeaf(srcRoot)
+	}
+	dest.Maxed = false
+	w.closeIfEmpty(srcTab)
+	if idx := indexOf(w.Tabs, dest); idx >= 0 {
+		w.Activate(idx)
+	}
+	w.markStateDirty()
+	w.changed()
+}
+
 // finishPaneDrag commits a release: over a leaf the stored preview
 // zone applies (same tab via dropPane, another via dropPaneCross);
 // over a foreign tab row the pane splits in beside that tab's focus;
-// off the window it leaves as a window of its own, under the pointer.
+// over the tab strip (own tab or empty space) a split pane separates into a
+// standalone tab in this window; off the window it leaves as a window of its own.
 func (w *Workspace) finishPaneDrag() {
 	d := w.paneDrag
 	if d == nil {
@@ -467,8 +690,9 @@ func (w *Workspace) finishPaneDrag() {
 	if d.pending || d.src == nil || d.src.Leaf == nil {
 		return
 	}
+	home := w.tabOf(d.src)
 	// Already applied by an engine ui.Drop on the same release.
-	if w.tabOf(d.src) == nil {
+	if home == nil {
 		return
 	}
 	// The OS knows where the release landed even when the pointer left
@@ -483,21 +707,87 @@ func (w *Workspace) finishPaneDrag() {
 		}
 	}
 	overTab := w.tabUnder(d.x, d.y)
+	overStrip := rectContains(w.tabStripBounds, d.x, d.y)
 	switch {
 	case out:
 		w.detachLeafWindow(d.src, sx, sy) // Windows-Terminal-style tear-out
-	case overTab != nil && overTab != w.tabOf(d.src):
+	case overTab != nil && overTab != home:
 		// Released on another tab's row: the pane merges into that tab,
 		// beside its focused leaf — how a lone pane joins another tab.
 		w.movePaneToTab(d.src, overTab)
+	case (d.detachToTab || overStrip) && home.LeafCount() > 1:
+		w.DetachPaneToTab(d.src)
 	case d.dropLeaf != nil && d.dropLeaf != d.src:
-		if w.tabOf(d.dropLeaf) == w.tabOf(d.src) {
+		if w.tabOf(d.dropLeaf) == home {
 			w.dropPane(d.src, d.dropLeaf, d.dropZone)
 		} else {
 			w.dropPaneCross(d.src, d.dropLeaf, d.dropZone)
 		}
 	}
 	w.changed()
+}
+
+// DetachPaneToTab pops src out of a multi-leaf split tab and mounts it as a
+// standalone active tab right after its former home tab inside the same window,
+// preserving live sessions and daemon metadata.
+func (w *Workspace) DetachPaneToTab(src *PaneNode) *Tab {
+	if w == nil || src == nil || src.Leaf == nil {
+		return nil
+	}
+	home := w.tabOf(src)
+	if home == nil || home.LeafCount() <= 1 {
+		return nil
+	}
+	parent, which := home.parentOf(src)
+	if parent == nil {
+		return nil
+	}
+	sib := parent.Ch[1-which]
+	*parent = *sib
+	w.swapNodeMeta(sib, parent)
+	if parent.Leaf != nil {
+		w.wireLeaf(home, parent)
+	} else {
+		for _, lf := range subtreeLeaves(parent) {
+			w.wireLeaf(home, lf)
+		}
+	}
+	if home.Focused == sib {
+		home.Focused = parent
+	} else if !home.rootHas(home.Focused) {
+		home.Focused = firstLeaf(home.Root)
+	}
+	home.Maxed = false
+
+	newLeaf := &PaneNode{}
+	*newLeaf = *src
+	newLeaf.hnd = ui.Handle{}
+	newLeaf.dragH = ui.Handle{}
+	newLeaf.confKey = ""
+	newLeaf.menuOpen = false
+	newLeaf.splitRMenuOpen = false
+	newLeaf.splitDMenuOpen = false
+	w.swapNodeMeta(src, newLeaf)
+
+	newTab := &Tab{
+		Space:   w.tabSpace(home),
+		Root:    newLeaf,
+		Focused: newLeaf,
+		bounds:  map[*PaneNode]ui.Rect{},
+	}
+	homeIdx := indexOf(w.Tabs, home)
+	insertIdx := homeIdx + 1
+	if homeIdx < 0 || insertIdx > len(w.Tabs) {
+		insertIdx = len(w.Tabs)
+	}
+	w.Tabs = append(w.Tabs, nil)
+	copy(w.Tabs[insertIdx+1:], w.Tabs[insertIdx:])
+	w.Tabs[insertIdx] = newTab
+	w.wireLeaf(newTab, newLeaf)
+	w.Activate(insertIdx)
+	w.markStateDirty()
+	w.changed()
+	return newTab
 }
 
 // detachLeafWindow pops a leaf out of its tab: released over another of

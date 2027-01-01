@@ -338,3 +338,159 @@ func TestRestartAgentSessionHeaderButtonAndSlashCommand(t *testing.T) {
 	}
 	checkReq("/restart")
 }
+
+func TestTopBarSplitButtonOpensAgentAndTerminalPicker(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	defer w.CloseSources()
+
+	demo := agentproto.NewDemoSession(agentproto.Snapshot{AgentID: "codex", AgentName: "Codex CLI", State: agentproto.StateIdle, Cwd: `d:\proj`})
+	ap := NewAgentSessionPane(w, demo, LaunchAgentRequest{
+		TargetID: "local",
+		AgentID:  "codex",
+		Cwd:      `d:\proj`,
+		Label:    "Codex CLI",
+	})
+	tb := w.ActiveTab()
+	tb.Root = &PaneNode{
+		Leaf:          ap,
+		TargetID:      "local",
+		DaemonHost:    "local",
+		DaemonAgentID: "ag-codex-1",
+		DaemonCwd:     `d:\proj`,
+	}
+	tb.Focused = tb.Root
+
+	var got LaunchAgentRequest
+	called := 0
+	w.resumeAgentHook = func(req LaunchAgentRequest) {
+		called++
+		got = req
+	}
+
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1280, 760)
+	tt.SetTitleBar(ui.TitleBar{Height: TabBarHeight, Right: 138})
+	tt.Frame()
+	tt.Frame()
+
+	splitR, ok := tt.Find(i18n.T("terminal.menu.split_pane_right"))
+	if !ok {
+		t.Fatalf("missing top-bar split right button: %v", tt.Texts())
+	}
+	tt.ClickAt(splitR.X+splitR.W/2, splitR.Y+splitR.H/2)
+	tt.Frame()
+
+	menu := tt.Menu()
+	for _, want := range []string{
+		i18n.T("gotta.sidebar.new_shell"),
+		"Codex CLI",
+		"Pi",
+		"OpenCode",
+		i18n.T("gotta.split.other_env"),
+		i18n.T("gotta.sidebar.new_custom"),
+	} {
+		found := false
+		for _, it := range menu {
+			if it == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("split picker menu missing %q: %v", want, menu)
+		}
+	}
+
+	// Verify choosing "New custom session…" opens the modal targeting the exact tab and leaf.
+	if err := tt.ChooseMenuItem(i18n.T("gotta.sidebar.new_custom")); err != nil {
+		t.Fatalf("ChooseMenuItem(new_custom) failed: %v", err)
+	}
+	tt.Frame()
+	if w.quickLaunch == nil || !w.quickLaunch.open || !w.quickLaunch.splitOpen || w.quickLaunch.splitTab != tb || w.quickLaunch.splitNode != tb.Root {
+		t.Fatalf("expected custom split quick launch targeting current tab/node, got %+v", w.quickLaunch)
+	}
+	w.CloseNewSessionModal()
+	tt.Frame()
+
+	// Verify choosing Pi from the split picker mounts a second *AgentSessionPane in DirH split.
+	tt.ClickAt(splitR.X+splitR.W/2, splitR.Y+splitR.H/2)
+	tt.Frame()
+	if err := tt.ChooseMenuItem("Pi"); err != nil {
+		t.Fatalf("ChooseMenuItem(Pi) failed: %v", err)
+	}
+	tt.Frame()
+	if tb.LeafCount() == 2 {
+		if tb.Root.Dir != DirH {
+			t.Fatalf("expected DirH split, got dir=%d", tb.Root.Dir)
+		}
+		if _, ok := tb.Root.Ch[1].Leaf.(*AgentSessionPane); !ok {
+			t.Fatalf("expected right split leaf to be *AgentSessionPane, got %T", tb.Root.Ch[1].Leaf)
+		}
+		return
+	}
+	if called == 0 {
+		t.Fatalf("expected Pi split to either mount placeholder pane or invoke launch hook (leaves=%d)", tb.LeafCount())
+	}
+	if got.Placement != "split-right" || got.SplitTab != tb || got.SplitNode != tb.Root || got.AgentID != "pi" {
+		t.Fatalf("unexpected split launch req: %+v", got)
+	}
+}
+
+func TestPaneToolsSplitPickerAndSeparateButton(t *testing.T) {
+	testStore(t)
+	w := newWS(t)
+	defer w.CloseSources()
+
+	a1 := NewAgentSessionPane(w, agentproto.NewDemoSession(agentproto.Snapshot{AgentID: "codex", AgentName: "Codex CLI", State: agentproto.StateIdle}), LaunchAgentRequest{TargetID: "local", AgentID: "codex"})
+	a2 := NewAgentSessionPane(w, agentproto.NewDemoSession(agentproto.Snapshot{AgentID: "pi", AgentName: "Pi", State: agentproto.StateIdle}), LaunchAgentRequest{TargetID: "local", AgentID: "pi"})
+	n1 := &PaneNode{Leaf: a1, TargetID: "local", DaemonAgentID: "ag-codex"}
+	n2 := &PaneNode{Leaf: a2, TargetID: "local", DaemonAgentID: "ag-pi"}
+	tb := w.ActiveTab()
+	tb.Root = &PaneNode{Dir: DirH, Percent: 50, Ch: [2]*PaneNode{n1, n2}}
+	tb.Focused = n2
+
+	tt := ui.NewTester(func(c *ui.Context) { w.View(c) }, 1200, 760)
+	tt.Frame()
+
+	// Hover right pane, then its top-center grip cue to expand the pull-tab.
+	r2 := leafRect(t, tb, n2)
+	tt.Move(r2.X+r2.W/2, r2.Y+r2.H/2)
+	tt.Frame()
+	tt.Move(r2.X+r2.W/2, r2.Y+6)
+	tt.Frame()
+
+	// Click pane-split-down inside the right pane's pull-tab (immediately left of the centered grip & divider).
+	tt.ClickAt(r2.X+r2.W/2-29, r2.Y+14)
+	tt.Frame()
+	if !n2.splitDMenuOpen {
+		t.Fatal("expected splitDMenuOpen to stay true while split-down menu is open")
+	}
+	if !tt.HasText(i18n.T("gotta.sidebar.new_shell")) || !tt.HasText("Pi") {
+		t.Fatalf("pane-split-down popover missing expected items: %v", tt.Texts())
+	}
+	tt.Key(0, ui.KeyEscape)
+	tt.Frame()
+
+	// Re-hover chip and click Separate to New Tab button.
+	tt.Move(r2.X+r2.W/2, r2.Y+6)
+	tt.Frame()
+	sepBtn, ok := tt.Find(i18n.T("gotta.pane.separate_to_tab"))
+	if !ok {
+		t.Fatalf("pane pull-tab separate button missing: %v", tt.Texts())
+	}
+	tt.ClickAt(sepBtn.X+sepBtn.W/2, sepBtn.Y+sepBtn.H/2)
+	tt.Frame()
+
+	if len(w.Tabs) != 2 {
+		t.Fatalf("expected 2 tabs after separating split agent pane, got %d", len(w.Tabs))
+	}
+	if w.Tabs[0].LeafCount() != 1 || w.Tabs[0].Root.Leaf != a1 || w.Tabs[0].Root.DaemonAgentID != "ag-codex" {
+		t.Fatalf("left agent tab lost state after separate: leaves=%d daemon=%q", w.Tabs[0].LeafCount(), w.Tabs[0].Root.DaemonAgentID)
+	}
+	if w.Tabs[1].LeafCount() != 1 || w.Tabs[1].Root.Leaf != a2 || w.Tabs[1].Root.DaemonAgentID != "ag-pi" {
+		t.Fatalf("separated agent tab lost state: leaves=%d daemon=%q", w.Tabs[1].LeafCount(), w.Tabs[1].Root.DaemonAgentID)
+	}
+	if w.Active != 1 {
+		t.Fatalf("expected separated tab active (1), got %d", w.Active)
+	}
+}

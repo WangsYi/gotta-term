@@ -16,6 +16,7 @@ import (
 	"gotta/internal/agentproto"
 	"gotta/internal/config"
 	"gotta/internal/editorpane"
+	"gotta/internal/settings"
 	"gotta/internal/termview"
 )
 
@@ -321,6 +322,12 @@ func loadAgentTranscript(id string) []agentproto.Entry {
 	if json.Unmarshal(b, &out) != nil {
 		return nil
 	}
+	const maxLoadedEntries = 200
+	if len(out) > maxLoadedEntries {
+		kept := make([]agentproto.Entry, maxLoadedEntries)
+		copy(kept, out[len(out)-maxLoadedEntries:])
+		out = kept
+	}
 	return out
 }
 
@@ -390,6 +397,10 @@ func packNodeWithKeep(n *PaneNode, keep map[string]bool) *NodeState {
 		return nil
 	}
 	if n.Leaf != nil {
+		if lp, ok := n.Leaf.(*LazyTerminalPane); ok {
+			cp := lp.State
+			return &cp
+		}
 		if ep, ok := n.Leaf.(*editorpane.Pane); ok {
 			return &NodeState{Files: ep.Paths(), Active: ep.ActivePath()}
 		}
@@ -415,7 +426,27 @@ func packNodeWithKeep(n *PaneNode, keep map[string]bool) *NodeState {
 			if st.TargetID == "" {
 				st.TargetID = ap.TargetID
 			}
-			if ap.Sess != nil {
+			if ap.sleeping && ap.sleepSaved != nil {
+				sv := ap.sleepSaved
+				if strings.TrimSpace(sv.ResumeToken) != "" {
+					st.AgentResumeToken = sv.ResumeToken
+				}
+				if sv.Model != "" {
+					st.AgentModel = sv.Model
+				}
+				if sv.ThinkingLevel != "" {
+					st.AgentThinking = sv.ThinkingLevel
+				}
+				st.AgentYolo = sv.Yolo
+				if len(sv.Entries) > 0 {
+					snapID := deriveSnapshotID("", sv.SessionID, st.TargetID, st.AgentID, st.Cwd, sv.StartedAt)
+					st.AgentSnapshotID = snapID
+					if keep != nil {
+						saveAgentTranscript(snapID, sv.Entries)
+						keep[snapID] = true
+					}
+				}
+			} else if ap.Sess != nil {
 				snap := ap.Sess.Snapshot()
 				if pre, ok := agentcli.FindPreset(ap.AgentID); ok && pre.ResumeByFile && strings.TrimSpace(snap.SessionFile) != "" {
 					st.AgentResumeToken = strings.TrimSpace(snap.SessionFile)
@@ -493,9 +524,28 @@ func (w *Workspace) Apply(s *WinState) {
 		}
 		return spaceKey("", localSpaceID)
 	}
+	targetCurSpace := w.curSpaceKey()
+	if s.Cur != "" {
+		cur := migrateSpace(s.Cur)
+		if w.spaceOf(cur) != nil {
+			targetCurSpace = cur
+		}
+	}
+	lazyEnabled := settings.Current().Values().LazyRestoreTerminals
+	wantActive := -1
+	if s.Active >= 0 && s.Active < len(s.Tabs) && migrateSpace(s.Tabs[s.Active].Space) == targetCurSpace {
+		wantActive = s.Active
+	} else {
+		for idx, ts := range s.Tabs {
+			if ts.Root != nil && migrateSpace(ts.Space) == targetCurSpace {
+				wantActive = idx
+				break
+			}
+		}
+	}
 	seenAgents := map[string]bool{}
 	seenResumes := map[string]bool{}
-	for _, ts := range s.Tabs {
+	for tabIdx, ts := range s.Tabs {
 		if ts.Root == nil {
 			continue
 		}
@@ -528,7 +578,7 @@ func (w *Workspace) Apply(s *WinState) {
 			}
 		}
 		ts.Space = migrateSpace(ts.Space)
-		root, err := w.rebuild(ts.Root)
+		root, err := w.rebuildNode(ts.Root, lazyEnabled && tabIdx != wantActive)
 		if err != nil {
 			continue
 		}
@@ -588,8 +638,12 @@ func (w *Workspace) Apply(s *WinState) {
 	}
 }
 
-// rebuild expands a saved node, making a pane per leaf.
+// rebuild expands a saved node eagerly, making a pane per leaf.
 func (w *Workspace) rebuild(n *NodeState) (*PaneNode, error) {
+	return w.rebuildNode(n, false)
+}
+
+func (w *Workspace) rebuildNode(n *NodeState, lazy bool) (*PaneNode, error) {
 	if n == nil {
 		return nil, errEmpty
 	}
@@ -618,33 +672,20 @@ func (w *Workspace) rebuild(n *NodeState) (*PaneNode, error) {
 				return node, nil
 			}
 		}
-		if n.DaemonPaneID != "" {
-			if node := w.tryRebuildDaemonLeaf(n); node != nil {
-				return node, nil
-			}
+		if lazy {
+			return &PaneNode{
+				Leaf:         newLazyTerminalPane(w, *n),
+				TargetID:     n.TargetID,
+				DaemonHost:   n.DaemonHost,
+				DaemonPaneID: n.DaemonPaneID,
+				DaemonLabel:  n.DaemonLabel,
+				DaemonCwd:    n.Cwd,
+			}, nil
 		}
-		if n.SSHHost != "" {
-			pane, err := w.makeSSHPaneIn(n.SSHHost, n.SSHArgs, n.Cwd)
-			if err != nil {
-				return nil, err
-			}
-			return &PaneNode{Leaf: pane}, nil
-		}
-		sh := n.Shell
-		if sh == "" {
-			sh = w.Shell
-		}
-		pane, err := w.newPaneIn(sh, n.Cwd)
-		if err != nil {
-			return nil, err
-		}
-		if tp, ok := pane.(*termview.Pane); ok && tp.Sess != nil && n.Cwd != "" {
-			tp.Sess.SetInitialCWD(n.Cwd)
-		}
-		return &PaneNode{Leaf: pane, TargetID: n.TargetID}, nil
+		return w.rebuildTerminalLeaf(n)
 	}
-	a, aerr := w.rebuild(n.Ch[0])
-	b, berr := w.rebuild(n.Ch[1])
+	a, aerr := w.rebuildNode(n.Ch[0], lazy)
+	b, berr := w.rebuildNode(n.Ch[1], lazy)
 	switch {
 	case a == nil && b == nil:
 		if aerr != nil {
@@ -661,6 +702,33 @@ func (w *Workspace) rebuild(n *NodeState) (*PaneNode, error) {
 		pct = 50
 	}
 	return &PaneNode{Dir: n.Dir, Percent: pct, Ch: [2]*PaneNode{a, b}}, nil
+}
+
+func (w *Workspace) rebuildTerminalLeaf(n *NodeState) (*PaneNode, error) {
+	if n.DaemonPaneID != "" {
+		if node := w.tryRebuildDaemonLeaf(n); node != nil {
+			return node, nil
+		}
+	}
+	if n.SSHHost != "" {
+		pane, err := w.makeSSHPaneIn(n.SSHHost, n.SSHArgs, n.Cwd)
+		if err != nil {
+			return nil, err
+		}
+		return &PaneNode{Leaf: pane}, nil
+	}
+	sh := n.Shell
+	if sh == "" {
+		sh = w.Shell
+	}
+	pane, err := w.newPaneIn(sh, n.Cwd)
+	if err != nil {
+		return nil, err
+	}
+	if tp, ok := pane.(*termview.Pane); ok && tp.Sess != nil && n.Cwd != "" {
+		tp.Sess.SetInitialCWD(n.Cwd)
+	}
+	return &PaneNode{Leaf: pane, TargetID: n.TargetID}, nil
 }
 
 var errEmpty = errNoNode{}

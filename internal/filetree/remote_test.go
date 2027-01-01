@@ -67,3 +67,57 @@ func TestRemoteTree(t *testing.T) {
 		t.Fatal("nested posix path/depth wrong")
 	}
 }
+
+func TestRootSlashDepthOf(t *testing.T) {
+	// Verify POSIX VFS Rel handles root "/" and trailing slashes.
+	for _, tc := range []struct {
+		name string
+		fsys vfs.FS
+	}{
+		{"posix", vfs.Posix},
+		{"sshfs", &vfs.SSHFS{}},
+		{"memfs", vfs.NewMemFS()},
+	} {
+		rel, err := tc.fsys.Rel("/", "/ep01/audio")
+		if err != nil || rel != "ep01/audio" {
+			t.Fatalf("%s Rel(/, /ep01/audio) = (%q, %v), want (ep01/audio, nil)", tc.name, rel, err)
+		}
+		if rel, err := tc.fsys.Rel("/home/u/", "/home/u/src/main.go"); err != nil || rel != "src/main.go" {
+			t.Fatalf("%s Rel(/home/u/, /home/u/src/main.go) = (%q, %v), want (src/main.go, nil)", tc.name, rel, err)
+		}
+		if rel, err := tc.fsys.Rel("/", "/"); err != nil || rel != "." {
+			t.Fatalf("%s Rel(/, /) = (%q, %v), want (., nil)", tc.name, rel, err)
+		}
+	}
+
+	fs := vfs.NewMemFS()
+	fs.AddDir("/", vfs.Entry{Name: "ep01", Dir: true})
+	fs.AddDir("/ep01", vfs.Entry{Name: "keyframes", Dir: true})
+	fs.AddFile("/ep01/keyframes/EP01.mp4", "video")
+
+	tr := NewFS(fs, "/")
+	tr.Expand("/")
+	drainUntil(t, tr, 2)
+	tr.Expand("/ep01")
+	drainUntil(t, tr, 3)
+	tr.Expand("/ep01/keyframes")
+	drainUntil(t, tr, 4)
+
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{"/", 0},
+		{"/ep01", 1},
+		{"/ep01/keyframes", 2},
+		{"/ep01/keyframes/EP01.mp4", 3},
+	} {
+		e := tr.Entry(tc.path)
+		if e == nil {
+			t.Fatalf("missing entry %s", tc.path)
+		}
+		if got := tr.DepthOf(e); got != tc.want {
+			t.Fatalf("DepthOf(%s) = %d, want %d (entry.Depth=%d)", tc.path, got, tc.want, e.Depth)
+		}
+	}
+}
