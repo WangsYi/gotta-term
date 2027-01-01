@@ -346,6 +346,11 @@ func main() {
 		updatingExit.Store(true)
 		if ws != nil {
 			ws.StopGateway()
+			if !portableRelaunch {
+				ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+				ws.ShutdownLocalDaemon(ctx)
+				cancel()
+			}
 		}
 		mygo.RunOnMain(func() {
 			_ = workspace.SaveWindows(closedTabs, wins)

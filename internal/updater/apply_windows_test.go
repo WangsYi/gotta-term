@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -84,6 +85,10 @@ func TestInstallerHelperScriptContents(t *testing.T) {
 		`GOTTA_UPD_LOG_COPY`,
 		`update.log`,
 		`Start-Relaunch`,
+		`Move-Item`,
+		`$stagedOld`,
+		`moved existing executable aside`,
+		`restored previous executable`,
 	} {
 		if !strings.Contains(script, want) {
 			t.Fatalf("helper script missing %q:\n%s", want, script)
@@ -302,5 +307,181 @@ func TestLaunchInstallerHelperLogsFailureWhenInstallerFails(t *testing.T) {
 	}
 	if !strings.Contains(logText, "update failed: installer exited with code 7") {
 		t.Fatalf("update.log missing expected failure entry:\n%s", logText)
+	}
+}
+
+func TestLaunchInstallerHelperReplacesLockedExecutable(t *testing.T) {
+	cmdExe, expectedVer := testSystemCmdExe(t)
+	installDir := filepath.Join(t.TempDir(), "installed gotta")
+	if err := os.MkdirAll(installDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetExe := filepath.Join(installDir, "gotta.exe")
+	if err := copyExecutableFile(cmdExe, targetExe); err != nil {
+		t.Fatalf("copy target exe: %v", err)
+	}
+
+	lockCmd := exec.Command(targetExe, "/c", "ping -n 60 127.0.0.1 >nul")
+	lockCmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: createNoWindow}
+	if err := lockCmd.Start(); err != nil {
+		t.Fatalf("start locking child: %v", err)
+	}
+	killed := false
+	killLock := func() {
+		if !killed {
+			killed = true
+			_ = lockCmd.Process.Kill()
+			_ = lockCmd.Wait()
+		}
+	}
+	t.Cleanup(killLock)
+
+	// Confirm the running image genuinely prevents direct overwrite.
+	if f, err := os.OpenFile(targetExe, os.O_WRONLY, 0); err == nil {
+		_ = f.Close()
+		t.Fatalf("expected %s to be locked for write while child PID %d runs", targetExe, lockCmd.Process.Pid)
+	}
+
+	workDir, err := os.MkdirTemp("", "gotta-update-locked-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(workDir) })
+
+	stub := filepath.Join(workDir, "fake-setup.cmd")
+	script := fmt.Sprintf("@echo off\r\ncopy /y \"%s\" \"%s\" >nul\r\n", cmdExe, targetExe)
+	if err := os.WriteFile(stub, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	appData := t.TempDir()
+	t.Setenv("APPDATA", appData)
+	t.Setenv("GOTTA_UPD_SKIP_RELAUNCH", "1")
+	if err := launchInstallerHelperForPID(0, targetExe, stub, workDir, expectedVer); err != nil {
+		t.Fatalf("launchInstallerHelperForPID: %v", err)
+	}
+
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(workDir); os.IsNotExist(err) {
+			break
+		}
+		if b, err := os.ReadFile(filepath.Join(workDir, "update.log")); err == nil &&
+			strings.Contains(string(b), "update failed:") {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if _, err := os.Stat(workDir); !os.IsNotExist(err) {
+		logData, _ := os.ReadFile(filepath.Join(workDir, "update.log"))
+		t.Fatalf("helper did not finish and clean %s within timeout (stat err=%v)\nlog:\n%s",
+			workDir, err, logData)
+	}
+
+	logBytes, err := os.ReadFile(filepath.Join(appData, "gotta", "last-update.log"))
+	if err != nil {
+		t.Fatalf("read last-update.log: %v", err)
+	}
+	logText := string(logBytes)
+	if !strings.Contains(logText, "moved existing executable aside") {
+		t.Fatalf("last-update.log missing rename-aside entry:\n%s", logText)
+	}
+	if !strings.Contains(logText, "update installed successfully") {
+		t.Fatalf("last-update.log missing success entry:\n%s", logText)
+	}
+
+	wantBytes, err := os.ReadFile(cmdExe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotBytes, err := os.ReadFile(targetExe)
+	if err != nil {
+		t.Fatalf("read replaced exe: %v", err)
+	}
+	if len(gotBytes) != len(wantBytes) {
+		t.Fatalf("replaced exe size = %d, want %d", len(gotBytes), len(wantBytes))
+	}
+
+	killLock()
+	var leftovers []string
+	cleanDeadline := time.Now().Add(3 * time.Second)
+	for {
+		cleanupLeftoversIn(installDir, "gotta.exe", t.TempDir())
+		leftovers = nil
+		entries, err := os.ReadDir(installDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".gotta.exe.old-") {
+				leftovers = append(leftovers, e.Name())
+			}
+		}
+		if len(leftovers) == 0 || time.Now().After(cleanDeadline) {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if len(leftovers) > 0 {
+		t.Fatalf("expected backup leftovers removed after process exit, found %v", leftovers)
+	}
+}
+
+func TestLaunchInstallerHelperRestoresBackupOnInstallerFailure(t *testing.T) {
+	installDir := filepath.Join(t.TempDir(), "installed gotta")
+	if err := os.MkdirAll(installDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	targetExe := filepath.Join(installDir, "gotta.exe")
+	const orig = "old-gotta-binary"
+	if err := os.WriteFile(targetExe, []byte(orig), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	workDir, err := os.MkdirTemp("", "gotta-update-restore-test-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(workDir) })
+
+	stub := filepath.Join(workDir, "failing-setup.cmd")
+	if err := os.WriteFile(stub, []byte("@exit /b 7\r\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("APPDATA", t.TempDir())
+	t.Setenv("GOTTA_UPD_SKIP_RELAUNCH", "1")
+	if err := launchInstallerHelperForPID(0, targetExe, stub, workDir, "9.9.9"); err != nil {
+		t.Fatalf("launchInstallerHelperForPID: %v", err)
+	}
+
+	logPath := filepath.Join(workDir, "update.log")
+	var logText string
+	deadline := time.Now().Add(30 * time.Second)
+	for time.Now().Before(deadline) {
+		if b, err := os.ReadFile(logPath); err == nil {
+			logText = string(b)
+			if strings.Contains(logText, "update failed: installer exited with code 7") &&
+				strings.Contains(logText, "restored previous executable") {
+				break
+			}
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	if !strings.Contains(logText, "moved existing executable aside") {
+		t.Fatalf("update.log missing rename-aside entry:\n%s", logText)
+	}
+	if !strings.Contains(logText, "update failed: installer exited with code 7") {
+		t.Fatalf("update.log missing expected failure entry:\n%s", logText)
+	}
+	if !strings.Contains(logText, "restored previous executable") {
+		t.Fatalf("update.log missing restore entry:\n%s", logText)
+	}
+	got, err := os.ReadFile(targetExe)
+	if err != nil {
+		t.Fatalf("read restored exe: %v", err)
+	}
+	if string(got) != orig {
+		t.Fatalf("restored exe = %q, want %q", string(got), orig)
 	}
 }

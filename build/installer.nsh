@@ -23,10 +23,44 @@
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\org.gotta-term.gotta"
 !macroend
 
+Var GottaOldExe
+
+!macro gottaStageOldExe
+  StrCpy $GottaOldExe ""
+  Delete "$INSTDIR\.gotta.exe.old-*"
+  IfSilent 0 _gotta_stage_done
+  IfFileExists "$INSTDIR\gotta.exe" 0 _gotta_stage_done
+  Push $0
+  System::Call 'kernel32::GetTickCount() i .r0'
+  StrCpy $GottaOldExe "$INSTDIR\.gotta.exe.old-nsis-$0"
+  Pop $0
+  ClearErrors
+  Rename "$INSTDIR\gotta.exe" "$GottaOldExe"
+  IfErrors 0 _gotta_stage_done
+  StrCpy $GottaOldExe ""
+  _gotta_stage_done:
+!macroend
+
+!macro gottaFinalizeOldExe
+  StrCmp $GottaOldExe "" _gotta_fin_done
+  IfFileExists "$INSTDIR\gotta.exe" 0 _gotta_fin_restore
+  Delete "$GottaOldExe"
+  IfFileExists "$GottaOldExe" 0 +2
+  Delete /REBOOTOK "$GottaOldExe"
+  Goto _gotta_fin_clear
+  _gotta_fin_restore:
+  Rename "$GottaOldExe" "$INSTDIR\gotta.exe"
+  _gotta_fin_clear:
+  StrCpy $GottaOldExe ""
+  _gotta_fin_done:
+!macroend
+
 !macro customInit
   !insertmacro gottaDropLegacyIdentity
   !insertmacro gottaDropStray
+  !insertmacro gottaStageOldExe
 !macroend
 
 !macro customInstall
+  !insertmacro gottaFinalizeOldExe
 !macroend

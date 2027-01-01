@@ -349,6 +349,7 @@ function Start-Relaunch {
   }
 }
 $installed = $false
+$stagedOld = $null
 try {
   Write-Log ('starting update to ' + $expected + ' using ' + $inst)
   Show-Progress
@@ -359,6 +360,28 @@ try {
   }
   if (-not (Test-Path -LiteralPath $inst)) {
     throw ('downloaded installer is missing: ' + $inst)
+  }
+  if ($dir) {
+    try {
+      $dirPrefix = $dir.TrimEnd('\') + '\'
+      $rem = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue | Where-Object {
+        $_.ExecutablePath -and $_.ProcessId -ne $PID -and $_.ExecutablePath.StartsWith($dirPrefix, [StringComparison]::OrdinalIgnoreCase)
+      })
+      foreach ($p in $rem) {
+        Write-Log ('remaining process in install dir: pid=' + $p.ProcessId + ' name=' + $p.Name + ' cmd=' + $p.CommandLine)
+      }
+    } catch {}
+    Get-ChildItem -LiteralPath $dir -Filter '.gotta.exe.old-*' -Force -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+  }
+  if ($silent -and $exe -and (Test-Path -LiteralPath $exe)) {
+    $backup = Join-Path $dir ('.' + (Split-Path -Leaf $exe) + '.old-' + $PID)
+    try {
+      Move-Item -LiteralPath $exe -Destination $backup -Force
+      $stagedOld = $backup
+      Write-Log ('moved existing executable aside to ' + $backup)
+    } catch {
+      Write-Log ('could not move existing executable aside: ' + $_.Exception.Message)
+    }
   }
   $start = @{FilePath = $inst; PassThru = $true}
   if ($silent -and $dir) {
@@ -385,10 +408,25 @@ try {
   if ($expected -and $actual -ne $expected.TrimStart('v')) {
     throw ('version after install is ' + $actual + ', expected ' + $expected)
   }
+  if ($stagedOld -and (Test-Path -LiteralPath $stagedOld)) {
+    Remove-Item -LiteralPath $stagedOld -Force -ErrorAction SilentlyContinue
+  }
   $installed = $true
   Write-Log ('update installed successfully; version ' + $actual)
 } catch {
   Write-Log ('update failed: ' + $_.Exception.Message)
+  if ($stagedOld -and (Test-Path -LiteralPath $stagedOld)) {
+    if (-not (Test-Path -LiteralPath $exe)) {
+      try {
+        Move-Item -LiteralPath $stagedOld -Destination $exe -Force
+        Write-Log ('restored previous executable from ' + $stagedOld)
+      } catch {
+        Write-Log ('failed to restore previous executable: ' + $_.Exception.Message)
+      }
+    } else {
+      Remove-Item -LiteralPath $stagedOld -Force -ErrorAction SilentlyContinue
+    }
+  }
   Close-Progress
   Save-LogCopy
   if (-not $skipRelaunch) {
